@@ -26,7 +26,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 
-use nova_core::{ItemId, MediaKind, UserPreferences};
+use nova_core::{ItemId, MediaItem, MediaKind, UserPreferences};
 use nova_images::DecodedImage;
 use nova_provider::{ItemQuery, MediaProvider};
 use nova_secrets::SecretString;
@@ -93,6 +93,20 @@ enum UiMessage {
         generation: u64,
         /// 重建好的详情页。
         view: Box<DetailView>,
+        /// 剧集的选集数据（季 / 选中季的集）；非剧集为 `None`。
+        series: Option<Box<views::SeriesEpisodes>>,
+    },
+    /// 切季后的选集数据（[`Shell::load_season`] 用；`item_id` 是剧集）。
+    ///
+    /// 选集面板（S2）之前没有 UI 入口，暂时只有 `load_season` 这条 Rust API 用。
+    #[allow(dead_code)]
+    Series {
+        /// 代次（同 [`accept_detail`]）。
+        generation: u64,
+        /// 剧集 id。
+        item_id: String,
+        /// 重建好的选集数据；`None` 表示条目已不是剧集 / 缓存没了。
+        series: Option<Box<views::SeriesEpisodes>>,
     },
     /// 一次搜索的结果；`generation` 用来丢弃过期（乱序到达）的响应。
     Search {
@@ -139,6 +153,11 @@ struct UiState {
     home: HomeView,
     library: Option<LibraryView>,
     detail: Option<DetailView>,
+    /// 剧集的选集数据（季 / 选中季的集）。
+    ///
+    /// 与 `detail` 平行：`nova-ui` 的 `DetailView` 这轮不含选集，界面层要等下一轮
+    /// 才用它；`debug` 通道的 `view` 读它做真机核对。
+    series: Option<views::SeriesEpisodes>,
     player: Option<PlayerShellView>,
     search: Option<SearchView>,
 }
@@ -223,6 +242,8 @@ pub(crate) struct Shell {
     /// 详情刷新没有取消机制：点开 A 立刻又点开 B 时，A 的响应可能后到。
     /// 只靠代次还不够（路由可能已经离开详情页），所以 [`accept_detail`] 还要看路由。
     detail_generation: RefCell<u64>,
+    /// 详情 / 选集按需拉取失败的 warn 节流（服务端抖动时不刷满日志）。
+    fetch_warn: Arc<WarnThrottle>,
 }
 
 /// 跨线程消息通道：队列 + 唤醒事件循环用的弱窗口句柄。
@@ -329,6 +350,7 @@ pub fn run_window(
             home: home.clone(),
             library: None,
             detail: None,
+            series: None,
             player: None,
             search: None,
         }),
@@ -348,6 +370,7 @@ pub fn run_window(
         search_debounce: RefCell::new(None),
         library_sort: RefCell::new(views::LibrarySort::default()),
         detail_generation: RefCell::new(0),
+        fetch_warn: Arc::new(WarnThrottle::default()),
     });
     SHELL.with(|slot| {
         *slot.borrow_mut() = Some(Rc::clone(&shell));
@@ -1020,6 +1043,17 @@ impl Shell {
                         "title": view.title,
                         // 是否已在「我的列表」（以界面属性为准：切换是即时生效的）。
                         "in_my_list": ui.get_detail_in_my_list(),
+                        // 选集数据（剧集）：季号 + 每季集数、默认（选中）季、集数。
+                        // 界面上还没有选集面板，这几项是 S2 之前真机核对的唯一窗口。
+                        "seasons": state.series.as_ref().map(|series| series.seasons.iter()
+                            .map(|season| serde_json::json!({
+                                "index": season.index_number,
+                                "episodes": season.episode_count,
+                            }))
+                            .collect::<Vec<_>>())
+                            .unwrap_or_default(),
+                        "selected_season": state.series.as_ref().and_then(|series| series.selected_index),
+                        "episodes_count": state.series.as_ref().map(|series| series.episodes.len()).unwrap_or(0),
                         // 版本下拉：谁被选中（验证"选了版本再去播"是否真的生效）。
                         "sources": view.sources.iter().map(|source| serde_json::json!({
                             "id": source.source_id,
@@ -1412,6 +1446,7 @@ impl Shell {
                 home,
                 library: None,
                 detail: None,
+                series: None,
                 player: None,
                 search: None,
             }),
@@ -1435,6 +1470,7 @@ impl Shell {
             search_debounce: RefCell::new(None),
             library_sort: RefCell::new(views::LibrarySort::default()),
             detail_generation: RefCell::new(0),
+            fetch_warn: Arc::new(WarnThrottle::default()),
         }
     }
 
@@ -2047,7 +2083,12 @@ impl Shell {
         }
     }
 
-    fn apply_detail(&self, generation: u64, detail: DetailView) {
+    fn apply_detail(
+        &self,
+        generation: u64,
+        detail: DetailView,
+        series: Option<views::SeriesEpisodes>,
+    ) {
         let route = self.app.current_route();
         if !accept_detail(
             *self.detail_generation.borrow(),
@@ -2078,8 +2119,34 @@ impl Shell {
             }
         }
         self.app.set_detail(&detail);
-        self.state.borrow_mut().detail = Some(detail);
+        let mut state = self.state.borrow_mut();
+        state.detail = Some(detail);
+        state.series = series;
+        drop(state);
         self.request_images(ImageScope::Detail, keys);
+    }
+
+    /// 切季的结果落地。
+    ///
+    /// 与详情同一道判定（代次 + 路由）：切到别的条目之后晚到的季集不能盖回来。
+    /// 界面这轮还没有选集面板，只更新 `state.series`（`debug` 通道的 `view` 看得到）。
+    fn apply_series(
+        &self,
+        generation: u64,
+        item_id: String,
+        series: Option<views::SeriesEpisodes>,
+    ) {
+        let route = self.app.current_route();
+        if !accept_detail(
+            *self.detail_generation.borrow(),
+            generation,
+            route.as_ref(),
+            &item_id,
+        ) {
+            tracing::debug!(item = item_id, generation, ?route, "丢弃过期的选集结果");
+            return;
+        }
+        self.state.borrow_mut().series = series;
     }
 
     /// 一批解码完成的图片：先全部放进 store，最后**只重贴当前路由**的视图一次。
@@ -2185,17 +2252,31 @@ impl Shell {
             return;
         }
         let generation = self.next_detail_generation();
+        // 季 / 集同样先从缓存取：离线时详情页只能靠这一份（联网后 `spawn_detail`
+        // 会拉季 + 默认季的集再重建）。
+        let series = match self.local.series_episodes(item_id) {
+            Ok(series) => series,
+            Err(error) => {
+                tracing::warn!(%error, "读取选集缓存失败");
+                None
+            }
+        };
         match self.local.detail(item_id) {
             Ok(Some(detail)) => {
                 let keys = detail.image_keys();
                 self.app.set_detail(&detail);
-                self.state.borrow_mut().detail = Some(detail);
+                let mut state = self.state.borrow_mut();
+                state.detail = Some(detail);
+                state.series = series;
+                drop(state);
                 self.request_images(ImageScope::Detail, keys);
             }
             Ok(None) => {
                 let placeholder = detail_placeholder(item_id);
                 self.app.set_detail(&placeholder);
-                self.state.borrow_mut().detail = Some(placeholder);
+                let mut state = self.state.borrow_mut();
+                state.detail = Some(placeholder);
+                state.series = series;
             }
             Err(error) => tracing::warn!(%error, "读取详情缓存失败"),
         }
@@ -2209,7 +2290,8 @@ impl Shell {
         *generation
     }
 
-    /// 详情页按需联网：`item()` + `sources()` 写回缓存后重建详情视图。
+    /// 详情页按需联网：`item()` + `sources()`，剧集再拉季 + 默认季的集；
+    /// 全部写回缓存后重建详情与选集视图。
     fn spawn_detail(&self, item_id: String, generation: u64) {
         // 门控读 `Local` 的即时状态（不是 `self.state` 里可能更旧的快照）：
         // 离线时不联网，详情页继续用缓存渲染。
@@ -2219,6 +2301,7 @@ impl Shell {
         };
         let local = Arc::clone(&self.local);
         let channel = Arc::clone(&self.channel);
+        let warn = Arc::clone(&self.fetch_warn);
         self.runtime.spawn(async move {
             let id = ItemId::new(item_id.clone());
             let item = match provider.item(&id).await {
@@ -2251,22 +2334,92 @@ impl Shell {
                     Vec::new()
                 }
             };
+            // 剧集：季 → 默认季的集（离线 / 失败都只是“季集为空”，不弹错误卡）。
+            let fetched = if item.kind == MediaKind::Series {
+                fetch_series(Some(Arc::clone(&provider)), &id, &local, &warn).await
+            } else {
+                None
+            };
             let build_local = Arc::clone(&local);
             let view_id = item_id.clone();
-            let build =
-                tokio::task::spawn_blocking(move || -> Result<Option<DetailView>, AppError> {
+            let build = tokio::task::spawn_blocking(
+                move || -> Result<Option<(DetailView, Option<views::SeriesEpisodes>)>, AppError> {
                     build_local.cache_item_and_sources(&item, &sources)?;
-                    build_local.detail(&view_id)
-                })
-                .await;
+                    if let Some(fetched) = &fetched {
+                        // 只缓存**完整**列表（`complete = true`）：服务端这次没返回的
+                        // 季 / 集连着子树一起删，被删掉的集不会留在缓存里。
+                        build_local.cache_children(&id, &fetched.seasons, true)?;
+                        if let Some(season) = &fetched.season {
+                            build_local.cache_children(season, &fetched.episodes, true)?;
+                        }
+                    }
+                    let Some(detail) = build_local.detail(&view_id)? else {
+                        return Ok(None);
+                    };
+                    let series = build_local.series_episodes(&view_id)?;
+                    Ok(Some((detail, series)))
+                },
+            )
+            .await;
             match build {
-                Ok(Ok(Some(detail))) => channel.post(UiMessage::Detail {
+                Ok(Ok(Some((detail, series)))) => channel.post(UiMessage::Detail {
                     generation,
                     view: Box::new(detail),
+                    series: series.map(Box::new),
                 }),
                 Ok(Ok(None)) => tracing::debug!(item = item_id, "详情写回后仍读不到条目"),
                 Ok(Err(error)) => tracing::warn!(%error, "详情写缓存失败"),
                 Err(error) => tracing::warn!(%error, "详情构建任务失败"),
+            }
+        });
+    }
+
+    /// 切季：只拉这一季的集并重建选集数据（S2 接界面前只有 Rust API）。
+    ///
+    /// 先用缓存给出一份（选中的季就是调用方点的那一季，离线也有内容），在线时再
+    /// `children(季)` 写回缓存重建。失败只写节流 warn，界面保持上一份内容。
+    ///
+    /// 不推进详情代次：切季不该让在飞的详情 / 播放刷新作废。
+    ///
+    /// 选集面板（S2）之前没有界面入口，所以这个 API 暂时只有测试与后续切片在用。
+    #[allow(dead_code)]
+    fn load_season(self: &Rc<Self>, series_id: &str, season_id: &str) {
+        if let Ok(Some(series)) = self
+            .local
+            .series_episodes_selected(series_id, Some(season_id))
+        {
+            self.state.borrow_mut().series = Some(series);
+        }
+        let Some(provider) = online_provider(&self.local.status(), self.local.provider_dyn())
+        else {
+            return;
+        };
+        let generation = *self.detail_generation.borrow();
+        let local = Arc::clone(&self.local);
+        let channel = Arc::clone(&self.channel);
+        let warn = Arc::clone(&self.fetch_warn);
+        let series_id = series_id.to_owned();
+        let series = ItemId::new(series_id.clone());
+        let season = ItemId::new(season_id.to_owned());
+        self.runtime.spawn(async move {
+            let Some(episodes) = fetch_children(&provider, &season, &local, &warn).await else {
+                return;
+            };
+            let build = tokio::task::spawn_blocking(
+                move || -> Result<Option<views::SeriesEpisodes>, AppError> {
+                    local.cache_children(&season, &episodes, true)?;
+                    local.series_episodes_selected(series.as_str(), Some(season.as_str()))
+                },
+            )
+            .await;
+            match build {
+                Ok(Ok(series)) => channel.post(UiMessage::Series {
+                    generation,
+                    item_id: series_id,
+                    series: series.map(Box::new),
+                }),
+                Ok(Err(error)) => tracing::warn!(%error, "切季写缓存失败"),
+                Err(error) => tracing::warn!(%error, "切季构建任务失败"),
             }
         });
     }
@@ -2895,7 +3048,16 @@ fn apply_message(message: UiMessage) {
     };
     match message {
         UiMessage::Refreshed(payload) => shell.apply_refresh(*payload),
-        UiMessage::Detail { generation, view } => shell.apply_detail(generation, *view),
+        UiMessage::Detail {
+            generation,
+            view,
+            series,
+        } => shell.apply_detail(generation, *view, series.map(|series| *series)),
+        UiMessage::Series {
+            generation,
+            item_id,
+            series,
+        } => shell.apply_series(generation, item_id, series.map(|series| *series)),
         UiMessage::Search { generation, view } => shell.apply_search_message(generation, *view),
         // `drain` 会把图片收进批次统一处理；这里保留单张的回退路径。
         UiMessage::Image { key, decoded } => shell.apply_images(vec![(key, decoded)]),
@@ -3055,6 +3217,112 @@ pub(crate) fn online_provider(
     } else {
         None
     }
+}
+
+/// 详情 / 选集按需拉取失败时写 warn 的最小间隔（节流）。
+const FETCH_WARN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// 详情 / 选集按需拉取失败的 warn 节流。
+///
+/// 服务端抖动时每打开一次详情都会失败：每次都 warn 会把真机日志刷满，而同一条
+/// 原因一分钟内重复出现的信息量很低。这里**只抑制日志**，请求与缓存行为不变
+/// （失败时季 / 集为空、**不弹错误卡**）。
+struct WarnThrottle {
+    /// 两条 warn 之间的最小间隔。
+    interval: std::time::Duration,
+    /// 上一条 warn 的时间。
+    last: Mutex<Option<std::time::Instant>>,
+}
+
+impl Default for WarnThrottle {
+    fn default() -> Self {
+        Self {
+            interval: FETCH_WARN_INTERVAL,
+            last: Mutex::new(None),
+        }
+    }
+}
+
+impl WarnThrottle {
+    /// 这次失败要不要打日志（`interval` 内只放行第一条）。
+    fn allow(&self) -> bool {
+        let now = std::time::Instant::now();
+        let mut last = lock(&self.last);
+        match *last {
+            Some(previous) if now.duration_since(previous) < self.interval => false,
+            _ => {
+                *last = Some(now);
+                true
+            }
+        }
+    }
+}
+
+/// 一次剧集详情按需拉取的产物（只含**成功拿到**的层）。
+struct FetchedSeries {
+    /// 剧集的直接子项（季）。
+    seasons: Vec<MediaItem>,
+    /// 默认季的 id（没有季时为 `None`）。
+    season: Option<ItemId>,
+    /// 默认季的集。
+    episodes: Vec<MediaItem>,
+}
+
+/// 拉一个容器的直接子项（季 / 集）；失败返回 `None`。
+///
+/// 错误语义统一在这里：`NoToken` 只 debug（请求根本没发出去），`Unauthorized`
+/// 交给 [`Local::mark_expired`]（与详情主请求同一条规则），其余错误写一条**节流的**
+/// warn。调用方不弹错误卡，季 / 集为空即可。
+async fn fetch_children(
+    provider: &Arc<dyn MediaProvider>,
+    parent: &ItemId,
+    local: &Arc<Local>,
+    warn: &WarnThrottle,
+) -> Option<Vec<MediaItem>> {
+    match provider.children(parent).await {
+        Ok(items) => Some(items),
+        Err(nova_provider::ProviderError::NoToken) => {
+            tracing::debug!(parent = parent.as_str(), "本机没有令牌，跳过季 / 集拉取");
+            None
+        }
+        Err(nova_provider::ProviderError::Unauthorized) => {
+            local.mark_expired();
+            None
+        }
+        Err(error) => {
+            if warn.allow() {
+                tracing::warn!(parent = parent.as_str(), %error, "拉取季 / 集失败，选集先空着");
+            }
+            None
+        }
+    }
+}
+
+/// 剧集详情页按需拉取的**顺序**：`children(剧集)` → 季；`children(默认季)` → 集。
+///
+/// 离线（`provider == None`）时**一条请求都不发**，返回 `None`，界面继续用缓存
+/// （离线浏览是设计目标）。任何一层失败都只返回已经拿到的部分：季失败 → `None`，
+/// 集失败 → 季照常写缓存、集为空。
+async fn fetch_series(
+    provider: Option<Arc<dyn MediaProvider>>,
+    series: &ItemId,
+    local: &Arc<Local>,
+    warn: &WarnThrottle,
+) -> Option<FetchedSeries> {
+    let provider = provider?;
+    let seasons = fetch_children(&provider, series, local, warn).await?;
+    let season = views::default_season(&seasons).map(|season| season.id.clone());
+    let episodes = match &season {
+        Some(season) => fetch_children(&provider, season, local, warn)
+            .await
+            .unwrap_or_default(),
+        None => Vec::new(),
+    };
+    Some(FetchedSeries {
+        seasons,
+        season,
+        episodes,
+    })
 }
 
 /// 这次状态变化是不是“从离线恢复成在线”（重新登录 / 刷新成功）。
@@ -4065,6 +4333,163 @@ mod tests {
         );
     }
 
+    /// 缓存的剧集：`s1` 下三个季（`s1-0` 特别篇、`s1-1` 第一季、`s1-2` 第二季）。
+    ///
+    /// `base_url` 指向一个**本地 TCP 监听端口**：测试自己断言“一个连接都没有进来”，
+    /// 从而证明离线路径真的没发请求（而不是“连了但失败了”）。
+    fn local_with_cached_series(
+        dir: &tempfile::TempDir,
+        base_url: &str,
+    ) -> Arc<crate::local::Local> {
+        use crate::env::{CredentialMode, Env};
+        use nova_storage::Database;
+
+        let server_id = ServerId::new("srv-series");
+        {
+            let db = Database::open(dir.path().join("nova.db")).expect("建库");
+            let mut server = server_info();
+            server.id = server_id.clone();
+            server.base_url = base_url.to_owned();
+            server.auth = AuthState::Authorized {
+                user_name: "阿明".to_owned(),
+                credential_key: "jellyfin/srv-series/token".to_owned(),
+            };
+            db.upsert_server(&server, 1).expect("写服务器");
+            let mut series = item("s1", "X局密档", "lib-tv");
+            series.kind = MediaKind::Series;
+            let mut specials = item("s1-0", "特别篇", "s1");
+            specials.kind = MediaKind::Season;
+            specials.index_number = Some(0);
+            let mut first = item("s1-1", "第一季", "s1");
+            first.kind = MediaKind::Season;
+            first.index_number = Some(1);
+            first.child_count = Some(2);
+            let mut second = item("s1-2", "第二季", "s1");
+            second.kind = MediaKind::Season;
+            second.index_number = Some(2);
+            let mut episode = item("s1-1-1", "第 1 集", "s1-1");
+            episode.kind = MediaKind::Episode;
+            episode.index_number = Some(1);
+            let mut episode2 = item("s1-1-2", "第 2 集", "s1-1");
+            episode2.kind = MediaKind::Episode;
+            episode2.index_number = Some(2);
+            let mut special = item("s1-0-1", "特别篇 1", "s1-0");
+            special.kind = MediaKind::Episode;
+            special.index_number = Some(1);
+            db.upsert_items(
+                &server_id,
+                &[series, specials, first, second, episode, episode2, special],
+                1,
+            )
+            .expect("写条目");
+        }
+        let env = Env {
+            data_dir: dir.path().to_path_buf(),
+            credentials: CredentialMode::Memory,
+        };
+        Arc::new(crate::local::Local::open(&env, None).expect("打开状态目录"))
+    }
+
+    /// 离线时剧集详情只读缓存：一条请求都不发（本地监听端口零连接），
+    /// 季 / 集也照样拿得到（否则离线打开剧集就是空空的一页）。
+    #[tokio::test]
+    async fn offline_series_detail_reads_only_the_cache() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("本地监听");
+        listener.set_nonblocking(true).expect("非阻塞");
+        let base_url = format!("http://{}", listener.local_addr().expect("地址"));
+        let dir = tempfile::tempdir().expect("临时目录");
+        let local = local_with_cached_series(&dir, &base_url);
+        assert!(
+            matches!(local.status(), Status::MissingToken { .. }),
+            "没有令牌应当是 MissingToken：{:?}",
+            local.status()
+        );
+        assert!(
+            local.provider_dyn().is_some(),
+            "前提：provider 存在，只是不该被用"
+        );
+
+        // 详情页那道门 + 选集拉取：离线时都拿不到 provider。
+        let provider = online_provider(&local.status(), local.provider_dyn());
+        assert!(provider.is_none(), "离线时不能联网拉季 / 集");
+        let fetched = super::fetch_series(
+            provider,
+            &ItemId::new("s1"),
+            &local,
+            &super::WarnThrottle::default(),
+        )
+        .await;
+        assert!(fetched.is_none(), "离线时不拉季 / 集");
+        assert!(
+            listener.accept().is_err(),
+            "离线路径不能发出任何请求（否则这里会有一条连接）"
+        );
+
+        // 缓存里的季 / 集完整：默认季 = 第一季（季号 > 0），特别篇排最后。
+        let series = local
+            .series_episodes("s1")
+            .expect("读选集缓存")
+            .expect("缓存里有剧集");
+        let indexes: Vec<Option<u32>> = series.seasons.iter().map(|s| s.index_number).collect();
+        assert_eq!(indexes, [Some(1), Some(2), Some(0)], "特别篇排最后");
+        assert_eq!(series.selected.as_deref(), Some("s1-1"));
+        assert_eq!(
+            series
+                .episodes
+                .iter()
+                .map(|episode| episode.id.as_str())
+                .collect::<Vec<_>>(),
+            ["s1-1-1", "s1-1-2"]
+        );
+    }
+
+    /// 切季（`Shell::load_season`）离线时只重排缓存，不发请求也不动详情。
+    #[test]
+    fn load_season_offline_only_touches_the_cache() {
+        init_test_backend();
+        let dir = tempfile::tempdir().expect("临时目录");
+        let local = local_with_cached_series(&dir, "http://127.0.0.1:1");
+        let app = Rc::new(App::new_with(AppWindow::new().expect("窗口")));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let shell = Rc::new(super::Shell::for_test(
+            Rc::clone(&app),
+            Arc::clone(&local),
+            runtime.handle().clone(),
+        ));
+
+        shell.load_season("s1", "s1-0");
+
+        let state = shell.state.borrow();
+        let series = state.series.as_ref().expect("切季后应当有选集数据");
+        assert_eq!(series.selected.as_deref(), Some("s1-0"));
+        assert_eq!(series.selected_index, Some(0), "特别篇的季号是 0");
+        assert_eq!(
+            series
+                .episodes
+                .iter()
+                .map(|episode| episode.id.as_str())
+                .collect::<Vec<_>>(),
+            ["s1-0-1"],
+            "切到特别篇要换成特别篇的集"
+        );
+    }
+
+    /// 拉季 / 集失败的 warn 要节流：间隔内只放行一条（只抑制日志，请求行为不变）。
+    #[test]
+    fn warn_throttle_limits_repeated_failures() {
+        let throttle = super::WarnThrottle {
+            interval: std::time::Duration::from_millis(50),
+            ..super::WarnThrottle::default()
+        };
+        assert!(throttle.allow(), "第一条失败要打日志");
+        assert!(!throttle.allow(), "紧接着的重复失败要压住");
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        assert!(throttle.allow(), "过了间隔窗口后重新放行");
+    }
+
     /// 离线时不再发服务端搜索：否则它的错误页会把本地命中整页替换掉
     /// （本地搜索是离线时唯一的搜索）。
     #[test]
@@ -4418,6 +4843,7 @@ mod tests {
         queue.push_back(UiMessage::Detail {
             generation: 1,
             view: Box::new(DetailView::new("x", "X")),
+            series: None,
         });
 
         let (images, others) = partition_queue(queue);

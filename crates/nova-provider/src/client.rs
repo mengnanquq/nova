@@ -1014,12 +1014,35 @@ impl MediaProvider for Provider {
                 ("SortBy", "ParentIndexNumber,IndexNumber"),
                 ("SortOrder", "Ascending"),
                 // 季 / 集的年份同样要显式要（理由见 `items()` 里 `Fields` 的注释）。
-                ("Fields", "ChildCount,ProductionYear"),
+                //
+                // `Overview` 是选集面板的集简介：不请求时 `children()` 回来的集
+                // `Overview` 恒为 `null`（实测 Emby），面板上只能显示集标题。
+                ("Fields", "ChildCount,ProductionYear,Overview"),
             ],
         )?;
         let response: RawItemsResponse = self.get_json(url).await?;
+        // 字段可用性探针：`children(季)` 到底给不给时长 / 百分比 / 位置类型，
+        // 决定了选集面板能不能画进度、能不能过滤缺失集。只报计数，不报 URL。
+        log_child_fields(id, &response.items);
+        // 缺失集（`LocationType == "Virtual"`）不显示也不写缓存：它只能播出一张
+        // 错误卡（服务端没抓到文件）。按 `raw` 过滤后再映射，避免把整页弄空。
+        let total = response.items.len();
+        let raws: Vec<RawItem> = response
+            .items
+            .into_iter()
+            .filter(|raw| !raw.is_virtual())
+            .collect();
+        let dropped = total.saturating_sub(raws.len());
+        if dropped > 0 {
+            tracing::debug!(
+                parent = id.as_str(),
+                dropped,
+                total,
+                "丢弃缺失集（LocationType=Virtual）"
+            );
+        }
         // `ParentId=id&Recursive=false`：这些都是 `id` 的直接子项，父项就是 `id`。
-        Ok(map_items(&response.items, &self.base, Some(id)))
+        Ok(map_items(&raws, &self.base, Some(id)))
     }
 
     async fn sources(&self, id: &ItemId) -> Result<Vec<MediaSource>, ProviderError> {
@@ -1246,6 +1269,46 @@ fn checked_header_value<'a>(value: &'a str, field: &'static str) -> Result<&'a s
     } else {
         Err(ProviderError::Unsupported(field))
     }
+}
+
+/// 子项响应里“选集面板要用”的几个字段的可用性计数。
+///
+/// 目的只是取证：`children(季)` 到底带不带 `RunTimeTicks` / `PlayedPercentage` /
+/// `LocationType`，决定了进度条与缺失集过滤能不能成立。只打计数与字段名，
+/// **不打 URL / 令牌**（日志会进真机取证）。
+fn log_child_fields(parent: &ItemId, raws: &[RawItem]) {
+    if !tracing::enabled!(tracing::Level::DEBUG) {
+        return;
+    }
+    let total = raws.len();
+    let runtime = raws
+        .iter()
+        .filter(|raw| raw.run_time_ticks.is_some())
+        .count();
+    let percentage = raws
+        .iter()
+        .filter(|raw| {
+            raw.user_data
+                .as_ref()
+                .is_some_and(|user| user.played_percentage.is_some())
+        })
+        .count();
+    let overview = raws.iter().filter(|raw| raw.overview.is_some()).count();
+    let location_type = raws
+        .iter()
+        .filter(|raw| raw.location_type.is_some())
+        .count();
+    let virtual_items = raws.iter().filter(|raw| raw.is_virtual()).count();
+    tracing::debug!(
+        parent = parent.as_str(),
+        total,
+        runtime,
+        percentage,
+        overview,
+        location_type,
+        virtual_items,
+        "子项字段可用性"
+    );
 }
 
 const CLIENT_FIELD: &str = "客户端名包含不允许的字符（只允许 ASCII 可见字符，不能含引号或反斜杠）";

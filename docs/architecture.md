@@ -152,3 +152,37 @@ TLS：`reqwest` 使用 `rustls-tls-native-roots`，默认校验证书与主机�
 | 媒体索引缓存 | SQLite `items` / `sources` / `streams` | 可整表重建，服务端是唯一事实来源 |
 | 图片缓存 | 文件系统，按内容哈希命名 | 有容量上限与 LRU 淘汰 |
 | 凭证 | 系统凭证存储 | 不落 SQLite，不落日志 |
+
+### 季 / 集是按需缓存，不是刷新的一部分
+
+列表刷新（`refresh::sync_library`）只拉**媒体库的直接子项**（电影 / 剧集）：季与集
+在服务端没有库归属，递归拉回夹在几万行里写不出正确的 `parent_id`（见上文
+「在线 / 离线状态模型」与 `refresh.rs` 里 `with_kinds` 的注释）。季 / 集由
+**打开剧集详情时按需拉取**：
+
+1. `children(剧集)` → 季，`Local::cache_children(剧集, 季, complete = true)` 写缓存；
+2. 默认季（第一个季号 > 0 的季，没有就第一季）→ `children(季)` → 集，同样写缓存。
+
+`cache_children` 的清理只在 `complete = true`（服务端一次给了完整列表）时发生：
+**只删这个父项下本次没返回的直接子项，并递归删子树**（季被删时它的集一起走）。
+`complete = false`（分页 / 部分成功）只 upsert，一条不删。删除范围永远限定在
+`parent_id = <这个父项>`，不会波及别的季 / 别的剧集。
+
+刷新后的 `prune_unreachable` **不会**误删这些缓存：`unreachable_item_ids` 对季 / 集
+的判据是“父项不是本地条目”（层级断了），父项还在的季 / 集一条都不进清理名单
+（`crates/nova-storage/tests/storage.rs` 的
+`unreachable_prune_keeps_cached_seasons_and_episodes_with_live_parents` 锁这一点）。
+
+剧集条目上的观看进度优先用服务端给的 `PlayedPercentage`（`UserData::played_percentage`）：
+`children(季)` 回来的集一般**没有** `RunTimeTicks`，退回 `resume_position / runtime`
+会恒为空。缺字段（旧版服务端 / 本地写入的行）时才退回按时长算，两者统一在
+`MediaItem::progress_fraction()` 里，不重复实现。
+
+实测（一台 Emby 4.x、`children(季)` 16 集，`NOVA_LOG=…provider=debug` 的
+“子项字段可用性”日志）：`RunTimeTicks` 16/16、`Overview` 16/16、
+`PlayedPercentage` **0/16**、`LocationType` **0/16**。所以：
+
+- 进度不能只靠百分比：这台服务器上就完全拿不到，`resume_position / runtime`
+  仍是主力（阈值判断因此必须两条都支持）；
+- “缺失集过滤”（`LocationType == "Virtual"`）在这台服务器上是**空跑**：它只在
+  真的报了 `Virtual` 的服务端 / 库上生效，不能拿它当“为什么这集不显示”的默认解释。

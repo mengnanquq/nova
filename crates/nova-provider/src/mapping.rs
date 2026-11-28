@@ -297,6 +297,24 @@ pub(crate) struct RawItem {
     pub(crate) media_sources: Vec<RawMediaSource>,
     #[serde(default)]
     pub(crate) collection_type: Option<String>,
+    /// 条目的物理位置类型（`FileSystem` / `Virtual` / `Remote` …）。
+    ///
+    /// 缺失集（服务端没抓到文件、只留了一条元数据）是 `Virtual`：详情页里点它只会
+    /// 播出一张错误卡，所以选集列表直接不显示（见 [`RawItem::is_virtual`]）。
+    #[serde(default)]
+    pub(crate) location_type: Option<String>,
+}
+
+impl RawItem {
+    /// 是否是一条“缺失集”（`LocationType == "Virtual"`）。
+    ///
+    /// Emby / Jellyfin 对没抓到文件的集写 `Virtual`；字段缺失（旧版 / 部分端点）
+    /// 一律当作正常条目，不能把整页集过滤没。
+    pub(crate) fn is_virtual(&self) -> bool {
+        self.location_type
+            .as_deref()
+            .is_some_and(|value| value.eq_ignore_ascii_case("virtual"))
+    }
 }
 
 /// 条目的用户观看状态。
@@ -311,6 +329,9 @@ pub(crate) struct RawUserData {
     pub(crate) play_count: Option<i64>,
     #[serde(default)]
     pub(crate) is_favorite: bool,
+    /// 服务端算好的已观看百分比（`0..100`，允许小数）。
+    #[serde(default)]
+    pub(crate) played_percentage: Option<f64>,
 }
 
 /// 列表响应（`/Items`、`/Users/{id}/Views` 等）。
@@ -778,6 +799,11 @@ pub(crate) fn map_user_data(raw: Option<&RawUserData>) -> UserData {
             .and_then(|count| u32::try_from(count).ok())
             .unwrap_or(0),
         favorite: raw.is_favorite,
+        // 非有限值 / 越界值不能进模型：百分比会直接乘进进度条宽度。
+        played_percentage: raw
+            .played_percentage
+            .filter(|value| value.is_finite())
+            .map(|value| value.clamp(0.0, 100.0) as f32),
     }
 }
 

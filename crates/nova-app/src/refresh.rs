@@ -206,7 +206,10 @@ async fn sync_library(
         // 不带 `ParentId`（Jellyfin / Emby 实测如此），provider 只给电影/剧集回填
         // 库归属，季与集就成了 `parent_id = NULL` 的孤儿——它们会挤进"顶层条目"
         // 列表（首页「最近添加」、离线「全部」标签），一个剧集库能带出几万行。
-        // 季/集是播放层级：打开剧集详情时由 `children()` 按需拉取（父项是剧集 / 季）。
+        // 季/集是播放层级：列表刷新只拉库的直接子项，打开剧集详情时由
+        // `Shell::spawn_detail` 按需拉：先 `children(剧集)` 得季，再
+        // `children(默认季)` 得集，两级都用 `Local::cache_children(.., complete: true)`
+        // 写回（缓存是离线浏览的唯一来源，也是 `prune_unreachable` 不动的层级）。
         let query = ItemQuery::in_parent(library.id.clone())
             .with_kinds([library.kind])
             .paged(start, ITEMS_PER_PAGE);

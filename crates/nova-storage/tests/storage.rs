@@ -1271,3 +1271,61 @@ fn library_items_force_membership_and_drop_hierarchy() {
         "列表刷新 / CLI 同步是库归属的权威来源"
     );
 }
+
+/// 刷新后的清理不能误删**按需拉取的季 / 集缓存**。
+///
+/// 季 / 集没有库归属（父项是剧集 / 季，不在 `libraries` 里），所以判定规则必须看
+/// “父项在不在本地条目里”，而不是“父项是不是媒体库”。父项还在的季 / 集一条都不能
+/// 进不可达名单——否则下一次完整刷新就会把它们全清掉，用户点开剧集又得重新拉一遍
+/// （离线时直接变空页）。
+#[test]
+fn unreachable_prune_keeps_cached_seasons_and_episodes_with_live_parents() {
+    let db = Database::open_in_memory().expect("内存库");
+    db.upsert_server(&server_info(), 1).expect("写服务器");
+    let items = vec![
+        item("s1", MediaKind::Series, Some("lib"), None),
+        item("s1-1", MediaKind::Season, Some("s1"), Some(1)),
+        item("s1-1-1", MediaKind::Episode, Some("s1-1"), Some(1)),
+        item("s1-1-2", MediaKind::Episode, Some("s1-1"), Some(2)),
+        // 层级真的断了：父项不是本地条目（也不可能是库）。
+        item(
+            "broken-season",
+            MediaKind::Season,
+            Some("gone-series"),
+            Some(1),
+        ),
+        item("broken-episode", MediaKind::Episode, None, Some(2)),
+    ];
+    db.upsert_items(&server_id(), &items, 1).expect("写条目");
+
+    let libraries = [ItemId::new("lib")];
+    let mut unreachable: Vec<String> = db
+        .unreachable_item_ids(&server_id(), &libraries)
+        .expect("列不可达")
+        .iter()
+        .map(|id| id.as_str().to_owned())
+        .collect();
+    unreachable.sort();
+    assert_eq!(
+        unreachable,
+        vec!["broken-episode".to_owned(), "broken-season".to_owned()],
+        "父项还在的季 / 集不能被当成不可达（否则季 / 集缓存每轮刷新被清空）"
+    );
+
+    // 真的按名单删一次：保留的季 / 集一条不能少。
+    let removed = db
+        .delete_item_trees(
+            &server_id(),
+            &[ItemId::new("broken-season"), ItemId::new("broken-episode")],
+        )
+        .expect("删子树");
+    assert_eq!(removed, 2, "只删两条真断层的行");
+    for id in ["s1", "s1-1", "s1-1-1", "s1-1-2"] {
+        assert!(
+            db.item(&server_id(), &ItemId::new(id))
+                .expect("读条目")
+                .is_some(),
+            "季 / 集缓存被误删了：{id}"
+        );
+    }
+}

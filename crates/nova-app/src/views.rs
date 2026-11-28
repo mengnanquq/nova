@@ -320,6 +320,144 @@ pub fn detail_view(
     Ok(Some(view))
 }
 
+/// 一季在选集面板里的摘要。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SeasonSummary {
+    /// 季的条目 id（切季时用它去 `children()`）。
+    pub item_id: String,
+    /// 季号（特别篇是 `0`，服务端没给时是 `None`）。
+    pub index_number: Option<u32>,
+    /// 显示标题（「第一季」/「特别篇」，服务端给的原值）。
+    pub title: String,
+    /// 集数：优先服务端的 `ChildCount`，缺了就用本地已缓存的集数。
+    pub episode_count: u32,
+}
+
+/// 剧集详情页的选集数据（季列表 + 选中季的集）。
+///
+/// 这是 **`nova-app` 侧的中间结构**：`nova-ui` 的 `DetailView` 这轮不动
+/// （选集面板是下一轮的事），所以季 / 集先在这里就位，界面层照旧只吃
+/// `DetailView`。`debug` 通道的 `view` 读它做真机核对。
+///
+/// 季的顺序：正常季按季号升序，**特别篇（季号 `0`）排在最后**。默认选中的季
+/// 见 [`default_season`]（第一个季号 > 0 的季，全看完也不跳季）。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SeriesEpisodes {
+    /// 季列表（特别篇在最后）。
+    pub seasons: Vec<SeasonSummary>,
+    /// 选中季的条目 id（没有季时为 `None`）。
+    pub selected: Option<String>,
+    /// 选中季的季号。
+    pub selected_index: Option<u32>,
+    /// 选中季的集（按集号升序，缺失集已被 provider 丢弃）。
+    pub episodes: Vec<MediaItem>,
+}
+
+/// 默认季：**第一个季号 > 0 的季**，没有就取第一季，一季都没有则为 `None`。
+///
+/// 不“接着上次看到哪一季”跳季（用户已拍板）：全看完仍停在默认季。特别篇（季号
+/// `0`）不默认选中（上一轮真机里它总是排在最前）。
+pub fn default_season(seasons: &[MediaItem]) -> Option<&MediaItem> {
+    seasons
+        .iter()
+        .find(|season| season.index_number.is_some_and(|number| number > 0))
+        .or_else(|| seasons.first())
+}
+
+/// 季列表的显示顺序：特别篇（季号 `0`）排最后，其余保持 SQL 的季号升序。
+pub(crate) fn season_order(seasons: &mut Vec<MediaItem>) {
+    let mut normal: Vec<MediaItem> = Vec::with_capacity(seasons.len());
+    let mut specials: Vec<MediaItem> = Vec::new();
+    for season in seasons.drain(..) {
+        if season.index_number == Some(0) {
+            specials.push(season);
+        } else {
+            normal.push(season);
+        }
+    }
+    // 两边都保持 SQL 给的顺序：正常季仍是季号升序，特别篇内部也不打乱。
+    normal.append(&mut specials);
+    *seasons = normal;
+}
+
+/// 从缓存读出剧集的季列表与默认季的集；条目不是剧集 / 不在缓存里时返回 `None`。
+pub fn series_episodes(
+    db: &Database,
+    server_id: &ServerId,
+    series_id: &str,
+) -> Result<Option<SeriesEpisodes>, nova_storage::StorageError> {
+    series_episodes_selected(db, server_id, series_id, None)
+}
+
+/// 同 [`series_episodes`]，但显式指定选中季（切季用；`None` 走默认季规则）。
+///
+/// 指定的季不在缓存里时退回默认季：宁可显示别的季，也不要整页空着。
+pub fn series_episodes_selected(
+    db: &Database,
+    server_id: &ServerId,
+    series_id: &str,
+    selected: Option<&ItemId>,
+) -> Result<Option<SeriesEpisodes>, nova_storage::StorageError> {
+    let id = ItemId::new(series_id);
+    let Some(item) = db.item(server_id, &id)? else {
+        return Ok(None);
+    };
+    if item.kind != MediaKind::Series {
+        return Ok(None);
+    }
+    let mut seasons: Vec<MediaItem> = db
+        .children(server_id, Some(&id))?
+        .into_iter()
+        .filter(|child| child.kind == MediaKind::Season)
+        .collect();
+    season_order(&mut seasons);
+    let selected_item = selected
+        .and_then(|wanted| seasons.iter().find(|season| &season.id == wanted))
+        .or_else(|| default_season(&seasons));
+    let episodes: Vec<MediaItem> = match &selected_item {
+        Some(season) => db
+            .children(server_id, Some(&season.id))?
+            .into_iter()
+            .filter(|child| child.kind == MediaKind::Episode)
+            .collect(),
+        None => Vec::new(),
+    };
+    let summaries = seasons
+        .iter()
+        .map(|season| {
+            let count = season.child_count.unwrap_or_else(|| {
+                if selected_item.is_some_and(|selected| selected.id == season.id) {
+                    u32::try_from(episodes.len()).unwrap_or(u32::MAX)
+                } else {
+                    db.children(server_id, Some(&season.id))
+                        .map(|children| {
+                            u32::try_from(
+                                children
+                                    .iter()
+                                    .filter(|child| child.kind == MediaKind::Episode)
+                                    .count(),
+                            )
+                            .unwrap_or(u32::MAX)
+                        })
+                        .unwrap_or(0)
+                }
+            });
+            SeasonSummary {
+                item_id: season.id.as_str().to_owned(),
+                index_number: season.index_number,
+                title: season.title.clone(),
+                episode_count: count,
+            }
+        })
+        .collect();
+    Ok(Some(SeriesEpisodes {
+        seasons: summaries,
+        selected: selected_item.map(|season| season.id.as_str().to_owned()),
+        selected_index: selected_item.and_then(|season| season.index_number),
+        episodes,
+    }))
+}
+
 /// 用本地缓存构建播放外壳；条目不在缓存里时返回 `None`。
 pub fn player_view(
     db: &Database,
@@ -621,6 +759,7 @@ mod tests {
                 resume_position: resume,
                 play_count: 0,
                 favorite: false,
+                played_percentage: None,
             },
         }
     }
@@ -1425,5 +1564,186 @@ mod tests {
         let id = ServerId::new("srv-x");
         assert!(detail_view(&db, &id, "nope").expect("读缓存").is_none());
         assert!(player_view(&db, &id, "nope").expect("读缓存").is_none());
+    }
+
+    /// 剧集层级的一批条目：`seasons` 是季号列表（`None` = 服务端没给季号），
+    /// 每季固定两集（`episodes` 里的 id 形如 `<season>-e1`）。
+    fn series_tree(series_id: &str, seasons: &[Option<u32>]) -> Vec<MediaItem> {
+        let mut items = Vec::new();
+        let mut series = item(
+            series_id,
+            "X局密档",
+            MediaKind::Series,
+            Duration::ZERO,
+            None,
+        );
+        series.parent_id = Some(ItemId::new("lib-tv"));
+        items.push(series);
+        for index in seasons {
+            let season_id = match index {
+                Some(number) => format!("{series_id}-{number}"),
+                None => format!("{series_id}-none"),
+            };
+            let mut season = item(
+                &season_id,
+                &format!("第 {index:?} 季"),
+                MediaKind::Season,
+                Duration::ZERO,
+                None,
+            );
+            season.parent_id = Some(ItemId::new(series_id));
+            season.index_number = *index;
+            season.child_count = Some(2);
+            items.push(season);
+            for number in 1..=2u32 {
+                let episode_id = format!("{season_id}-e{number}");
+                let mut episode = item(
+                    &episode_id,
+                    &format!("第 {number} 集"),
+                    MediaKind::Episode,
+                    Duration::ZERO,
+                    None,
+                );
+                episode.parent_id = Some(ItemId::new(&season_id));
+                episode.index_number = Some(number);
+                items.push(episode);
+            }
+        }
+        items
+    }
+
+    fn series_db(series_id: &str, seasons: &[Option<u32>]) -> (Database, StoredServer) {
+        let db = Database::open_in_memory().expect("内存库");
+        let server = server("srv-1");
+        db.upsert_server(&server.info, 1).expect("写服务器");
+        db.upsert_items(&server.info.id, &series_tree(series_id, seasons), 1)
+            .expect("写条目");
+        (db, server)
+    }
+
+    /// 默认季：第一个季号 > 0 的季；没有的话取第一季（全看完也不跳季）。
+    ///
+    /// 三种真机形态：季号从 0 开始（有特别篇）、只有特别篇、只有一季。
+    #[test]
+    fn default_season_skips_specials_and_follows_the_documented_rule() {
+        let specials = |numbers: &[Option<u32>]| -> Vec<MediaItem> {
+            series_tree("s1", numbers)
+                .into_iter()
+                .filter(|item| item.kind == MediaKind::Season)
+                .collect()
+        };
+
+        // 季号从 0 开始：特别篇（0）不默认选中，选第一季（1）。
+        let seasons = specials(&[Some(0), Some(1), Some(2)]);
+        assert_eq!(
+            default_season(&seasons).and_then(|season| season.index_number),
+            Some(1)
+        );
+
+        // 只有特别篇：它是唯一的选择（不能返回 None 让面板空着）。
+        let seasons = specials(&[Some(0)]);
+        assert_eq!(
+            default_season(&seasons).and_then(|season| season.index_number),
+            Some(0)
+        );
+
+        // 只有一季：就是它。
+        let seasons = specials(&[Some(3)]);
+        assert_eq!(
+            default_season(&seasons).and_then(|season| season.index_number),
+            Some(3)
+        );
+
+        // 服务端没给季号：按 SQL 的顺序取第一条（季号缺失排在有季号的后面，但
+        // 这里只有一条）。
+        let seasons = specials(&[None]);
+        assert_eq!(
+            default_season(&seasons).map(|season| season.title.as_str()),
+            Some("第 None 季")
+        );
+
+        // 一季都没有：None。
+        assert!(default_season(&[]).is_none());
+    }
+
+    /// 列表顺序：特别篇（季号 0）排最后；默认季是第一季，集按集号升序。
+    #[test]
+    fn series_episodes_puts_specials_last_and_selects_the_first_real_season() {
+        let (db, server) = series_db("s1", &[Some(0), Some(1), Some(2)]);
+        let series = series_episodes(&db, &server.info.id, "s1")
+            .expect("读选集")
+            .expect("是剧集");
+        let indexes: Vec<Option<u32>> = series.seasons.iter().map(|s| s.index_number).collect();
+        assert_eq!(indexes, [Some(1), Some(2), Some(0)], "特别篇要排最后");
+        assert_eq!(series.selected.as_deref(), Some("s1-1"));
+        assert_eq!(series.selected_index, Some(1));
+        assert_eq!(
+            series
+                .episodes
+                .iter()
+                .map(|episode| episode.id.as_str())
+                .collect::<Vec<_>>(),
+            ["s1-1-e1", "s1-1-e2"]
+        );
+        assert_eq!(
+            series
+                .seasons
+                .iter()
+                .map(|season| season.episode_count)
+                .collect::<Vec<_>>(),
+            [2, 2, 2],
+            "集数优先用服务端 ChildCount"
+        );
+    }
+
+    /// 切季：显式指定的季成为选中季，集换成它的；指定的季不在缓存里时退回默认季。
+    #[test]
+    fn series_episodes_selected_switches_the_episode_list() {
+        let (db, server) = series_db("s1", &[Some(0), Some(1)]);
+        let series =
+            series_episodes_selected(&db, &server.info.id, "s1", Some(&ItemId::new("s1-0")))
+                .expect("读选集")
+                .expect("是剧集");
+        assert_eq!(series.selected.as_deref(), Some("s1-0"));
+        assert_eq!(series.selected_index, Some(0));
+        assert_eq!(
+            series
+                .episodes
+                .iter()
+                .map(|episode| episode.id.as_str())
+                .collect::<Vec<_>>(),
+            ["s1-0-e1", "s1-0-e2"]
+        );
+
+        // 指定的季不存在（服务端删了 / 缓存过期）：退回默认季，不返回空列表。
+        let fallback =
+            series_episodes_selected(&db, &server.info.id, "s1", Some(&ItemId::new("s1-9")))
+                .expect("读选集")
+                .expect("是剧集");
+        assert_eq!(fallback.selected.as_deref(), Some("s1-1"));
+    }
+
+    /// 非剧集条目没有选集数据：电影返回 `None`（调试输出里的季 / 集保持空）。
+    #[test]
+    fn series_episodes_is_none_for_movies() {
+        let db = Database::open_in_memory().expect("内存库");
+        let server = server("srv-1");
+        db.upsert_server(&server.info, 1).expect("写服务器");
+        db.upsert_items(
+            &server.info.id,
+            &[item("m1", "沙丘", MediaKind::Movie, Duration::ZERO, None)],
+            1,
+        )
+        .expect("写条目");
+        assert!(
+            series_episodes(&db, &server.info.id, "m1")
+                .expect("读选集")
+                .is_none()
+        );
+        assert!(
+            series_episodes(&db, &server.info.id, "nope")
+                .expect("读选集")
+                .is_none()
+        );
     }
 }

@@ -114,6 +114,7 @@ fn movie(id: &str, title: &str, year: u16, progress: u64) -> MediaItem {
             resume_position: Duration::from_secs(progress),
             play_count: 0,
             favorite: false,
+            played_percentage: None,
         },
     }
 }

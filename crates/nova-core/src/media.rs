@@ -69,7 +69,9 @@ impl ImageSet {
 }
 
 /// 跨服共享的用户观看状态。
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// 没有 `Eq`：`played_percentage` 是 `f32`（服务端给的百分比，`0.0..=100.0`）。
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct UserData {
     /// 是否已看完。
     pub played: bool,
@@ -79,6 +81,13 @@ pub struct UserData {
     pub play_count: u32,
     /// 是否收藏。
     pub favorite: bool,
+    /// 服务端给的**已观看百分比**（`0.0..=100.0`）。
+    ///
+    /// 列表 / `children(季)` 响应里的集常常没有 `RunTimeTicks`（实测 Emby），
+    /// 只靠 `resume_position / runtime` 算不出进度；服务端自己算好的这个百分比
+    /// 是选集面板上「看到几成」的唯一来源。缺字段时保持 `None`。
+    #[serde(default)]
+    pub played_percentage: Option<f32>,
 }
 
 /// 统一的媒体条目。
@@ -122,8 +131,18 @@ impl MediaItem {
         self.kind.is_playable()
     }
 
-    /// 观看进度比例 `0.0..=1.0`；时长未知或为 0 时返回 `None`。
+    /// 观看进度比例 `0.0..=1.0`；没有任何进度信息时返回 `None`。
+    ///
+    /// 优先用服务端的 `played_percentage`：`children(季)` 回来的集一般**没有**
+    /// `RunTimeTicks`（实测 Emby），退回 `resume_position / runtime` 会恒为 `None`，
+    /// 选集面板上的进度条就永远不亮。只有服务端没给百分比（旧版 Jellyfin /
+    /// 本地写入的行）时才退回按时长算。
     pub fn progress_fraction(&self) -> Option<f32> {
+        if let Some(percent) = self.user_data.played_percentage {
+            if percent.is_finite() {
+                return Some((percent / 100.0).clamp(0.0, 1.0));
+            }
+        }
         let total = self.runtime?.as_secs_f32();
         if total <= 0.0 {
             return None;
@@ -238,6 +257,34 @@ mod tests {
 
         let watched = item(MediaKind::Movie, runtime, Duration::from_secs(600), true);
         assert!(!watched.is_in_progress(30));
+    }
+
+    /// 服务端的 `PlayedPercentage` 优先于「续播点 / 时长」：集的列表响应常常
+    /// 没有 `RunTimeTicks`，靠时长算不出来。
+    #[test]
+    fn played_percentage_wins_over_resume_over_runtime() {
+        let mut entry = item(
+            MediaKind::Episode,
+            Some(Duration::from_secs(100)),
+            Duration::from_secs(10),
+            false,
+        );
+        // 没有百分比：退回续播点 / 时长。
+        assert_eq!(entry.progress_fraction(), Some(0.1));
+        // 有百分比：以它为准（服务端知道真实时长，本地时长可能是错的）。
+        entry.user_data.played_percentage = Some(42.0);
+        assert_eq!(entry.progress_fraction(), Some(0.42));
+        // 时长未知也能给出进度（这正是选集面板需要的）。
+        entry.runtime = None;
+        assert_eq!(entry.progress_fraction(), Some(0.42));
+        // 越界值仍然夹到 0..=1。
+        entry.user_data.played_percentage = Some(150.0);
+        assert_eq!(entry.progress_fraction(), Some(1.0));
+        entry.user_data.played_percentage = Some(-5.0);
+        assert_eq!(entry.progress_fraction(), Some(0.0));
+        // 非有限值按“没给”处理，退回时长（这里时长为空 → None）。
+        entry.user_data.played_percentage = Some(f32::NAN);
+        assert_eq!(entry.progress_fraction(), None);
     }
 
     #[test]

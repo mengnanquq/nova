@@ -450,6 +450,97 @@ impl Local {
         Ok(())
     }
 
+    /// 写一个容器的**直接子项**（剧集 → 季，季 → 集）。
+    ///
+    /// `complete` 决定清理语义：
+    /// - `false`（分页 / 部分成功）：只 upsert，一条都不删；
+    /// - `true`（`children()` 一次给了完整列表）：父项下本地有、这次没返回的直接
+    ///   子项要删，并且**连同子树一起删**（季被删时它的集一起走，否则那些集会
+    ///   作为孤儿行继续出现在其它列表里）。
+    ///
+    /// 删除范围严格限定在 `parent` 的直接子项：不碰别的季、别的剧集。
+    ///
+    /// 不走 `keep_library_membership`：季 / 集的父项就是播放层级（服务端为准，
+    /// `children()` 的 `parent_hint` 已经把缺失的 `ParentId` 补上），这里再把父项
+    /// 统一写成 `parent`，保证“能按父项查出来”与“能按父项清理”是同一个集合。
+    pub fn cache_children(
+        &self,
+        parent: &nova_core::ItemId,
+        items: &[MediaItem],
+        complete: bool,
+    ) -> Result<(), AppError> {
+        let Some(server) = self.server() else {
+            return Ok(());
+        };
+        let items: Vec<MediaItem> = items
+            .iter()
+            .map(|item| {
+                let mut item = item.clone();
+                if item.parent_id.as_ref() != Some(parent) {
+                    item.parent_id = Some(parent.clone());
+                }
+                item
+            })
+            .collect();
+        self.db
+            .upsert_items(&server.info.id, &items, nova_storage::unix_now())?;
+        if !complete {
+            return Ok(());
+        }
+        let kept: std::collections::HashSet<&str> =
+            items.iter().map(|item| item.id.as_str()).collect();
+        let stale: Vec<nova_core::ItemId> = self
+            .db
+            .child_ids(&server.info.id, parent, &[])?
+            .into_iter()
+            .filter(|id| !kept.contains(id.as_str()))
+            .collect();
+        if stale.is_empty() {
+            return Ok(());
+        }
+        let removed = self.db.delete_item_trees(&server.info.id, &stale)?;
+        tracing::debug!(
+            parent = parent.as_str(),
+            count = stale.len(),
+            removed,
+            "清理容器下已消失的子项"
+        );
+        Ok(())
+    }
+
+    /// 用缓存构建剧集的选集数据（季列表 + 默认季的集）；不是剧集时返回 `None`。
+    pub fn series_episodes(
+        &self,
+        series_id: &str,
+    ) -> Result<Option<views::SeriesEpisodes>, AppError> {
+        let Some(server) = self.server() else {
+            return Ok(None);
+        };
+        Ok(views::series_episodes(
+            &self.db,
+            &server.info.id,
+            series_id,
+        )?)
+    }
+
+    /// 同 [`Local::series_episodes`]，但显式指定选中季（切季用）。
+    pub fn series_episodes_selected(
+        &self,
+        series_id: &str,
+        selected: Option<&str>,
+    ) -> Result<Option<views::SeriesEpisodes>, AppError> {
+        let Some(server) = self.server() else {
+            return Ok(None);
+        };
+        let selected = selected.map(nova_core::ItemId::new);
+        Ok(views::series_episodes_selected(
+            &self.db,
+            &server.info.id,
+            series_id,
+            selected.as_ref(),
+        )?)
+    }
+
     /// 把 provider 当前看到的服务器信息写回本地库（与 CLI 的 `persist_info` 同规则）。
     ///
     /// 关键点：从令牌恢复的会话里 `user_name` 是空串，不能用它覆盖登录时存下的名字。
@@ -1098,6 +1189,128 @@ mod tests {
             stored.parent_id.map(|id| id.as_str().to_owned()),
             Some("season-2".to_owned()),
             "集的父项必须跟随服务端"
+        );
+    }
+
+    /// 剧集层级：`s1`（剧集）→ `s1-1` / `s1-2`（季）→ 集；另一部剧集 `s9` 与它无关。
+    ///
+    /// 返回已打开的 `Local`（服务器在库里，所以缓存可写）。
+    fn local_with_series_tree(dir: &tempfile::TempDir) -> Local {
+        let env = Env {
+            data_dir: dir.path().to_path_buf(),
+            credentials: CredentialMode::Memory,
+        };
+        {
+            let db = Database::open(dir.path().join("nova.db")).expect("建库");
+            db.upsert_server(&info("srv-a"), 1).expect("写服务器");
+            let mut items = vec![child("s1", MediaKind::Series, None, None)];
+            items.push(child("s1-1", MediaKind::Season, Some("s1"), Some(1)));
+            items.push(child("s1-2", MediaKind::Season, Some("s1"), Some(2)));
+            items.push(child("s1-1-e1", MediaKind::Episode, Some("s1-1"), Some(1)));
+            items.push(child("s1-1-e2", MediaKind::Episode, Some("s1-1"), Some(2)));
+            items.push(child("s1-2-e1", MediaKind::Episode, Some("s1-2"), Some(1)));
+            items.push(child("s9", MediaKind::Series, None, None));
+            items.push(child("s9-1", MediaKind::Season, Some("s9"), Some(1)));
+            items.push(child("s9-1-e1", MediaKind::Episode, Some("s9-1"), Some(1)));
+            db.upsert_items(&ServerId::new("srv-a"), &items, 1)
+                .expect("写条目");
+        }
+        Local::open(&env, None).expect("打开状态目录")
+    }
+
+    fn child(id: &str, kind: MediaKind, parent: Option<&str>, index: Option<u32>) -> MediaItem {
+        let mut item = movie(id, id);
+        item.kind = kind;
+        item.parent_id = parent.map(nova_core::ItemId::new);
+        item.index_number = index;
+        item
+    }
+
+    fn cached_ids(local: &Local) -> Vec<String> {
+        let mut ids: Vec<String> = [
+            "s1", "s1-1", "s1-2", "s1-1-e1", "s1-1-e2", "s1-2-e1", "s9", "s9-1", "s9-1-e1",
+        ]
+        .iter()
+        .filter(|id| {
+            local
+                .db
+                .item(&ServerId::new("srv-a"), &nova_core::ItemId::new(**id))
+                .expect("读条目")
+                .is_some()
+        })
+        .map(|id| (*id).to_owned())
+        .collect();
+        ids.sort();
+        ids
+    }
+
+    /// `complete = false`（分页 / 部分成功）：只 upsert，一条缓存也不能删。
+    #[test]
+    fn cache_children_without_complete_never_deletes() {
+        let dir = tempfile::tempdir().expect("临时目录");
+        let local = local_with_series_tree(&dir);
+
+        local
+            .cache_children(
+                &nova_core::ItemId::new("s1"),
+                &[child("s1-1", MediaKind::Season, Some("s1"), Some(1))],
+                false,
+            )
+            .expect("写子项");
+
+        assert_eq!(
+            cached_ids(&local).len(),
+            9,
+            "不完整的列表不能删任何缓存：{:?}",
+            cached_ids(&local)
+        );
+    }
+
+    /// `complete = true`：删掉这个父项下本次没返回的直接子项，且**连着子树一起删**；
+    /// 别的季（同剧集的 `s1-2`）、别的剧集（`s9`）与保留季的集一条不能动。
+    #[test]
+    fn cache_children_complete_deletes_only_stale_direct_children() {
+        let dir = tempfile::tempdir().expect("临时目录");
+        let local = local_with_series_tree(&dir);
+
+        // 服务端这次只给了一个季：`s1-2`（及其下的集）要删。
+        // 传进来的条目故意不带父项：`cache_children` 要按参数补上。
+        local
+            .cache_children(
+                &nova_core::ItemId::new("s1"),
+                &[child("s1-1", MediaKind::Season, None, Some(1))],
+                true,
+            )
+            .expect("写子项");
+
+        assert_eq!(
+            cached_ids(&local),
+            vec!["s1", "s1-1", "s1-1-e1", "s1-1-e2", "s9", "s9-1", "s9-1-e1"],
+            "只删 `s1` 下没返回的直接子项及其子树，不能越过父项波及别的季 / 别的剧集"
+        );
+        let season = local
+            .db
+            .item(&ServerId::new("srv-a"), &nova_core::ItemId::new("s1-1"))
+            .expect("读条目")
+            .expect("保留的季还在");
+        assert_eq!(
+            season.parent_id.map(|id| id.as_str().to_owned()),
+            Some("s1".to_owned()),
+            "父项缺失时要按 cache_children 的参数补上"
+        );
+
+        // 删集：同一个季的集按本次返回求差集，季自己不能动。
+        local
+            .cache_children(
+                &nova_core::ItemId::new("s1-1"),
+                &[child("s1-1-e2", MediaKind::Episode, Some("s1-1"), Some(2))],
+                true,
+            )
+            .expect("写子项");
+        assert_eq!(
+            cached_ids(&local),
+            vec!["s1", "s1-1", "s1-1-e2", "s9", "s9-1", "s9-1-e1"],
+            "季下的集按本次返回求差集，季与其它剧集不动"
         );
     }
 }

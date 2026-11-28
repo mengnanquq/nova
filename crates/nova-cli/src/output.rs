@@ -321,6 +321,7 @@ mod tests {
                 resume_position: Duration::from_secs(1),
                 play_count: 2,
                 favorite: true,
+                played_percentage: None,
             },
         }
     }

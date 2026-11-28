@@ -444,6 +444,30 @@ model，库行按 `library_id` 匹配，所以行内 `PosterCard` 实例不会�
 `detail.source.N` 一样在条件子树里经 `TargetBus.register` 登记，入口消失时一起从
 `targets` 里消失（调试通道 `targets` / `sweep` 都看不到它）。
 
+### 选集数据流（季 / 集从哪来）
+
+选集面板（季列表 + 集列表）还没上界面，但**数据链路已经就位**，界面层拿到的
+仍只有 `DetailView`（`nova-ui` 不改，避免和图片切片撞车）：
+
+- `nova-app` 侧新增中间结构 `views::SeriesEpisodes { seasons, selected, selected_index, episodes }`：
+  `seasons` 是 `SeasonSummary { item_id, index_number, title, episode_count }`，`selected`
+  是选中季的条目 id，`episodes` 是选中季的集。它由 `views::series_episodes` 从
+  **本地缓存**读出（`Database::children`），不是网络响应。
+- **默认季**（`views::default_season`）：第一个季号 > 0 的季；没有就取第一季；
+  一季都没有为 `None`。全看完也**不**跳季。**特别篇（季号 `0`）保留、不默认选中、
+  在季列表里排最后**。
+- 打开剧集详情（`Shell::open_detail`）先用缓存渲染，再 `Shell::spawn_detail` 按需拉：
+  `children(剧集)` → 季，`children(默认季)` → 集，写回缓存后重建 `DetailView` 与
+  `SeriesEpisodes`。离线（`online_provider` 为 `None`）**不发请求**，只用缓存。
+- 拉取失败**不弹错误卡**：季 / 集为空即可，只写一条 warn（60 秒节流）。
+- 切季接口 `Shell::load_season(series, season)` 已就位（目前只有 Rust API、没有界面
+  入口）：离线时只重排缓存，在线时 `children(季)` 写回再重建。
+- 缺失集（服务端 `LocationType == "Virtual"`，没抓到文件）在 provider 层就被丢弃：
+  不显示、不写缓存。
+- 调试通道 `view` 的 `detail.seasons` / `detail.selected_season` /
+  `detail.episodes_count` 读的正是这份数据（季号 + 每季集数），用来在 S2 之前
+  做真机核对，见 `docs/debugging.md`。
+
 ## 视觉规范
 
 深色、克制、以内容为主。不用渐变堆装饰，不用霓虹发光。

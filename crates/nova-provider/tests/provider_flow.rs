@@ -291,6 +291,8 @@ async fn sub_items_and_played_progress_stop_the_session() {
         .and(query_param("ParentId", ITEM_ID))
         .and(query_param("Recursive", "false"))
         .and(query_param("SortBy", "ParentIndexNumber,IndexNumber"))
+        // 选集面板的集简介：不请求 `Overview` 时 `children()` 回来的集简介恒为 null。
+        .and(query_param("Fields", "ChildCount,ProductionYear,Overview"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "Items": [json_fixture("item_episode")],
             "TotalRecordCount": 1,
@@ -307,6 +309,16 @@ async fn sub_items_and_played_progress_stop_the_session() {
     assert_eq!(children.len(), 1);
     assert_eq!(children[0].kind, MediaKind::Episode);
     assert_eq!(children[0].index_number, Some(1));
+    assert_eq!(
+        children[0].overview.as_deref(),
+        Some("开业第一天，旅馆迎来了第一位客人。"),
+        "`Fields` 加上 Overview 之后集简介要进模型（选集面板的集简介）"
+    );
+    assert_eq!(
+        children[0].parent_id.as_ref().map(ItemId::as_str),
+        Some("5a4b3c2d1e0f4a3b2c1d0e9f8a7b6c5d"),
+        "集条目的 parent_id 要按服务端给的 ParentId 映射（不是请求里的父）"
+    );
     assert_eq!(
         children[0].user_data.resume_position,
         Duration::from_secs(754)
@@ -723,4 +735,96 @@ async fn recursive_list_backfills_parent_only_for_top_level_kinds() {
         "剧集是库的直接子项，应当回填"
     );
     assert_eq!(by_id("e1").parent_id, None, "集的父项不是媒体库，不能回填");
+}
+
+/// 选集数据的两个服务端怪癖：
+///
+/// 1. **缺失集**（`LocationType == "Virtual"`，服务端没抓到文件）要丢弃：它只能播
+///    出一张错误卡，选集列表里不该有它，也不该写进缓存；
+/// 2. **`PlayedPercentage`** 要映射进 `user_data.played_percentage`：`children(季)`
+///    回来的集一般**没有** `RunTimeTicks`，进度只能靠服务端这个百分比。
+#[tokio::test]
+async fn children_drop_virtual_items_and_keep_played_percentage() {
+    const SEASON_ID: &str = "4d3c2b1a0f9e4d3c2b1a0f9e8d7c6b5a";
+    let server = MockServer::start().await;
+    let store = Arc::new(MemoryStore::new());
+    let provider = provider(&server, Flavor::Jellyfin, Arc::clone(&store));
+
+    common::mount_login(&server, Flavor::Jellyfin).await;
+    provider
+        .authenticate("tester", &SecretString::new("correct horse"))
+        .await
+        .expect("登录应当成功");
+
+    Mock::given(method("GET"))
+        .and(path(format!("/Users/{USER_ID}/Items")))
+        .and(query_param("ParentId", SEASON_ID))
+        .and(query_param("Recursive", "false"))
+        .and(query_param("Fields", "ChildCount,ProductionYear,Overview"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "Items": [
+                {
+                    // 真的有文件的集：进度只由 PlayedPercentage 给出（没有 RunTimeTicks）。
+                    "Id": "ep-real",
+                    "Name": "第一集 试播",
+                    "Type": "Episode",
+                    "ParentId": SEASON_ID,
+                    "IndexNumber": 1,
+                    "Overview": "开业第一天。",
+                    "LocationType": "FileSystem",
+                    "UserData": {
+                        "Played": false,
+                        "PlaybackPositionTicks": 7540000000_i64,
+                        "PlayedPercentage": 42.5
+                    }
+                },
+                {
+                    // 缺失集：没抓到文件 → 不显示、不写缓存。
+                    "Id": "ep-missing",
+                    "Name": "第二集（缺失）",
+                    "Type": "Episode",
+                    "ParentId": SEASON_ID,
+                    "IndexNumber": 2,
+                    "LocationType": "Virtual",
+                    "UserData": { "Played": false }
+                }
+            ],
+            "TotalRecordCount": 2,
+            "StartIndex": 0
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let children = provider
+        .children(&ItemId::new(SEASON_ID))
+        .await
+        .expect("应当能列出子条目");
+    assert_eq!(
+        children
+            .iter()
+            .map(|item| item.id.as_str())
+            .collect::<Vec<_>>(),
+        ["ep-real"],
+        "缺失集（LocationType=Virtual）必须被丢弃"
+    );
+    let episode = &children[0];
+    assert_eq!(episode.index_number, Some(1));
+    assert_eq!(
+        episode.parent_id.as_ref().map(ItemId::as_str),
+        Some(SEASON_ID),
+        "集条目的 parent_id 要指向季（缓存按父项查 / 删都靠它）"
+    );
+    assert_eq!(episode.overview.as_deref(), Some("开业第一天。"));
+    assert_eq!(
+        episode.user_data.played_percentage,
+        Some(42.5),
+        "PlayedPercentage 要映射进 user_data"
+    );
+    assert_eq!(episode.runtime, None, "这一层响应本来就不带 RunTimeTicks");
+    assert_eq!(
+        episode.progress_fraction(),
+        Some(0.425),
+        "没有时长时进度必须来自 played_percentage"
+    );
 }

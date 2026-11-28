@@ -68,6 +68,7 @@ fn played_item_with_mid_resume_point() -> MediaItem {
             resume_position: Duration::from_secs(2747),
             play_count: 1,
             favorite: false,
+            played_percentage: None,
         },
     }
 }
