@@ -237,16 +237,22 @@ NOVA_LOG=debug nova-desktop      # 或 info / warn（默认）
 NOVA_LOG=warn,nova_playback_mpv=debug nova-desktop
 ```
 
-退出 / 换片时的进度日志（`crates/nova-app/src/player/mod.rs` 的 `end_session`）。
-两个字段别读反：
+退出 / 换片时的进度日志（`crates/nova-app/src/player/{mod,sink}.rs` 与 `ui.rs` 的后台收尾）。
+退出播放**不在界面线程等上报**，一条链路分几段（都是 debug 级，带 `item` 与
+`elapsed_ms`，不含 URL / 令牌）：
 
-- `submitted`：这次退出**有没有把进度交给上报队列**（`build_progress` + `submit(Exit)` 的结果）；
-- `flushed`：补发队列这个动作发出去了几条（`ProgressReporter::flush` 的 `outcome.sent`）。
-  正常（没有积压）时它是 `0`，**不代表没上报进度**。
+| 日志 | 位置 | 含义 |
+|---|---|---|
+| `Exit 上报处理完成` | 上报 worker `Command::ExitAndWait` | `result` 是 `Sent` / `NotSent { unauthorized }` / `StopFailed(..)`；这是本会话 `report` + `stop` 的最终结论 |
+| `退出播放：收到 Exit 结果` | 后台任务 | 拿到上面的结果（含 `elapsed_ms`） |
+| `退出播放：开始回拉观看状态` | 后台任务 | 只有 `Sent` 才走到这里 |
+| `退出播放：已按服务端回拉的观看状态更新缓存` | 后台任务 | `item()` 回拉 + 写缓存成功 |
+| `退出播放：投递 PlaybackSettled` | 后台任务 | 回到主线程重建界面（失败 / 未送达 / 超时分支不会发） |
 
-两种结束路径的文案不同：离开播放页是 `结束播放会话：补发进度`（有界等待 `FLUSH_TIMEOUT`，
-带 `submitted` / `flushed` / `failed` / `queued`）；换片是
-`结束播放会话：进度已交给上报 worker（换片不等待补发）`（debug 级，只有 `submitted`）。
+未送达 / 超时 / 没有 provider / 401 等失败分支各有一条 **info**（`退出播放...` 前缀），
+写明 `item` 与原因；`NoToken` / 回拉 403 是 warn/debug 并沿用缓存。换片仍是
+`结束播放会话：进度已交给上报 worker（换片不等待补发）`（debug 级，只有 `submitted`），
+不会触发回拉。
 
 播放中的定时进度是同一条 `播放进度上报`（debug 级），`trigger=Tick`。它**不是**每拍都打：
 player 的每拍（8ms）先问 `Progress::tick_due`，不到上报间隔（默认 10 秒，见偏好

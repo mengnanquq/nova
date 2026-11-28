@@ -302,6 +302,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 ///
 /// 只描述**本会话**：补发队列里的旧条目失败与否不影响它（`flush` 是 best-effort，
 /// 失败只落盘，不改这里的判定）。
+#[derive(Debug)]
 pub(crate) enum ExitOutcome {
     /// 本会话的进度被服务端接受，且 `stop` 成功（续播点已落盘）。
     Sent,
@@ -480,6 +481,7 @@ impl Progress {
                         }
                     }
                     Command::ExitAndWait(progress, reply) => {
+                        let started = Instant::now();
                         let outcome = reporter
                             .submit(sink.as_ref(), ProgressTrigger::Exit, &progress)
                             .await;
@@ -499,6 +501,13 @@ impl Progress {
                         // **先把结果交回去再加回拉**：`flush` 只是 best-effort（旧失败项
                         // 落盘），不能让它把调用方 5 秒的预算耗光——已经 `Sent` 的会话
                         // 必须能立刻回拉。
+                        tracing::debug!(
+                            item = progress.item_id.as_str(),
+                            ?result,
+                            elapsed_ms =
+                                u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                            "Exit 上报处理完成"
+                        );
                         let _ = reply.send(result);
                         #[cfg(test)]
                         {

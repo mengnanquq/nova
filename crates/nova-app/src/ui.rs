@@ -257,6 +257,12 @@ pub(crate) struct Shell {
     /// 退出播放后的回拉在后台跑；回到主线程写缓存前比对它——期间用户可能已经开始
     /// 播下一条（新会话），这次回拉结果就作废。
     playback_epoch: Arc<AtomicU64>,
+    /// 进入播放时的详情页现场（剧集 id / 选中季 / 焦点）。
+    ///
+    /// 退出后从这里恢复，而不是从 `state.series`——播放页的详情刷新曾经把
+    /// `state.detail/series` 换成单集（没有季），退出就落回默认季、焦点归 0，
+    /// 再按 Enter 会误播 hero 的目标（QA R-S4-1 / R-S4-2）。
+    playback_return: RefCell<Option<PlaybackReturn>>,
     /// 最近一次切季请求的 `(剧集 id, 季 id)`。
     ///
     /// 切季没有取消机制：连续点季 1、季 2 时季 1 的响应可能后到，用它比对丢弃，
@@ -268,6 +274,14 @@ pub(crate) struct Shell {
     /// 而 `Local` 里放的是具体 `Provider`（不可注入）。
     #[cfg(test)]
     refetch_provider: RefCell<Option<Arc<dyn MediaProvider>>>,
+}
+
+/// 进入播放时的详情页现场：退出后用它恢复选中季与焦点（不读播放页刷新过的状态）。
+#[derive(Clone)]
+struct PlaybackReturn {
+    detail_id: String,
+    season: Option<String>,
+    focus: usize,
 }
 
 /// 跨线程消息通道：队列 + 唤醒事件循环用的弱窗口句柄。
@@ -396,6 +410,7 @@ pub fn run_window(
         detail_generation: RefCell::new(0),
         fetch_warn: Arc::new(WarnThrottle::default()),
         playback_epoch: Arc::new(AtomicU64::new(0)),
+        playback_return: RefCell::new(None),
         season_request: RefCell::new(None),
         #[cfg(test)]
         refetch_provider: RefCell::new(None),
@@ -952,9 +967,14 @@ impl Shell {
 
     /// 退出播放后的收尾（主线程）：按当前路由从缓存重建首页 / 详情。
     ///
-    /// `#[cfg(test)]` 的回拉分支靠这条消息回到主线程；生产路径同样走它（不联网，
-    /// 回拉的观看状态已经写进缓存）。
+    /// 回拉的观看状态已写进缓存（或离线时保持原样），这里只读缓存。
     fn apply_playback_settled(&self) {
+        self.apply_playback_settled_with(false);
+    }
+
+    /// `returning = true`：退出播放后的**第一次**重建，按进入播放时记下的现场恢复
+    /// 选中季与焦点（QA R-S4-1/R-S4-2）。后台回拉的第二次重建不再抢焦点 / 季。
+    fn apply_playback_settled_with(&self, returning: bool) {
         // 详情：当前在详情页，或还在播放页（`go_back` 还没跑）时重建下面那一层。
         let detail_id = match self.app.current_route() {
             Some(Route::Detail { item_id }) => Some(item_id),
@@ -962,17 +982,32 @@ impl Shell {
             _ => None,
         };
         if let Some(item_id) = detail_id {
-            // 多季剧集：重建时必须保留用户选中的季，否则播完第 3 季会跳回第 1 季。
-            let selected = {
-                let state = self.state.borrow();
-                state
-                    .detail
-                    .as_ref()
-                    .filter(|detail| detail.item_id == item_id)
-                    .and_then(|_| state.series.as_ref())
-                    .and_then(|series| series.selected.clone())
+            let stored = if returning {
+                self.playback_return
+                    .borrow()
+                    .clone()
+                    .filter(|saved| saved.detail_id == item_id)
+            } else {
+                None
+            };
+            // 多季剧集：退出播放保留进入时的选中季；后台重建跟随**当前**状态
+            // （用户可能已经切过季）。
+            let selected = match stored.as_ref() {
+                Some(saved) => saved.season.clone(),
+                None => {
+                    let state = self.state.borrow();
+                    state
+                        .detail
+                        .as_ref()
+                        .filter(|detail| detail.item_id == item_id)
+                        .and_then(|_| state.series.as_ref())
+                        .and_then(|series| series.selected.clone())
+                }
             };
             self.show_cached_detail(&item_id, selected.as_deref());
+            if let Some(saved) = stored {
+                self.restore_detail_focus(&item_id, saved.focus);
+            }
         }
         // 首页：hero 的「继续观看 / 下一集」也要跟着刷新（栈是 `[Home, Player]`）。
         let returning_home = matches!(self.app.current_route(), Some(Route::Home) | None)
@@ -983,10 +1018,40 @@ impl Shell {
         }
     }
 
+    /// 把详情页焦点恢复到进入播放时的那一行。
+    ///
+    /// 行号只在同一份剧集详情里有效；任何原因对不上时**不能**停在 hero「播放」上
+    /// （那里按 Enter 会误播下一集）——多季回到季选择器，否则回到第一集行；
+    /// 「我的列表」与「播放」在剧集页共用第 0 行，无法单独选中，所以不作为回退。
+    fn restore_detail_focus(&self, item_id: &str, stored: usize) {
+        let detail = {
+            let state = self.state.borrow();
+            state
+                .detail
+                .as_ref()
+                .filter(|detail| detail.item_id == item_id)
+                .cloned()
+        };
+        let Some(detail) = detail else {
+            return;
+        };
+        let rows = nova_ui::pages::detail::focus_rows(&detail);
+        let focus = if stored < rows.len() {
+            stored
+        } else if detail.seasons.len() > 1 {
+            1
+        } else if !detail.episodes.is_empty() {
+            nova_ui::pages::detail::episode_base(&detail)
+        } else {
+            0
+        };
+        self.app.ui().set_detail_focus(focus as i32);
+    }
+
     /// 没有回拉时也要做一次收尾：作废旧详情结果并按缓存重建当前页。
     fn finish_playback_refresh(&self) {
         let _ = self.next_detail_generation();
-        self.apply_playback_settled();
+        self.apply_playback_settled_with(true);
     }
 
     /// 从本地缓存重建首页（hero / 继续观看 / 最近添加），不联网。
@@ -1610,6 +1675,7 @@ impl Shell {
             detail_generation: RefCell::new(0),
             fetch_warn: Arc::new(WarnThrottle::default()),
             playback_epoch: Arc::new(AtomicU64::new(0)),
+            playback_return: RefCell::new(None),
             season_request: RefCell::new(None),
             #[cfg(test)]
             refetch_provider: RefCell::new(None),
@@ -2613,10 +2679,14 @@ impl Shell {
         if item_id == STATUS_ITEM_ID {
             return;
         }
+        // 从详情页起播时记下现场：退出后恢复选中季与焦点（播放页刷新不再写详情）。
+        self.remember_playback_return();
         // 偏好只读一次：播放页初始位置与起播的续播位置 / 轨道用**同一份**，
         // 运行中改过偏好时两边不会分叉（体检 R7-D2）。
         let prefs = views::preferences_or_default(&self.local.db);
-        let generation = self.next_detail_generation();
+        // 代次 +1：让还在飞的上一部详情刷新作废。**不再**从播放页顺手刷详情——
+        // 剧集播单集时那会把 `state.detail/series` 换成单集（QA R-S4-1）。
+        let _ = self.next_detail_generation();
         match self.local.player_with_preferences(item_id, &prefs) {
             Ok(Some(player)) => {
                 self.app.set_player(&player);
@@ -2646,8 +2716,43 @@ impl Shell {
             "开始播放条目"
         );
         self.play_item(item_id, source, capture, prefs, &post);
-        // 标题/进度需要真实条目；顺手刷新一次。
-        self.spawn_detail(item_id.to_owned(), generation);
+    }
+
+    /// 记下进入播放时的详情页现场（剧集 id / 选中季 / 焦点）。
+    ///
+    /// 只在「栈顶是播放页、下面一层是详情页，且详情页数据就是它」时记；从首页 hero
+    /// 起播（下面一层是首页）不记，退出时也不会误恢复旧详情。
+    fn remember_playback_return(&self) {
+        let Some(detail_id) = below_detail_id(&self.app) else {
+            *self.playback_return.borrow_mut() = None;
+            return;
+        };
+        let state = self.state.borrow();
+        let Some(detail) = state
+            .detail
+            .as_ref()
+            .filter(|detail| detail.item_id == detail_id)
+        else {
+            drop(state);
+            // 详情数据还没跟上（或换片后栈下的详情是另一部）：不要留着旧现场。
+            *self.playback_return.borrow_mut() = None;
+            return;
+        };
+        let season = if detail.seasons.len() > 1 {
+            state
+                .series
+                .as_ref()
+                .and_then(|series| series.selected.clone())
+        } else {
+            None
+        };
+        let focus = self.app.ui().get_detail_focus().max(0) as usize;
+        drop(state);
+        *self.playback_return.borrow_mut() = Some(PlaybackReturn {
+            detail_id,
+            season,
+            focus,
+        });
     }
 
     fn activate_tab(&self, library_id: &str) {
@@ -3379,8 +3484,10 @@ pub(crate) fn accept_search_result(
 /// 标题 /
 /// 播放按钮全指向 A），点「播放」就播错片（体检 R7-D3）。
 ///
-/// 路由允许是 `Player`：起播后还会顺手刷一次详情（标题 / 播放文案），那时已经在
-/// 播放页了。
+/// **播放页路由一律拒绝**：详情结果只能写详情页的模型。剧集播单集时，把单集的
+/// 详情写进 `state.detail/series` 会毁掉选中季与焦点（QA R-S4-1/R-S4-2）。
+/// 播放页自己的标题 / 进度由 `Player` 的视图刷新负责，不走这条；
+/// 电影同样适用（不需要在播放页上重建详情）。
 pub(crate) fn accept_detail(
     current_generation: u64,
     message_generation: u64,
@@ -3391,9 +3498,7 @@ pub(crate) fn accept_detail(
         return false;
     }
     match route {
-        Some(Route::Detail { item_id: current } | Route::Player { item_id: current }) => {
-            current == item_id
-        }
+        Some(Route::Detail { item_id: current }) => current == item_id,
         _ => false,
     }
 }
@@ -3442,6 +3547,7 @@ fn spawn_resume_followup(runtime: tokio::runtime::Handle, followup: ResumeFollow
         return;
     };
     runtime.spawn(async move {
+        let started = std::time::Instant::now();
         let outcome = match tokio::time::timeout(EXIT_REPORT_TIMEOUT, exit).await {
             Ok(Ok(outcome)) => outcome,
             Ok(Err(_)) => {
@@ -3460,6 +3566,12 @@ fn spawn_resume_followup(runtime: tokio::runtime::Handle, followup: ResumeFollow
                 return;
             }
         };
+        tracing::debug!(
+            item = played.as_str(),
+            ?outcome,
+            elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            "退出播放：收到 Exit 结果"
+        );
         match outcome {
             player::ExitOutcome::Sent => {}
             player::ExitOutcome::NotSent { unauthorized } => {
@@ -3488,6 +3600,11 @@ fn spawn_resume_followup(runtime: tokio::runtime::Handle, followup: ResumeFollow
                 return;
             }
         }
+        tracing::debug!(
+            item = played.as_str(),
+            elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            "退出播放：开始回拉观看状态"
+        );
         let Some(provider) = provider else {
             tracing::info!(
                 item = played.as_str(),
@@ -3540,6 +3657,7 @@ fn spawn_resume_followup(runtime: tokio::runtime::Handle, followup: ResumeFollow
         match fetch {
             Ok(Ok(())) => tracing::debug!(
                 item = played.as_str(),
+                elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
                 "退出播放：已按服务端回拉的观看状态更新缓存"
             ),
             Ok(Err(error)) => {
@@ -3567,6 +3685,11 @@ fn spawn_resume_followup(runtime: tokio::runtime::Handle, followup: ResumeFollow
             );
             return;
         }
+        tracing::debug!(
+            item = played.as_str(),
+            elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            "退出播放：投递 PlaybackSettled"
+        );
         channel.post(UiMessage::PlaybackSettled);
     });
 }
@@ -4005,13 +4128,14 @@ mod tests {
         assert!(!accept_detail(1, 1, None, "b"));
     }
 
-    /// 起播后还会顺手刷一次详情，那时路由是播放页 —— 必须接受，否则标题 / 播放文案不更新。
+    /// 播放页路由上的详情结果一律拒绝：剧集播单集时它会把详情换成单集
+    /// （QA R-S4-1/R-S4-2）。播放页自己的标题 / 进度不靠这条刷新。
     #[test]
-    fn detail_is_accepted_on_the_player_route_for_the_same_item() {
+    fn detail_is_rejected_on_the_player_route() {
         let player = Some(Route::Player {
             item_id: "b".to_owned(),
         });
-        assert!(accept_detail(1, 1, player.as_ref(), "b"));
+        assert!(!accept_detail(1, 1, player.as_ref(), "b"));
         assert!(!accept_detail(1, 1, player.as_ref(), "a"));
     }
 
@@ -6179,6 +6303,187 @@ mod tests {
         assert!(app.go_back());
         assert_eq!(app.ui().get_detail().play_label.as_str(), "播放 第2季第1集");
         assert_eq!(app.ui().get_detail().episodes.row_count(), 1);
+    }
+
+    /// 复现 QA R-S4-1 / R-S4-2：播单集时 `Shell::play` 的详情刷新晚到，会把
+    /// `state.detail/series` 换成单集（没有季）。退出后必须仍停在第 2 季、焦点仍在
+    /// 那一集；Enter 播的是那一集，不是 hero 的下一集目标。
+    #[test]
+    fn exiting_episode_playback_restores_season_and_episode_focus() {
+        init_test_backend();
+        let dir = tempfile::tempdir().expect("临时目录");
+        let local = local_with_cached_series(&dir, "http://127.0.0.1:1");
+        let app = Rc::new(App::new_with(AppWindow::new().expect("窗口")));
+        let runtime = multi_thread_runtime();
+        let shell = Rc::new(super::Shell::for_test(
+            Rc::clone(&app),
+            Arc::clone(&local),
+            runtime.handle().clone(),
+        ));
+
+        app.open_detail("s1");
+        let detail = local.detail("s1").expect("读详情").expect("有详情");
+        let series = local
+            .series_episodes("s1")
+            .expect("读选集")
+            .expect("是剧集");
+        shell.apply_detail(0, detail, Some(series));
+        shell.load_season("s1", "s1-2");
+        let previous = local
+            .series_episodes_selected("s1", Some("s1-2"))
+            .expect("读选集")
+            .expect("是剧集");
+        shell.apply_series(0, "s1".to_owned(), "s1-2".to_owned(), Some(previous));
+
+        let base = app.ui().get_detail_episode_base() as usize;
+        assert_eq!(base, 2, "多季 → 季选择器占 1");
+        app.ui().set_detail_focus(base as i32);
+
+        // 与真实链路同序：nova-ui 压 `Player{集}`，再回调 `Shell::play`。
+        app.ui().invoke_play_episode("s1-2-1".into());
+        shell.play("s1-2-1");
+        // `Shell::play` 那次「顺手刷新」晚到：单集的详情结果（bug 的触发点）。
+        let generation = *shell.detail_generation.borrow();
+        let episode_detail = local
+            .detail("s1-2-1")
+            .expect("读单集详情")
+            .expect("有单集详情");
+        shell.apply_detail(generation, episode_detail, None);
+
+        shell.install_player_for_test();
+        shell.with_player(move |player| {
+            player.start_session_at_for_test(
+                "s1-2-1",
+                std::time::Duration::from_secs(600),
+                std::time::Duration::from_secs(2700),
+            );
+        });
+        shell.exit_player(std::time::Duration::from_secs(600));
+
+        let detail = shell.state.borrow().detail.clone().expect("详情还在");
+        assert_eq!(detail.item_id, "s1", "详情仍是剧集，不是单集");
+        assert_eq!(detail.selected_season, 1, "仍停在第 2 季");
+        assert_eq!(
+            detail
+                .episodes
+                .iter()
+                .map(|episode| episode.item_id.as_str())
+                .collect::<Vec<_>>(),
+            ["s1-2-1"],
+            "集列表仍是第 2 季"
+        );
+        assert!(app.go_back());
+        assert_eq!(app.ui().get_detail_focus(), base as i32, "焦点回到那一集");
+
+        let played = Rc::new(RefCell::new(None::<String>));
+        let sink = Rc::clone(&played);
+        app.on_play(move |id| *sink.borrow_mut() = Some(id.to_string()));
+        assert!(app.handle_key(nova_ui::KeyCommand::Accept));
+        assert_eq!(
+            played.borrow().as_deref(),
+            Some("s1-2-1"),
+            "Enter 必须重播那一集，不能播 hero 的 play_target"
+        );
+    }
+
+    /// 防误播兜底：焦点行号因为任何原因对不上时，不能落在 hero「播放」上。
+    /// 多季剧集回退到季选择器（第 1 行）；「我的列表」与「播放」在剧集页共用
+    /// 第 0 行，没法单独选中，所以不作为回退。
+    #[test]
+    fn exit_without_a_saved_focus_never_lands_on_the_play_button() {
+        init_test_backend();
+        let dir = tempfile::tempdir().expect("临时目录");
+        let local = local_with_cached_series(&dir, "http://127.0.0.1:1");
+        let app = Rc::new(App::new_with(AppWindow::new().expect("窗口")));
+        let runtime = multi_thread_runtime();
+        let shell = Rc::new(super::Shell::for_test(
+            Rc::clone(&app),
+            Arc::clone(&local),
+            runtime.handle().clone(),
+        ));
+
+        app.open_detail("s1");
+        let detail = local.detail("s1").expect("读详情").expect("有详情");
+        let series = local
+            .series_episodes("s1")
+            .expect("读选集")
+            .expect("是剧集");
+        shell.apply_detail(0, detail, Some(series));
+        shell.load_season("s1", "s1-2");
+        let previous = local
+            .series_episodes_selected("s1", Some("s1-2"))
+            .expect("读选集")
+            .expect("是剧集");
+        shell.apply_series(0, "s1".to_owned(), "s1-2".to_owned(), Some(previous));
+        app.ui().set_detail_focus(2);
+
+        app.ui().invoke_play_episode("s1-2-1".into());
+        shell.play("s1-2-1");
+        // 模拟现场丢失：行号越界。
+        if let Some(saved) = shell.playback_return.borrow_mut().as_mut() {
+            saved.focus = usize::MAX;
+        }
+        shell.install_player_for_test();
+        shell.with_player(move |player| {
+            player.start_session_at_for_test(
+                "s1-2-1",
+                std::time::Duration::from_secs(600),
+                std::time::Duration::from_secs(2700),
+            );
+        });
+        shell.exit_player(std::time::Duration::from_secs(600));
+
+        assert_eq!(
+            app.ui().get_detail_focus(),
+            1,
+            "对不上时回退到季选择器，不能停在 hero「播放」（0）"
+        );
+    }
+
+    /// 电影：播放页的详情刷新同样不能改详情页的条目 / 焦点。
+    #[test]
+    fn exiting_movie_playback_keeps_the_detail_and_focus() {
+        init_test_backend();
+        let dir = tempfile::tempdir().expect("临时目录");
+        let local = local_with_cached_series(&dir, "http://127.0.0.1:1");
+        let mut movie = item("m1", "电影", "lib-movie");
+        movie.runtime = Some(std::time::Duration::from_secs(6000));
+        local
+            .db
+            .upsert_items(&ServerId::new("srv-series"), &[movie], 1)
+            .expect("写电影");
+        let app = Rc::new(App::new_with(AppWindow::new().expect("窗口")));
+        let runtime = multi_thread_runtime();
+        let shell = Rc::new(super::Shell::for_test(
+            Rc::clone(&app),
+            Arc::clone(&local),
+            runtime.handle().clone(),
+        ));
+
+        app.open_detail("m1");
+        let detail = local.detail("m1").expect("读详情").expect("有详情");
+        shell.apply_detail(0, detail, None);
+        app.ui().set_detail_focus(0);
+
+        app.ui().invoke_play_item("m1".into());
+        shell.play("m1");
+        let generation = *shell.detail_generation.borrow();
+        let fresh = local.detail("m1").expect("读详情").expect("有详情");
+        shell.apply_detail(generation, fresh, None);
+
+        shell.install_player_for_test();
+        shell.with_player(move |player| {
+            player.start_session_at_for_test(
+                "m1",
+                std::time::Duration::from_secs(600),
+                std::time::Duration::from_secs(6000),
+            );
+        });
+        shell.exit_player(std::time::Duration::from_secs(600));
+
+        let detail = shell.state.borrow().detail.clone().expect("详情还在");
+        assert_eq!(detail.item_id, "m1");
+        assert_eq!(app.ui().get_detail_focus(), 0, "电影的焦点不变");
     }
 
     /// `[Home, Player]`：首页 hero 起播后返回，首页 hero / 「继续观看」也要重建。
