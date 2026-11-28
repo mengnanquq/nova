@@ -12,6 +12,11 @@ pub enum ImageKind {
     Backdrop,
     /// 透明标题 logo。
     Logo,
+    /// 横版剧照缩略图（16:9）。选集面板里每一集的那张小图。
+    ///
+    /// 图源是该条目自己的 Primary（剧集 / 集的 Primary 本身就是 16:9 剧照），
+    /// 只是按更小的宽度请求，所以它和 [`ImageKind::Poster`] 是两张分开缓存的图。
+    Thumb,
 }
 
 /// 图片键：条目 id + 图片种类。
@@ -43,5 +48,10 @@ impl ImageKey {
     /// 背景图键。
     pub fn backdrop(item_id: impl Into<String>) -> Self {
         Self::new(item_id, ImageKind::Backdrop)
+    }
+
+    /// 集缩略图键（16:9 剧照，选集面板用）。
+    pub fn thumb(item_id: impl Into<String>) -> Self {
+        Self::new(item_id, ImageKind::Thumb)
     }
 }

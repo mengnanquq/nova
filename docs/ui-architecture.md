@@ -268,11 +268,29 @@ export struct Target {
 
 界面**不下载图片**。它只做两件事：
 
-1. 在视图模型里声明"我需要这些图片"：`ImageKey { item_id, kind }`（`Poster`/`Backdrop`/`Logo`）。
+1. 在视图模型里声明"我需要这些图片"：`ImageKey { item_id, kind }`（`Poster`/`Backdrop`/`Logo`/`Thumb`）。
 2. 提供 `set_image(&ImageKey, slint::Image)` 供 app 推入。
 
 没推入时界面显示**占位**（纯色 + 首字母/图标），推入失败时显示**退化态**（与占位一样但不重试）。
 缓存键必须含服务端的版本 tag（`ImageSet::poster_tag`），否则换图后永远命中旧图。
+
+各类图的宽度与图源（`crates/nova-app/src/images.rs`，`ImageSpec::from_key`）：
+
+| kind | 宽度 | 服务端图源 | 没有图时 |
+|---|---|---|---|
+| `Poster` | 300（`POSTER_WIDTH`） | 条目的 `Primary` | 不请求，显示占位 |
+| `Backdrop` | 1280（`BACKDROP_WIDTH`） | 背景图，可能是父条目的 | 不请求，显示占位 |
+| `Thumb` | 480（`THUMB_WIDTH`） | **条目自己的 `Primary`**（集的 Primary 就是 16:9 剧照），只缩到更小的宽度 | 不请求，**不显示缩略图** |
+| `Logo` | — | 阶段 3 不装载 | — |
+
+**集缩略图（`Thumb`）**：选集面板里每一集的那张 16:9 小图，`ImageKey::thumb(item_id)`
+即集的 `item_id`。它与同一条目的 `Poster` 是**两张分开缓存的图**：合成 URL 的末段是
+`thumb`（不是 `poster`）且查询串带 `w=480`，两者的缓存键与磁盘文件名不同，面板不会拿
+300 宽的海报顶替缩略图（反之亦然）。
+
+**兜底**：`ImageSet` 里没有"父条目缩略图"这类字段（只有 `thumb`，即服务端自己的 `Thumb` 图，
+而且本层没存它的版本 tag，拿 `poster_tag` 去拼缓存键会在换图后命中旧图），所以集没有
+`Primary` 时 `from_key` 直接返回 `None`：请求根本不发，界面留空位。不借父剧集的海报/背景图充数。
 
 ## 键盘 / 遥控器导航
 

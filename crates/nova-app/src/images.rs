@@ -98,6 +98,12 @@ pub const POSTER_WIDTH: u32 = 300;
 /// hero / 详情背景图宽度。
 pub const BACKDROP_WIDTH: u32 = 1280;
 
+/// 集缩略图宽度（16:9 剧照，选集面板用）。
+///
+/// 剧照是横版，面板里几列并排，单张逻辑宽度在几百像素量级；480 给 2× 屏和
+/// 以后加大面板留了余量，而解码体积（480×270）仍远小于 [`BACKDROP_WIDTH`]。
+pub const THUMB_WIDTH: u32 = 480;
+
 const URL_SCHEME: &str = "nova-image";
 const URL_HOST: &str = "image";
 
@@ -163,6 +169,18 @@ impl ImageSpec {
                 item.images.backdrop.as_deref()?,
                 item.images.backdrop_tag.clone(),
                 BACKDROP_WIDTH,
+            ),
+            // 集缩略图取**这一集自己的 Primary**：服务端上集的 Primary 就是一张
+            // 16:9 剧照，按 [`THUMB_WIDTH`] 请求即为缩略图。`ImageSet` 没有存
+            // 「父条目缩略图」之类的字段，所以没有 Primary 时直接返回 `None`
+            // （界面不显示缩略图），不去借父剧集的图。
+            //
+            // 也不用 `ImageSet::thumb`：那是服务端的 `Thumb` 图，本层没存它的
+            // 版本 tag，拿 `poster_tag` 去拼缓存键会在换图后命中旧图。
+            ImageKind::Thumb => (
+                item.images.poster.as_deref()?,
+                item.images.poster_tag.clone(),
+                THUMB_WIDTH,
             ),
             ImageKind::Logo => return None,
         };
@@ -771,6 +789,10 @@ fn provider_kind(kind: ImageKind) -> Option<ProviderImageKind> {
     match kind {
         ImageKind::Poster => Some(ProviderImageKind::Poster),
         ImageKind::Backdrop => Some(ProviderImageKind::Backdrop),
+        // 集缩略图要的是条目自己的 Primary（集的 Primary 就是 16:9 剧照），
+        // 只是换个宽度，所以 HTTP 端点仍是 `Images/Primary`；缓存隔离靠合成
+        // URL 的 `thumb` 段与 `w=480`（见 [`synthetic_url`]）。
+        ImageKind::Thumb => Some(ProviderImageKind::Poster),
         ImageKind::Logo => None,
     }
 }
@@ -779,6 +801,7 @@ fn kind_segment(kind: ImageKind) -> Option<&'static str> {
     match kind {
         ImageKind::Poster => Some("poster"),
         ImageKind::Backdrop => Some("backdrop"),
+        ImageKind::Thumb => Some("thumb"),
         ImageKind::Logo => None,
     }
 }
@@ -787,6 +810,7 @@ fn kind_from_segment(segment: &str) -> Option<(ImageKind, ProviderImageKind)> {
     match segment {
         "poster" => Some((ImageKind::Poster, ProviderImageKind::Poster)),
         "backdrop" => Some((ImageKind::Backdrop, ProviderImageKind::Backdrop)),
+        "thumb" => Some((ImageKind::Thumb, ProviderImageKind::Poster)),
         _ => None,
     }
 }
@@ -996,6 +1020,110 @@ mod tests {
         let item = item_with_images(None, None);
         assert!(ImageSpec::from_key(&ImageKey::poster("item-1"), &item).is_none());
         assert!(ImageSpec::from_key(&ImageKey::backdrop("item-1"), &item).is_none());
+    }
+
+    /// 集缩略图：图源是**这一集自己的 Primary**（集的 Primary 就是 16:9 剧照），
+    /// 按 [`THUMB_WIDTH`] 请求，tag 跟海报同一个。
+    #[test]
+    fn thumb_spec_uses_the_own_primary_at_thumb_width() {
+        let item = item_with_images(
+            Some("http://host/Items/own/Images/Primary?tag=ptag"),
+            Some("http://host/Items/parent/Images/Backdrop?tag=btag"),
+        );
+        let thumb = ImageSpec::from_key(&ImageKey::thumb("item-1"), &item).expect("集缩略图");
+        assert_eq!(thumb.key, ImageKey::thumb("item-1"), "界面键必须是集自身");
+        assert_eq!(thumb.item_id, "own");
+        assert_eq!(thumb.tag.as_deref(), Some("ptag"));
+        assert_eq!(thumb.width, THUMB_WIDTH);
+        assert_eq!(THUMB_WIDTH, 480, "任务要求 480 宽");
+        // 合成 URL 里的宽度就是 provider 真正要裁剪到的宽度。
+        let parsed = parse_synthetic_url(&thumb.url).expect("应可解析");
+        assert_eq!(parsed.item_id, "own");
+        assert_eq!(
+            parsed.provider_kind,
+            ProviderImageKind::Poster,
+            "端点仍是 Images/Primary，只是宽度更小"
+        );
+        assert_eq!(parsed.width, Some(THUMB_WIDTH));
+        assert_eq!(parsed.tag.as_deref(), Some("ptag"));
+    }
+
+    /// 没有 Primary 就不发请求（界面不显示缩略图）：不借父条目的图，也不拿
+    /// `poster_tag` 去猜服务端 `Thumb` 图的版本。
+    #[test]
+    fn thumb_without_a_primary_is_not_requested() {
+        let mut item = item_with_images(
+            None,
+            Some("http://host/Items/parent/Images/Backdrop?tag=btag"),
+        );
+        item.images.thumb = Some("http://host/Items/own/Images/Thumb?tag=ttag".to_owned());
+        assert!(ImageSpec::from_key(&ImageKey::thumb("item-1"), &item).is_none());
+    }
+
+    /// 合成 URL 的 `thumb` 段能往返：解析回来必须还是 `ImageKind::Thumb`。
+    #[test]
+    fn thumb_segment_roundtrips() {
+        assert_eq!(
+            kind_from_segment("thumb"),
+            Some((ImageKind::Thumb, ProviderImageKind::Poster))
+        );
+        let spec = ImageSpec::new("abc", ImageKind::Thumb, THUMB_WIDTH, Some("t1".to_owned()))
+            .expect("集缩略图请求");
+        assert!(spec.url.starts_with("nova-image://image/item/abc/thumb"));
+        let parsed = parse_synthetic_url(&spec.url).expect("应可解析");
+        assert_eq!(parsed.item_id, "abc");
+        assert_eq!(parsed.provider_kind, ProviderImageKind::Poster);
+        assert_eq!(parsed.width, Some(THUMB_WIDTH));
+        assert_eq!(parsed.tag.as_deref(), Some("t1"));
+    }
+
+    /// 同一张 Primary 按海报宽度 / 缩略图宽度各取一次：合成 URL、缓存键、磁盘文件名
+    /// 都必须分开（否则选集面板会拿 300 宽的海报顶缩略图，或反过来）。
+    #[test]
+    fn thumb_and_poster_cache_separately() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("测试 runtime");
+        runtime.block_on(async {
+            let dir = tempfile::tempdir().expect("临时目录");
+            let db = Arc::new(Database::open_in_memory().expect("内存库"));
+            let cache = Arc::new(
+                ImageCache::new(
+                    dir.path().join("images"),
+                    Arc::clone(&db),
+                    IMAGE_CACHE_BUDGET,
+                )
+                .expect("缓存目录"),
+            );
+            let fetcher = Arc::new(FakeFetcher::new(false));
+            let service = ImageService::new(Arc::clone(&cache), fetcher.clone());
+            let item =
+                item_with_images(Some("http://host/Items/own/Images/Primary?tag=ptag"), None);
+            let poster = ImageSpec::from_key(&ImageKey::poster("item-1"), &item).expect("海报");
+            let thumb = ImageSpec::from_key(&ImageKey::thumb("item-1"), &item).expect("集缩略图");
+
+            assert_ne!(poster.url, thumb.url, "宽度不同 → 合成 URL 必须不同");
+            let poster_key = cache_key(&poster.url, poster.tag.as_deref());
+            let thumb_key = cache_key(&thumb.url, thumb.tag.as_deref());
+            assert_ne!(poster_key, thumb_key, "缓存键不能撞");
+            assert_ne!(
+                cache.path_for(&poster_key),
+                cache.path_for(&thumb_key),
+                "磁盘文件名不能撞"
+            );
+
+            service.load(&poster).await.expect("装载海报");
+            service.load(&thumb).await.expect("装载缩略图");
+            assert_eq!(fetcher.calls.load(Ordering::SeqCst), 2, "两张图各下一次");
+            assert!(cache.path_for(&poster_key).is_file(), "海报落盘");
+            assert!(cache.path_for(&thumb_key).is_file(), "缩略图单独落盘");
+
+            // 再要一次缩略图：命中它自己那份磁盘缓存，不会被海报顶替，也不重下。
+            let again = service.load(&thumb).await.expect("应能命中缓存");
+            assert_eq!(again.0, ImageKey::thumb("item-1"));
+            assert_eq!(fetcher.calls.load(Ordering::SeqCst), 2);
+        });
     }
 
     #[test]

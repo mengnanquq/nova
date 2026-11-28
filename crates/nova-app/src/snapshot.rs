@@ -167,6 +167,8 @@ fn kind_rank(key: &ImageKey) -> u8 {
         nova_ui::ImageKind::Poster => 0,
         nova_ui::ImageKind::Backdrop => 1,
         nova_ui::ImageKind::Logo => 2,
+        // 集缩略图只在选集面板里用，快照的首屏预热把它的优先级排在最后。
+        nova_ui::ImageKind::Thumb => 3,
     }
 }
 
