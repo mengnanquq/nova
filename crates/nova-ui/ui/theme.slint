@@ -328,6 +328,29 @@ export global Theme {
     // 内容块顶端因此落在 hero 的 ≈35%（(424.1−131)/844.88 = 34.7%），高度由内容撑开，
     // 所以布局用「底端锚定 + 自身高度反推 y」（见 detail.slint 的 `body`）。
     in property <length> detail-body-bottom-gap: 112px;
+    // ---- 详情页选集面板（全部**推导**，官方详情页要登录才能看，拿不到一手 CSS）----
+    //
+    // 缩略图逻辑宽 224px：官方**集数卡**（首页横版行）缩略图实测 307×173
+    // （`card-landscape-w` = 307px）。详情页选集行的缩略图必须让出集号 / 标题 /
+    // 简介的位置，推导取 307 的 ~0.73 = **224px**（16:9 → 224×126）。
+    in property <length> detail-episode-thumb-w: 224px;
+    in property <length> detail-episode-thumb-h: root.detail-episode-thumb-w * 9 / 16;
+    // 一行的高度 = 缩略图 + 上下各一半 `space-5`（12px）的留白。
+    in property <length> detail-episode-row-height: root.detail-episode-thumb-h + root.space-5;
+    // 集号列宽（大字号 + 右留白），行内数字列固定宽度才能让缩略图对齐。
+    in property <length> detail-episode-number-w: 40px;
+    // 缩略图右下角的细进度条（只在 progress > 0 时画）。
+    in property <length> detail-episode-progress-h: 3px;
+    // 「选集」标题块高（文本竖向居中，同时充当与下面内容的间距）。
+    in property <length> detail-episode-header-h: 40px;
+    // 季选择器入口高（与版本下拉入口同一档 40px）。
+    in property <length> detail-season-entry-h: 40px;
+    // 季选择器入口 / 下拉的宽（推导：能装下「第 12 季 · 120 集」。）
+    in property <length> detail-season-entry-w: 240px;
+    // 展开后的季选项行高（与版本下拉的行同一档 48px）。
+    in property <length> detail-season-option-h: 48px;
+    // 行分隔线粗细（`Theme.hairline` 色）。
+    in property <length> hairline-width: 1px;
     // 顶栏搜索框：展开宽度 / 高度。
     in property <length> search-box-width: 240px;
     in property <length> search-box-height: 36px;

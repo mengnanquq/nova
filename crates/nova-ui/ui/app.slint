@@ -265,6 +265,9 @@ export component AppWindow inherits Window {
     callback home-row-scroll(int, length);
     callback tab-activated(string);
     callback source-selected(string);
+    // 选集面板：点某一集起播 / 季选择器选中一季（业务判断在 Rust）。
+    callback play-episode(string);
+    callback season-selected(string);
     // 「我的列表」切换（本地持久化，Rust 侧处理）。
     callback detail-my-list-toggle();
     // 1 ← / 2 → / 3 ↑ / 4 ↓ / 5 Enter·Space / 6 Esc·Backspace / 7 Ctrl+F
@@ -394,11 +397,17 @@ export component AppWindow inherits Window {
                 root.key-intent(8);
                 return accept;
             }
-            // 详情页的版本下拉展开时：Esc / Backspace 先收起下拉，**不**返回上一页
-            // （返回要再按一次）。下拉是页面局部状态，这里只改它，不发 `key-intent`。
+            // 详情页的版本下拉 / 季选择器展开时：Esc / Backspace 先收起下拉，**不**
+            // 返回上一页（返回要再按一次）。两个下拉都是页面局部状态，这里只改它，
+            // 不发 `key-intent`。
             if (root.page == 2 && root.detail-drop-open
                 && (event.text == Key.Escape || event.text == Key.Backspace)) {
                 root.detail-drop-open = false;
+                return accept;
+            }
+            if (root.page == 2 && root.detail-season-open
+                && (event.text == Key.Escape || event.text == Key.Backspace)) {
+                root.detail-season-open = false;
                 return accept;
             }
             if (event.text == Key.LeftArrow) {
@@ -590,6 +599,14 @@ export component AppWindow inherits Window {
                 source-selected(id) => {
                     root.focus-global();
                     root.source-selected(id);
+                }
+                episode-play(id) => {
+                    root.focus-global();
+                    root.play-episode(id);
+                }
+                season-selected(id) => {
+                    root.focus-global();
+                    root.season-selected(id);
                 }
             }
 
@@ -823,6 +840,11 @@ export component AppWindow inherits Window {
         search-page.scroll-to-index(index);
     }
 
+    /// 详情页选集：把第 `index` 集滚进视口（`↓` / `↑` 移动焦点后由 Rust 调用）。
+    public function scroll-detail-to-index(index: int) {
+        detail-page.scroll-to-index(index);
+    }
+
     out property <length> home-scroll-y: home-page.scroll-y;
     // 测试 / 调试用：首页焦点行的纵向可见性 + 焦点卡的横向可见性
     // （方向键把焦点移出可视区时必须跟随滚动，断言见 `tests/home_focus_scroll.rs`）。
@@ -864,6 +886,15 @@ export component AppWindow inherits Window {
     // （调试状态摘要要读；两者都只存在于 .slint 局部状态里）。
     // 下拉状态需要**双向**：Esc 要先收下拉、再按一次才返回（`key-pressed` 里处理）。
     in-out property <bool> detail-drop-open <=> detail-page.drop-open;
+    // 季选择器（选集面板）的展开态 / 菜单光标：与 `detail-drop-open` 同理只存在于
+    // `.slint`，Rust 需要读写（键盘 Enter 展开、Esc 关闭、←→ 移动光标、扫描恢复）。
+    in-out property <bool> detail-season-open <=> detail-page.season-open;
+    in-out property <int> detail-season-cursor <=> detail-page.season-cursor;
+    out property <int> detail-episode-base: detail-page.probe-episode-base;
+    out property <length> detail-focus-top: detail-page.probe-focus-top;
+    out property <length> detail-focus-bottom: detail-page.probe-focus-bottom;
+    out property <length> detail-scroll-y: detail-page.probe-scroll-y;
+    out property <length> detail-viewport-h: detail-page.probe-viewport-h;
     out property <bool> detail-in-my-list: detail-page.in-my-list;
     // 调试用：对话框里当前聚焦的输入框（0 = 无，1 = 地址，2 = 用户名，3 = 密码）。
     out property <int> add-server-focus: add-server.focus-field;

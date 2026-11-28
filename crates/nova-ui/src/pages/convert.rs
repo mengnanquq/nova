@@ -5,12 +5,12 @@
 
 use crate::pages::assets::ImageStore;
 use crate::viewmodel::{
-    CardView, DetailView, HomeView, LibraryTab, LibraryView, PlayerView, SearchView, SourceOption,
-    TrackItem,
+    CardView, DetailView, EpisodeRow, HomeView, LibraryTab, LibraryView, PlayerView, SearchView,
+    SeasonRow, SourceOption, TrackItem,
 };
 use crate::{
-    CardData, DetailData, HomeData, LibraryData, PlayerData, RowData, SearchData, SourceData,
-    TabData, TrackData,
+    CardData, DetailData, EpisodeData, HomeData, LibraryData, PlayerData, RowData, SearchData,
+    SeasonData, SourceData, TabData, TrackData,
 };
 use slint::Model as _;
 
@@ -299,6 +299,44 @@ pub fn detail_data(view: &DetailView, images: &ImageStore) -> DetailData {
             .collect::<Vec<&str>>()
             .join(" · ")
             .into(),
+        seasons: model(view.seasons.iter().map(season_data).collect()),
+        selected_season: view.selected_season as i32,
+        selected_season_label: view
+            .seasons
+            .get(view.selected_season)
+            .map(|season| season.label.clone())
+            .unwrap_or_default()
+            .into(),
+        episodes: model(
+            view.episodes
+                .iter()
+                .map(|episode| episode_data(episode, images))
+                .collect(),
+        ),
+    }
+}
+
+/// 选集面板的一季。
+fn season_data(season: &SeasonRow) -> SeasonData {
+    SeasonData {
+        id: season.id.clone().into(),
+        label: season.label.clone().into(),
+        episode_count: season.episode_count as i32,
+        episode_count_text: format!("{} 集", season.episode_count).into(),
+    }
+}
+
+/// 选集面板的一集。没有缩略图时给空图（`width == 0`），界面据此整块不占位。
+fn episode_data(episode: &EpisodeRow, images: &ImageStore) -> EpisodeData {
+    EpisodeData {
+        id: episode.item_id.clone().into(),
+        number: episode.number_label.clone().into(),
+        title: episode.title.clone().into(),
+        duration: episode.duration_label.clone().unwrap_or_default().into(),
+        overview: episode.overview.clone().unwrap_or_default().into(),
+        // Slint 侧用 `< 0` 判"没有进度"（与 `CardData.progress` 同一口径）。
+        progress: episode.progress.unwrap_or(-1.0),
+        thumb: image_or_empty(images, &episode.thumb),
     }
 }
 

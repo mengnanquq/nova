@@ -55,6 +55,29 @@ export struct SourceData {
     selected: bool,
 }
 
+// 选集面板的一季（`DetailView.seasons`）。
+export struct SeasonData {
+    id: string,
+    // 「第 N 季」/「特别篇」（季号为 0）。
+    label: string,
+    episode-count: int,
+    // 集数文案（"16 集"；Slint 不能把 int 直接放进 Text）。
+    episode-count-text: string,
+}
+
+// 选集面板的一集（`DetailView.episodes`）。
+export struct EpisodeData {
+    id: string,
+    // 集号（大字）。
+    number: string,
+    title: string,
+    duration: string,
+    overview: string,
+    // < 0 表示没有进度（不画缩略图上的细进度条）。
+    progress: float,
+    thumb: image,
+}
+
 export struct HomeData {
     hero: CardData,
     has-hero: bool,
@@ -95,7 +118,7 @@ export struct DetailData {
     overview: string,
     genres: [string],
     play-label: string,
-    // 是否有播放入口：只有剧集没有（片源挂在单集上，选集尚未实现），
+    // 是否有播放入口：剧集本体没有（片源挂在单集上，从选集面板播），
     // 电影离线时片源可能暂时为空但仍能播。false 时播放按钮不实例化。
     playable: bool,
     badge: string,
@@ -107,6 +130,12 @@ export struct DetailData {
     selected-source-label: string,
     // 类型标签整行（"科幻 · 冒险 · 剧情"），单 Text 渲染避免布局拉伸。
     genres-line: string,
+    // 选集面板：季列表 / 当前选中季下标 / 选中季的集。
+    seasons: [SeasonData],
+    selected-season: int,
+    // 选中季的显示文案（下拉收起时显示）。
+    selected-season-label: string,
+    episodes: [EpisodeData],
 }
 
 export struct TrackData {

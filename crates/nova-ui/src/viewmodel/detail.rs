@@ -42,6 +42,37 @@ impl SourceOption {
     }
 }
 
+/// 选集面板里的一季。
+#[derive(Clone, Debug, PartialEq)]
+pub struct SeasonRow {
+    /// 季的条目 id（切季回调时回传）。
+    pub id: String,
+    /// 显示文案：「第 N 季」/「特别篇」（季号为 0）。
+    pub label: String,
+    /// 集数（服务端 `ChildCount` 或缓存里的实际集数）。
+    pub episode_count: usize,
+}
+
+/// 选集面板里的一集。
+#[derive(Clone, Debug, PartialEq)]
+pub struct EpisodeRow {
+    /// 集的条目 id（起播 / 归属校验都用它）。
+    pub item_id: String,
+    /// 集号文案（服务端集号；缺失时是列表里的序号）。
+    pub number_label: String,
+    /// 标题。
+    pub title: String,
+    /// 时长文案（`"45 分钟"` / `"1 小时 2 分"`），没有时长时为 `None`。
+    pub duration_label: Option<String>,
+    /// 简介。
+    pub overview: Option<String>,
+    /// 进度 0.0..=1.0；`None` 表示没有进度（界面据此决定是否画进度条）。
+    /// 数值一律取自 `MediaItem::progress_fraction()`，这里不重算。
+    pub progress: Option<f32>,
+    /// 16:9 缩略图（集自身的 Primary 图）。
+    pub thumb: ImageKey,
+}
+
 /// 详情页。
 #[derive(Clone, Debug, PartialEq)]
 pub struct DetailView {
@@ -60,12 +91,13 @@ pub struct DetailView {
     /// 是否有播放入口：按条目类型判断——**电影 / 单集可播，剧集 / 季不可播**
     /// （`MediaKind::is_playable`）。片源挂在单集上，剧集 / 季本体没有任何可播版本，
     /// 点「播放」只会落到错误卡上（真机 R9-A2 实测：「这个条目没有可播放的版本」）。
-    /// 选集尚未实现，所以剧集详情不下架播放按钮就没有可用的播放入口。电影离线时
-    /// 也可能暂时没有片源，但联网后能播，不能按「片源为空」下架，只能按条目类型判断。
+    /// 剧集的播放入口是选集面板（`episodes`），本体仍然不下架播放按钮——否则点它
+    /// 只会落到错误卡。电影离线时也可能暂时没有片源，但联网后能播，不能按
+    /// 「片源为空」下架，只能按条目类型判断。
     ///
     /// 由生产方（nova-app 的 `detail_from_item`）按条目类型填；界面上没有
-    /// 播放按钮的条目，键盘 Enter 也不会复活它（见 `play_current` 的门控，
-    /// Enter 落到「我的列表」上）。
+    /// 播放按钮的条目，键盘 Enter 也不会复活它（见 `activate_detail`：剧集页的
+    /// Enter 按焦点分派到「我的列表」/ 季选择器 / 某一集）。
     pub playable: bool,
     /// 是否已在「我的列表」（本地持久化，不同步服务端）。
     pub in_my_list: bool,
@@ -75,6 +107,12 @@ pub struct DetailView {
     pub genres: Vec<String>,
     /// 角标。
     pub badge: Option<String>,
+    /// 选集面板的季列表（特别篇排在最后）。
+    pub seasons: Vec<SeasonRow>,
+    /// 当前选中季在 [`DetailView::seasons`] 里的下标（没有季时为 0）。
+    pub selected_season: usize,
+    /// 选中季的集。`episodes` 为空时界面不实例化选集面板。
+    pub episodes: Vec<EpisodeRow>,
 }
 
 impl Default for DetailView {
@@ -93,6 +131,9 @@ impl Default for DetailView {
             sources: Vec::new(),
             genres: Vec::new(),
             badge: None,
+            seasons: Vec::new(),
+            selected_season: 0,
+            episodes: Vec::new(),
         }
     }
 }
@@ -109,10 +150,12 @@ impl DetailView {
 
     /// 详情页需要的图片键。
     pub fn image_keys(&self) -> Vec<ImageKey> {
-        vec![
+        let mut keys = vec![
             ImageKey::poster(self.item_id.clone()),
             ImageKey::backdrop(self.item_id.clone()),
-        ]
+        ];
+        keys.extend(self.episodes.iter().map(|episode| episode.thumb.clone()));
+        keys
     }
 
     /// 海报键。
@@ -128,5 +171,10 @@ impl DetailView {
     /// 按索引取版本。
     pub fn source_at(&self, index: usize) -> Option<&SourceOption> {
         self.sources.get(index)
+    }
+
+    /// 按索引取集。
+    pub fn episode_at(&self, index: usize) -> Option<&EpisodeRow> {
+        self.episodes.get(index)
     }
 }

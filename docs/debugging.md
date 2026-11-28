@@ -159,7 +159,8 @@ UI 属性）；`view.focus` 是 Rust 侧镜像，只在键盘移动 / 确认时�
 | `nav_tabs` / `home.hero_item` / `home.hero_overview_len` | 顶栏标签个数；hero 的条目 id 与简介字符数（简介为 0 时 hero 没有按钮行，`↑` 会跳过 hero 层直接去顶栏——不是 bug） |
 | `nav_geometry.focus_tab_left` / `focus_tab_right` / `tabs_viewport_w` / `tabs_scroll_x` | 焦点标签（本体）在标签区视口里的左右沿与标签区滚动量。窄窗口下“焦点标签完整可见”要连焦点环一起算：`left - focus-offset ≥ 0 && right + focus-offset ≤ viewport_w`，`focus-offset` / `focus-width` 从 `Theme` 取（当前 4px / 2px），**不在探针里重复上报**。左右沿是**即时**值（内容坐标 + 当前 `content-x`），不受“按下方向键那一刻已经滚到哪儿”影响；标签行左右各留 `Theme.focus-offset` 内边距并算进 `content-width`，所以 800px 下滚到底时 `focus_tab_right == tabs_viewport_w - focus-offset`（环外沿贴住视口右沿） |
 | `detail.in_my_list` | 详情页是否已在「我的列表」（读即时 UI 属性，切换后立刻可见） |
-| `detail.seasons` / `detail.selected_season` / `detail.episodes_count` | 剧集的选集数据（`nova-app` 侧 `views::SeriesEpisodes`，界面还没有面板）：`seasons` 是 `[{index, episodes}]`（季号 + 该季集数，**特别篇排最后**），`selected_season` 是默认 / 选中季的季号，`episodes_count` 是选中季已缓存的集数。这三项是核对“季数 / 默认季 / 集数是否和服务端一致”的唯一窗口：打开剧集详情后与服务端对照，不一致先看日志里 `拉取季 / 集失败`（失败时季 / 集为空，不会弹错误卡） |
+| `detail.seasons` / `detail.selected_season` / `detail.episodes_count` | 剧集的选集数据（`nova-app` 侧 `views::SeriesEpisodes`）：`seasons` 是 `[{index, episodes}]`（季号 + 该季集数，**特别篇排最后**），`selected_season` 是默认 / 选中季的季号，`episodes_count` 是选中季已缓存的集数。核对“季数 / 默认季 / 集数是否和服务端一致”看这三项；不一致先看日志里 `拉取季 / 集失败`（失败时季 / 集为空，不会弹错误卡） |
+| `detail.episodes` | 选集面板**实际渲染**的集：`[{id, number, progress}]`（集 id / 集号 / 进度，没有进度时 `progress` 是 `null`）。核对“真机 18778 有 16 集”“点第 3 集播的是第 3 集”“进度条只在 progress > 0 时出现”用它 |
 | `dialog.open` / `address` / `user` / `password_len` / `error` | 「添加服务器」对话框的字段与错误文案；**密码只报字符长度**，不回显明文 |
 | `player.playing` / `player.buffering` / `player.ended` / `player.position_ms` / `player.error` / `player.volume` / `player.muted` | 播放页即时状态。`ended` 是**引擎侧**的“已播完”（`SessionState::Ended` 直传，不靠“位置 ≥ 时长”猜）；界面侧的播完判定是 `ended && !playing`。要确认“是不是真的播完了”就看这三个字段，或看日志。播完后 `Enter` / 播放键 / 拖动进度条都已生效：重播会把 `position_ms` 拉回 0（新会话），拖动会落到目标位置并回到 `playing: true`。**从片尾往回拖之后必须仍是 `playing: true` 且位置在中段**；如果拖完立刻变回 `playing: false` + 位置到底，就是引擎又把旧 `eof-reached=true` 当成了一次新片尾（日志里会有一条 `忽略重复 / 过期的 eof-reached=true`）。片尾后**直接拖到 100%**（或 `→` 连按到片尾）时 `ended` 可能仍是 `false`（mpv 不会为“seek 到时长”再报一次 `Ended`），但 `position_ms` 会钉在时长上：宿主按“停在片尾”处理（`Player::at_end_of_media`：位置距时长一帧以内，**或**引擎自己已报到 `eof-reached`——后者兜底“元数据时长比真实文件长”，这时 `position_ms` 会停在真实 EOF、离元数据时长还差一截；但引擎报的 EOF 只在“位置仍在它记下的片尾附近”时算数，而且 seek **不清**这份引擎侧记账：拖回中段后 `eof-reached=false` 还没到的窗口里不会再被当成播完，拖到 100% 时位置正好落在记下的片尾上、仍算播完；过期的 `eof-reached=true` 不会再报一次 `Ended`，也不会写回引擎状态），所以此时按播放 / `Enter` 仍是**从头重播**而不是从片尾恢复一秒 |
 | `player.controls_visible` | 控制层当前是否可见。**隐藏时 `targets` 里绝大多数 `player.*` 会消失**（控制块不再布局，只剩 `player.mute` 这类登记总线的快照），按 id 点它们会得到 `unknown target`：先发一个唤醒键（例如 `{"cmd":"key","key":"Down"}`，控制层可见时 `↑` / `↓` 才是音量键）或一次 `hover` / `click` 再点。验证“片尾 / 隐藏控制层”的分支时先读这个字段，别靠猜 |
@@ -389,7 +390,7 @@ player 的每拍（8ms）先问 `Progress::tick_due`，不到上报间隔（默�
 合法输入（Emby / Jellyfin 允许空密码账号）。
 
 **不点击清单**（`SWEEP_NEVER_CLICK`，体检 R9-C8 / R9-C9）：里面列的目标 `sweep` 一律
-**跳过不点**。目前有四类静态条目（另有一条**按状态**判断的规则，见下面的「错误卡
+**跳过不点**。目前有五类静态条目（另有一条**按状态**判断的规则，见下面的「错误卡
 状态」），理由不同：
 
 - `dialog.connect`：提交回调在上层（`nova-app` 的 `Shell::submit_add_server`）是真的去连
@@ -408,6 +409,14 @@ player 的每拍（8ms）先问 `Progress::tick_due`，不到上报间隔（默�
   `close_menus()`，选中某条轨道还会写偏好（`remember_language` / `remember_subtitle_off`）
   并上报一次 `TrackChange`，三件都撤不回来；而且菜单一关，清单里后面那些菜单行的坐标
   就落到画面上，扫出一堆假 dead。
+- `detail.episode.*`（按**前缀**匹配）：选集面板里的集行，点下去**直接起播这一集**
+  （`play_episode` → `Shell::play`：取直链、开 mpv、按续播点起播、上报 Started），
+  同样撤不回来——恢复器没法把会话“退回”到没播过。集行可以在详情页上手动
+  `click {"target":"detail.episode.2"}` 验证，但**不要**在 `sweep` 里点。
+  季选择器（`detail.season` 与 `detail.season.option.N`）是**纯界面操作**：只展开 /
+  收起菜单、发一个切季回调（缓存立即生效，联网再拉这一季的集），不改会话，所以照常扫；
+  `sweep` 会把季菜单的展开态一起快照 / 恢复（`ViewSnapshot.detail_season_open`），
+  否则点完入口菜单关着、后面季选项行的坐标就全落空了。
 
 结果里它们照样出现，带 `skipped:true`、`changed:false`，不算 dead、也不进 `dead` 命令的
 `results`。要验证行为，请手动 `click {"target":"..."}`（或者直接用人点）。

@@ -26,7 +26,7 @@ pub use add_server::{
 };
 pub use banner::{BannerData, BannerLevel};
 pub use card::CardView;
-pub use detail::{DetailView, SourceOption};
+pub use detail::{DetailView, EpisodeRow, SeasonRow, SourceOption};
 pub use focus::move_focus;
 pub use format::{
     badge, detail_meta_line, episode_code, format_duration, meta_line, progress_percent,

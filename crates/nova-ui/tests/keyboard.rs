@@ -149,7 +149,7 @@ fn escape_closes_the_source_dropdown_before_leaving_detail() {
     assert_eq!(app.page(), Page::Library, "第二次 Esc 才返回上一页");
 }
 
-/// R9-A2（真机实测）：剧集详情没有播放按钮（选集未做），键盘焦点从「我的列表」
+/// R9-A2（真机实测）：剧集详情没有播放按钮（播放入口在选集面板里），键盘焦点从「我的列表」
 /// 开始（不能落在不存在的播放按钮上），Enter 激活「我的列表」而不是起播。
 #[test]
 fn series_detail_focus_starts_on_my_list_and_enter_does_not_play() {

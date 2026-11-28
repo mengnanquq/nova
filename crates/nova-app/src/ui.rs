@@ -97,9 +97,6 @@ enum UiMessage {
         series: Option<Box<views::SeriesEpisodes>>,
     },
     /// 切季后的选集数据（[`Shell::load_season`] 用；`item_id` 是剧集）。
-    ///
-    /// 选集面板（S2）之前没有 UI 入口，暂时只有 `load_season` 这条 Rust API 用。
-    #[allow(dead_code)]
     Series {
         /// 代次（同 [`accept_detail`]）。
         generation: u64,
@@ -157,8 +154,9 @@ struct UiState {
     detail: Option<DetailView>,
     /// 剧集的选集数据（季 / 选中季的集）。
     ///
-    /// 与 `detail` 平行：`nova-ui` 的 `DetailView` 这轮不含选集，界面层要等下一轮
-    /// 才用它；`debug` 通道的 `view` 读它做真机核对。
+    /// 与 `detail` 平行：`DetailView` 里的 `seasons/episodes` 是**展示映射**
+    /// （`apply_series_to_detail`），这份中间结构保留季号 / 集数 / 默认季规则，
+    /// 切季（[`Shell::load_season`]）与 `debug` 通道的 `view` 读它。
     series: Option<views::SeriesEpisodes>,
     player: Option<PlayerShellView>,
     search: Option<SearchView>,
@@ -1052,7 +1050,7 @@ impl Shell {
                         // 是否已在「我的列表」（以界面属性为准：切换是即时生效的）。
                         "in_my_list": ui.get_detail_in_my_list(),
                         // 选集数据（剧集）：季号 + 每季集数、默认（选中）季、集数。
-                        // 界面上还没有选集面板，这几项是 S2 之前真机核对的唯一窗口。
+                        // 与下面的 `episodes`（面板实际渲染的集）配套做真机核对。
                         "seasons": state.series.as_ref().map(|series| series.seasons.iter()
                             .map(|season| serde_json::json!({
                                 "index": season.index_number,
@@ -1062,6 +1060,13 @@ impl Shell {
                             .unwrap_or_default(),
                         "selected_season": state.series.as_ref().and_then(|series| series.selected_index),
                         "episodes_count": state.series.as_ref().map(|series| series.episodes.len()).unwrap_or(0),
+                        // 选集面板实际渲染出来的集（id / 集号 / 进度）：核对"点第 3 集
+                        // 播的是第 3 集"与"进度条只在 progress > 0 时出现"用。
+                        "episodes": view.episodes.iter().map(|episode| serde_json::json!({
+                            "id": episode.item_id,
+                            "number": episode.number_label,
+                            "progress": episode.progress,
+                        })).collect::<Vec<_>>(),
                         // 版本下拉：谁被选中（验证"选了版本再去播"是否真的生效）。
                         "sources": view.sources.iter().map(|source| serde_json::json!({
                             "id": source.source_id,
@@ -2113,10 +2118,15 @@ impl Shell {
             );
             return;
         }
+        // 选集数据进详情视图模型（`DetailView.seasons/episodes`）：必须在取图片键
+        // 之前填，集缩略图（`ImageKey::thumb`）才会一起进 Detail scope。
+        let mut detail = detail;
+        if let Some(series) = series.as_ref() {
+            views::apply_series_to_detail(&mut detail, series);
+        }
         let keys = detail.image_keys();
         // 服务端回灌的详情永远把第一个版本标成选中（`detail_from_item` 的行为），
         // 会把用户在版本下拉里选的那个重置掉。这里补回用户的选择。
-        let mut detail = detail;
         if let Some(selected) = self.selected_source.borrow().clone()
             && detail
                 .sources
@@ -2138,7 +2148,8 @@ impl Shell {
     /// 切季的结果落地。
     ///
     /// 与详情同一道判定（代次 + 路由）：切到别的条目之后晚到的季集不能盖回来。
-    /// 界面这轮还没有选集面板，只更新 `state.series`（`debug` 通道的 `view` 看得到）。
+    /// 落地时同时更新 `state.series` 与**详情视图里的季 / 集**（重贴界面、请求
+    /// 新一季的缩略图），并把焦点夹回第一集——旧季的集下标在新季里没有意义。
     fn apply_series(
         &self,
         generation: u64,
@@ -2165,7 +2176,29 @@ impl Shell {
             );
             return;
         }
-        self.state.borrow_mut().series = series;
+        // 切季落地：更新选集数据 + **详情视图里的季 / 集**，然后重贴详情并请求
+        // 新一季的缩略图。焦点夹回第一集（季列表变了，原来的集下标没有意义）。
+        let mut detail = {
+            let mut state = self.state.borrow_mut();
+            state.series = series;
+            state.detail.clone()
+        };
+        let Some(series) = self.state.borrow().series.clone() else {
+            return;
+        };
+        let Some(detail_view) = detail.as_mut() else {
+            return;
+        };
+        if detail_view.item_id != item_id {
+            return;
+        }
+        views::apply_series_to_detail(detail_view, &series);
+        let keys = detail_view.image_keys();
+        let base = nova_ui::pages::detail::episode_base(detail_view);
+        self.app.set_detail(detail_view);
+        self.state.borrow_mut().detail = detail;
+        self.app.ui().set_detail_focus(base as i32);
+        self.request_images(ImageScope::Detail, keys);
     }
 
     /// 一批解码完成的图片：先全部放进 store，最后**只重贴当前路由**的视图一次。
@@ -2281,7 +2314,11 @@ impl Shell {
             }
         };
         match self.local.detail(item_id) {
-            Ok(Some(detail)) => {
+            Ok(Some(mut detail)) => {
+                // 缓存路径同样先填选集（离线时选集面板只能靠这份缓存）。
+                if let Some(series) = series.as_ref() {
+                    views::apply_series_to_detail(&mut detail, series);
+                }
                 let keys = detail.image_keys();
                 self.app.set_detail(&detail);
                 let mut state = self.state.borrow_mut();
@@ -2395,15 +2432,14 @@ impl Shell {
         });
     }
 
-    /// 切季：只拉这一季的集并重建选集数据（S2 接界面前只有 Rust API）。
+    /// 切季：只拉这一季的集并重建选集数据。
     ///
     /// 先用缓存给出一份（选中的季就是调用方点的那一季，离线也有内容），在线时再
     /// `children(季)` 写回缓存重建。失败只写节流 warn，界面保持上一份内容。
     ///
     /// 不推进详情代次：切季不该让在飞的详情 / 播放刷新作废。
     ///
-    /// 选集面板（S2）之前没有界面入口，所以这个 API 暂时只有测试与后续切片在用。
-    #[allow(dead_code)]
+    /// 入口：选集面板的季选择器（`App::on_season_selected` → 这里）。
     fn load_season(self: &Rc<Self>, series_id: &str, season_id: &str) {
         if let Ok(Some(series)) = self
             .local
@@ -2572,6 +2608,18 @@ impl Shell {
         }
     }
 
+    /// 选集面板选中某一季：剧集 id 取**当前路由**的详情条目（季回调只带季 id）。
+    ///
+    /// 路由不是剧集详情（点完季又退出了详情）时什么都不做——不能拿 `state.detail`
+    /// 猜一个剧集去切季，那会把另一部剧的集写进视图。
+    fn select_season(self: &Rc<Self>, season_id: &str) {
+        let series_id = match self.app.current_route() {
+            Some(Route::Detail { item_id }) => item_id,
+            _ => return,
+        };
+        self.load_season(&series_id, season_id);
+    }
+
     fn select_source(&self, source_id: &str) {
         let Some(mut detail) = self.state.borrow().detail.clone() else {
             return;
@@ -2660,6 +2708,15 @@ fn install_callbacks(shell: &Rc<Shell>) {
         shell.app.on_source_selected(move |source_id| {
             if let Some(shell) = weak.upgrade() {
                 shell.select_source(source_id);
+            }
+        });
+    }
+    {
+        // 选集面板的季选择器：选中一季 → 切季（缓存立即生效，联网时再拉这一季）。
+        let weak = Rc::downgrade(shell);
+        shell.app.on_season_selected(move |season_id| {
+            if let Some(shell) = weak.upgrade() {
+                shell.select_season(season_id);
             }
         });
     }
@@ -4563,6 +4620,118 @@ mod tests {
             ["s1-0-1"],
             "切到特别篇要换成特别篇的集"
         );
+    }
+
+    /// S2：剧集详情的选集面板接上界面后，Enter 播的是**焦点所在那一集**的 id。
+    ///
+    /// 这里走一遍真正的数据装配（`local.detail` + `local.series_episodes` →
+    /// `apply_detail` → `DetailView.seasons/episodes`），再用键盘 Enter 触发
+    /// `play_episode`；`play` 回调直接截获（不起播放器 / 不发网络请求）。
+    /// 修复前剧集页没有选集面板，Enter 只会切「我的列表」。
+    #[test]
+    fn enter_on_an_episode_row_plays_that_episode() {
+        use slint::Model as _;
+
+        init_test_backend();
+        let dir = tempfile::tempdir().expect("临时目录");
+        let local = local_with_cached_series(&dir, "http://127.0.0.1:1");
+        let app = Rc::new(App::new_with(AppWindow::new().expect("窗口")));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let shell = Rc::new(super::Shell::for_test(
+            Rc::clone(&app),
+            Arc::clone(&local),
+            runtime.handle().clone(),
+        ));
+
+        // 路由 + 数据（与 `Shell::open_detail` 的落地路径同构）。
+        app.open_detail("s1");
+        let detail = local.detail("s1").expect("读详情").expect("有详情");
+        let series = local
+            .series_episodes("s1")
+            .expect("读选集")
+            .expect("是剧集");
+        shell.apply_detail(0, detail, Some(series));
+
+        let view = app.ui().get_detail();
+        assert_eq!(view.episodes.row_count(), 2, "默认季（第一季）有 2 集");
+        let base = app.ui().get_detail_episode_base();
+        assert_eq!(base, 2, "三个季 → 有季选择器，第一集从 2 开始");
+
+        let played = Rc::new(RefCell::new(None::<String>));
+        let sink = Rc::clone(&played);
+        app.on_play(move |id| *sink.borrow_mut() = Some(id.to_string()));
+
+        // 焦点到第二集，Enter。
+        app.ui().set_detail_focus(base + 1);
+        assert!(app.handle_key(nova_ui::KeyCommand::Accept));
+
+        assert_eq!(
+            played.borrow().as_deref(),
+            Some("s1-1-2"),
+            "播放的必须是焦点所在的那一集"
+        );
+        assert!(matches!(
+            app.current_route(),
+            Some(nova_ui::Route::Player { item_id }) if item_id == "s1-1-2"
+        ));
+    }
+
+    /// S2：切季落地后详情视图换成新一季的集，焦点夹回第一集。
+    #[test]
+    fn applying_a_season_updates_the_panel_and_clamps_the_focus() {
+        init_test_backend();
+        let dir = tempfile::tempdir().expect("临时目录");
+        let local = local_with_cached_series(&dir, "http://127.0.0.1:1");
+        let app = Rc::new(App::new_with(AppWindow::new().expect("窗口")));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let shell = Rc::new(super::Shell::for_test(
+            Rc::clone(&app),
+            Arc::clone(&local),
+            runtime.handle().clone(),
+        ));
+
+        app.open_detail("s1");
+        let detail = local.detail("s1").expect("读详情").expect("有详情");
+        let series = local
+            .series_episodes("s1")
+            .expect("读选集")
+            .expect("是剧集");
+        shell.apply_detail(0, detail, Some(series));
+
+        // 焦点先放到第二集（不是第一集），切季后必须被夹回第一集。
+        app.ui().set_detail_focus(3);
+
+        // 走真实的切季入口：`load_season` 先按缓存换一季（记下“最近请求的季”），
+        // 再把（这里直接用缓存重建的）结果交给 `apply_series` 落地。
+        shell.load_season("s1", "s1-0");
+        let specials = local
+            .series_episodes_selected("s1", Some("s1-0"))
+            .expect("读选集")
+            .expect("是剧集");
+        shell.apply_series(0, "s1".to_owned(), "s1-0".to_owned(), Some(specials));
+
+        let detail = {
+            let state = shell.state.borrow();
+            state.detail.clone().expect("详情还在")
+        };
+        assert_eq!(detail.selected_season, 2, "特别篇排在最后");
+        assert_eq!(
+            detail
+                .episodes
+                .iter()
+                .map(|episode| episode.item_id.as_str())
+                .collect::<Vec<_>>(),
+            ["s1-0-1"],
+            "切到特别篇后集列表要换"
+        );
+        let base = nova_ui::pages::detail::episode_base(&detail) as i32;
+        assert_eq!(app.ui().get_detail_focus(), base, "切季后焦点夹回第一集");
     }
 
     /// 回归：**集请求失败**时不能把整季已缓存的集删掉。

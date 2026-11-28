@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 
 use i_slint_core::graphics::{Rgba8Pixel, SharedPixelBuffer};
 use nova_ui::{
-    App, CardView, DetailView, HomeView, LibraryRowView, LibraryTab, LibraryView, PlayerView,
-    SearchView, SourceOption, TrackItem,
+    App, CardView, DetailView, EpisodeRow, HomeView, ImageKey, LibraryRowView, LibraryTab,
+    LibraryView, PlayerView, SearchView, SeasonRow, SourceOption, TrackItem,
 };
 
 /// 初始化 testing backend，内嵌软件光栅器（真实字体，可 `take_snapshot()`）。
@@ -402,6 +402,57 @@ pub fn detail_view() -> DetailView {
         SourceOption::new("s3", "4K · 原声").with_subtitle("HEVC · 20.0 Mbps · 英文字幕"),
     ];
     view
+}
+
+/// 选集面板的一季。
+pub fn season_row(id: &str, label: &str, episodes: usize) -> SeasonRow {
+    SeasonRow {
+        id: id.to_string(),
+        label: label.to_string(),
+        episode_count: episodes,
+    }
+}
+
+/// 选集面板的一集（时长 / 简介都有；进度默认没有）。
+pub fn episode_row(id: &str, number: &str, title: &str) -> EpisodeRow {
+    EpisodeRow {
+        item_id: id.to_string(),
+        number_label: number.to_string(),
+        title: title.to_string(),
+        duration_label: Some("45 分钟".to_string()),
+        overview: Some(format!("{title}的简介：保罗·厄崔迪继续走上复仇之路。")),
+        progress: None,
+        thumb: ImageKey::thumb(id),
+    }
+}
+
+/// 剧集详情：默认 2 季、3 集（可切季 / 可聚焦 / 起播用）。
+pub fn series_detail_view() -> DetailView {
+    let mut view = DetailView::new("s1", "X局密档");
+    view.playable = false;
+    view.meta_line = "2025 · 剧情".to_string();
+    view.overview = Some("一部关于剧集详情的测试片。".to_string());
+    view.seasons = vec![
+        season_row("s1-1", "第 1 季", 3),
+        season_row("s1-2", "第 2 季", 2),
+        season_row("s1-0", "特别篇", 1),
+    ];
+    view.selected_season = 0;
+    view.episodes = vec![
+        episode_row("s1-1-1", "1", "开端"),
+        episode_row("s1-1-2", "2", "暗流"),
+        episode_row("s1-1-3", "3", "收网"),
+    ];
+    view.episodes[1].progress = Some(0.5);
+    view
+}
+
+/// 安装一批缩略图（集缩略图与海报共用同一套程序化图案）。
+pub fn install_thumbs(app: &App, ids: &[&str]) {
+    for id in ids {
+        let image = poster(id);
+        app.set_image(&ImageKey::thumb(*id), image);
+    }
 }
 
 /// 程序化音轨列表（编号、详情、选中项都像真引擎枚举）。

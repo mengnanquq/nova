@@ -27,7 +27,7 @@ use std::time::Duration;
 use common::{
     detail_view, home_empty, home_filled, home_image_ids, init_backend, install_backdrops,
     install_posters, library_view, player_audio_menu, player_error, player_subtitle_menu,
-    player_view, search_empty, search_view,
+    player_view, search_empty, search_view, series_detail_view,
 };
 use nova_ui::{
     App, AppWindow, BannerData, BannerLevel, CardView, HomeView, LibraryRowView, Page, Route,
@@ -255,6 +255,29 @@ const TOUCH_AREAS: &[Case] = &[
         entry: "back-area",
         pages: &["detail"],
         coverage: Coverage::Targets(&["detail.back"]),
+    },
+    // 选集面板（剧集详情）：季选择器入口只在多季时实例化，季选项只在展开时实例化，
+    // 集行每集一个目标。
+    Case {
+        file: "detail.slint",
+        component: "DetailPage",
+        entry: "season-entry-area",
+        pages: &["detail-episodes"],
+        coverage: Coverage::Targets(&["detail.season"]),
+    },
+    Case {
+        file: "detail.slint",
+        component: "DetailPage",
+        entry: "season-row",
+        pages: &["detail-season"],
+        coverage: Coverage::AnyPrefix(&["detail.season.option."]),
+    },
+    Case {
+        file: "detail.slint",
+        component: "DetailPage",
+        entry: "episode-area",
+        pages: &["detail-episodes"],
+        coverage: Coverage::AnyPrefix(&["detail.episode."]),
     },
     // ---- 播放页 ----
     // 音量控件：一个 TouchArea 覆盖图标 + 滑杆，但**登记两个目标**——
@@ -982,6 +1005,60 @@ fn detail_targets_cover_buttons_and_source_rows() {
     }
 }
 
+/// 剧集详情的选集面板：季选择器 / 季选项 / 每一集都是可交互目标。
+///
+/// 窗口给高一点：面板在 hero 下部，普通 800 高窗口里后几集还在首屏外
+/// （`targets()` 会按“中心在窗口内”过滤），断言集数会变成在测滚动。
+#[test]
+fn series_detail_episode_panel_targets() {
+    let app = window_sized(WINDOW_W, 1600.0);
+    install_backdrops(&app, &["s1"]);
+    app.set_detail(&series_detail_view());
+    app.open_detail("s1");
+    app.ui().show().expect("显示窗口");
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(1200));
+
+    let targets = settle(&app, 80);
+    assert_invariants_in("detail-episodes", &targets, WINDOW_W, 1600.0);
+    assert_coverage("detail-episodes", &targets);
+    for index in 0..3 {
+        let id = format!("detail.episode.{index}");
+        assert!(app.target(&id).is_some(), "缺少 {id}");
+    }
+    assert!(
+        app.target("detail.play").is_none(),
+        "剧集没有播放按钮，播放入口是选集"
+    );
+
+    // 点开季选择器：季选项行进清单。
+    let season = app.target("detail.season").expect("季选择器必须是目标");
+    let (x, y) = season.center();
+    let position = slint::LogicalPosition::new(x, y);
+    for event in [
+        WindowEvent::PointerMoved { position },
+        WindowEvent::PointerPressed {
+            position,
+            button: PointerEventButton::Left,
+        },
+        WindowEvent::PointerReleased {
+            position,
+            button: PointerEventButton::Left,
+        },
+    ] {
+        app.ui().window().dispatch_event(event);
+    }
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(200));
+    assert!(app.ui().get_detail_season_open(), "点击应当展开季选择器");
+
+    let targets = settle(&app, 80);
+    assert_invariants_in("detail-season", &targets, WINDOW_W, 1600.0);
+    assert_coverage("detail-season", &targets);
+    for index in 0..3 {
+        let id = format!("detail.season.option.{index}");
+        assert!(app.target(&id).is_some(), "展开后缺少 {id}");
+    }
+}
+
 /// R9-A2：电影在片源为空（离线 / 直链还没取到）时，空的「播放版本」入口和
 /// 展开行都不该出现，但播放按钮保留（能不能播按条目类型判断，不按片源判断）。
 #[test]
@@ -1011,7 +1088,7 @@ fn detail_without_sources_hides_the_version_drop_but_keeps_play() {
     );
 }
 
-/// R9-A2（真机实测）：剧集没有片源（片源挂在单集上）、选集未做，剧集详情页
+/// R9-A2（真机实测）：剧集没有片源（片源挂在单集上，从选集面板播），剧集详情页
 /// 播放按钮整个不实例化，也不登记为目标；焦点顶到「我的列表」上。
 #[test]
 fn series_detail_has_no_play_or_drop_target_but_keeps_my_list() {

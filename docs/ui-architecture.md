@@ -291,7 +291,7 @@ export struct Target {
 **兜底**：`ImageSet` 里没有"父条目缩略图"这类字段；它的 `thumb` 是服务端另一个 `Thumb` 端点的图，
 版本 tag 只在 URL 查询串里、没有拆成单独字段，这里不复用它（不能拿 `poster_tag` 去拼缓存键，
 否则换图后会命中旧图）。所以集没有 `Primary` 时 `from_key` 直接返回 `None`：请求根本不发，
-界面留空位。不借父剧集的海报/背景图充数。
+选集面板里那张缩略图**整个不实例化**（不留空位，文字顶格）。不借父剧集的海报/背景图充数。
 
 失败记录按 `ImageKey`（条目 + kind）分开：同一集的海报下载失败不会让缩略图被跳过，
 反之亦然（`a_failed_poster_does_not_block_the_thumb_of_the_same_item`）。
@@ -324,10 +324,15 @@ export struct Target {
 | 搜索页 `↑` / `↓`（输入法组字中） | 交给输入法（候选上下移），不交接焦点：`.slint` 看 `TextInput.preedit-text` + `ime-rely-on-preedit`（编辑 / 提交 / `Esc` 后置假；`preedit-mirror` 变化或重新聚焦输入框后恢复信任，覆盖“提交一段后接着组下一段”）；**推测 / 未做真机输入法验证** |
 | 搜索页 `Esc` | 清空查询并回首页 |
 
-详情页没有顶栏（页内就是 hero + 按钮行），它的按钮与版本行本来就在内容层的扁平焦点
-里，`↑` 仍是行间上移。**剧集详情没有播放按钮**（见「详情页」一节）：`focus_rows` 只剩
-「我的列表」一行，焦点 `0` 就是它，`←` / `→` / `↑` / `↓` 不动焦点，`Enter` 激活
-「我的列表」。首页 hero 的槽位数同样按条目类型缩：主推是剧集时没有「▶ 播放」，
+详情页没有顶栏（页内就是 hero + 按钮行 + 选集面板），它的按钮行、季选择器与每一集
+都在内容层的扁平焦点里，`↑` 仍是行间上移。焦点行依次是：**hero 按钮行**（能播时 `0` 是
+「▶ 播放」，后面是版本行；不能播时 `0` 是「我的列表」）→ **季选择器**（只在
+`seasons.length > 1` 时存在）→ **每一集一行**；`.slint` 里的焦点环与滚动用派生属性
+`episode-base = 1 + (seasons.length > 1 ? 1 : 0)`，Rust 侧的 `focus_rows` / `episode_base`
+用同一个口径，两边不各算一份。剧集详情里 `Enter` 按焦点分派：焦点在「我的列表」
+（`0`）时切换列表、在季选择器上展开 / 收起季菜单、在某一集上**播放这一集**（见
+「详情页」与「起播与页面导航」）；电影 / 单集的 `Enter` 仍是起播整片。首页 hero 的
+槽位数同样按条目类型缩：主推是剧集时没有「▶ 播放」，
 `hero_slots` 返回 `1`，「更多信息」就是槽位 `0`（`←` / `→` 不动，`Enter` 打开详情，
 调试通道直接派发 `hero-play` 也会被 Rust 侧门控掉）。播放页有自己的快捷键表，见 `docs/debugging.md`。
 
@@ -409,12 +414,13 @@ model，库行按 `library_id` 匹配，所以行内 `PosterCard` 实例不会�
 `zoom-index` 的优先级顺序是 `hot` → （指针在放大层 / 箭头上时）锁存的 `latch` → 键盘焦点，
 所以鼠标与键盘同时存在时悬停优先。
 
-## 详情页：没有播放入口的剧集，按片源实例化的版本区
+## 详情页：选集面板 + 按片源实例化的版本区
 
-**剧集详情目前没有播放入口（选集还没做）。** 片源挂在单集上，剧集本体没有任何可播
-版本；真机实测（R9-A2：真实数据目录、条目 `18778`「X局密档」、`kind = series`、
-`sources = []`）点「播放」只会压入一个 `Player` 路由，页面显示错误卡
-「这个条目没有可播放的版本：确认服务端上文件还在」。所以：
+**剧集详情从选集面板起播，hero 暂时不显示播放按钮**（hero 的「播放 / 继续 第X季第Y集」
+是 S4，单独提交）。片源挂在单集上，剧集本体没有任何可播版本；真机实测（R9-A2：真实
+数据目录、条目 `18778`「X局密档」、`kind = series`、`sources = []`）点剧集本体的
+「播放」只会压入一个 `Player` 路由，页面显示错误卡「这个条目没有可播放的版本：确认
+服务端上文件还在」。所以：
 
 - `DetailView.playable` 由生产方（`nova-app` 的 `detail_from_item`）按
   **条目类型**（`MediaKind::is_playable()`）填写：只有电影与单集是 `true`，剧集和
@@ -425,11 +431,38 @@ model，库行按 `library_id` 匹配，所以行内 `PosterCard` 实例不会�
 - `playable = false` 时 `ui/detail.slint` 里播放按钮**整个不实例化**（`if (root.data.playable)`），
   也不登记 `detail.play`。只写 `visible: false` 不够：不可见的 Slint 元素仍有宽高，仍会被
   命中测试判为可点，清单里也照样留着它。
-- 焦点模型跟着缩成一行：`pages::detail::focus_rows` 返回 `vec![1]`（焦点 `0` = 「我的
-  列表」，只有能播时才是 `1 + sources.len()`，`0` = 播放）。键盘 `Enter` 由
-  `play_current` 门控到「我的列表」，不会复活一个界面上不存在的按钮。
+- 焦点模型：`pages::detail::focus_rows` 返回 `vec![1 + sources.len()]`（能播）或
+  `vec![1]`（不能播，焦点 `0` = 「我的列表」），后面接季选择器（多季时一格）与每一集
+  一格。剧集页的 `Enter` 只在焦点落到「我的列表」上时切列表（`activate_detail`），
+  不会复活一个界面上不存在的播放按钮。
 - 电影与单集（`MediaKind::Movie` / `MediaKind::Episode`）不受影响：`sources` 为空时
   播放按钮照常在。
+
+### 选集面板（S2）
+
+位置：版本区之后，只在 `episodes.length > 0` 时整块实例化。结构：标题「选集」→
+季选择器（只在 `seasons.length > 1` 时；写法照版本下拉）→ 每一集一行。
+
+- **每一集一行**：集号（大字、固定列宽）→ 16:9 缩略图（逻辑宽 `Theme.detail-episode-thumb-w`
+  = 224px，右下角细进度条只在 `progress > 0` 时画）→ 标题 + 时长 → 简介（最多 2 行，
+  `max-lines: 2` + `overflow: elide`）。**没有缩略图时整块不实例化**（不占位，文字顶格）。
+  行之间一条 `Theme.hairline` 分隔线，悬停时整行铺一层 `Theme.surface-raised`。
+- 尺寸全部是 `theme.slint` 的 token（`detail-episode-*` / `detail-season-*`），取值与
+  推导过程见 `docs/ui-netflix-1to1.md` §10.13（全部标「推导」：官方详情页要登录，
+  拿不到一手 CSS）。
+- **焦点 / 滚动**：`↓` / `↑` 逐集移动（每一集是独立的一行），焦点行由 `.slint` 自己
+  按 `absolute-position` 滚进视口（`scroll-to-index` → 命中的那一行 `ensure-episode-visible`）；
+  Rust 的 `scroll_focus_into_view` 在详情页这一支把「第几集」下发给
+  `AppWindow::scroll-detail-to-index`。季选择器展开时方向键只在季菜单里移动光标
+  （`handle_season_menu_key`），`Enter` 确认、`Esc` 只收起菜单不返回上一页。
+- **起播**：点击某一行 / 焦点在这一行按 `Enter` → `play_episode`。它**不做**路由 target
+  纠正（R7-D3 的纠正只属于整片起播：路由里是剧集 id，纠正会把剧集本体当目标），但要
+  求点到的集属于**当前路由剧集已经渲染出来的集列表**——迟到的详情（路由换成 A、界面
+  还贴着 B）直接拒绝。播放页的返回仍回到剧集详情（栈里压的是 `Player{集 id}`）。
+- **切季**：季选择器选中 → `season-selected(季 id)` → `nova-app` 的
+  `Shell::select_season` → `Shell::load_season`（缓存立即生效，联网再拉这一季）。
+  结果落地时 `apply_series` 同时更新 `state.series` 与详情视图的季 / 集、重贴界面、
+  请求新一季缩略图，并把焦点**夹回第一集**（旧季的集下标在新季里没有意义）。
 
 **首页 hero 的播放入口用同一个判据。** hero 取的是「继续观看 / 最近添加」的第一条，
 可能是剧集：`CardView.playable` 由 `card_view` 按 `item.kind.is_playable()` 填写，
@@ -446,8 +479,10 @@ model，库行按 `library_id` 匹配，所以行内 `PosterCard` 实例不会�
 
 ### 选集数据流（季 / 集从哪来）
 
-选集面板（季列表 + 集列表）还没上界面，但**数据链路已经就位**，界面层拿到的
-仍只有 `DetailView`（`nova-ui` 不改，避免和图片切片撞车）：
+数据链路：provider → `views::SeriesEpisodes` → `DetailView.seasons/episodes` → 界面。
+`SeriesEpisodes` 是 `nova-app` 的中间结构（季号 / 默认季规则 / 切季代次都在这层），
+`views::apply_series_to_detail` 只做**展示映射**（季标签、集号、时长、
+`MediaItem::progress_fraction()`、`ImageKey::thumb`）：
 
 - `nova-app` 侧新增中间结构 `views::SeriesEpisodes { seasons, selected, selected_index, episodes }`：
   `seasons` 是 `SeasonSummary { item_id, index_number, title, episode_count }`，`selected`
@@ -464,15 +499,15 @@ model，库行按 `library_id` 匹配，所以行内 `PosterCard` 实例不会�
   让整季变 `Virtual`，按完整列表清理会清空缓存）。详情缓存读失败时清空
   `state.series`，不留上一部剧集的季 / 集。
 - 拉取失败**不弹错误卡**：季 / 集为空即可，只写一条 warn（60 秒节流）。
-- 切季接口 `Shell::load_season(series, season)` 已就位（目前只有 Rust API、没有界面
-  入口）：离线时只重排缓存，在线时 `children(季)` 写回再重建。结果落地时按
+- 切季 `Shell::load_season(series, season)`（入口是选集面板的季选择器）：离线时只重排
+  缓存，在线时 `children(季)` 写回再重建。结果落地时按
   **最近请求的季**比对（`accept_season`）：连续点季 1、季 2 时，季 1 晚到的结果不会把
   `selected` 改回去。
 - 缺失集（服务端 `LocationType == "Virtual"`，没抓到文件）在 provider 层就被丢弃：
   不显示、不写缓存。
 - 调试通道 `view` 的 `detail.seasons` / `detail.selected_season` /
-  `detail.episodes_count` 读的正是这份数据（季号 + 每季集数），用来在 S2 之前
-  做真机核对，见 `docs/debugging.md`。
+  `detail.episodes_count` 读的是 `SeriesEpisodes`（季号 + 每季集数），`detail.episodes`
+  读的是面板实际渲染的集（id / 集号 / 进度），见 `docs/debugging.md`。
 
 ## 视觉规范
 

@@ -235,6 +235,10 @@ struct Callbacks {
     sort: Option<VoidHandler>,
     tab: Option<StrHandler>,
     source: Option<StrHandler>,
+    /// 选集面板：点某一集起播（Rust 校验归属后走 `play_episode`）。
+    play_episode: Option<StrHandler>,
+    /// 选集面板：选中某一季后切季（上层 `Shell::load_season`）。
+    season: Option<StrHandler>,
     // 播放页
     player_play_pause: Option<BoolHandler>,
     player_seek: Option<SeekHandler>,
@@ -528,8 +532,14 @@ const SWEEP_NEVER_CLICK: &[&str] = &["dialog.connect", "player.back", "player.re
 
 /// [`SWEEP_NEVER_CLICK`] 里按**前缀**匹配的部分：播放页菜单行带轨道下标
 /// （`player.menu.audio.row.N`）或固定后缀（`*.off` / `*.delay-up` / `*.delay-down`），
-/// 写死 id 会漏掉随轨道变化的行，所以整类都跳过（理由见上面的条列）。
-const SWEEP_NEVER_CLICK_PREFIXES: &[&str] = &["player.menu.audio.", "player.menu.subtitle."];
+/// 写死 id 会漏掉随轨道变化的行，所以整类都跳过（理由见上面的条列）；选集面板的
+/// 集行（`detail.episode.N`）点下去直接起播这一集（取直链 / 开 mpv / 上报 Started），
+/// 是会话级副作用，同样整类跳过——季选择器（`detail.season*`）只是纯界面操作，照常扫。
+const SWEEP_NEVER_CLICK_PREFIXES: &[&str] = &[
+    "detail.episode.",
+    "player.menu.audio.",
+    "player.menu.subtitle.",
+];
 
 /// 这个目标是否在「不点击清单」里（精确 id + 前缀两段）。
 fn sweep_never_click(id: &str) -> bool {
@@ -633,6 +643,9 @@ struct ViewSnapshot {
     library: LibraryView,
     search: SearchView,
     search_text: String,
+    /// 详情页季选择器的展开态。点季入口 / 季选项会改它（纯界面操作），
+    /// 恢复时写回扫描前的值，后面的目标才按同一套坐标点。
+    detail_season_open: bool,
 }
 
 /// 密码在状态摘要里的表示：只有长度。
@@ -846,11 +859,16 @@ impl App {
             )
         };
         let detail = format!(
-            "item={};title={};drop_open={};in_my_list={}",
+            "item={};title={};drop_open={};in_my_list={};season_open={};season={};episodes={}",
             state.detail.item_id,
             state.detail.title,
             ui.get_detail_drop_open(),
-            ui.get_detail_in_my_list()
+            ui.get_detail_in_my_list(),
+            // 季选择器是纯界面操作：展开 / 收起 / 光标移动都进摘要，否则 `sweep`
+            // 点 `detail.season*` 会被误判成 dead。
+            ui.get_detail_season_open(),
+            state.detail.selected_season,
+            state.detail.episodes.len()
         );
         let search = format!(
             "term={};state={:?};count={}",
@@ -937,6 +955,7 @@ impl App {
             library: self.state.borrow().library.clone(),
             search: self.state.borrow().search.clone(),
             search_text: self.search_text(),
+            detail_season_open: self.ui.get_detail_season_open(),
         };
         // 首页行内横向滚动 / 箭头点击计数是 Slint 的局部状态
         // （`CardRow.flick.content-x`）：先让各行把当前值报上来。点过
@@ -1156,6 +1175,11 @@ impl App {
         }
         if search_text_changed {
             self.set_search_text(&views.search_text);
+        }
+        // 季选择器是页面局部状态：点入口会展开、点选项会收起；恢复成扫描前的
+        // 开关态（扫描开始时它很可能已经展开——季选项只在那时进清单）。
+        if self.ui.get_detail_season_open() != views.detail_season_open {
+            self.ui.set_detail_season_open(views.detail_season_open);
         }
         // 播放页不走这段：路由栈里播放页永远在顶，没有可弹的目标；而 `player.back`
         // 已经在 [`SWEEP_NEVER_CLICK`] 里跳过，路由本就不该被带走。哪怕真被带走了，
@@ -1798,6 +1822,16 @@ impl App {
         self.state.borrow_mut().callbacks.source = Some(Rc::new(handler));
     }
 
+    /// 选集面板：点某一集起播（参数是集的条目 id，已过归属校验）。
+    pub fn on_play_episode(&self, handler: impl Fn(&str) + 'static) {
+        self.state.borrow_mut().callbacks.play_episode = Some(Rc::new(handler));
+    }
+
+    /// 选集面板：选中某一季（参数是季的条目 id）。
+    pub fn on_season_selected(&self, handler: impl Fn(&str) + 'static) {
+        self.state.borrow_mut().callbacks.season = Some(Rc::new(handler));
+    }
+
     /// 播放 / 暂停回调（参数是切换后的播放状态）。
     pub fn on_player_play_pause(&self, handler: impl Fn(bool) + 'static) {
         self.state.borrow_mut().callbacks.player_play_pause = Some(Rc::new(handler));
@@ -2362,6 +2396,24 @@ fn wire(ui: &AppWindow, state: &Rc<RefCell<State>>) {
         });
     }
     {
+        let weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_play_episode(move |id| {
+            if let Some(ui) = weak.upgrade() {
+                play_episode(&ui, &state, id.as_str());
+            }
+        });
+    }
+    {
+        let state = state.clone();
+        ui.on_season_selected(move |id| {
+            let handler = state.borrow().callbacks.season.clone();
+            if let Some(handler) = handler {
+                handler(id.as_str());
+            }
+        });
+    }
+    {
         let state = state.clone();
         ui.on_detail_my_list_toggle(move || {
             let handler = state.borrow().callbacks.detail_my_list_toggle.clone();
@@ -2679,6 +2731,15 @@ fn handle_key(ui: &AppWindow, state: &Rc<RefCell<State>>, command: KeyCommand) -
         return true;
     }
     let page = Page::from_index(ui.get_page());
+    // 详情页的季选择器展开时：方向键在季菜单里移动光标（Enter / Esc 见
+    // `activate_detail` 与 `app.slint` 的收起分支）。不截住的话方向键会把焦点
+    // 移到菜单背后的集行上，菜单却还开着。
+    if page == Page::Detail
+        && ui.get_detail_season_open()
+        && handle_season_menu_key(ui, state, command)
+    {
+        return true;
+    }
     // chrome 层（hero / 顶栏）的按键单独走：方向键在层内移动、Enter 激活层内控件、
     // Esc 退回内容层。内容层完全保持原来的行为（体检 R2-2b）。
     let layer = state.borrow().layer;
@@ -2721,6 +2782,31 @@ fn handle_key(ui: &AppWindow, state: &Rc<RefCell<State>>, command: KeyCommand) -
 }
 
 /// Ctrl+N / 空态按钮 / 横幅动作共用的“连接服务器”回调。
+/// 季选择器展开时的方向键：`←`/`↑` 与 `→`/`↓` 在季列表里移动光标（不环绕）。
+///
+/// 其余按键返回 `false`，交给后面的通用路径（Enter → `activate_detail` 确认，
+/// Esc 已由 `app.slint` 收起菜单）。
+fn handle_season_menu_key(ui: &AppWindow, state: &Rc<RefCell<State>>, command: KeyCommand) -> bool {
+    let count = state.borrow().detail.seasons.len();
+    if count == 0 {
+        return false;
+    }
+    let current = ui.get_detail_season_cursor().max(0) as usize;
+    let next = match command {
+        KeyCommand::Left | KeyCommand::Up => current.saturating_sub(1),
+        KeyCommand::Right | KeyCommand::Down => (current + 1).min(count - 1),
+        KeyCommand::Back => {
+            ui.set_detail_season_open(false);
+            return true;
+        }
+        _ => return false,
+    };
+    if next != current {
+        ui.set_detail_season_cursor(next as i32);
+    }
+    true
+}
+
 fn open_connect_dialog(state: &Rc<RefCell<State>>) -> bool {
     let handler = state.borrow().callbacks.connect_server.clone();
     if let Some(handler) = handler {
@@ -2787,7 +2873,15 @@ fn scroll_focus_into_view(ui: &AppWindow, state: &Rc<RefCell<State>>, page: Page
         }
         Page::Library => ui.invoke_scroll_library_to_index(index as i32),
         Page::Search => ui.invoke_scroll_search_to_index(index as i32),
-        Page::Detail | Page::Player => {}
+        // 详情页选集：焦点落在集行上时把这一集滚进视口（`↓` / `↑` 逐集移动）。
+        // 焦点在 hero 按钮行 / 季选择器上时不动滚动（它们在页面顶部或紧邻其下）。
+        Page::Detail => {
+            let base = detail::episode_base(&state.borrow().detail);
+            if index >= base {
+                ui.invoke_scroll_detail_to_index((index - base) as i32);
+            }
+        }
+        Page::Player => {}
     }
 }
 
@@ -3227,6 +3321,15 @@ fn player_finished(view: &PlayerView) -> bool {
 }
 
 fn play_current(ui: &AppWindow, state: &Rc<RefCell<State>>) -> bool {
+    // 详情页的 Enter 有完整的焦点模型（hero 按钮行 → 季选择器 → 每一集），
+    // 单独走一条路径；播放页 / 其余情况仍是“播当前路由那一条”。
+    if matches!(
+        state.borrow().nav.current(),
+        Some(Route::Detail { .. }) | Some(Route::Player { .. })
+    ) && Page::from_index(ui.get_page()) == Page::Detail
+    {
+        return activate_detail(ui, state);
+    }
     let item_id = {
         let state = state.borrow();
         match state.nav.current() {
@@ -3236,44 +3339,160 @@ fn play_current(ui: &AppWindow, state: &Rc<RefCell<State>>) -> bool {
             _ => None,
         }
     };
-    // 剧集详情没有播放按钮（`DetailView.playable` = false，R9-A2）：键盘 Enter
-    // 不能复活一个界面上不存在的按钮，落到焦点所在的「我的列表」上（与
-    // `focus_rows` 的单行模型一致）。
-    //
-    // **借用必须先放掉**：handler 会同步回到 `nova-app`
-    // （`Shell::toggle_detail_mylist` → 写本地库 → `App::set_detail`），那里要
-    // `state.borrow_mut()`。所以先在独立作用域里取出要用的值，再在借用外调 handler
-    // （见 `docs/ui-architecture.md`「`State` 借用约定」）。
-    let (on_detail, playable, handler) = {
-        let state = state.borrow();
-        (
-            matches!(state.nav.current(), Some(Route::Detail { .. })),
-            state.detail.playable,
-            state.callbacks.detail_my_list_toggle.clone(),
-        )
-    };
-    if on_detail && !playable {
-        if let Some(handler) = handler {
-            handler();
-        }
-        return true;
-    }
     match item_id {
         Some(item_id) => play(ui, state, &item_id),
         None => false,
     }
 }
 
+/// 详情页 Enter：按当前焦点分派。
+///
+/// 焦点行依次是 hero 按钮行（`0`）→ 季选择器（多季时 `1`）→ 每一集一行。
+/// 剧集详情没有播放按钮（`DetailView.playable` = false，R9-A2），所以在剧集页上：
+///
+/// - 焦点在「我的列表」（`0`）→ 切换我的列表（旧的“Enter 一律切列表”收窄到这里）；
+/// - 焦点在季选择器（`1`，仅多季）→ 展开 / 收起季菜单；
+/// - 焦点在某一集 → **播放这一集**（`play_episode`，带归属校验）；
+/// - 季菜单展开时 → Enter 确认光标所在的季，回调给上层切季。
+///
+/// **借用必须先放掉**：handler 会同步回到 `nova-app`（写本地库 / 切季 / 起播），
+/// 那里要 `state.borrow_mut()`。所以先在独立作用域里取出要用的值，再在借用外调
+/// handler（见 `docs/ui-architecture.md`「`State` 借用约定」）。
+fn activate_detail(ui: &AppWindow, state: &Rc<RefCell<State>>) -> bool {
+    let focus = current_focus(ui, state, Page::Detail);
+    let base = {
+        let state = state.borrow();
+        detail::episode_base(&state.detail)
+    };
+    let season_count = state.borrow().detail.seasons.len();
+    let (playable, episode, season_id, my_list_handler, season_handler) = {
+        let state = state.borrow();
+        let episode = (focus >= base)
+            .then(|| state.detail.episode_at(focus - base))
+            .flatten()
+            .map(|episode| episode.item_id.clone());
+        let season_id = if season_count > 1 {
+            state
+                .detail
+                .seasons
+                .get(ui.get_detail_season_cursor().max(0) as usize)
+                .map(|season| season.id.clone())
+        } else {
+            None
+        };
+        (
+            state.detail.playable,
+            episode,
+            season_id,
+            state.callbacks.detail_my_list_toggle.clone(),
+            state.callbacks.season.clone(),
+        )
+    };
+    if playable {
+        // 电影 / 单集：播放按钮的语义不变（Enter 起播当前条目）。
+        let item_id = match state.borrow().nav.current() {
+            Some(Route::Detail { item_id }) => Some(item_id.clone()),
+            _ => None,
+        };
+        return match item_id {
+            Some(item_id) => play(ui, state, &item_id),
+            None => false,
+        };
+    }
+    // 季菜单展开：Enter 确认光标所在的季（关闭菜单、把焦点交回第一集；
+    // 真正的切季数据由上层 `load_season` 落地）。
+    if ui.get_detail_season_open() {
+        ui.set_detail_season_open(false);
+        set_focus(ui, state, Page::Detail, base);
+        return match season_id {
+            Some(season_id) => match season_handler {
+                Some(handler) => {
+                    handler(&season_id);
+                    true
+                }
+                None => false,
+            },
+            None => false,
+        };
+    }
+    if season_count > 1 && focus == 1 {
+        // 展开季菜单：光标从当前选中的季开始（与鼠标点入口同一口径）。
+        let cursor = state.borrow().detail.selected_season as i32;
+        ui.set_detail_season_cursor(cursor);
+        ui.set_detail_season_open(true);
+        return true;
+    }
+    if let Some(episode) = episode {
+        return play_episode(ui, state, &episode);
+    }
+    // 焦点在「我的列表」上：Enter 才切换列表。
+    // （`focus_rows` 在剧集页把「我的列表」放在 0；不在这上面时 Enter 不再误触它。）
+    if focus == 0 {
+        if let Some(handler) = my_list_handler {
+            handler();
+        }
+        return true;
+    }
+    false
+}
+
+/// 选集面板起播某一集。
+///
+/// **不做路由 target 纠正**（R7-D3 的纠正只属于整片起播）：把路由里的剧集 id
+/// 覆盖到目标上会播到剧集本身、落到错误卡。目标就是点到的集。
+///
+/// 但仍然要防「迟到的详情」：点到的集必须属于**当前路由剧集**已经渲染出来的集
+/// 列表——旧剧集 / 旧一季的界面在路由换了之后晚到一拍时，直接拒绝（不起播）。
+fn play_episode(ui: &AppWindow, state: &Rc<RefCell<State>>, item_id: &str) -> bool {
+    let allowed = {
+        let state = state.borrow();
+        let same_item = matches!(
+            state.nav.current(),
+            Some(Route::Detail { item_id: route }) if *route == state.detail.item_id
+        );
+        let belongs = state
+            .detail
+            .episodes
+            .iter()
+            .any(|episode| episode.item_id == item_id);
+        same_item && belongs
+    };
+    if !allowed {
+        return false;
+    }
+    start_playback(ui, state, item_id, false)
+}
+
 fn play(ui: &AppWindow, state: &Rc<RefCell<State>>, item_id: &str) -> bool {
+    start_playback(ui, state, item_id, true)
+}
+
+/// 起播的公共路径。
+///
+/// `correct_route`：整片起播（详情页播放按钮 / 播放页 Enter）时，起播条目以
+/// **路由**为准（体检 R7-D3：路由与渲染数据分叉的那一帧，用渲染出来的
+/// `detail.item-id` 会播错片）；选集起播反过来必须以点到的集为准
+/// （路由里是剧集 id），所以传 `false`。
+fn start_playback(
+    ui: &AppWindow,
+    state: &Rc<RefCell<State>>,
+    item_id: &str,
+    correct_route: bool,
+) -> bool {
     let (target, handler) = {
         let mut state = state.borrow_mut();
         // 起播条目以**路由**为准：详情页按钮传上来的是渲染出来的 `detail.item-id`
         // （`app.slint` 的 `root.play-item(root.detail.item-id)`）。路由与渲染数据
         // 分叉的那一帧（迟到的详情刚被丢弃、界面还没重贴）按渲染数据起播会播错片
         // （体检 R7-D3）。已经在播放页时以调用方给的 id 为准（换片）。
-        let target = match state.nav.current() {
-            Some(Route::Detail { item_id }) => item_id.clone(),
-            _ => item_id.to_owned(),
+        // 选集起播（`correct_route == false`）则原样使用点到的集。
+        let target = if correct_route {
+            match state.nav.current() {
+                Some(Route::Detail { item_id }) => item_id.clone(),
+                _ => item_id.to_owned(),
+            }
+        } else {
+            item_id.to_owned()
         };
         // 已经在播的就是这一条：什么都不做。
         //

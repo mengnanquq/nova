@@ -1,0 +1,389 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Nova contributors
+
+//! 剧集详情页的选集面板：季选择器、集行、焦点 / 滚动、单集起播与「迟到详情」。
+//!
+//! 这里的用例分两类（任务要求每类都写明）：
+//! - **新功能测试**：选集面板 / 季选择器 / 单集起播本身是新做的，修复前根本没有
+//!   这些目标与回调（`detail.season` / `detail.episode.*` / `play-episode`），
+//!   所以“修复前失败”是显然的；
+//! - **回归测试**：`play()` 的 R7-D3 路由纠正（电影必须保留）与「迟到详情」的
+//!   归属校验（剧集不能在新路由下播旧列表里的集）——修复前分别会播错片 /
+//!   轮到别的剧的集。
+
+mod common;
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::time::Duration;
+
+use common::{episode_row, init_backend, install_backdrops, install_thumbs, series_detail_view};
+use nova_ui::{App, AppWindow, Page, Route};
+use slint::ComponentHandle;
+use slint::Model as _;
+use slint::platform::{Key, WindowEvent};
+
+const WINDOW_W: f32 = 1280.0;
+const WINDOW_H: f32 = 800.0;
+
+fn window() -> App {
+    window_sized(WINDOW_W, WINDOW_H)
+}
+
+fn window_sized(width: f32, height: f32) -> App {
+    init_backend();
+    let app = App::new_with(AppWindow::new().expect("创建窗口"));
+    app.ui().set_window_w(width);
+    app.ui().set_window_h(height);
+    app.ui()
+        .window()
+        .set_size(slint::LogicalSize::new(width, height));
+    app
+}
+
+/// 打开剧集详情页并结算布局（`show()` 之后才会有几何）。
+fn show_series(app: &App, view: &nova_ui::DetailView) {
+    install_backdrops(app, &["s1"]);
+    app.set_detail(view);
+    app.open_detail("s1");
+    app.ui().show().expect("显示窗口");
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(400));
+}
+
+/// 推进两轮目标登记（条件子树 / `for` 元素的登记要两拍，见 `interaction_targets`）。
+fn settle(app: &App) {
+    for _ in 0..2 {
+        app.refresh_targets();
+        i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(40));
+    }
+}
+
+fn press(app: &App, key: Key) {
+    let window = app.ui().window();
+    let text: slint::SharedString = key.into();
+    window.dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+    window.dispatch_event(WindowEvent::KeyReleased { text });
+}
+
+fn press_n(app: &App, key: Key, count: usize) {
+    for _ in 0..count {
+        press(app, key);
+        i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(40));
+    }
+}
+
+fn season_count(app: &App) -> i32 {
+    app.ui().get_detail().seasons.row_count() as i32
+}
+
+fn episode_count(app: &App) -> usize {
+    app.ui().get_detail().episodes.row_count()
+}
+
+/// 新功能测试：只有一季时没有季选择器（没有可切的东西），多季时才有。
+#[test]
+fn season_selector_appears_only_with_multiple_seasons() {
+    let app = window();
+    let mut single = series_detail_view();
+    single.seasons.truncate(1);
+    show_series(&app, &single);
+    settle(&app);
+    assert_eq!(season_count(&app), 1);
+    assert!(
+        app.target("detail.season").is_none(),
+        "一季时不该有季选择器（清单：{:?}）",
+        app.targets().iter().map(|t| &t.id).collect::<Vec<_>>()
+    );
+
+    let app = window();
+    show_series(&app, &series_detail_view());
+    settle(&app);
+    assert_eq!(season_count(&app), 3);
+    assert!(
+        app.target("detail.season").is_some(),
+        "多季时的季选择器必须进目标清单"
+    );
+}
+
+/// 新功能测试：集行的数量与字段来自视图模型（集号 / 标题 / 时长 / 简介 / 进度），
+/// 每一集都登记成 `detail.episode.<i>`。
+#[test]
+fn episode_rows_carry_the_model_fields() {
+    let app = window();
+    show_series(&app, &series_detail_view());
+    settle(&app);
+
+    let model = app.ui().get_detail().episodes;
+    assert_eq!(model.row_count(), 3);
+    let third = model.row_data(2).expect("第三集");
+    assert_eq!(third.number, "3");
+    assert_eq!(third.title, "收网");
+    assert_eq!(third.duration, "45 分钟");
+    assert!(!third.overview.is_empty());
+    assert_eq!(third.progress, -1.0, "没有进度的集不画进度条");
+
+    let second = model.row_data(1).expect("第二集");
+    assert!((second.progress - 0.5).abs() < f32::EPSILON);
+
+    // 目标：至少第一行在首屏（面板在 hero 下部，往下几行要滚动才进视口）。
+    assert_eq!(episode_count(&app), 3);
+    assert!(
+        app.target("detail.episode.0").is_some(),
+        "第一集必须登记成目标（清单：{:?}）",
+        app.targets().iter().map(|t| &t.id).collect::<Vec<_>>()
+    );
+}
+
+/// 新功能测试：`↓` / `↑` 在集之间移动焦点，并把焦点行滚进视口。
+///
+/// 焦点行：`0` = 「我的列表」，`1` = 季选择器（多季），`2..` = 每一集。
+/// 修复前剧集页只有一行（`focus_rows = vec![1]`），`↓` 根本不会动。
+#[test]
+fn arrow_keys_move_between_episodes_and_scroll_them_into_view() {
+    let app = window();
+    show_series(&app, &series_detail_view());
+    settle(&app);
+    let base = app.ui().get_detail_episode_base();
+    assert_eq!(base, 2, "多季时季选择器占一格，第一集从 2 开始");
+    assert_eq!(app.focus_index(), 0, "初始焦点在「我的列表」");
+
+    press_n(&app, Key::DownArrow, 1);
+    assert_eq!(app.focus_index(), 1, "第一次 ↓ 到季选择器");
+    press_n(&app, Key::DownArrow, 1);
+    assert_eq!(app.focus_index() as i32, base, "再按 ↓ 到第一集");
+    press_n(&app, Key::DownArrow, 1);
+    assert_eq!(app.focus_index() as i32, base + 1, "↓ 逐集移动");
+
+    // 焦点行完整落在视口里（探针是视口相对坐标）。
+    let top = f64::from(app.ui().get_detail_focus_top());
+    let bottom = f64::from(app.ui().get_detail_focus_bottom());
+    let viewport = f64::from(app.ui().get_detail_viewport_h());
+    assert!(top >= 0.0, "焦点行上沿在视口里：{top}");
+    assert!(
+        bottom <= viewport,
+        "焦点行下沿在视口里：{bottom} / {viewport}"
+    );
+
+    press_n(&app, Key::UpArrow, 1);
+    assert_eq!(app.focus_index() as i32, base, "↑ 回到上一集");
+}
+
+/// 新功能测试：更长的集列表里，`↓` 走到下面几集时页面跟着滚（不是原地不动）。
+#[test]
+fn long_episode_list_scrolls_with_the_focus() {
+    let app = window();
+    let mut view = series_detail_view();
+    view.seasons.truncate(1); // 单季：第一集是 1，便于数下标
+    view.episodes = (1..=12)
+        .map(|index| {
+            episode_row(
+                &format!("s1-1-{index}"),
+                &index.to_string(),
+                &format!("第 {index} 集"),
+            )
+        })
+        .collect();
+    show_series(&app, &view);
+    settle(&app);
+    assert_eq!(app.ui().get_detail_episode_base(), 1);
+    assert_eq!(app.ui().get_detail_scroll_y(), 0.0, "起点在顶部");
+
+    press_n(&app, Key::DownArrow, 6);
+    assert_eq!(app.focus_index(), 6, "焦点在第 6 集");
+    assert!(
+        app.ui().get_detail_scroll_y() < 0.0,
+        "走到下面几集时页面必须滚动（scroll-y = {}）",
+        app.ui().get_detail_scroll_y()
+    );
+    let top = f64::from(app.ui().get_detail_focus_top());
+    let bottom = f64::from(app.ui().get_detail_focus_bottom());
+    let viewport = f64::from(app.ui().get_detail_viewport_h());
+    assert!(
+        top >= 0.0 && bottom <= viewport,
+        "焦点行要在视口内：{top}..{bottom} / {viewport}"
+    );
+}
+
+/// 新功能测试：`Enter` 播放焦点所在的那一集（不是剧集本体）。
+#[test]
+fn enter_plays_the_focused_episode() {
+    let app = window();
+    show_series(&app, &series_detail_view());
+    settle(&app);
+    let base = app.ui().get_detail_episode_base() as usize;
+
+    // 焦点放到第三集（= 季选择器之后的第 3 行）。
+    app.ui().set_detail_focus((base + 2) as i32);
+    press(&app, Key::Return);
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(40));
+
+    assert_eq!(app.page(), Page::Player, "Enter 应当起播");
+    assert_eq!(
+        app.current_route(),
+        Some(Route::Player {
+            item_id: "s1-1-3".to_string()
+        }),
+        "播放的必须是焦点所在的那一集"
+    );
+}
+
+/// 回归（R7-D3）：整片起播仍然以**路由**为准——详情数据晚到一拍、渲染出来的
+/// `detail.item-id` 还是上一部片时，点击「播放」不能播错片。
+///
+/// 构造方式：路由停在 `Detail{dune}`，而渲染出来的详情是 `other`，直接派发
+/// `play-item("other")`（界面按钮传的就是渲染出来的 id）。修复前（不纠正）会压入
+/// `Player{other}`。
+#[test]
+fn movie_play_still_corrects_to_the_route_item() {
+    let app = window();
+    let mut stale = common::detail_view();
+    stale.item_id = "other".to_string();
+    stale.title = "上一部片".to_string();
+    install_backdrops(&app, &["other"]);
+    app.set_detail(&stale);
+    app.open_detail("dune");
+    assert_eq!(
+        app.current_route(),
+        Some(Route::Detail {
+            item_id: "dune".to_string()
+        }),
+        "前提：路由是 dune"
+    );
+
+    app.ui().invoke_play_item("other".into());
+    assert_eq!(
+        app.current_route(),
+        Some(Route::Player {
+            item_id: "dune".to_string()
+        }),
+        "R7-D3 的路由纠正必须保留：不能播渲染数据里的 other"
+    );
+}
+
+/// 回归（迟到详情）：剧集详情里点到的集必须属于**当前路由剧集**已经渲染出来的
+/// 集列表。路由已经换成 A、界面还贴着 B 的集列表时，Enter 不能把 B 的集播出去。
+///
+/// 修复前 `play_current` 只有「剧集 → 切我的列表」一条路径，不会误播；新加的
+/// `play_episode` 如果只信渲染出来的列表就会在这里起播。用例锁住归属校验。
+#[test]
+fn late_series_detail_cannot_play_episodes_from_another_series() {
+    let app = window();
+    let late = series_detail_view(); // item_id = s1，集 id 是 s1-1-*
+    install_backdrops(&app, &["s1"]);
+    app.set_detail(&late);
+    app.open_detail("s9"); // 路由换成另一部剧
+    assert_eq!(
+        app.current_route(),
+        Some(Route::Detail {
+            item_id: "s9".to_string()
+        })
+    );
+
+    let base = app.ui().get_detail_episode_base() as usize;
+    app.ui().set_detail_focus((base + 2) as i32);
+    press(&app, Key::Return);
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(40));
+
+    assert_eq!(app.page(), Page::Detail, "不能起播旧详情的集");
+    assert_eq!(
+        app.current_route(),
+        Some(Route::Detail {
+            item_id: "s9".to_string()
+        }),
+        "路由必须留在当前剧集上"
+    );
+}
+
+/// 新功能测试：季选择器的键盘交互——`Enter` 展开、`↓`/`↑` 移动光标、
+/// `Enter` 确认（回调带出季 id，焦点交回第一集）、`Esc` 关闭。
+#[test]
+fn season_selector_keyboard_expands_selects_and_closes() {
+    let app = window();
+    show_series(&app, &series_detail_view());
+    settle(&app);
+
+    let picked = Rc::new(RefCell::new(Vec::<String>::new()));
+    let sink = Rc::clone(&picked);
+    app.on_season_selected(move |id| sink.borrow_mut().push(id.to_string()));
+
+    // 焦点到季选择器（1），Enter 展开。
+    press_n(&app, Key::DownArrow, 1);
+    assert_eq!(app.focus_index(), 1);
+    press(&app, Key::Return);
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(40));
+    assert!(app.ui().get_detail_season_open(), "Enter 应当展开季选择器");
+    assert_eq!(app.ui().get_detail_season_cursor(), 0, "光标从当前季开始");
+
+    // ↓ 到第二季，Enter 确认。
+    press_n(&app, Key::DownArrow, 1);
+    assert_eq!(app.ui().get_detail_season_cursor(), 1);
+    press(&app, Key::Return);
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(40));
+    assert!(!app.ui().get_detail_season_open(), "确认后菜单收起");
+    assert_eq!(picked.borrow().as_slice(), ["s1-2"], "回调要带季 id");
+    assert_eq!(
+        app.focus_index() as i32,
+        app.ui().get_detail_episode_base(),
+        "切季后焦点夹回第一集"
+    );
+
+    // Esc：展开后第一次 Esc 只关菜单，不返回上一页。
+    app.ui().set_detail_focus(1);
+    press(&app, Key::Return);
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(40));
+    assert!(app.ui().get_detail_season_open());
+    press(&app, Key::Escape);
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(40));
+    assert!(!app.ui().get_detail_season_open(), "Esc 收起季选择器");
+    assert_eq!(app.page(), Page::Detail, "第一次 Esc 不离开详情页");
+}
+
+/// 新功能测试：没有缩略图时不占位——缩略图那块位置不被预留，文字顶到集号右侧；
+/// 有缩略图时同一块区域会被图占住。
+///
+/// 断言用**真实渲染结果**：取一帧快照，在集行中线、缩略图区域的中间采样一个像素。
+/// 没有图时那里是详情页底色（行是透明底），有图时是程序化缩略图的颜色。
+#[test]
+fn episode_without_thumb_does_not_reserve_space() {
+    let app = window();
+    let view = series_detail_view();
+    // 不装 backdrop：没有背景图时详情页的底板是**纯纵向**渐变，同一行里背景色
+    // 与 x 无关，才能把“这块空着”与“这块被图占住”用像素区分开。
+    app.set_detail(&view);
+    app.open_detail("s1");
+    app.ui().show().expect("显示窗口");
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(400));
+    settle(&app);
+
+    let row = app.target("detail.episode.0").expect("第一集目标");
+    let (_, row_center_y) = row.center();
+    // 缩略图区域的水平中点：行内容 = 集号列（40）+ 间距（12）+ 缩略图（224）。
+    let thumb_center_x = row.x + 12.0 + 40.0 + 12.0 + 112.0;
+    // 同一行右侧的空白处作参照（行高亮是透明底，两者应当同色）。
+    let blank = sample(&app, row.x + row.width - 24.0, row_center_y);
+    let reserved = sample(&app, thumb_center_x, row_center_y);
+    assert_eq!(
+        reserved, blank,
+        "没有缩略图时这块位置不该被占住（应与其他空白处同色）"
+    );
+
+    // 装上缩略图后重贴同一份视图：这块位置应当变成图片。
+    install_thumbs(&app, &["s1-1-1", "s1-1-2", "s1-1-3"]);
+    app.set_detail(&view);
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(200));
+    let rendered = sample(&app, thumb_center_x, row_center_y);
+    assert_ne!(
+        rendered, blank,
+        "有缩略图时这块位置必须画上图片（实测 {rendered:?}，空白 {blank:?}）"
+    );
+}
+
+/// 取一帧快照并在窗口坐标 `(x, y)` 处采样 RGB。
+fn sample(app: &App, x: f32, y: f32) -> [u8; 3] {
+    let buffer = app.ui().window().take_snapshot().expect("软件渲染器快照");
+    let width = buffer.width() as i64;
+    let px = i64::from(x.round() as i32).clamp(0, width - 1) as u32;
+    let py = i64::from(y.round() as i32).clamp(0, i64::from(buffer.height()) - 1) as u32;
+    let pixel = buffer.as_slice()[(py * buffer.width() + px) as usize];
+    [pixel.r, pixel.g, pixel.b]
+}

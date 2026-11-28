@@ -12,8 +12,8 @@ use nova_playback::{resume_label, resume_position_for_item};
 use nova_storage::Database;
 use nova_ui::viewmodel::{detail_meta_line, format_duration, meta_line};
 use nova_ui::{
-    CardView, DetailView, HomeView, LibraryRowView, LibraryTab, LibraryView, PlayerShellView,
-    SearchView, SourceOption,
+    CardView, DetailView, EpisodeRow, HomeView, LibraryRowView, LibraryTab, LibraryView,
+    PlayerShellView, SearchView, SeasonRow, SourceOption,
 };
 
 use crate::status::Status;
@@ -549,8 +549,8 @@ pub fn detail_from_item(
 ) -> DetailView {
     let mut view = DetailView::new(item.id.as_str(), item.title.clone());
     // 播放入口按条目类型下架，与「片源是否为空」无关：剧集 / 季一律没有片源（挂在
-    // 单集上），选集尚未实现，点「播放」只会落到错误卡（真机 R9-A2 实测）；单集与
-    // 电影可以直接播。电影离线时片源也可能为空，但联网后能播，不能按片源判断。
+    // 单集上，从选集面板播），点剧集本体的「播放」只会落到错误卡（真机 R9-A2 实测）；
+    // 单集与电影可以直接播。电影离线时片源也可能为空，但联网后能播，不能按片源判断。
     view.playable = item.kind.is_playable();
     view.original_title = item.original_title.clone();
     view.meta_line = detail_meta_line(item.year, item.runtime, &item.genres);
@@ -577,6 +577,80 @@ pub fn detail_from_item(
         })
         .collect();
     view
+}
+
+/// 把剧集的季 / 集填进详情视图模型（`DetailView.seasons` / `selected_season` /
+/// `episodes`）。
+///
+/// 数据源是 [`SeriesEpisodes`]（`nova-app` 的中间结构，季顺序 / 默认季规则都在
+/// 那边定好），这里只做**展示映射**：
+/// - 季标签：季号 `≥1` → 「第 N 季」，`0` → 「特别篇」，没季号时用服务端标题；
+/// - 集号：服务端集号优先，缺失时用列表下标 + 1；
+/// - 时长：`MediaItem::runtime` 经 `format_duration`；
+/// - 进度：**一律** `MediaItem::progress_fraction()`（不在这里重算），
+///   0 当作没有进度（界面只在 `progress > 0` 时画细进度条）；
+/// - 缩略图：`ImageKey::thumb(集 id)`（集自身的 Primary，640 宽，见 S3）。
+///
+/// 不是剧集（没有季 / 集）时把这三个字段清空：详情页复用同一个
+/// `DetailView`，残留的选集会让面板显示上一部剧的内容。
+pub fn apply_series_to_detail(view: &mut DetailView, series: &SeriesEpisodes) {
+    view.seasons = series
+        .seasons
+        .iter()
+        .map(|season| SeasonRow {
+            id: season.item_id.clone(),
+            label: season_label(season),
+            episode_count: season.episode_count as usize,
+        })
+        .collect();
+    // `selected` 是季的条目 id（不是下标）：按 id 反查，找不到就回 0
+    // （`series_episodes_selected` 的 fallback 已经保证正常情况下找得到）。
+    view.selected_season = series
+        .selected
+        .as_ref()
+        .and_then(|selected| {
+            series
+                .seasons
+                .iter()
+                .position(|season| &season.item_id == selected)
+        })
+        .unwrap_or(0);
+    view.episodes = series
+        .episodes
+        .iter()
+        .enumerate()
+        .map(|(index, episode)| {
+            let number_label = episode
+                .index_number
+                .map(|number| number.to_string())
+                .unwrap_or_else(|| (index + 1).to_string());
+            let mut title = episode.title.clone();
+            if title.trim().is_empty() {
+                title = format!("第 {number_label} 集");
+            }
+            EpisodeRow {
+                item_id: episode.id.as_str().to_owned(),
+                number_label,
+                title,
+                duration_label: episode.runtime.map(format_duration),
+                overview: episode.overview.clone(),
+                progress: episode
+                    .progress_fraction()
+                    .filter(|fraction| *fraction > 0.0),
+                thumb: nova_ui::ImageKey::thumb(episode.id.as_str()),
+            }
+        })
+        .collect();
+}
+
+/// 季的显示标签（`SeasonSummary` → 选集面板 / 季选择器上的文案）。
+fn season_label(season: &SeasonSummary) -> String {
+    match season.index_number {
+        Some(0) => "特别篇".to_string(),
+        Some(number) => format!("第 {number} 季"),
+        None if season.title.trim().is_empty() => "其他".to_string(),
+        None => season.title.clone(),
+    }
 }
 
 /// 把条目压成播放页视图模型。
@@ -1130,7 +1204,7 @@ mod tests {
         assert_eq!(player.duration, Some(Duration::from_secs(8280)));
     }
 
-    /// R9-A2：播放入口只按条目类型判断，不看片源——剧集 / 季（片源挂在单集上、选集未做）
+    /// R9-A2：播放入口只按条目类型判断，不看片源——剧集 / 季（片源挂在单集上，走选集面板）
     /// 没有播放入口；电影与单集可以直接播（电影离线时片源可能为空，但联网后能播）。
     #[test]
     fn detail_playable_follows_item_kind_not_source_count() {
@@ -1182,6 +1256,113 @@ mod tests {
             .expect("读详情")
             .expect("条目存在");
         assert!(episode_detail.playable, "单集可以直接播");
+    }
+
+    /// 选集数据 → 详情视图模型：季标签 / 集号 / 时长 / 进度 / 缩略图键。
+    ///
+    /// 新功能测试（S2）：`DetailView.seasons/episodes` 之前不存在。
+    #[test]
+    fn series_episodes_map_into_detail_rows() {
+        let mut first = item(
+            "s1-1-1",
+            "",
+            MediaKind::Episode,
+            Duration::from_secs(45),
+            Some(100),
+        );
+        first.index_number = Some(1);
+        first.overview = Some("第一集简介".to_owned());
+        let mut second = item(
+            "s1-1-2",
+            "暗流",
+            MediaKind::Episode,
+            Duration::ZERO,
+            Some(2700),
+        );
+        // 服务端没给集号：用列表下标 + 1（这里故意排在第二位）。
+        second.index_number = None;
+        let third = item(
+            "s1-1-3",
+            "收网",
+            MediaKind::Episode,
+            Duration::from_secs(10),
+            Some(100),
+        );
+
+        let series = SeriesEpisodes {
+            seasons: vec![
+                SeasonSummary {
+                    item_id: "s1-1".to_owned(),
+                    index_number: Some(1),
+                    title: "第一季".to_owned(),
+                    episode_count: 3,
+                },
+                SeasonSummary {
+                    item_id: "s1-2".to_owned(),
+                    index_number: Some(2),
+                    title: "第二季".to_owned(),
+                    episode_count: 5,
+                },
+                // 特别篇排在最后（`season_order` 的约定）。
+                SeasonSummary {
+                    item_id: "s1-0".to_owned(),
+                    index_number: Some(0),
+                    title: "特别篇".to_owned(),
+                    episode_count: 1,
+                },
+            ],
+            selected: Some("s1-2".to_owned()),
+            selected_index: Some(2),
+            episodes: vec![first, second, third],
+        };
+
+        let mut view = DetailView::new("s1", "X局密档");
+        view.playable = false;
+        apply_series_to_detail(&mut view, &series);
+
+        assert_eq!(
+            view.seasons
+                .iter()
+                .map(|season| season.label.as_str())
+                .collect::<Vec<_>>(),
+            ["第 1 季", "第 2 季", "特别篇"],
+            "季标签：≥1 用「第 N 季」，0 是「特别篇」，顺序原样保留"
+        );
+        assert_eq!(view.selected_season, 1, "按季 id 反查选中的下标");
+        assert_eq!(view.seasons[1].episode_count, 5);
+
+        assert_eq!(view.episodes.len(), 3);
+        assert_eq!(view.episodes[0].number_label, "1");
+        assert_eq!(
+            view.episodes[0].title, "第 1 集",
+            "空标题用集号补一个可读标题"
+        );
+        assert_eq!(view.episodes[0].duration_label.as_deref(), Some("1 分"));
+        assert_eq!(view.episodes[0].overview.as_deref(), Some("第一集简介"));
+        assert_eq!(
+            view.episodes[0].progress,
+            Some(0.45),
+            "进度一律用 progress_fraction()"
+        );
+        assert_eq!(
+            view.episodes[1].number_label, "2",
+            "没有集号时用列表下标 + 1"
+        );
+        assert_eq!(
+            view.episodes[1].progress, None,
+            "没有续播点 / 已播放百分比 = 没有进度"
+        );
+        assert_eq!(
+            view.episodes[0].thumb,
+            nova_ui::ImageKey::thumb("s1-1-1"),
+            "缩略图键是集自身的 Primary"
+        );
+
+        // 同一份 DetailView 复用给电影时必须清空选集，否则会显示上一部剧的集。
+        let mut movie = DetailView::new("m1", "沙丘");
+        apply_series_to_detail(&mut movie, &SeriesEpisodes::default());
+        assert!(movie.seasons.is_empty() && movie.episodes.is_empty());
+        assert_eq!(movie.selected_season, 0);
     }
 
     /// 卡片的 `playable` 跟着条目类型走（首页 hero 靠它决定要不要给播放入口）。

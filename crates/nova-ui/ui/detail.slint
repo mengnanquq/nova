@@ -16,6 +16,10 @@ export component DetailPage inherits Rectangle {
     callback back();
     callback play();
     callback source-selected(string);
+    // 选集面板：点某一集起播（Rust 侧还要校验这一集属于当前路由的剧集）。
+    callback episode-play(string);
+    // 季选择器：选中某一季后通知上层切季。
+    callback season-selected(string);
     // 「+ 我的列表 / 已在列表」：切换本地列表状态（持久化在 Rust 侧）。
     callback my-list-toggle();
 
@@ -64,6 +68,43 @@ export component DetailPage inherits Rectangle {
     // 界面只负责显示与发回调。以前这里是纯局部 bool，重开详情就归零。
     in property <bool> in-my-list: false;
     in-out property <bool> drop-open: false;
+    // 季选择器是否展开、菜单光标停在哪一季（键盘 ←→/↑↓ 移动，Enter 确认）。
+    in-out property <bool> season-open: false;
+    in-out property <int> season-cursor: 0;
+
+    // 选集面板的焦点模型：`0` = hero 按钮行，`1` = 季选择器（只在多季时存在），
+    // 之后每一集占一格。焦点环 / 滚动 / 点击都用这个推导，不手算下标。
+    out property <int> episode-base: 1 + (root.data.seasons.length > 1 ? 1 : 0);
+
+    // 选集滚进视口用的请求计数：`for` 重复元素没法从外面按 id 取到，所以
+    // `scroll-to-index` 只记下目标下标 + 推一档计数，命中的那一行自己按
+    // `absolute-position` 算几何并滚（行高 / 行间距始终是 theme token）。
+    property <int> scroll-request: 0;
+    property <int> scroll-target: -1;
+
+    /// 把第 `index` 集滚进视口（`↓` / `↑` 移动焦点后由 Rust 调用）。
+    public function scroll-to-index(index: int) {
+        if (index < 0 || index >= root.data.episodes.length) {
+            return;
+        }
+        root.scroll-target = index;
+        root.scroll-request = root.scroll-request + 1;
+    }
+
+    /// 让一集在视口里完整可见（`top` 是这一行相对窗口的上沿）。
+    ///
+    /// `content-y` 向下滚为负，所以内容坐标里的行上沿 = `top - content-y`。
+    function ensure-episode-visible(top: length, row-height: length) {
+        let pad = Theme.space-2;
+        let view-height = flick.height;
+        let row-y = top - flick.content-y;
+        let max-y = max(0px, content.height - flick.height);
+        if (top - pad < 0px) {
+            flick.content-y = -clamp(row-y - pad, 0px, max-y);
+        } else if (top + row-height + pad > view-height) {
+            flick.content-y = -clamp(row-y + row-height + pad - view-height, 0px, max-y);
+        }
+    }
 
     property <length> backdrop-height: self.height * Theme.detail-backdrop-ratio;
     // ---- 入场（数据 / 页面到达）----
@@ -88,6 +129,18 @@ export component DetailPage inherits Rectangle {
     out property <length> probe-overview-bottom: body.y + overview-wrap.y + overview-wrap.height;
     out property <length> probe-buttons-top: body.y + button-row.y;
     out property <length> probe-buttons-bottom: body.y + button-row.y + button-row.height;
+
+    // ---- 探针（选集面板：焦点行是否在视口内）----
+    // 由**焦点所在的那一行**在 `changed focused` 里写（`for` 里的元素没法从外面
+    // 按 id 取几何）；`probe-focus-top/bottom` 是**视口相对**坐标，
+    // `-1px` 表示焦点不在任何一集上（hero 按钮行 / 季选择器）。
+    out property <int> probe-episode-base: root.episode-base;
+    out property <length> probe-focus-top: -1px;
+    out property <length> probe-focus-bottom: -1px;
+    out property <length> probe-scroll-y: flick.content-y;
+    out property <length> probe-viewport-h: flick.height;
+    out property <length> probe-episode-row-h: Theme.detail-episode-row-height;
+    out property <length> probe-episode-thumb-w: Theme.detail-episode-thumb-w;
 
     flick := Flickable {
         width: parent.width;
@@ -277,7 +330,7 @@ export component DetailPage inherits Rectangle {
                     spacing: Theme.space-3;
 
                     // ▶ 播放：白底黑字。
-                    // 只在有播放入口的条目上实例化：剧集（选集尚未实现）没有
+                    // 只在有播放入口的条目上实例化：剧集（从选集面板播）没有
                     // 可播版本，点「播放」只会落到错误卡（真机 R9-A2 实测），所以
                     // 整个按钮不实例化——不能只写 `visible:false`：不可见的元素
                     // 仍有宽高，仍会被命中测试判为可点。电影离线时片源可能为空，
@@ -561,6 +614,349 @@ export component DetailPage inherits Rectangle {
                                 }
                             }
                         }
+                }
+
+                // ---- 选集面板（只在有集时实例化）----
+                //
+                // 位置：版本区之后。结构：标题「选集」→ 季选择器（只在多季时）→
+                // 每一集一行（集号 / 16:9 缩略图 + 进度条 / 标题 + 时长 / 简介）。
+                // 行高、缩略图尺寸、行间距全是 theme token，`scroll-to-index`
+                // （上面的函数）用**同一套 token** 推导行坐标，不去读重复元素的 `y`。
+                if (root.data.episodes.length > 0) :
+                episodes := VerticalLayout {
+                    width: parent.width;
+                    height: self.preferred-height;
+                    spacing: Theme.space-3;
+                    alignment: start;
+
+                    // 区块标题「选集」：官方详情页的区块标题是 32px / 700，这里
+                    // 降一档到 22px（选集的层级在标题 / 简介之下）。
+                    Rectangle {
+                        width: parent.width;
+                        height: Theme.detail-episode-header-h;
+                        background: transparent;
+
+                        Text {
+                            width: parent.width;
+                            height: parent.height;
+                            text: "选集";
+                            color: Theme.text;
+                            font-family: Theme.font-family;
+                            font-size: Theme.font-22;
+                            font-weight: Theme.weight-semibold;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    // 季选择器：只在多于一个季时出现（一季时没有可切的东西）。
+                    if (root.data.seasons.length > 1) :
+                    Rectangle {
+                        width: Theme.detail-season-entry-w;
+                        height: Theme.detail-season-entry-h;
+                        background: transparent;
+
+                        season-entry := Rectangle {
+                            width: parent.width;
+                            height: parent.height;
+                            border-radius: Theme.radius-button;
+                            background: season-entry-area.has-hover
+                                ? Theme.surface-raised : Theme.btn-secondary-bg;
+
+                            Text {
+                                x: Theme.space-3;
+                                height: parent.height;
+                                text: root.data.selected-season-label + "  ▼";
+                                color: Theme.text;
+                                font-family: Theme.font-family;
+                                font-size: Theme.font-14;
+                                vertical-alignment: center;
+                            }
+
+                            season-entry-area := TouchArea {
+                                clicked => {
+                                    root.season-cursor = root.data.selected-season;
+                                    root.season-open = !root.season-open;
+                                }
+                            }
+
+                            property <int> target-gen: TargetBus.gen;
+                            changed target-gen => {
+                                if (root.visible) {
+                                    TargetBus.register({
+                                        id: "detail.season",
+                                        kind: "toggle",
+                                        label: root.data.selected-season-label,
+                                        x: season-entry-area.absolute-position.x,
+                                        y: season-entry-area.absolute-position.y,
+                                        width: season-entry-area.width,
+                                        height: season-entry-area.height,
+                                    });
+                                }
+                            }
+
+                            FocusRing {
+                                x: -Theme.focus-offset;
+                                y: -Theme.focus-offset;
+                                width: parent.width + Theme.focus-offset * 2;
+                                height: parent.height + Theme.focus-offset * 2;
+                                active: root.focus-index == 1;
+                                ring-radius: Theme.radius-button + Theme.focus-offset;
+                            }
+                        }
+
+                        // 展开的季选项：**绝对定位浮在入口下方**，不进父布局——
+                        // 集行的 y 只由行高 token 推导，展开 / 收起下拉不会把整份
+                        // 集列表推下去（滚动与探针几何保持稳定）。
+                        if (root.season-open) :
+                        VerticalLayout {
+                            x: 0;
+                            y: parent.height;
+                            width: parent.width;
+                            height: self.preferred-height;
+                            spacing: 0;
+
+                            for season[i] in root.data.seasons : Rectangle {
+                                width: 100%;
+                                height: Theme.detail-season-option-h;
+                                background: season-row.has-hover
+                                    ? Theme.surface-raised : Theme.surface;
+
+                                // 当前选中季 / 键盘光标：左侧 2px accent 竖条。
+                                Rectangle {
+                                    x: 0;
+                                    y: 0;
+                                    width: Theme.focus-width;
+                                    height: parent.height;
+                                    background: (i == root.season-cursor
+                                        || i == root.data.selected-season)
+                                        ? Theme.accent : transparent;
+                                }
+
+                                Text {
+                                    x: Theme.space-3;
+                                    width: parent.width - Theme.space-3 * 2;
+                                    height: parent.height;
+                                    text: season.label + " · " + season.episode-count-text;
+                                    color: (i == root.season-cursor
+                                        || i == root.data.selected-season)
+                                        ? Theme.text : Theme.text-muted;
+                                    font-family: Theme.font-family;
+                                    font-size: Theme.font-14;
+                                    font-weight: i == root.data.selected-season
+                                        ? Theme.weight-semibold : Theme.weight-regular;
+                                    overflow: elide;
+                                    wrap: no-wrap;
+                                    vertical-alignment: center;
+                                }
+
+                                season-row := TouchArea {
+                                    clicked => {
+                                        root.season-open = false;
+                                        root.season-selected(season.id);
+                                    }
+                                }
+
+                                property <int> target-gen: TargetBus.gen;
+                                changed target-gen => {
+                                    if (root.visible) {
+                                        TargetBus.register({
+                                            id: "detail.season.option." + i,
+                                            kind: "button",
+                                            label: season.label,
+                                            x: season-row.absolute-position.x,
+                                            y: season-row.absolute-position.y,
+                                            width: season-row.width,
+                                            height: season-row.height,
+                                        });
+                                    }
+                                }
+
+                                FocusRing {
+                                    x: 0;
+                                    y: 0;
+                                    width: parent.width;
+                                    height: parent.height;
+                                    active: root.season-open && root.season-cursor == i;
+                                    ring-radius: 0px;
+                                }
+                            }
+                        }
+                    }
+
+                    // 每一集一行。集号大字 → 16:9 缩略图（右下角细进度条）→
+                    // 标题 + 时长 → 简介（最多 2 行，elide）。
+                    for episode[i] in root.data.episodes : Rectangle {
+                        height: Theme.detail-episode-row-height;
+                        // 悬停高亮：整行一层极淡白底（与版本行同色）。
+                        background: episode-area.has-hover
+                            ? Theme.surface-raised : transparent;
+
+                        // 行之间的分隔线（第一行不画，免得贴着「选集」标题）。
+                        Rectangle {
+                            y: 0;
+                            width: parent.width;
+                            height: Theme.hairline-width;
+                            background: Theme.hairline;
+                            visible: i > 0;
+                        }
+
+                        HorizontalLayout {
+                            x: Theme.space-3;
+                            y: Theme.space-3;
+                            width: parent.width - Theme.space-3 * 2;
+                            height: parent.height - Theme.space-3 * 2;
+                            spacing: Theme.space-3;
+
+                            // 集号：大字、固定列宽，缩略图才能逐行对齐。
+                            Text {
+                                width: Theme.detail-episode-number-w;
+                                height: parent.height;
+                                text: episode.number;
+                                color: Theme.text-muted;
+                                font-family: Theme.font-family;
+                                font-size: Theme.font-22;
+                                font-weight: Theme.weight-semibold;
+                                vertical-alignment: top;
+                            }
+
+                            // 缩略图：没有图时整个不实例化（不占位，文字顶格）。
+                            if (episode.thumb.width > 0) :
+                            Rectangle {
+                                width: Theme.detail-episode-thumb-w;
+                                height: Theme.detail-episode-thumb-h;
+                                border-radius: Theme.radius-badge;
+                                clip: true;
+                                background: Theme.skeleton-bg;
+
+                                Image {
+                                    width: parent.width;
+                                    height: parent.height;
+                                    source: episode.thumb;
+                                    image-fit: cover;
+                                }
+
+                                // 右下角细进度条：只在 progress > 0 时画。
+                                if (episode.progress > 0) :
+                                Rectangle {
+                                    y: parent.height - Theme.detail-episode-progress-h;
+                                    width: parent.width;
+                                    height: Theme.detail-episode-progress-h;
+                                    background: Theme.card-progress-track;
+
+                                    Rectangle {
+                                        width: parent.width * episode.progress;
+                                        height: parent.height;
+                                        background: Theme.accent;
+                                    }
+                                }
+                            }
+
+                            // 标题 / 时长 / 简介。
+                            VerticalLayout {
+                                height: parent.height;
+                                spacing: Theme.space-2;
+                                alignment: start;
+
+                                HorizontalLayout {
+                                    height: Theme.font-22;
+                                    spacing: Theme.space-2;
+
+                                    Text {
+                                        horizontal-stretch: 1;
+                                        text: episode.title;
+                                        color: Theme.text;
+                                        font-family: Theme.font-family;
+                                        font-size: Theme.font-16;
+                                        font-weight: Theme.weight-medium;
+                                        overflow: elide;
+                                        wrap: no-wrap;
+                                        vertical-alignment: center;
+                                    }
+
+                                    Text {
+                                        text: episode.duration;
+                                        color: Theme.text-faint;
+                                        font-family: Theme.font-family;
+                                        font-size: Theme.font-12;
+                                        overflow: elide;
+                                        wrap: no-wrap;
+                                        vertical-alignment: center;
+                                        visible: episode.duration != "";
+                                    }
+                                }
+
+                                Text {
+                                    text: episode.overview;
+                                    color: Theme.text-muted;
+                                    font-family: Theme.font-family;
+                                    font-size: Theme.font-14;
+                                    wrap: word-wrap;
+                                    // 简介最多 2 行，超出用省略号（用户拍板）。
+                                    max-lines: 2;
+                                    overflow: elide;
+                                    visible: episode.overview != "";
+                                }
+                            }
+                        }
+
+                        // 焦点落在这一行：滚进视口，并把几何报给探针（测试断言
+                        // “焦点行在视口内”用）。
+                        property <bool> focused: root.focus-index == root.episode-base + i;
+                        changed focused => {
+                            if (focused) {
+                                let top = self.absolute-position.y - flick.absolute-position.y;
+                                root.probe-focus-top = top;
+                                root.probe-focus-bottom = top + self.height;
+                                root.ensure-episode-visible(top, self.height);
+                            } else {
+                                root.probe-focus-top = -1px;
+                                root.probe-focus-bottom = -1px;
+                            }
+                        }
+
+                        // Rust 下发“把第 N 集滚进视口”的请求（方向键移动 / 从 chrome
+                        // 层回到内容层时重新下发）：只有下标命中的那一行响应。
+                        property <int> scroll-request: root.scroll-request;
+                        changed scroll-request => {
+                            if (root.scroll-target == i) {
+                                let top = self.absolute-position.y - flick.absolute-position.y;
+                                root.probe-focus-top = top;
+                                root.probe-focus-bottom = top + self.height;
+                                root.ensure-episode-visible(top, self.height);
+                            }
+                        }
+
+                        episode-area := TouchArea {
+                            clicked => {
+                                root.focus-index = root.episode-base + i;
+                                root.episode-play(episode.id);
+                            }
+                        }
+
+                        property <int> target-gen: TargetBus.gen;
+                        changed target-gen => {
+                            if (root.visible) {
+                                TargetBus.register({
+                                    id: "detail.episode." + i,
+                                    kind: "button",
+                                    label: episode.title,
+                                    x: episode-area.absolute-position.x,
+                                    y: episode-area.absolute-position.y,
+                                    width: episode-area.width,
+                                    height: episode-area.height,
+                                });
+                            }
+                        }
+
+                        FocusRing {
+                            x: 0;
+                            y: 0;
+                            width: parent.width;
+                            height: parent.height;
+                            active: root.focus-index == root.episode-base + i;
+                            ring-radius: 0px;
+                        }
+                    }
                 }
             }
 
