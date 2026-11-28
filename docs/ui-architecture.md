@@ -280,17 +280,21 @@ export struct Target {
 |---|---|---|---|
 | `Poster` | 300（`POSTER_WIDTH`） | 条目的 `Primary` | 不请求，显示占位 |
 | `Backdrop` | 1280（`BACKDROP_WIDTH`） | 背景图，可能是父条目的 | 不请求，显示占位 |
-| `Thumb` | 480（`THUMB_WIDTH`） | **条目自己的 `Primary`**（集的 Primary 就是 16:9 剧照），只缩到更小的宽度 | 不请求，**不显示缩略图** |
+| `Thumb` | 640（`THUMB_WIDTH`，集卡缩略图逻辑宽 307px 的约 2×） | **条目自己的 `Primary`**（集的 Primary 就是 16:9 剧照），只缩到更小的宽度 | 不请求，**不显示缩略图** |
 | `Logo` | — | 阶段 3 不装载 | — |
 
 **集缩略图（`Thumb`）**：选集面板里每一集的那张 16:9 小图，`ImageKey::thumb(item_id)`
 即集的 `item_id`。它与同一条目的 `Poster` 是**两张分开缓存的图**：合成 URL 的末段是
-`thumb`（不是 `poster`）且查询串带 `w=480`，两者的缓存键与磁盘文件名不同，面板不会拿
+`thumb`（不是 `poster`）且查询串带 `w=640`，两者的缓存键与磁盘文件名不同，面板不会拿
 300 宽的海报顶替缩略图（反之亦然）。
 
-**兜底**：`ImageSet` 里没有"父条目缩略图"这类字段（只有 `thumb`，即服务端自己的 `Thumb` 图，
-而且本层没存它的版本 tag，拿 `poster_tag` 去拼缓存键会在换图后命中旧图），所以集没有
-`Primary` 时 `from_key` 直接返回 `None`：请求根本不发，界面留空位。不借父剧集的海报/背景图充数。
+**兜底**：`ImageSet` 里没有"父条目缩略图"这类字段；它的 `thumb` 是服务端另一个 `Thumb` 端点的图，
+版本 tag 只在 URL 查询串里、没有拆成单独字段，这里不复用它（不能拿 `poster_tag` 去拼缓存键，
+否则换图后会命中旧图）。所以集没有 `Primary` 时 `from_key` 直接返回 `None`：请求根本不发，
+界面留空位。不借父剧集的海报/背景图充数。
+
+失败记录按 `ImageKey`（条目 + kind）分开：同一集的海报下载失败不会让缩略图被跳过，
+反之亦然（`a_failed_poster_does_not_block_the_thumb_of_the_same_item`）。
 
 ## 键盘 / 遥控器导航
 

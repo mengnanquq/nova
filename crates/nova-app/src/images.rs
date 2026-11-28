@@ -100,9 +100,9 @@ pub const BACKDROP_WIDTH: u32 = 1280;
 
 /// 集缩略图宽度（16:9 剧照，选集面板用）。
 ///
-/// 剧照是横版，面板里几列并排，单张逻辑宽度在几百像素量级；480 给 2× 屏和
-/// 以后加大面板留了余量，而解码体积（480×270）仍远小于 [`BACKDROP_WIDTH`]。
-pub const THUMB_WIDTH: u32 = 480;
+/// 横版集卡缩略图的逻辑宽度是 307px（`docs/ui-netflix-1to1.md` 集数卡），640 约等于
+/// 2× 屏所需；解码体积（640×360）仍远小于 [`BACKDROP_WIDTH`]。
+pub const THUMB_WIDTH: u32 = 640;
 
 const URL_SCHEME: &str = "nova-image";
 const URL_HOST: &str = "image";
@@ -791,7 +791,7 @@ fn provider_kind(kind: ImageKind) -> Option<ProviderImageKind> {
         ImageKind::Backdrop => Some(ProviderImageKind::Backdrop),
         // 集缩略图要的是条目自己的 Primary（集的 Primary 就是 16:9 剧照），
         // 只是换个宽度，所以 HTTP 端点仍是 `Images/Primary`；缓存隔离靠合成
-        // URL 的 `thumb` 段与 `w=480`（见 [`synthetic_url`]）。
+        // URL 的 `thumb` 段与 `w=640`（见 [`synthetic_url`]）。
         ImageKind::Thumb => Some(ProviderImageKind::Poster),
         ImageKind::Logo => None,
     }
@@ -1035,7 +1035,6 @@ mod tests {
         assert_eq!(thumb.item_id, "own");
         assert_eq!(thumb.tag.as_deref(), Some("ptag"));
         assert_eq!(thumb.width, THUMB_WIDTH);
-        assert_eq!(THUMB_WIDTH, 480, "任务要求 480 宽");
         // 合成 URL 里的宽度就是 provider 真正要裁剪到的宽度。
         let parsed = parse_synthetic_url(&thumb.url).expect("应可解析");
         assert_eq!(parsed.item_id, "own");
@@ -1574,6 +1573,19 @@ mod tests {
         let key = ImageKey::poster("bad");
         state.failed.insert(key.clone());
         assert!(state.begin_window(ImageScope::Library, &[key]).is_empty());
+    }
+
+    /// 失败记录按 `ImageKey`（条目 + kind）分开：同一集的海报失败了，缩略图照样请求，
+    /// 尽管两者在服务端是同一个 `Images/Primary` 端点。
+    #[test]
+    fn a_failed_poster_does_not_block_the_thumb_of_the_same_item() {
+        let mut state = RequestState::default();
+        state.failed.insert(ImageKey::poster("ep"));
+        let thumb = ImageKey::thumb("ep");
+        assert_eq!(
+            state.begin_window(ImageScope::Library, std::slice::from_ref(&thumb)),
+            vec![thumb]
+        );
     }
 
     /// 可见窗口里的键一个都不能少：旧行为是整页 `take(120)`，第 121 张永远轮不到。
