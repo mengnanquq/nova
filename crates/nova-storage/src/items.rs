@@ -67,20 +67,34 @@ impl Database {
     ///
     /// 续播点由服务端按它自己的阈值裁剪（默认低于 5% 不存、到 90% 标记已看，管理员
     /// 可改），本地没法复刻，所以退出播放后不自己写续播点：等 `Exit` 上报确认送达，
-    /// 再 `item()` 回拉一次，用这个函数写回。`payload` 是读取的唯一来源，必须一起
-    /// 重写；`updated_at` **不动**（它是「最近添加」的排序键，看一部片不该让它排到
-    /// 最前）。只更新已存在的行：详情接口的 `ParentId` 是物理父项，不能靠它新建 / 改
-    /// 库归属。
+    /// 再 `item()` 回拉一次，用这个函数写回。
+    ///
+    /// **只回填观看状态**（`played` / 续播点 / `played_percentage`）：单条详情响应
+    /// 里缺的字段（`images` / `runtime` / `child_count` / 简介…）不能整行覆盖掉缓存。
+    /// 只更新已存在的行；`updated_at` 不动（它是「最近添加」的排序键，看一部片不该
+    /// 让它排到最前）。
     pub fn update_item_watch_state(&self, server_id: &ServerId, item: &MediaItem) -> Result<bool> {
-        let payload = codec::encode(item)?;
+        let Some(mut cached) = self.item(server_id, &item.id)? else {
+            return Ok(false);
+        };
+        cached.user_data.played = item.user_data.played;
+        cached.user_data.resume_position = item.user_data.resume_position;
+        if item.user_data.played_percentage.is_some() {
+            cached.user_data.played_percentage = item.user_data.played_percentage;
+        }
+        let payload = codec::encode(&cached)?;
         let conn = self.conn()?;
         let updated = conn.execute(
             schema::SQL_UPDATE_WATCH_STATE,
             params![
                 server_id.as_str(),
                 item.id.as_str(),
-                if item.user_data.played { 1_i64 } else { 0_i64 },
-                codec::millis(Some(item.user_data.resume_position)),
+                if cached.user_data.played {
+                    1_i64
+                } else {
+                    0_i64
+                },
+                codec::millis(Some(cached.user_data.resume_position)),
                 payload,
             ],
         )?;

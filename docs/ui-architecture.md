@@ -527,18 +527,27 @@ hero 按钮行只剩「更多信息」；`pages::app` 的 `hero_slots` 随之变
 
 **返回后刷新（以服务端为准）**：续播点由 Emby / Jellyfin 按服务端配置裁剪（默认低于
 5% 不存、到 90% 标记已看，管理员可改），本地没法复刻，所以退出播放**不自己写续播点**。
-`Player::end_session(SessionEnd::Exit)` 用上报 worker 的 oneshot
-（`Progress::submit_exit_and_wait`）等这一次 `Exit`（`report` + `stop`）真正处理完
-——不是 sleep，也不只看补发队列：
 
-- **确认送达**（`ReportOutcome::Sent` + `stop` 成功 + 补发队列清空）→
-  `Shell::exit_player` 在后台 `provider.item(正在播的条目)` 回拉一次，用
-  `Local::refresh_item_watch_state` / `Database::update_item_watch_state` **只更新观看
-  状态**（`played` / `resume_ms` / `payload`，不动 `updated_at`——那是「最近添加」的
-  排序键），成功后按当前路由从缓存重建详情与首页。
-- **离线 / 超时 / 进度进了补发队列** → **不回拉**（服务端还没存下新值，读回来只会是
-  旧续播点），只按本地缓存重建，并记一条 info 说明原因。离线播放的进度要等下次联网
-  刷新才显示；上报队列照样会补发。
+- **界面线程不回等上报**：`player_exit` 只**提交**一次 `Exit`（`report` + `stop`），
+  立刻返回；`Shell::exit_player` 先用本地缓存重建一次详情 / 首页。完成信号是一个
+  oneshot（`Progress::submit_exit` 返回的 receiver），交给 tokio 后台任务 `await`，
+  上限 5 秒（`EXIT_REPORT_TIMEOUT`）。
+- **送达判据只看本会话**：`ReportOutcome::Sent` 且 `stop` 成功（`ExitOutcome::Sent`）。
+  `flush` 是 best-effort：补发队列里与本会话无关的旧失败项**不影响**这次判定；
+  失败项照常落盘。
+- **确认送达** → 后台任务 `provider.item(正在播的条目)` 回拉一次，用
+  `Local::refresh_item_watch_state` / `Database::update_item_watch_state` **只回填观看
+  状态**（`played` / 续播点 / `played_percentage`；不整行替换 `payload`，服务端单条
+  响应缺的 `images` / `runtime` / `child_count` 不会削掉缓存；也不动 `updated_at`），
+  最后 `channel.post(UiMessage::PlaybackSettled)` 回到主线程再重建一次详情 / 首页。
+- **鉴权约定**（与详情 / 刷新路径一致）：回拉或 `stop` 遇到 401 → `local.mark_expired()`；
+  `NoToken` → debug 日志后跳过（请求没发出去，不是登录过期）；403（`Forbidden`）按普通
+  失败处理，**不**标过期。
+- **代次守卫**：回拉期间用户可能已经开始播下一条（`Shell::playback_epoch` +1）；
+  写缓存前比对，变了就丢弃这次结果并记 debug，不打扰新会话。
+- **离线 / 超时 / 未送达 / 没有 provider** → **不回拉**（服务端还没存下新值，读回来
+  只会是旧续播点），只按本地缓存重建，并记一条 info。离线播放的进度要等下次联网刷新
+  才显示；上报队列照样会补发。
 - 重建详情按**导航栈顶下面那一层**的 `Detail{item_id}`（剧集播放时是剧集、电影是
   电影）；多季剧集保留 `state.series.selected`（`series_episodes_selected`），播完
   第 3 季不会跳回第 1 季。栈是 `[Home, Player]`（首页 hero 起播）时同时重建首页

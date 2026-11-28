@@ -188,6 +188,107 @@ mod tests {
     use super::*;
     use crate::codec;
 
+    /// 退出播放回拉只回填观看状态：服务端单条响应里缺的字段（images / runtime /
+    /// child_count…）不能把缓存里的值削掉，`updated_at` 也不能被刷新。
+    #[test]
+    fn watch_state_update_keeps_cached_fields_and_updated_at() {
+        use nova_core::{AuthState, Language, ServerId, ServerInfo, ServerKind};
+
+        let db = Database::open_in_memory().expect("内存库");
+        let server = ServerInfo {
+            id: ServerId::new("srv-watch"),
+            kind: ServerKind::Jellyfin,
+            name: "测试".to_owned(),
+            base_url: "http://127.0.0.1:8096".to_owned(),
+            version: None,
+            user_id: None,
+            auth: AuthState::Unauthorized,
+            metadata_language: Language::undetermined(),
+        };
+        db.upsert_server(&server, 1).expect("写服务器");
+        let cached = MediaItem {
+            id: ItemId::new("m-watch"),
+            kind: MediaKind::Movie,
+            title: "条目".to_owned(),
+            sort_title: "条目".to_owned(),
+            original_title: None,
+            year: Some(2020),
+            overview: Some("缓存里的简介".to_owned()),
+            genres: vec!["科幻".to_owned()],
+            runtime: Some(std::time::Duration::from_secs(2680)),
+            parent_id: None,
+            index_number: None,
+            index_number_end: None,
+            child_count: Some(3),
+            images: ImageSet {
+                poster: Some("http://host/Items/m-watch/Images/Primary".to_owned()),
+                ..ImageSet::default()
+            },
+            user_data: UserData {
+                resume_position: std::time::Duration::from_secs(600),
+                ..UserData::default()
+            },
+        };
+        db.upsert_items(&server.id, std::slice::from_ref(&cached), 7)
+            .expect("写条目");
+
+        // 服务端回拉的单条响应：只带观看状态，其它字段都缺。
+        let mut fresh = MediaItem {
+            id: ItemId::new("m-watch"),
+            kind: MediaKind::Movie,
+            title: "条目".to_owned(),
+            sort_title: "条目".to_owned(),
+            original_title: None,
+            year: None,
+            overview: None,
+            genres: Vec::new(),
+            runtime: None,
+            parent_id: None,
+            index_number: None,
+            index_number_end: None,
+            child_count: None,
+            images: ImageSet::default(),
+            user_data: UserData {
+                played: true,
+                resume_position: std::time::Duration::ZERO,
+                played_percentage: None,
+                ..UserData::default()
+            },
+        };
+        fresh.user_data.played_percentage = Some(92.0);
+
+        assert!(
+            db.update_item_watch_state(&server.id, &fresh)
+                .expect("更新观看状态")
+        );
+        let read = db
+            .item(&server.id, &ItemId::new("m-watch"))
+            .expect("读条目")
+            .expect("条目存在");
+        assert!(read.user_data.played);
+        assert_eq!(read.user_data.resume_position, std::time::Duration::ZERO);
+        assert_eq!(read.user_data.played_percentage, Some(92.0));
+        assert_eq!(
+            read.images.poster.as_deref(),
+            Some("http://host/Items/m-watch/Images/Primary"),
+            "服务端响应缺 images 时不能削掉缓存里的图"
+        );
+        assert_eq!(read.runtime, Some(std::time::Duration::from_secs(2680)));
+        assert_eq!(read.child_count, Some(3));
+        assert_eq!(read.overview.as_deref(), Some("缓存里的简介"));
+
+        let updated_at: i64 = db
+            .conn()
+            .expect("连接")
+            .query_row(
+                "SELECT updated_at FROM items WHERE server_id = ?1 AND id = ?2",
+                params!["srv-watch", "m-watch"],
+                |row| row.get(0),
+            )
+            .expect("读 updated_at");
+        assert_eq!(updated_at, 7, "回拉不能刷新「最近添加」的排序键");
+    }
+
     /// 条目内容代次：每次写 / 删条目都要推进（上层用它做「缓存没变就不重算」的键）。
     #[test]
     fn content_generation_advances_on_item_writes() {

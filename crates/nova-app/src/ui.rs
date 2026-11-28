@@ -175,6 +175,11 @@ type PlayerAction = Box<dyn FnOnce(&mut Option<Player>)>;
 /// 自激成死循环，卡死主线程。到上限就 warn，剩下的留给下一拍心跳。
 const MAX_CATCH_UP_ACTIONS: usize = 32;
 
+/// 退出播放后等这一次 `Exit` 上报处理完的上限（后台任务里等，不阻塞界面）。
+///
+/// 超时不回拉：服务端可能还没存下新续播点，读回来只会是旧值。
+const EXIT_REPORT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// 主线程上的装配体。
 pub(crate) struct Shell {
     app: Rc<App>,
@@ -247,6 +252,11 @@ pub(crate) struct Shell {
     detail_generation: RefCell<u64>,
     /// 详情 / 选集按需拉取失败的 warn 节流（服务端抖动时不刷满日志）。
     fetch_warn: Arc<WarnThrottle>,
+    /// 播放代次：每开始一次播放（`play_item`）+1。
+    ///
+    /// 退出播放后的回拉在后台跑；回到主线程写缓存前比对它——期间用户可能已经开始
+    /// 播下一条（新会话），这次回拉结果就作废。
+    playback_epoch: Arc<AtomicU64>,
     /// 最近一次切季请求的 `(剧集 id, 季 id)`。
     ///
     /// 切季没有取消机制：连续点季 1、季 2 时季 1 的响应可能后到，用它比对丢弃，
@@ -385,6 +395,7 @@ pub fn run_window(
         library_sort: RefCell::new(views::LibrarySort::default()),
         detail_generation: RefCell::new(0),
         fetch_warn: Arc::new(WarnThrottle::default()),
+        playback_epoch: Arc::new(AtomicU64::new(0)),
         season_request: RefCell::new(None),
         #[cfg(test)]
         refetch_provider: RefCell::new(None),
@@ -652,6 +663,8 @@ impl Shell {
         prefs: UserPreferences,
         post: &Post,
     ) {
+        // 新播放会话：退出播放后还在后台跑的“回拉 → 写缓存”据此作废。
+        self.playback_epoch.fetch_add(1, Ordering::SeqCst);
         // 起播也要走重入安全的入口：`Player::new` / `begin` 会读本地库、起 tokio 任务，
         // 重入时（见 [`Shell::with_player`] 的注释）不能把动作丢掉，只能延后。
         let weak = Rc::downgrade(self);
@@ -891,80 +904,167 @@ impl Shell {
     /// [`Shell::player_live`] 会被刷成 `false`：`has_player()` / `live_player_view()`
     /// 不再把 `session 已收尾` 的播放器当成一个正在播的会话（复审 🟡1）。
     fn exit_player(&self, position: std::time::Duration) {
-        // 正在播的条目（栈顶 `Player{item}`）：`Exit` 确认送达后回拉的是它。
+        // 正在播的条目（栈顶 `Player{item}`）：`Exit` 送达后回拉的是它。
         let played = match self.app.current_route() {
             Some(Route::Player { item_id }) | Some(Route::Detail { item_id }) => Some(item_id),
             _ => None,
         };
-        // 退出时**等这一次 `Exit`（进度 + stop）真正处理完**（`Player::exit` 的
-        // 返回值来自上报 worker 的 oneshot，不是 sleep）。
-        let reported = Rc::new(Cell::new(false));
-        let flag = Rc::clone(&reported);
-        self.with_player(move |player| flag.set(player.exit(position)));
+        // 只**提交** `Exit`：完成信号交给后台任务 await，界面线程立刻返回。
+        let exit = Rc::new(RefCell::new(None));
+        {
+            let slot = Rc::clone(&exit);
+            self.with_player(move |player| *slot.borrow_mut() = player.exit(position));
+        }
+        let exit = exit.borrow_mut().take();
         self.timer.stop();
         // 播放页退场：停止往窗口画 mpv，否则回到首页会是最后一帧视频。
         self.host.borrow_mut().set_player_active(false);
-        let reported = reported.get();
-        if !reported {
-            // 离线 / 超时 / 进度进了补发队列：**不回拉**——服务端还没存下新续播点，
-            // 读回来只会是旧值。本地也不再自己写续播点（续播点以服务端裁剪后的值为准），
-            // 所以离线播放的进度要等下次联网刷新才显示；上报队列照样会补发。
-            tracing::info!(
-                item = played.as_deref().unwrap_or("-"),
-                "退出播放的进度未确认送达，跳过服务端回拉（按缓存重建）"
-            );
-            self.finish_playback_refresh();
-            return;
-        }
+        // 先用本地缓存重建一次：界面不等上报，照常退出。
+        self.finish_playback_refresh();
+
         let Some(played) = played else {
-            self.finish_playback_refresh();
+            tracing::info!("退出播放时没有当前条目，跳过服务端回拉");
+            return;
+        };
+        let Some(exit) = exit else {
+            // 离线 / 没有上报通道：本地不写续播点，等下次联网刷新。
+            tracing::info!(
+                item = played.as_str(),
+                "退出播放没有可用的上报通道，跳过服务端回拉（按缓存重建）"
+            );
             return;
         };
         #[cfg(test)]
         let injected = self.refetch_provider.borrow().clone();
         #[cfg(not(test))]
         let injected: Option<Arc<dyn MediaProvider>> = None;
-        let Some(provider) =
-            injected.or_else(|| online_provider(&self.local.status(), self.local.provider_dyn()))
-        else {
-            // 上报刚确认送达却拿不到 provider（状态刚好变了）：退回缓存重建。
-            self.finish_playback_refresh();
-            return;
-        };
+        // 没有可用 provider 时仍然进后台任务：先处理 `Exit` 的结果（401 要标过期），
+        // 确认送达但没有 provider 才跳过回拉。
+        let provider =
+            injected.or_else(|| online_provider(&self.local.status(), self.local.provider_dyn()));
         // 代次 +1：起播时那次 `spawn_detail` 的旧快照不能盖掉回拉结果。
         let _ = self.next_detail_generation();
+        // 回拉在后台跑；期间若开始了新的播放会话（`play_item` 推进代次），写库前丢弃。
+        let epoch = self.playback_epoch.load(Ordering::SeqCst);
+        let epoch_shared = Arc::clone(&self.playback_epoch);
         let local = Arc::clone(&self.local);
         let channel = Arc::clone(&self.channel);
         self.runtime.spawn(async move {
-            let id = ItemId::new(played.clone());
-            match provider.item(&id).await {
-                Ok(item) => {
-                    let build_local = Arc::clone(&local);
-                    let fetch = tokio::task::spawn_blocking(move || {
-                        build_local.refresh_item_watch_state(&item)
-                    })
-                    .await;
-                    match fetch {
-                        Ok(Ok(())) => tracing::debug!(
-                            item = played.as_str(),
-                            "退出播放：已按服务端回拉的观看状态更新缓存"
-                        ),
-                        Ok(Err(error)) => tracing::warn!(
-                            %error,
-                            item = played.as_str(),
-                            "退出播放：写回服务端观看状态失败，沿用缓存"
-                        ),
-                        Err(error) => tracing::warn!(
-                            %error,
-                            item = played.as_str(),
-                            "退出播放：写回任务失败，沿用缓存"
-                        ),
-                    }
+            let outcome = match tokio::time::timeout(EXIT_REPORT_TIMEOUT, exit).await {
+                Ok(Ok(outcome)) => outcome,
+                Ok(Err(_)) => {
+                    tracing::info!(
+                        item = played.as_str(),
+                        "退出播放：上报 worker 已关闭，跳过服务端回拉"
+                    );
+                    channel.post(UiMessage::PlaybackSettled);
+                    return;
                 }
-                Err(error) => tracing::warn!(
+                Err(_) => {
+                    tracing::info!(
+                        item = played.as_str(),
+                        timeout_ms =
+                            u64::try_from(EXIT_REPORT_TIMEOUT.as_millis()).unwrap_or(u64::MAX),
+                        "退出播放：等待进度上报超时，跳过服务端回拉"
+                    );
+                    channel.post(UiMessage::PlaybackSettled);
+                    return;
+                }
+            };
+            match outcome {
+                player::ExitOutcome::Sent => {}
+                player::ExitOutcome::NotSent => {
+                    tracing::info!(
+                        item = played.as_str(),
+                        "退出播放的进度未确认送达，跳过服务端回拉（等下次联网刷新）"
+                    );
+                    channel.post(UiMessage::PlaybackSettled);
+                    return;
+                }
+                player::ExitOutcome::StopFailed(error) => {
+                    // 401 = 令牌失效：与详情 / 刷新路径同一条规则，要把会话标成过期。
+                    // NoToken / 403（Forbidden）不是登录过期，`ProviderSink` 已经记了
+                    // debug，这里只跳过回拉。
+                    if matches!(error, nova_playback::ReportError::Unauthorized) {
+                        local.mark_expired();
+                    }
+                    tracing::info!(
+                        item = played.as_str(),
+                        ?error,
+                        "结束会话上报失败，跳过服务端回拉（避免读到旧续播点）"
+                    );
+                    channel.post(UiMessage::PlaybackSettled);
+                    return;
+                }
+            }
+            let Some(provider) = provider else {
+                tracing::info!(
                     item = played.as_str(),
+                    "退出播放时没有可用的 provider，跳过服务端回拉（按缓存重建）"
+                );
+                channel.post(UiMessage::PlaybackSettled);
+                return;
+            };
+            let id = ItemId::new(played.clone());
+            let item = match provider.item(&id).await {
+                Ok(item) => item,
+                Err(nova_provider::ProviderError::NoToken) => {
+                    tracing::debug!(
+                        item = played.as_str(),
+                        "本机没有令牌，跳过退出播放后的观看状态回拉"
+                    );
+                    channel.post(UiMessage::PlaybackSettled);
+                    return;
+                }
+                Err(nova_provider::ProviderError::Unauthorized) => {
+                    local.mark_expired();
+                    tracing::info!(item = played.as_str(), "回拉观看状态时发现登录已过期");
+                    channel.post(UiMessage::PlaybackSettled);
+                    return;
+                }
+                Err(nova_provider::ProviderError::Forbidden) => {
+                    tracing::warn!(
+                        item = played.as_str(),
+                        "回拉观看状态被服务端拒绝（权限不足，不是登录过期），沿用缓存"
+                    );
+                    channel.post(UiMessage::PlaybackSettled);
+                    return;
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        item = played.as_str(),
+                        %error,
+                        "退出播放：回拉观看状态失败，沿用缓存"
+                    );
+                    channel.post(UiMessage::PlaybackSettled);
+                    return;
+                }
+            };
+            if epoch_shared.load(Ordering::SeqCst) != epoch {
+                tracing::debug!(
+                    item = played.as_str(),
+                    "回拉结果到达时已开始新的播放会话，丢弃这次结果"
+                );
+                return;
+            }
+            let build_local = Arc::clone(&local);
+            let fetch =
+                tokio::task::spawn_blocking(move || build_local.refresh_item_watch_state(&item))
+                    .await;
+            match fetch {
+                Ok(Ok(())) => tracing::debug!(
+                    item = played.as_str(),
+                    "退出播放：已按服务端回拉的观看状态更新缓存"
+                ),
+                Ok(Err(error)) => tracing::warn!(
                     %error,
-                    "退出播放：回拉服务端观看状态失败，沿用缓存"
+                    item = played.as_str(),
+                    "退出播放：写回服务端观看状态失败，沿用缓存"
+                ),
+                Err(error) => tracing::warn!(
+                    %error,
+                    item = played.as_str(),
+                    "退出播放：写回任务失败，沿用缓存"
                 ),
             }
             channel.post(UiMessage::PlaybackSettled);
@@ -1630,6 +1730,7 @@ impl Shell {
             library_sort: RefCell::new(views::LibrarySort::default()),
             detail_generation: RefCell::new(0),
             fetch_warn: Arc::new(WarnThrottle::default()),
+            playback_epoch: Arc::new(AtomicU64::new(0)),
             season_request: RefCell::new(None),
             #[cfg(test)]
             refetch_provider: RefCell::new(None),
@@ -4795,11 +4896,22 @@ mod tests {
     }
 
     /// 计数 provider：只实现详情刷新用到的几个方法，`sources()` 每次都记一笔。
+    #[derive(Clone, Copy)]
+    enum ItemFailure {
+        None,
+        NoToken,
+        Unauthorized,
+        Forbidden,
+    }
+
     struct DetailProvider {
         item: MediaItem,
         sources_calls: Mutex<Vec<String>>,
         /// 顺序断言用：`item()` 被调用时记一笔。
         log: Option<Arc<Mutex<Vec<&'static str>>>>,
+        item_failure: ItemFailure,
+        /// 代次守卫测试用：`item()` 先等这个信号再返回，让测试有机会开始新会话。
+        gate: Option<Arc<tokio::sync::Semaphore>>,
     }
 
     impl DetailProvider {
@@ -4808,6 +4920,8 @@ mod tests {
                 item,
                 sources_calls: Mutex::new(Vec::new()),
                 log: None,
+                item_failure: ItemFailure::None,
+                gate: None,
             }
         }
 
@@ -4816,6 +4930,28 @@ mod tests {
             Self {
                 log: Some(log),
                 ..Self::new(item)
+            }
+        }
+
+        fn failing(
+            item: MediaItem,
+            log: Arc<Mutex<Vec<&'static str>>>,
+            item_failure: ItemFailure,
+        ) -> Self {
+            Self {
+                item_failure,
+                ..Self::logging(item, log)
+            }
+        }
+
+        fn gated(
+            item: MediaItem,
+            log: Arc<Mutex<Vec<&'static str>>>,
+            gate: Arc<tokio::sync::Semaphore>,
+        ) -> Self {
+            Self {
+                gate: Some(gate),
+                ..Self::logging(item, log)
             }
         }
 
@@ -4879,7 +5015,21 @@ mod tests {
                     Err(poisoned) => poisoned.into_inner().push("item"),
                 }
             }
-            Ok(self.item.clone())
+            if let Some(gate) = &self.gate {
+                let _ = gate.acquire().await;
+                if let Some(log) = &self.log {
+                    match log.lock() {
+                        Ok(mut entries) => entries.push("item-gated"),
+                        Err(poisoned) => poisoned.into_inner().push("item-gated"),
+                    }
+                }
+            }
+            match self.item_failure {
+                ItemFailure::None => Ok(self.item.clone()),
+                ItemFailure::NoToken => Err(nova_provider::ProviderError::NoToken),
+                ItemFailure::Unauthorized => Err(nova_provider::ProviderError::Unauthorized),
+                ItemFailure::Forbidden => Err(nova_provider::ProviderError::Forbidden),
+            }
         }
 
         async fn children(
@@ -5151,6 +5301,26 @@ mod tests {
     struct OrderedSink {
         log: Arc<Mutex<Vec<&'static str>>>,
         stop_error: Option<nova_playback::ReportError>,
+        /// 只接受这个条目的进度；其它条目一律 `Rejected`（模拟补发队列里的永久失败项）。
+        only_item: Option<String>,
+        /// 阻塞信号：`report` 先等它（证明退出播放不阻塞界面线程）。
+        gate: Option<Arc<tokio::sync::Semaphore>>,
+    }
+
+    impl OrderedSink {
+        fn new(
+            log: Arc<Mutex<Vec<&'static str>>>,
+            stop_error: Option<nova_playback::ReportError>,
+            only_item: Option<String>,
+            gate: Option<Arc<tokio::sync::Semaphore>>,
+        ) -> Self {
+            Self {
+                log,
+                stop_error,
+                only_item,
+                gate,
+            }
+        }
     }
 
     fn push_log(log: &Arc<Mutex<Vec<&'static str>>>, entry: &'static str) {
@@ -5164,8 +5334,18 @@ mod tests {
     impl nova_playback::ProgressSink for OrderedSink {
         async fn report(
             &self,
-            _progress: &nova_core::PlaybackProgress,
+            progress: &nova_core::PlaybackProgress,
         ) -> Result<(), nova_playback::ReportError> {
+            if let Some(gate) = &self.gate {
+                let _ = gate.acquire().await;
+            }
+            if let Some(only) = &self.only_item
+                && progress.item_id.as_str() != only
+            {
+                push_log(&self.log, "rejected");
+                // 可重试：模拟“旧的永久失败项”仍留在补发队列里。
+                return Err(nova_playback::ReportError::Transient);
+            }
             push_log(&self.log, "progress");
             Ok(())
         }
@@ -5183,8 +5363,8 @@ mod tests {
     }
 
     fn multi_thread_runtime() -> tokio::runtime::Runtime {
-        // 与生产 `build_runtime` 一致：退出播放会 `block_on` 有界地等上报 worker
-        // 处理完 `Exit`，current_thread 上等不到另一条任务。
+        // 与生产 `build_runtime` 一致：退出播放后在后台任务里等 `Exit` 完成并回拉
+        // 观看状态，current_thread 上等不到另一条任务。
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -5222,11 +5402,21 @@ mod tests {
         }
     }
 
+    fn wait_for_log_entry(log: &Arc<Mutex<Vec<&'static str>>>, entry: &'static str) {
+        for _ in 0..300 {
+            if log_entries(log).contains(&entry) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("等待日志 {entry:?} 超时：{:?}", log_entries(log));
+    }
+
     /// 测试里等后台任务真的跑完（不是生产路径的完成信号；生产用 oneshot）。
     fn wait_for_queue(shell: &super::Shell) {
         for _ in 0..300 {
-            let queued = super::lock(&shell.channel.queue).is_empty();
-            if !queued {
+            let empty = super::lock(&shell.channel.queue).is_empty();
+            if !empty {
                 return;
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
@@ -5273,20 +5463,23 @@ mod tests {
         });
     }
 
-    fn replace_player_sink(
-        shell: &Rc<super::Shell>,
-        log: &Arc<Mutex<Vec<&'static str>>>,
-        stop_error: Option<nova_playback::ReportError>,
-    ) {
-        let sink = Arc::new(OrderedSink {
-            log: Arc::clone(log),
-            stop_error,
-        });
+    fn replace_player_sink_with(shell: &Rc<super::Shell>, sink: Arc<OrderedSink>) {
         let mut slot = shell.player.borrow_mut();
         slot.as_mut().expect("播放器已安装").use_progress_for_test(
             &shell.local,
             &shell.runtime,
             sink,
+        );
+    }
+
+    fn replace_player_sink(
+        shell: &Rc<super::Shell>,
+        log: &Arc<Mutex<Vec<&'static str>>>,
+        stop_error: Option<nova_playback::ReportError>,
+    ) {
+        replace_player_sink_with(
+            shell,
+            Arc::new(OrderedSink::new(Arc::clone(log), stop_error, None, None)),
         );
     }
 
@@ -5394,6 +5587,8 @@ mod tests {
         shell.refetch_provider.replace(Some(provider));
 
         shell.exit_player(std::time::Duration::from_secs(600));
+        wait_for_queue(&shell);
+        super::drain(&shell.channel.queue);
 
         assert_eq!(log_entries(&log), ["progress", "stop"], "上报失败时不回拉");
         assert_eq!(
@@ -5417,19 +5612,355 @@ mod tests {
             Arc::clone(&local),
             runtime.handle().clone(),
         ));
+        super::SHELL.with(|slot| *slot.borrow_mut() = Some(Rc::clone(&shell)));
 
         shell_playing_episode(&app, &shell, "s1", "s1-1-1");
-        // 不替换 sink：本地是 MissingToken，`Exit` 上报会得到 `NoToken` → 未确认送达。
+        // 注入一个会记日志的 provider：离线时它一次都不该被调用。
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let server_item = local
+            .db
+            .item(&ServerId::new("srv-series"), &ItemId::new("s1-1-1"))
+            .expect("读条目")
+            .expect("条目存在");
+        shell
+            .refetch_provider
+            .replace(Some(Arc::new(DetailProvider::logging(
+                server_item,
+                Arc::clone(&log),
+            ))));
+        // 不替换 sink：本地是 MissingToken，`Exit` 上报会得到 `NoToken` → 未送达。
         shell.exit_player(std::time::Duration::from_secs(600));
+        wait_for_queue(&shell);
+        super::drain(&shell.channel.queue);
 
+        assert!(
+            !log_entries(&log).contains(&"item"),
+            "离线时一条回拉请求都不发：{:?}",
+            log_entries(&log)
+        );
         assert_eq!(
             local_resume(&local, "s1-1-1"),
             std::time::Duration::from_secs(600),
             "离线时本地续播点保持原样（等下次联网刷新）"
         );
+    }
+
+    /// 退出播放不阻塞界面：`player_exit` 只提交 `Exit` 就返回，不等上报完成。
+    #[test]
+    fn exit_player_does_not_wait_for_the_exit_report() {
+        init_test_backend();
+        let dir = tempfile::tempdir().expect("临时目录");
+        let local = local_with_cached_series(&dir, "http://127.0.0.1:1");
+        let app = Rc::new(App::new_with(AppWindow::new().expect("窗口")));
+        let runtime = multi_thread_runtime();
+        let shell = Rc::new(super::Shell::for_test(
+            Rc::clone(&app),
+            Arc::clone(&local),
+            runtime.handle().clone(),
+        ));
+        super::SHELL.with(|slot| *slot.borrow_mut() = Some(Rc::clone(&shell)));
+
+        shell_playing_episode(&app, &shell, "s1", "s1-1-1");
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        replace_player_sink_with(
+            &shell,
+            Arc::new(OrderedSink::new(
+                Arc::clone(&log),
+                None,
+                None,
+                Some(Arc::clone(&gate)),
+            )),
+        );
+        let server_item = local
+            .db
+            .item(&ServerId::new("srv-series"), &ItemId::new("s1-1-1"))
+            .expect("读条目")
+            .expect("条目存在");
+        shell
+            .refetch_provider
+            .replace(Some(Arc::new(DetailProvider::logging(
+                server_item,
+                Arc::clone(&log),
+            ))));
+
+        let start = std::time::Instant::now();
+        shell.exit_player(std::time::Duration::from_secs(600));
+        let elapsed = start.elapsed();
         assert!(
-            shell.refetch_provider.borrow().is_none(),
-            "离线时一条回拉请求都不发"
+            elapsed < std::time::Duration::from_millis(500),
+            "退出播放不能等上报（实际 {elapsed:?}）"
+        );
+        assert!(
+            log_entries(&log).is_empty(),
+            "上报还卡在信号量上，退出已经返回：{:?}",
+            log_entries(&log)
+        );
+
+        gate.add_permits(1);
+        wait_for_queue(&shell);
+        super::drain(&shell.channel.queue);
+        assert_eq!(
+            log_entries(&log),
+            ["progress", "stop", "item"],
+            "放行后才继续上报与回拉"
+        );
+    }
+
+    /// 送达判据只看本会话：补发队列里有一条**与本会话无关**的永久失败项时，
+    /// 仍然要回拉（旧判据要求队列清空，会错误地放弃）。
+    #[test]
+    fn exit_with_unrelated_pending_failure_still_refetches() {
+        init_test_backend();
+        let dir = tempfile::tempdir().expect("临时目录");
+        let local = local_with_cached_series(&dir, "http://127.0.0.1:1");
+        seed_local_resume(&local, "s1-1-1", 600);
+        let app = Rc::new(App::new_with(AppWindow::new().expect("窗口")));
+        let runtime = multi_thread_runtime();
+        let shell = Rc::new(super::Shell::for_test(
+            Rc::clone(&app),
+            Arc::clone(&local),
+            runtime.handle().clone(),
+        ));
+        super::SHELL.with(|slot| *slot.borrow_mut() = Some(Rc::clone(&shell)));
+
+        shell_playing_episode(&app, &shell, "s1", "s1-1-1");
+        let log = Arc::new(Mutex::new(Vec::new()));
+        // 只接受本会话的条目；旧的永久失败项会被反复 `Rejected`。
+        replace_player_sink_with(
+            &shell,
+            Arc::new(OrderedSink::new(
+                Arc::clone(&log),
+                None,
+                Some("s1-1-1".to_owned()),
+                None,
+            )),
+        );
+        let unrelated = nova_core::PlaybackProgress {
+            session_seq: 0,
+            play_session_id: None,
+            item_id: ItemId::new("old-item"),
+            source_id: nova_core::SourceId::new("src-old"),
+            position: std::time::Duration::from_secs(5),
+            duration: None,
+            played: false,
+            paused: true,
+            method: nova_core::PlayMethod::DirectPlay,
+        };
+        shell.with_player(move |player| player.queue_progress_for_test(unrelated));
+
+        let server_item = {
+            let mut item = local
+                .db
+                .item(&ServerId::new("srv-series"), &ItemId::new("s1-1-1"))
+                .expect("读条目")
+                .expect("条目存在");
+            item.user_data.resume_position = std::time::Duration::ZERO;
+            item
+        };
+        shell
+            .refetch_provider
+            .replace(Some(Arc::new(DetailProvider::logging(
+                server_item,
+                Arc::clone(&log),
+            ))));
+
+        shell.exit_player(std::time::Duration::from_secs(600));
+        wait_for_queue(&shell);
+        super::drain(&shell.channel.queue);
+
+        let entries = log_entries(&log);
+        assert!(
+            entries.contains(&"rejected"),
+            "前提：旧条目在补发队列里失败：{entries:?}"
+        );
+        assert!(
+            entries.contains(&"item"),
+            "旧失败项不能让本会话放弃回拉：{entries:?}"
+        );
+        assert_eq!(local_resume(&local, "s1-1-1"), std::time::Duration::ZERO);
+    }
+
+    /// 回拉遇到 401：把会话标成过期（与详情 / 刷新路径同一条规则）。
+    #[test]
+    fn refetch_unauthorized_marks_the_session_expired() {
+        init_test_backend();
+        let dir = tempfile::tempdir().expect("临时目录");
+        let local = local_with_cached_series(&dir, "http://127.0.0.1:1");
+        let app = Rc::new(App::new_with(AppWindow::new().expect("窗口")));
+        let runtime = multi_thread_runtime();
+        let shell = Rc::new(super::Shell::for_test(
+            Rc::clone(&app),
+            Arc::clone(&local),
+            runtime.handle().clone(),
+        ));
+        super::SHELL.with(|slot| *slot.borrow_mut() = Some(Rc::clone(&shell)));
+
+        shell_playing_episode(&app, &shell, "s1", "s1-1-1");
+        let log = Arc::new(Mutex::new(Vec::new()));
+        replace_player_sink(&shell, &log, None);
+        let item = local
+            .db
+            .item(&ServerId::new("srv-series"), &ItemId::new("s1-1-1"))
+            .expect("读条目")
+            .expect("条目存在");
+        shell
+            .refetch_provider
+            .replace(Some(Arc::new(DetailProvider::failing(
+                item,
+                Arc::clone(&log),
+                ItemFailure::Unauthorized,
+            ))));
+
+        shell.exit_player(std::time::Duration::from_secs(600));
+        wait_for_queue(&shell);
+        super::drain(&shell.channel.queue);
+
+        assert!(
+            matches!(local.status(), Status::Expired { .. }),
+            "401 要标成过期：{:?}",
+            local.status()
+        );
+    }
+
+    /// 回拉遇到 403 / NoToken：都不是登录过期，不改会话状态、也不回拉。
+    #[test]
+    fn refetch_forbidden_and_no_token_do_not_expire_the_session() {
+        for failure in [ItemFailure::Forbidden, ItemFailure::NoToken] {
+            init_test_backend();
+            let dir = tempfile::tempdir().expect("临时目录");
+            let local = local_with_cached_series(&dir, "http://127.0.0.1:1");
+            seed_local_resume(&local, "s1-1-1", 600);
+            let app = Rc::new(App::new_with(AppWindow::new().expect("窗口")));
+            let runtime = multi_thread_runtime();
+            let shell = Rc::new(super::Shell::for_test(
+                Rc::clone(&app),
+                Arc::clone(&local),
+                runtime.handle().clone(),
+            ));
+            super::SHELL.with(|slot| *slot.borrow_mut() = Some(Rc::clone(&shell)));
+
+            shell_playing_episode(&app, &shell, "s1", "s1-1-1");
+            let log = Arc::new(Mutex::new(Vec::new()));
+            replace_player_sink(&shell, &log, None);
+            let item = local
+                .db
+                .item(&ServerId::new("srv-series"), &ItemId::new("s1-1-1"))
+                .expect("读条目")
+                .expect("条目存在");
+            shell
+                .refetch_provider
+                .replace(Some(Arc::new(DetailProvider::failing(
+                    item,
+                    Arc::clone(&log),
+                    failure,
+                ))));
+
+            shell.exit_player(std::time::Duration::from_secs(600));
+            wait_for_queue(&shell);
+            super::drain(&shell.channel.queue);
+
+            assert!(
+                !matches!(local.status(), Status::Expired { .. }),
+                "{} 不能让会话过期：{:?}",
+                match failure {
+                    ItemFailure::Forbidden => "403",
+                    ItemFailure::NoToken => "NoToken",
+                    _ => "?",
+                },
+                local.status()
+            );
+            assert_eq!(
+                local_resume(&local, "s1-1-1"),
+                std::time::Duration::from_secs(600),
+                "失败时不写缓存"
+            );
+        }
+    }
+
+    /// `stop` 遇到 401：同样把会话标成过期（与回拉 / 详情路径一致）。
+    #[test]
+    fn stop_unauthorized_marks_the_session_expired() {
+        init_test_backend();
+        let dir = tempfile::tempdir().expect("临时目录");
+        let local = local_with_cached_series(&dir, "http://127.0.0.1:1");
+        let app = Rc::new(App::new_with(AppWindow::new().expect("窗口")));
+        let runtime = multi_thread_runtime();
+        let shell = Rc::new(super::Shell::for_test(
+            Rc::clone(&app),
+            Arc::clone(&local),
+            runtime.handle().clone(),
+        ));
+        super::SHELL.with(|slot| *slot.borrow_mut() = Some(Rc::clone(&shell)));
+
+        shell_playing_episode(&app, &shell, "s1", "s1-1-1");
+        let log = Arc::new(Mutex::new(Vec::new()));
+        replace_player_sink(&shell, &log, Some(nova_playback::ReportError::Unauthorized));
+
+        shell.exit_player(std::time::Duration::from_secs(600));
+        wait_for_queue(&shell);
+        super::drain(&shell.channel.queue);
+
+        assert!(
+            matches!(local.status(), Status::Expired { .. }),
+            "stop 的 401 要标成过期：{:?}",
+            local.status()
+        );
+    }
+
+    /// 回拉期间开始了新的播放会话（代次变了）：丢弃这次结果，不写缓存、不打扰新会话。
+    #[test]
+    fn stale_refetch_after_new_playback_is_discarded() {
+        init_test_backend();
+        let dir = tempfile::tempdir().expect("临时目录");
+        let local = local_with_cached_series(&dir, "http://127.0.0.1:1");
+        seed_local_resume(&local, "s1-1-1", 600);
+        let app = Rc::new(App::new_with(AppWindow::new().expect("窗口")));
+        let runtime = multi_thread_runtime();
+        let shell = Rc::new(super::Shell::for_test(
+            Rc::clone(&app),
+            Arc::clone(&local),
+            runtime.handle().clone(),
+        ));
+        super::SHELL.with(|slot| *slot.borrow_mut() = Some(Rc::clone(&shell)));
+
+        shell_playing_episode(&app, &shell, "s1", "s1-1-1");
+        let log = Arc::new(Mutex::new(Vec::new()));
+        replace_player_sink(&shell, &log, None);
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let mut server_item = local
+            .db
+            .item(&ServerId::new("srv-series"), &ItemId::new("s1-1-1"))
+            .expect("读条目")
+            .expect("条目存在");
+        server_item.user_data.resume_position = std::time::Duration::ZERO;
+        shell
+            .refetch_provider
+            .replace(Some(Arc::new(DetailProvider::gated(
+                server_item,
+                Arc::clone(&log),
+                Arc::clone(&gate),
+            ))));
+
+        shell.exit_player(std::time::Duration::from_secs(600));
+        wait_for_log_entry(&log, "item");
+        // 回拉还没返回：用户已经开始播下一条（代次 +1）。
+        shell
+            .playback_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        gate.add_permits(1);
+        wait_for_log_entry(&log, "item-gated");
+        // 给后台任务一点时间跑完写库判定（测试等待异步收尾，不是生产完成信号）。
+        std::thread::sleep(std::time::Duration::from_millis(50));
+
+        assert_eq!(
+            local_resume(&local, "s1-1-1"),
+            std::time::Duration::from_secs(600),
+            "新会话开始后旧回拉结果必须丢弃"
+        );
+        assert!(
+            super::lock(&shell.channel.queue).is_empty(),
+            "丢弃的结果不能再重建界面"
         );
     }
 

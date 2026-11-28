@@ -312,12 +312,22 @@ impl Local {
 
     fn hero_play_target(&self, series_id: &str) -> Option<(String, String)> {
         let generation = self.db.content_generation();
-        if let Ok(cached) = self.hero_play.lock()
-            && let Some((id, cached_generation, target)) = cached.as_ref()
-            && id == series_id
-            && *cached_generation == generation
-        {
-            return target.clone();
+        // 锁只在下面这个表达式里活着：先把命中结果取出来放锁，再去查库
+        // （查库要拿数据库锁；两个 Mutex 套着等会放大争用）。
+        let cached = self
+            .hero_play
+            .lock()
+            .ok()
+            .map(|cached| match cached.as_ref() {
+                Some((id, cached_generation, target))
+                    if id == series_id && *cached_generation == generation =>
+                {
+                    (true, target.clone())
+                }
+                _ => (false, None),
+            });
+        if let Some((true, target)) = cached {
+            return target;
         }
         let target = match self.series_episodes(series_id) {
             Ok(Some(series)) => views::series_play_target(
@@ -514,16 +524,14 @@ impl Local {
 
     /// 退出播放后回拉服务端观看状态：只更新缓存里这条条目的观看状态。
     ///
-    /// 续播点以服务端裁剪后的值为准（本地不自己写，见
-    /// `Database::update_item_watch_state`）；`updated_at` 不动，所以「最近添加」的
-    /// 排序不会被一次播放打乱。条目不在缓存里时是空操作（详情接口的 `ParentId` 是
-    /// 物理父项，不能靠它新建条目 / 改库归属）。
+    /// 只回填缓存里已有条目的观看状态（`Database::update_item_watch_state` 只读
+    /// `user_data`，不会用单条详情响应覆盖 images / runtime 等字段）。`updated_at`
+    /// 不动，所以「最近添加」的排序不会被一次播放打乱。条目不在缓存里时是空操作。
     pub fn refresh_item_watch_state(&self, item: &MediaItem) -> Result<(), AppError> {
         let Some(server) = self.server() else {
             return Ok(());
         };
-        let item = keep_library_membership(&self.db, &server.info.id, item);
-        self.db.update_item_watch_state(&server.info.id, &item)?;
+        self.db.update_item_watch_state(&server.info.id, item)?;
         Ok(())
     }
 

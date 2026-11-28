@@ -28,6 +28,7 @@ use tokio::sync::oneshot;
 use crate::local::Local;
 
 /// 退出时等待 `flush` 的上限：宁可少补一次进度，也不能让"退出播放页"卡住。
+#[cfg(test)]
 const FLUSH_TIMEOUT: Duration = Duration::from_millis(1500);
 
 /// 同一个会话最多尝试几次 `Started`（含第一次）。
@@ -181,9 +182,16 @@ impl ProgressSink for ProviderSink {
         self.end_session(progress);
         match self.provider.report_stopped(progress).await {
             Ok(()) => Ok(()),
-            // 同上：本机没有令牌不是服务端拒了这次上报。
-            Err(ProviderError::NoToken) => Err(ReportError::Rejected),
+            // 本机没有令牌不是服务端拒了这次上报：请求根本没发出去。
+            Err(ProviderError::NoToken) => {
+                tracing::debug!("本机没有令牌，跳过结束会话上报");
+                Err(ReportError::Rejected)
+            }
             Err(ProviderError::Unauthorized) => Err(ReportError::Unauthorized),
+            Err(ProviderError::Forbidden) => {
+                tracing::debug!("服务端拒绝结束会话上报（权限不足，不是登录过期）");
+                Err(ReportError::Rejected)
+            }
             Err(error) if is_transient(&error) => Err(ReportError::Transient),
             Err(_) => Err(ReportError::Rejected),
         }
@@ -263,6 +271,20 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// 上报 worker 的命令。
+/// 退出播放时一次 `Exit` 的上报结果。
+///
+/// 只描述**本会话**：补发队列里的旧条目失败与否不影响它（`flush` 是 best-effort，
+/// 失败只落盘，不改这里的判定）。
+pub(crate) enum ExitOutcome {
+    /// 本会话的进度被服务端接受，且 `stop` 成功（续播点已落盘）。
+    Sent,
+    /// 本会话的进度没送达（进了补发队列 / 被拒 / 没有上报通道 / 不可重试）。
+    NotSent,
+    /// 进度已送达，但结束会话（`stop`）失败。带上错误类别，供上层按 401 / 403 /
+    /// NoToken 分别处理。
+    StopFailed(ReportError),
+}
+
 enum Command {
     /// 到点了，报一次。
     Submit(ProgressTrigger, PlaybackProgress),
@@ -272,17 +294,22 @@ enum Command {
     ///
     /// `Flush` 只知道补发队列清空没有，看不出**这一次** `Exit` 的 `report` / `stop`
     /// 有没有被服务端接受；回拉服务端续播点必须等这两个请求都有结果。
-    ExitAndWait(PlaybackProgress, oneshot::Sender<bool>),
+    ExitAndWait(PlaybackProgress, oneshot::Sender<ExitOutcome>),
     /// 退出前尽力补发，结果通过 oneshot 回来（只有测试用它观测补发结果）。
     #[cfg(test)]
     Flush(oneshot::Sender<FlushOutcome>),
     /// 进程退出：落盘后结束任务。
     Shutdown,
+    /// 测试：把一条与本会话无关的进度塞进补发队列（模拟旧的永久失败项）。
+    #[cfg(test)]
+    QueueForTest(PlaybackProgress),
 }
 
 /// 界面侧的句柄（`Send`，可以留在主线程结构里）。
 pub(crate) struct Progress {
     commands: Option<UnboundedSender<Command>>,
+    /// 测试：`flush()`（`cfg(test)`）用它 `block_on`；生产路径不在界面线程等上报。
+    #[cfg_attr(not(test), allow(dead_code))]
     runtime: Handle,
     /// `Tick` 的门控（见 [`TickGate`]）。
     gate: Arc<TickGate>,
@@ -420,21 +447,20 @@ impl Progress {
                             .submit(sink.as_ref(), ProgressTrigger::Exit, &progress)
                             .await;
                         worker_gate.schedule(progress.session_seq, reporter.next_tick_at());
-                        let stopped = match sink.stop(&progress).await {
-                            Ok(()) => true,
-                            Err(error) => {
-                                tracing::warn!(?error, "结束会话上报失败（续播点可能不准）");
-                                false
-                            }
+                        let result = match outcome {
+                            ReportOutcome::Sent => match sink.stop(&progress).await {
+                                Ok(()) => ExitOutcome::Sent,
+                                Err(error) => {
+                                    tracing::warn!(?error, "结束会话上报失败（续播点可能不准）");
+                                    ExitOutcome::StopFailed(error)
+                                }
+                            },
+                            _ => ExitOutcome::NotSent,
                         };
-                        // 失败项落盘（与退出前的 Flush 同一个动作），但**不**把补发成功
-                        // 当成“这一次 Exit 已经送达”。
-                        let flushed = reporter.flush(sink.as_ref()).await;
-                        let reported = matches!(outcome, ReportOutcome::Sent)
-                            && stopped
-                            && flushed.failed == 0
-                            && flushed.queued == 0;
-                        let _ = reply.send(reported);
+                        // 补发是 best-effort：只把旧失败项落盘，**不**影响这一次的判定
+                        // （队列里与本会话无关的永久失败项不能让上层放弃回拉）。
+                        let _ = reporter.flush(sink.as_ref()).await;
+                        let _ = reply.send(result);
                     }
                     Command::Release => {
                         // 只放行 reporter，不动界面侧门控：同一个边沿上已经由
@@ -450,6 +476,13 @@ impl Progress {
                         let outcome = reporter.flush(sink.as_ref()).await;
                         // 接收端可能已经不等了（超时），忽略发送失败。
                         let _ = reply.send(outcome);
+                    }
+                    #[cfg(test)]
+                    Command::QueueForTest(progress) => {
+                        // 用一次 `Tick` 让 reporter 自己把这条（失败的）进度放进补发队列。
+                        let _ = reporter
+                            .submit(sink.as_ref(), ProgressTrigger::Tick, &progress)
+                            .await;
                     }
                     Command::Shutdown => {
                         let outcome = reporter.flush(sink.as_ref()).await;
@@ -504,36 +537,20 @@ impl Progress {
         sent
     }
 
-    /// 退出播放：提交一次 `Exit`（含 `stop`）并**等它真正处理完**，返回服务端是否
-    /// 接受了这条进度与结束会话请求。
+    /// 退出播放：非阻塞地提交一次 `Exit`（含 `stop`），返回完成信号。
     ///
-    /// 判据在 worker 里（[`Command::ExitAndWait`]）：`report` 必须是 `Sent`、`stop`
-    /// 必须成功、补发队列必须清空。`false` 表示没有上报通道（离线 / 进程退出中）、
-    /// 超时、或进度进了补发队列——这时**不能**回拉服务端续播点，否则会拿回旧值。
-    ///
-    /// 等待有界（[`FLUSH_TIMEOUT`]）：用户在等页面退出，卡一下可以接受。
-    pub(crate) fn submit_exit_and_wait(&self, progress: PlaybackProgress) -> bool {
-        let Some(commands) = &self.commands else {
-            return false;
-        };
+    /// **不在界面线程上等**：`receiver` 交给后台任务 `await`（带超时）。判据在
+    /// worker 里（[`Command::ExitAndWait`]）：本会话 `report` 必须是 `Sent`、`stop`
+    /// 必须成功；补发队列的旧失败项不影响它。`None` 表示没有上报通道（离线 /
+    /// 进程退出中），上层据此跳过回拉。
+    pub(crate) fn submit_exit(
+        &self,
+        progress: PlaybackProgress,
+    ) -> Option<oneshot::Receiver<ExitOutcome>> {
+        let commands = self.commands.as_ref()?;
         let (reply, wait) = oneshot::channel();
-        if commands
-            .send(Command::ExitAndWait(progress, reply))
-            .is_err()
-        {
-            return false;
-        }
-        match self
-            .runtime
-            .block_on(async { tokio::time::timeout(FLUSH_TIMEOUT, wait).await })
-        {
-            Ok(Ok(reported)) => reported,
-            Ok(Err(_)) => false,
-            Err(_) => {
-                tracing::warn!("退出播放的进度上报超时，跳过服务端回拉（避免读到旧续播点）");
-                false
-            }
-        }
+        commands.send(Command::ExitAndWait(progress, reply)).ok()?;
+        Some(wait)
     }
 
     /// 现在值得提交一条定时进度（[`ProgressTrigger::Tick`]）吗。
@@ -593,6 +610,14 @@ impl Progress {
         }
     }
 
+    /// 测试：把一条与本会话无关的进度塞进补发队列。
+    #[cfg(test)]
+    pub(crate) fn queue_progress_for_test(&self, progress: PlaybackProgress) {
+        if let Some(commands) = &self.commands {
+            let _ = commands.send(Command::QueueForTest(progress));
+        }
+    }
+
     /// 测试：`flush()` 被调用过几次。换片路径必须是 0。
     #[cfg(test)]
     pub(crate) fn flush_count(&self) -> usize {
@@ -623,6 +648,24 @@ mod tests {
         assert!(!is_transient(&ProviderError::NotFound));
     }
 
+    /// `stop` 的鉴权错误映射：NoToken / 403 都只是普通失败（不是登录过期），
+    /// 只有 401 是 `Unauthorized`（由上层 `local.mark_expired()`）。
+    #[tokio::test]
+    async fn stop_auth_errors_are_classified() {
+        for (failure, expected) in [
+            (StopFailure::NoToken, ReportError::Rejected),
+            (StopFailure::Forbidden, ReportError::Rejected),
+            (StopFailure::Unauthorized, ReportError::Unauthorized),
+        ] {
+            let provider = Arc::new(FakeProvider::stop_failing(failure));
+            let sink = ProviderSink::new(provider as Arc<dyn MediaProvider>);
+            assert_eq!(
+                sink.stop(&progress_at("item-1", 1, 10)).await,
+                Err(expected)
+            );
+        }
+    }
+
     /// 门控按上报间隔放电，但**换会话立刻放行**：新会话的第一条进度不能
     /// 因为上一会话刚报过就被按住一个间隔。
     #[test]
@@ -650,6 +693,15 @@ mod tests {
         session: Mutex<Option<String>>,
         /// 每次 `report_stopped` **发送那一刻**实际解析到的会话标识。
         stopped_sessions: Mutex<Vec<Option<String>>>,
+        /// `report_stopped` 要返回的错误（`None` = 成功）。
+        stop_failure: Mutex<Option<StopFailure>>,
+    }
+
+    #[derive(Clone, Copy)]
+    enum StopFailure {
+        NoToken,
+        Unauthorized,
+        Forbidden,
     }
 
     impl FakeProvider {
@@ -674,6 +726,15 @@ mod tests {
             match provider.start_failures.lock() {
                 Ok(mut guard) => *guard = times,
                 Err(poisoned) => *poisoned.into_inner() = times,
+            }
+            provider
+        }
+
+        fn stop_failing(failure: StopFailure) -> Self {
+            let provider = Self::default();
+            match provider.stop_failure.lock() {
+                Ok(mut guard) => *guard = Some(failure),
+                Err(poisoned) => *poisoned.into_inner() = Some(failure),
             }
             provider
         }
@@ -796,6 +857,17 @@ mod tests {
         }
 
         async fn report_stopped(&self, progress: &PlaybackProgress) -> Result<(), ProviderError> {
+            let failure = match self.stop_failure.lock() {
+                Ok(guard) => *guard,
+                Err(poisoned) => *poisoned.into_inner(),
+            };
+            if let Some(failure) = failure {
+                return Err(match failure {
+                    StopFailure::NoToken => ProviderError::NoToken,
+                    StopFailure::Unauthorized => ProviderError::Unauthorized,
+                    StopFailure::Forbidden => ProviderError::Forbidden,
+                });
+            }
             Self::recorded(&self.stopped, progress);
             // 和真 provider 一样：**发送这一刻**才解析会话标识（进度里带了就用它，
             // 没带才退回"这个条目最近一次"的记录）。

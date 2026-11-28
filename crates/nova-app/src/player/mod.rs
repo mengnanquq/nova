@@ -53,6 +53,7 @@ use crate::error::AppError;
 use crate::local::Local;
 
 pub(crate) use capture::Options as CaptureOptions;
+pub(crate) use sink::ExitOutcome;
 
 /// tick 间隔：60 fps 的视频需要 ≤16ms 的驱动；8ms 让 watchdog 与事件泵足够及时。
 pub(crate) const TICK_INTERVAL: Duration = Duration::from_millis(8);
@@ -704,13 +705,13 @@ pub(crate) type CaptureSlot = Rc<RefCell<Option<capture::Outcome>>>;
 
 /// 结束会话时的收尾方式（[`Player::end_session`]）。
 ///
-/// 两者的区别只在**要不要在界面线程上有界地等一次补发**：换片一秒都不能停，
-/// 离开播放页则可以等（补发结果直接决定下次的续播点）。
+/// 两者的区别只在**要不要把 `Exit` 的完成信号交给调用方**：换片一秒都不能停，
+/// 离开播放页则把它交给后台任务等待（界面线程不阻塞）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SessionEnd {
     /// 换片：引擎先停，进度交给 worker 异步补发。
     Switch,
-    /// 离开播放页：有界等待一次补发（`sink::FLUSH_TIMEOUT`）。
+    /// 离开播放页：提交 `Exit` 并把完成信号交给后台任务。
     Exit,
 }
 
@@ -1712,11 +1713,13 @@ impl Player {
     /// 推送的视图，缓冲期它就是上一部片子的位置或 0）。现在只提交
     /// `Session::reportable_position()`：本次打开还没出过画面就一条也不发。
     ///
-    /// 返回值：退出这一次的进度（`Exit` + `stop`）是否**真的**被服务端接受了。
-    /// `false` = 没上报通道 / 超时 / 进了补发队列。上层据此决定要不要回拉服务端
-    /// 续播点（失败时回拉会拿到旧值）。
-    pub(crate) fn exit(&mut self, _ui_position: Duration) -> bool {
-        let reported = self.end_session(SessionEnd::Exit);
+    /// 返回值是 `Exit` 的完成信号（后台任务 `await` 它，界面线程不等）：上层据此
+    /// 决定要不要回拉服务端续播点（没送达时回拉会拿到旧值）。
+    pub(crate) fn exit(
+        &mut self,
+        _ui_position: Duration,
+    ) -> Option<tokio::sync::oneshot::Receiver<ExitOutcome>> {
+        let exit = self.end_session(SessionEnd::Exit);
         // 会话级的错误也属于这次播放：退出播放页必须一并收尾。只 `session.reset()`
         // 不够——起播早退（没有服务器 / 条目不在缓存）走的是 `fail()` 设置的
         // `self.error`，不清理就会一直被调试通道读成「当前错误」，进另一个条目的
@@ -1746,15 +1749,18 @@ impl Player {
         view.reset_session();
         self.pending_view = Some(view);
         self.dirty = true;
-        reported
+        exit
     }
 
     /// 结束当前会话：停引擎、提交一次 `Exit` 进度（服务端据此把续播点落盘并收到
-    /// `stop`），然后按 [`SessionEnd`] 决定要不要有界地等一次补发。
+    /// `stop`），然后按 [`SessionEnd`] 决定要不要把完成信号交回调用方（后台 await）。
     ///
     /// 退出播放页（[`Player::exit`]）与换片（[`Player::begin`] 里已有会话）都走这里。
     /// 换片以前只 `session.reset()`：旧会话最后一段进度既没提交，服务端也收不到 `stop`。
-    fn end_session(&mut self, how: SessionEnd) -> bool {
+    fn end_session(
+        &mut self,
+        how: SessionEnd,
+    ) -> Option<tokio::sync::oneshot::Receiver<ExitOutcome>> {
         // **顺序**：先停引擎再提交进度。
         //
         // 以前是「提交 → 有界等待补发 → pause」：换片时界面线程被 `flush()` 的
@@ -1763,23 +1769,11 @@ impl Player {
         self.host.borrow_mut().pause(&runtime);
 
         let progress = self.build_progress();
-        let reported = match how {
-            // 离开播放页：**有界等待**这一次 `Exit`（`report` + `stop`）真正处理完，
-            // 完成信号是 worker 的 oneshot（不是 sleep，也不是只看补发队列）。
-            // 续播点由服务端按它自己的阈值裁剪，本地无法复刻，所以这里不写本地缓存；
-            // 上层拿到 `true` 后再回拉一次 `item()`，以服务端为准。
-            SessionEnd::Exit => match progress {
-                Some(progress) => {
-                    let reported = self.progress.submit_exit_and_wait(progress);
-                    if reported {
-                        tracing::info!("结束播放会话：退出进度已送达服务端");
-                    } else {
-                        tracing::info!("结束播放会话：退出进度未确认送达，跳过服务端回拉");
-                    }
-                    reported
-                }
-                None => false,
-            },
+        let exit = match how {
+            // 离开播放页：只**提交**这一次 `Exit`（`report` + `stop`），把完成信号交给
+            // 调用方在后台 `await`——界面线程不 `block_on`。续播点由服务端按它自己的
+            // 阈值裁剪，本地无法复刻，所以这里不写本地缓存。
+            SessionEnd::Exit => progress.and_then(|progress| self.progress.submit_exit(progress)),
             // 换片：界面线程一秒都不能停——用户在等着看新片。`Exit` 交给 worker 就是
             // fire-and-forget（worker 会先 `stop` 再补发积压），不回拉、不等待。
             SessionEnd::Switch => {
@@ -1790,11 +1784,11 @@ impl Player {
                     submitted,
                     "结束播放会话：进度已交给上报 worker（换片不等待补发）"
                 );
-                false
+                None
             }
         };
         self.session.reset();
-        reported
+        exit
     }
 
     /// 进程退出前的收尾（落盘补发文件）。
@@ -2017,6 +2011,12 @@ impl Player {
         sink: Arc<dyn nova_playback::ProgressSink>,
     ) {
         self.progress = sink::Progress::for_test(local, runtime, sink);
+    }
+
+    /// 测试：往上报队列里塞一条与本会话无关的失败项。
+    #[cfg(test)]
+    pub(crate) fn queue_progress_for_test(&mut self, progress: nova_core::PlaybackProgress) {
+        self.progress.queue_progress_for_test(progress);
     }
 
     /// 测试：开一个有**起播目标**与给定位置的占位会话。
