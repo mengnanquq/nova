@@ -411,6 +411,9 @@ impl Progress {
                         // 只放行 reporter，不动界面侧门控：同一个边沿上已经由
                         // `TickGate::release` 放行过，随后那一条 `Submit(Tick, ..)`
                         // 提交完会照常把门控重算一遍。
+                        // 放行那一拍的 Submit 绕过 `tick_due`（`Player::session_ticks`），
+                        // 所以 worker 晚到的旧 `next_tick_at` 回写盖不掉这次放行；
+                        // 不要把那一拍改回 `tick_due` 门控。
                         reporter.release_once();
                     }
                     Command::Flush(reply) => {

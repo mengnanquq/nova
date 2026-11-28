@@ -894,10 +894,8 @@ mod tests {
         assert_eq!(sink.count(), 2);
     }
 
-    /// backlog：暂停期间被去重的 `Tick` 把门控一直往后顺延，恢复播放后的第一条定时
-    /// 上报本来最晚要等满一个间隔。`release_once` 让恢复的边沿放行一拍。
-    ///
-    /// 修前：恢复后那一拍是 `Skipped`（续播点最多落后一个间隔）。
+    /// 暂停期间被去重的 `Tick` 把门控一直往后顺延；`release_once` 让恢复的边沿放行一拍，
+    /// 恢复后的第一条定时上报不用等满一个间隔。
     #[tokio::test]
     async fn resume_releases_the_next_tick_once() {
         let (mut reporter, clock) = reporter();
@@ -968,6 +966,42 @@ mod tests {
             clock.now() + Duration::from_secs(10)
         );
         assert_eq!(sink.count(), before + 1);
+    }
+
+    /// 放行被去重吃掉之后不会顺延：恢复那一拍位置没变（被去重），放行就此作废，
+    /// 之后的 `Tick` 回到常规间隔，不会在某个不该发的时候被放出去。
+    #[tokio::test]
+    async fn release_consumed_by_dedupe_does_not_carry_over() {
+        let (mut reporter, clock) = reporter();
+        let sink = RecordingSink::new();
+
+        assert_eq!(
+            reporter
+                .submit(&sink, ProgressTrigger::Pause, &progress(9, true))
+                .await,
+            ReportOutcome::Sent
+        );
+        let before = sink.count();
+
+        // 恢复边沿放行，但那一拍的进度与上一条完全相同 → 去重，放行被取走。
+        reporter.release_once();
+        assert_eq!(
+            reporter
+                .submit(&sink, ProgressTrigger::Tick, &progress(9, true))
+                .await,
+            ReportOutcome::Skipped
+        );
+
+        // 位置变了、但还不到间隔：不能再借那次放行发出去。
+        clock.advance(Duration::from_secs(1));
+        assert_eq!(
+            reporter
+                .submit(&sink, ProgressTrigger::Tick, &progress(10, false))
+                .await,
+            ReportOutcome::Skipped,
+            "被去重吃掉的放行不能顺延到下一拍"
+        );
+        assert_eq!(sink.count(), before);
     }
 
     /// 反复暂停 / 恢复：每次恢复最多放行一条，不能变成“每拍一条”。
