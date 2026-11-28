@@ -242,6 +242,15 @@ impl TickGate {
     fn sent(&self, session_seq: u64) {
         self.schedule(session_seq, self.clock.now() + self.interval);
     }
+
+    /// 恢复播放（暂停 / 缓冲 → 播放）：放行**下一拍**，不等间隔。
+    ///
+    /// 判据仍然只有 worker 里的 reporter 一份（[`ProgressReporter::release_once`]）；
+    /// 这里只是把"下一次可以提交"的时刻提前到此刻，让同一拍的那条 `Tick` 真的进
+    /// worker（见 [`Progress::release_tick`]）。
+    fn release(&self, session_seq: u64) {
+        self.schedule(session_seq, self.clock.now());
+    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -255,6 +264,8 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 enum Command {
     /// 到点了，报一次。
     Submit(ProgressTrigger, PlaybackProgress),
+    /// 恢复播放：放行下一次 `Tick`（不计上报间隔）。
+    Release,
     /// 退出前尽力补发，结果通过 oneshot 回来。
     Flush(oneshot::Sender<FlushOutcome>),
     /// 进程退出：落盘后结束任务。
@@ -396,6 +407,12 @@ impl Progress {
                             }
                         }
                     }
+                    Command::Release => {
+                        // 只放行 reporter，不动界面侧门控：同一个边沿上已经由
+                        // `TickGate::release` 放行过，随后那一条 `Submit(Tick, ..)`
+                        // 提交完会照常把门控重算一遍。
+                        reporter.release_once();
+                    }
                     Command::Flush(reply) => {
                         let outcome = reporter.flush(sink.as_ref()).await;
                         // 接收端可能已经不等了（超时），忽略发送失败。
@@ -460,6 +477,22 @@ impl Progress {
     /// `submit` 一定被判成 `Skipped`，调不调都一样，只会白刷一条 debug 日志。
     pub(crate) fn tick_due(&self, session_seq: u64) -> bool {
         self.commands.is_some() && self.gate.due(session_seq)
+    }
+
+    /// 恢复播放（暂停 / 缓冲 → 播放）：放行**下一拍**定时上报。
+    ///
+    /// 两处门都要放：界面侧的 [`TickGate`] 决定这一拍要不要 `submit`，worker 里的
+    /// [`ProgressReporter`] 决定提交后真不真的发出去。两边都只是"放行一次"，
+    /// 间隔 / 去重的判据仍然只有 reporter 一份（[`ProgressReporter::release_once`]）。
+    ///
+    /// 两条消息走同一个通道，`Release` 先发：unbounded 通道保序，worker 一定先放行
+    /// 再处理紧跟着的那一拍。
+    pub(crate) fn release_tick(&self, session_seq: u64) {
+        let Some(commands) = &self.commands else {
+            return;
+        };
+        self.gate.release(session_seq);
+        let _ = commands.send(Command::Release);
     }
 
     /// 退出前尽力补发；最多等 [`FLUSH_TIMEOUT`]。

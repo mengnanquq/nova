@@ -250,9 +250,15 @@ player 的每拍（8ms）先问 `Progress::tick_due`，不到上报间隔（默�
 `outcome=Skipped` 只在"位置没动被去重"或"补发退避还没到期"时按同一个间隔出现，
 不会每拍一条。
 暂停 / 切轨 / seek / 退出照样立即上报（`trigger=Pause` / `TrackChange` / `Seek` / `Exit`）。
-暂停或缓冲期间被去重的 Tick 也会顺延门控：恢复播放后的第一条定时上报最晚在一个间隔后发出，
-所以进程在恢复播放后、下一次上报前被强行杀掉时，服务端续播点最多落后一个间隔
-（暂停点本身已由 `Pause` 立即上报；正常退出有 `Exit` 补交，不受影响）。
+暂停或缓冲期间被去重 / 被取走的 Tick 会让门控一直往后顺延，所以**恢复播放**（`Paused` /
+`Buffering` → `Playing`）的那个边沿显式放行一次：player 调 `Progress::release_tick`，
+界面侧门控（`TickGate::release`）与上报 worker 里的 `ProgressReporter::release_once` 各放行一条。
+恢复后的第一条定时上报就在下一拍（约 8ms，远小于 1 秒）发出，不再等满一个间隔；
+所以“恢复播放后、下一次上报前进程被强杀”丢掉的不再是一个间隔的播放进度。
+放行只作用于一条（反复暂停 / 恢复不会刷屏），恢复后本次打开还没出过画面时
+（`Session::reportable_position()` 为 `None`）那一拍一条都不发、放行留到出画之后——
+不会为了补这一条发出 `Progress@0`。间隔与去重的判据仍然只在 `ProgressReporter` 一份。
+（暂停点本身已由 `Pause` 立即上报；正常退出有 `Exit` 补交，不受影响。）
 
 ## 用 `targets` + `sweep` 找"死按钮"
 

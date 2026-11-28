@@ -779,6 +779,13 @@ pub(crate) struct Player {
     capture: Option<capture::Capture>,
     /// 首帧是否已经到过（捕获计时起点）。
     saw_first_frame: bool,
+    /// 上一次 `session_ticks` 看到的会话状态（用来认“暂停 / 缓冲 → 播放”的边沿）。
+    last_session_state: SessionState,
+    /// 恢复播放的放行还没用掉（见 [`sink::Progress::release_tick`]）。
+    ///
+    /// 留到真能上报的那一拍再用：缓冲恢复但本次打开还没出画面时 `build_progress`
+    /// 给 `None`，这一拍不能上报 `Progress@0`（见 `Session::reportable_position`）。
+    tick_release: bool,
     /// 取直链结果的投递入口（`retry` 重走准备流程时用）。
     post: Option<Post>,
     last_push: Instant,
@@ -857,6 +864,8 @@ impl Player {
             provider: None,
             capture: capture_options.map(capture::Capture::new),
             saw_first_frame: false,
+            last_session_state: SessionState::Idle,
+            tick_release: false,
             post: None,
             last_push: Instant::now(),
             dirty: true,
@@ -923,6 +932,8 @@ impl Player {
         self.play_session_id = None;
         self.error = None;
         self.saw_first_frame = false;
+        self.last_session_state = SessionState::Idle;
+        self.tick_release = false;
         self.request = None;
         self.auto_retry = 0;
         self.retry_at = None;
@@ -1177,6 +1188,20 @@ impl Player {
 
     fn session_ticks(&mut self) {
         let state = self.session.state();
+        // 暂停 / 缓冲 → 播放：恢复播放的边沿。门控在暂停期间被去重的 Tick 一直往后
+        // 顺延，恢复后的第一条定时上报本来最晚要等满一个间隔；这个边沿让下一拍
+        // 直接放行（间隔 / 去重的判据仍在 `ProgressReporter` 里，这里不放任何间隔）。
+        if self.last_session_state != state {
+            if state == SessionState::Playing
+                && matches!(
+                    self.last_session_state,
+                    SessionState::Paused | SessionState::Buffering
+                )
+            {
+                self.tick_release = true;
+            }
+            self.last_session_state = state;
+        }
         if !self.saw_first_frame
             && matches!(
                 state,
@@ -1194,12 +1219,16 @@ impl Player {
             self.dirty = true;
         }
         let progress = self.build_progress();
-        if let Some(progress) = progress
-            && self.progress.tick_due(progress.session_seq)
-        {
-            // 只有到了上报间隔（或补发退避到期）才提交：这一拍（8ms）提交上去的
-            // 进度，reporter 也只会判成 `Skipped`，白刷一条 debug 日志。
-            self.progress.submit(ProgressTrigger::Tick, progress);
+        if let Some(progress) = progress {
+            if std::mem::take(&mut self.tick_release) {
+                // 恢复播放：门控与 reporter 各放行一次，这一拍就交上去。
+                self.progress.release_tick(progress.session_seq);
+                self.progress.submit(ProgressTrigger::Tick, progress);
+            } else if self.progress.tick_due(progress.session_seq) {
+                // 只有到了上报间隔（或补发退避到期）才提交：这一拍（8ms）提交上去的
+                // 进度，reporter 也只会判成 `Skipped`，白刷一条 debug 日志。
+                self.progress.submit(ProgressTrigger::Tick, progress);
+            }
         }
     }
 
@@ -2854,6 +2883,121 @@ mod tests {
             "10 秒内实际上报次数必须有上限（实际 {reports} 次）"
         );
         assert!(reports >= 1, "进度仍然要真的上报，不能因为门控就不报了");
+    }
+
+    /// 暂停期间的 `Tick` 全被指纹去重，门控（`Progress::tick_due` / `next_tick_at`）
+    /// 因此一直往后顺延；恢复播放的边沿必须放行一拍。
+    ///
+    /// 修前：暂停 30 秒再恢复，第一条定时上报要等满一个间隔（默认 10 秒）；进程在那
+    /// 之前被强杀，服务端的续播点就落后一个间隔。
+    #[test]
+    fn resuming_playback_reports_a_tick_right_away() {
+        let (_dir, local, mut player, runtime) = switch_fixture();
+        let recorder = Arc::new(RecordingSink::default());
+        let clock = Arc::new(ManualClock::new());
+        player.progress = sink::Progress::for_test_with_clock(
+            &local,
+            runtime.handle(),
+            Arc::clone(&recorder) as Arc<dyn ProgressSink>,
+            clock.clone(),
+        );
+
+        let post: Post = Arc::new(|_| {});
+        player.begin("a", None, None, &post);
+        player.target = player.pending.take();
+        player.request = Some(OpenRequest::new("http://127.0.0.1:1/Videos/a/stream"));
+        player.session.handle(EngineEvent::FirstFrame);
+
+        let step = Duration::from_millis(8);
+        // 播 1 秒：首拍就把第一条进度报上去。
+        for _ in 0..125 {
+            clock.advance(step);
+            player.session.advance_position(step);
+            player.session_ticks();
+        }
+        player.progress.flush();
+        let playing = recorder.reports().len();
+        assert!(playing >= 1, "用例前提：播放中要有进度上报");
+
+        // 暂停 30 秒：位置不动，每拍 `Tick` 都被去重，门控顺延满一个间隔。
+        player.set_playing(false);
+        assert_eq!(player.session.state(), SessionState::Paused);
+        for _ in 0..3750 {
+            clock.advance(step);
+            player.session_ticks();
+        }
+        player.progress.flush();
+        let paused = recorder.reports().len();
+
+        // 恢复播放：下一拍就要上报，不等满一个间隔。
+        player.set_playing(true);
+        assert_eq!(player.session.state(), SessionState::Playing);
+        clock.advance(step);
+        player.session.advance_position(step);
+        player.session_ticks();
+        player.progress.flush();
+
+        let reports = recorder.reports();
+        assert_eq!(
+            reports.len(),
+            paused + 1,
+            "恢复播放后必须立刻多一条 Tick 上报（修前暂停 30 秒后这里一条也发不出去）"
+        );
+        let (_, position) = reports.last().expect("恢复后的上报");
+        assert!(
+            *position >= Duration::from_secs(1),
+            "上报的必须是恢复后的位置（{position:?}）"
+        );
+    }
+
+    /// 缓冲恢复但本次打开还没出过首帧：这一拍一条都不许提交（`Progress@0` 会把服务端
+    /// 已有的续播点写坏，见 `Session::reportable_position`）。
+    #[test]
+    fn resuming_from_buffering_without_a_first_frame_reports_nothing() {
+        let (_dir, local, mut player, runtime) = switch_fixture();
+        let recorder = Arc::new(RecordingSink::default());
+        let clock = Arc::new(ManualClock::new());
+        player.progress = sink::Progress::for_test_with_clock(
+            &local,
+            runtime.handle(),
+            Arc::clone(&recorder) as Arc<dyn ProgressSink>,
+            clock.clone(),
+        );
+
+        let post: Post = Arc::new(|_| {});
+        player.begin("a", None, None, &post);
+        player.target = player.pending.take();
+        player.request = Some(OpenRequest::new("http://127.0.0.1:1/Videos/a/stream"));
+
+        // 起播缓冲：`Opening → Buffering → Playing`，但一直没有首帧。
+        let step = Duration::from_millis(8);
+        player.session.handle(EngineEvent::Buffering(true));
+        clock.advance(step);
+        player.session_ticks();
+        player.session.handle(EngineEvent::Buffering(false));
+        assert_eq!(player.session.state(), SessionState::Playing);
+        assert!(
+            player.session.reportable_position().is_none(),
+            "用例前提：还没出画"
+        );
+        for _ in 0..3 {
+            clock.advance(step);
+            player.session_ticks();
+        }
+        player.progress.flush();
+        assert_eq!(
+            player.progress.submit_count(),
+            0,
+            "没有可信位置，一条都不能提交"
+        );
+        assert!(recorder.reports().is_empty(), "缓冲恢复不能上报 Progress@0");
+
+        // 首帧到了之后才允许上报（位置从这一刻起才属于本次会话）。
+        player.session.handle(EngineEvent::FirstFrame);
+        clock.advance(step);
+        player.session_ticks();
+        player.progress.flush();
+        assert_eq!(recorder.reports().len(), 1, "出画之后这一拍就要上报");
     }
 
     /// 记录上报调用的假 sink（换片收尾必须能被观测到）。

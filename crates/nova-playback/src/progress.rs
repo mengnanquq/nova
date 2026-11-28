@@ -181,6 +181,8 @@ pub struct ProgressReporter {
     /// [`Self::next_tick_at`] 用它给被去重 / 被丢弃的 `Tick` 兜底：那些情况不更新
     /// `last_report_at`，只看它的话门控会一直开着。
     last_tick_at: Option<Instant>,
+    /// 恢复播放的放行还没用掉（[`Self::release_once`]）：下一次 `Tick` 不计上报间隔。
+    release_pending: bool,
 }
 
 impl ProgressReporter {
@@ -196,7 +198,21 @@ impl ProgressReporter {
             last_target: None,
             last_report_at: None,
             last_tick_at: None,
+            release_pending: false,
         }
+    }
+
+    /// 会话从暂停 / 缓冲回到播放：让**下一次** `Tick` 不计上报间隔，立刻放行一次。
+    ///
+    /// 为什么需要：暂停 / 缓冲期间位置不变，`Tick` 会被指纹去重掉，而
+    /// [`Self::next_tick_at`] 靠 `last_tick_at` 顺延，恢复播放后的第一条定时上报
+    /// 因此最晚要等满一个间隔。进程若在那之前被强杀，服务端续播点就落后一个间隔
+    /// （暂停点本身已由 `ProgressTrigger::Pause` 立即上报，所以丢的只是这一段）。
+    ///
+    /// 一次调用只放行一条：标记在 [`Self::submit`] 处理 `Tick` 时取走，反复暂停 /
+    /// 恢复不会刷屏。判据（间隔、去重）仍然只有这一处，调用方不用自己算间隔。
+    pub fn release_once(&mut self) {
+        self.release_pending = true;
     }
 
     /// 设置补发文件路径（通常是 `<data>/pending-progress.json`）。
@@ -235,6 +251,8 @@ impl ProgressReporter {
     /// 调用方的心跳可能远快于上报间隔（播放器每 8ms 一拍）：早于这个时刻的
     /// `submit(Tick, ..)` 一定被判成 [`ReportOutcome::Skipped`]，只会白刷日志。
     ///
+    /// - 刚被 [`Self::release_once`] 放行（恢复播放）：立刻可发，这一条就是用来把
+    ///   暂停期间顺延掉的间隔补回来的；
     /// - 队列里有发不出去的上报时按退避时刻：补发是搭 `Tick` 的车走的，门控不能把它往后推；
     /// - 否则取"上一次成功上报"与"上一次提交 `Tick`"里更晚的那个再加一个间隔。
     ///   两者都要看：成功时刻比提交时刻晚（请求有耗时），而被去重 / 被丢弃的那一次
@@ -244,6 +262,10 @@ impl ProgressReporter {
     /// 新会话（换片 / 重播）不在这里判断：新会话的第一条进度必须立刻放行，
     /// 这件事由调用方的门控按 [`PlaybackProgress::session_seq`] 处理。
     pub fn next_tick_at(&self) -> Instant {
+        // 恢复播放的放行（[`Self::release_once`]）：这一拍立刻值得提交。
+        if self.release_pending {
+            return self.clock.now();
+        }
         if let Some(retry) = self.next_retry_at {
             return retry;
         }
@@ -262,6 +284,17 @@ impl ProgressReporter {
     /// 去重规则：位置与状态都没变就不重复上报（`Exit` 除外），且只在**同一个会话**
     /// 内比较——换片或重播后新会话的第一条上报一定放行。定时驱动还要额外满足上报间隔。
     pub fn should_report(&self, trigger: ProgressTrigger, progress: &PlaybackProgress) -> bool {
+        self.should_report_released(trigger, progress, false)
+    }
+
+    /// 同上；`released` = 这一拍是恢复播放放行的（[`Self::release_once`]），
+    /// 不看上报间隔。去重照旧：位置与状态都没变的那一拍仍然跳过。
+    fn should_report_released(
+        &self,
+        trigger: ProgressTrigger,
+        progress: &PlaybackProgress,
+        released: bool,
+    ) -> bool {
         if trigger == ProgressTrigger::Exit {
             return true;
         }
@@ -271,7 +304,7 @@ impl ProgressReporter {
         if self.last_attempt == Some(Fingerprint::of(progress)) {
             return false;
         }
-        if trigger == ProgressTrigger::Tick {
+        if trigger == ProgressTrigger::Tick && !released {
             return match self.last_report_at {
                 Some(at) => self.clock.now().saturating_duration_since(at) >= self.interval,
                 None => true,
@@ -294,11 +327,16 @@ impl ProgressReporter {
         trigger: ProgressTrigger,
         progress: &PlaybackProgress,
     ) -> ReportOutcome {
-        if trigger == ProgressTrigger::Tick {
+        // 恢复播放的放行只作用于这一拍：不论最后发没发出去都在这里取走，
+        // 免得反复暂停 / 恢复时刷屏（`last_tick_at` 已经顺延了门控）。
+        let released = if trigger == ProgressTrigger::Tick {
             // 门控（[`Self::next_tick_at`]）靠它顺延：被去重 / 被丢弃时 `last_report_at`
             // 不动，只看成功时刻会让调用方每一拍都来问一次。
             self.last_tick_at = Some(self.clock.now());
-        }
+            std::mem::take(&mut self.release_pending)
+        } else {
+            false
+        };
 
         // 定时驱动时顺带补发，这样调用方不需要额外的定时任务。
         let drained = if trigger == ProgressTrigger::Exit {
@@ -327,7 +365,7 @@ impl ProgressReporter {
             };
         }
 
-        if !self.should_report(trigger, progress) {
+        if !self.should_report_released(trigger, progress, released) {
             return ReportOutcome::Skipped;
         }
         self.mark_attempt(progress);
@@ -854,6 +892,139 @@ mod tests {
             ReportOutcome::Sent
         );
         assert_eq!(sink.count(), 2);
+    }
+
+    /// backlog：暂停期间被去重的 `Tick` 把门控一直往后顺延，恢复播放后的第一条定时
+    /// 上报本来最晚要等满一个间隔。`release_once` 让恢复的边沿放行一拍。
+    ///
+    /// 修前：恢复后那一拍是 `Skipped`（续播点最多落后一个间隔）。
+    #[tokio::test]
+    async fn resume_releases_the_next_tick_once() {
+        let (mut reporter, clock) = reporter();
+        let sink = RecordingSink::new();
+
+        assert_eq!(
+            reporter
+                .submit(&sink, ProgressTrigger::Tick, &progress(0, false))
+                .await,
+            ReportOutcome::Sent
+        );
+        // 播到 9 秒暂停：`Pause` 立即上报。
+        clock.advance(Duration::from_secs(9));
+        assert_eq!(
+            reporter
+                .submit(&sink, ProgressTrigger::Pause, &progress(9, true))
+                .await,
+            ReportOutcome::Sent
+        );
+
+        // 暂停 30 秒，每 10 秒一拍 `Tick`：位置没变，全被去重，门控一直顺延。
+        for _ in 0..3 {
+            clock.advance(Duration::from_secs(10));
+            assert_eq!(
+                reporter
+                    .submit(&sink, ProgressTrigger::Tick, &progress(9, true))
+                    .await,
+                ReportOutcome::Skipped
+            );
+        }
+        assert_eq!(
+            reporter.next_tick_at(),
+            clock.now() + Duration::from_secs(10),
+            "用例前提：恢复前门控被暂停期间的 Tick 顺延满一个间隔"
+        );
+
+        // 暂停中拖进度：`Seek` 立即上报，上报间隔也重新计时（刚报过，还不到 10s）。
+        assert_eq!(
+            reporter
+                .submit(&sink, ProgressTrigger::Seek, &progress(300, true))
+                .await,
+            ReportOutcome::Sent
+        );
+        let before = sink.count();
+
+        // 恢复播放的边沿：下一拍就提交，不等满间隔（门控被顺延、间隔又刚报过，
+        // 不放行的话两处都会挡住）。
+        reporter.release_once();
+        assert_eq!(reporter.next_tick_at(), clock.now(), "恢复后立刻可发");
+        assert_eq!(
+            reporter
+                .submit(&sink, ProgressTrigger::Tick, &progress(300, false))
+                .await,
+            ReportOutcome::Sent,
+            "恢复后的第一条定时上报不能等满一个间隔"
+        );
+        assert_eq!(sink.count(), before + 1);
+
+        // 只放行一次：紧接着的下一拍又回到常规间隔。
+        assert_eq!(
+            reporter
+                .submit(&sink, ProgressTrigger::Tick, &progress(301, false))
+                .await,
+            ReportOutcome::Skipped
+        );
+        assert_eq!(
+            reporter.next_tick_at(),
+            clock.now() + Duration::from_secs(10)
+        );
+        assert_eq!(sink.count(), before + 1);
+    }
+
+    /// 反复暂停 / 恢复：每次恢复最多放行一条，不能变成“每拍一条”。
+    #[tokio::test]
+    async fn repeated_pause_and_resume_release_once_per_resume() {
+        let (mut reporter, clock) = reporter();
+        let sink = RecordingSink::new();
+        assert_eq!(
+            reporter
+                .submit(&sink, ProgressTrigger::Tick, &progress(0, false))
+                .await,
+            ReportOutcome::Sent
+        );
+
+        for round in 0..5u64 {
+            let paused_at = round * 10 + 9;
+            clock.advance(Duration::from_secs(9));
+            assert_eq!(
+                reporter
+                    .submit(&sink, ProgressTrigger::Pause, &progress(paused_at, true))
+                    .await,
+                ReportOutcome::Sent
+            );
+            // 暂停 3 秒后的一拍 `Tick`：位置没变，被去重。
+            clock.advance(Duration::from_secs(3));
+            assert_eq!(
+                reporter
+                    .submit(&sink, ProgressTrigger::Tick, &progress(paused_at, true))
+                    .await,
+                ReportOutcome::Skipped
+            );
+
+            // 恢复：放行一条；紧接着的那一拍不再放行。
+            reporter.release_once();
+            assert_eq!(
+                reporter
+                    .submit(&sink, ProgressTrigger::Tick, &progress(paused_at, false))
+                    .await,
+                ReportOutcome::Sent,
+                "第 {} 次恢复必须立刻上报一条",
+                round + 1
+            );
+            assert_eq!(
+                reporter
+                    .submit(
+                        &sink,
+                        ProgressTrigger::Tick,
+                        &progress(paused_at + 1, false)
+                    )
+                    .await,
+                ReportOutcome::Skipped,
+                "一次恢复只能放行一条"
+            );
+        }
+
+        // 首报 1 条 + 每轮（暂停 1 条 + 恢复 1 条）= 11 条，没有额外刷屏。
+        assert_eq!(sink.count(), 1 + 5 * 2);
     }
 
     #[tokio::test]
