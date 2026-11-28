@@ -10,6 +10,24 @@ Nova 是一个开源的 Linux 桌面媒体中心，用来浏览和播放你自�
 > **状态：预发布。** 功能已经可以日常使用，但还没有正式版本，安装需要自己从源码构建。
 > 目前只支持 Linux 的 Wayland 会话，详见下文「已知限制」。
 
+## 截图
+
+首页：主推大图，下面依次是「继续观看」与「最近添加」。
+
+![首页：主推大图与继续观看、最近添加两行海报](docs/screenshots/home.jpg)
+
+<p align="center">
+  <img src="docs/screenshots/library.jpg" width="49%" alt="媒体库网格：海报墙、数量与排序">
+  <img src="docs/screenshots/detail.jpg" width="49%" alt="详情页：背景大图、简介、播放与我的列表">
+</p>
+<p align="center">
+  <img src="docs/screenshots/search.jpg" width="49%" alt="搜索页：本地缓存立即出结果">
+  <img src="docs/screenshots/player.jpg" width="49%" alt="播放页：进度条、音量、字幕、音轨、倍速">
+</p>
+
+截图由应用自己的调试通道生成（`--debug-socket` + `screenshot` 命令），重新生成的步骤见
+[`docs/screenshots/README.md`](docs/screenshots/README.md)。
+
 ## 功能
 
 - **浏览**：首页（继续观看、最近添加、各媒体库）、媒体库网格（四种排序）、搜索、详情页。
