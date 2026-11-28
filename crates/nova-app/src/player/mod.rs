@@ -3303,6 +3303,8 @@ mod tests {
         interleaved: bool,
         /// `item()` 永不返回：模拟起播前刷新撞上 400ms 上限。
         stalling: bool,
+        /// `item()` 立刻返回 `Err`：模拟起播前刷新**立即报错**（`Ok(Err(..))` 分支）。
+        failing: bool,
     }
 
     impl SessionProvider {
@@ -3318,6 +3320,7 @@ mod tests {
                 latest: std::sync::Mutex::new(None),
                 interleaved: false,
                 stalling: false,
+                failing: false,
             }
         }
 
@@ -3330,6 +3333,12 @@ mod tests {
         /// 用例：起播前刷新卡住（走到 400ms 超时分支）。
         fn stalling(mut self) -> Self {
             self.stalling = true;
+            self
+        }
+
+        /// 用例：起播前刷新立即报错（立即失败分支，不该等那 400ms 上限）。
+        fn failing(mut self) -> Self {
+            self.failing = true;
             self
         }
 
@@ -3451,6 +3460,10 @@ mod tests {
             if self.stalling {
                 // 起播前刷新有 400ms 上限：挂住就能稳定走到超时分支。
                 tokio::time::sleep(Duration::from_secs(30)).await;
+            }
+            if self.failing {
+                // 立即失败分支：调用方应该马上退回缓存，而不是也等满 400ms。
+                return Err(nova_provider::ProviderError::NotFound);
             }
             Ok(session_item(id))
         }
@@ -3763,6 +3776,37 @@ mod tests {
             recorder.report_sessions(),
             [Some("sess-stale".to_owned())],
             "没有标识时由 `stamp` 退回条目上的“最近一次”（旧会话）"
+        );
+    }
+
+    /// 起播前刷新的**立即失败**分支（`item()` 直接返回 `Err`）：同样退回缓存，
+    /// 但不许等那 400ms 上限。
+    ///
+    /// 与 `startup_refresh_timeout_*` 的耗时断言配对：那边 ≥350ms 证明走的是超时分支，
+    /// 这条 <300ms 证明走的是立即失败分支。两条合起来才能区分分支（注掉 `stalling()` 后
+    /// 前者会以 ~80µs 失败，就是这个区别）。
+    #[test]
+    fn startup_refresh_failure_falls_back_without_waiting_for_the_timeout() {
+        let (_dir, _local, mut player, _runtime) = switch_fixture();
+        // `item()` 立刻报错：走 `Ok(Err(..))` 分支，不碰 400ms 超时。
+        let provider = Arc::new(SessionProvider::new(&[]).failing());
+        player.provider = Some(Arc::clone(&provider) as Arc<dyn nova_provider::MediaProvider>);
+
+        let post: Post = Arc::new(|_| {});
+        let started = Instant::now();
+        player.begin("a", None, None, &post);
+        let refresh = started.elapsed();
+        assert!(
+            refresh < Duration::from_millis(300),
+            "起播前刷新立即报错：必须马上退回缓存，不能等满 400ms 上限（实际耗时 {refresh:?}）"
+        );
+        assert!(
+            player.play_session_id.is_none(),
+            "刷新失败：本会话的标识必须是 None，不能拿旧标识顶替"
+        );
+        assert!(
+            provider.served().is_empty(),
+            "用例前提：`item()` 先失败，`PlaybackInfo` 根本没发出去"
         );
     }
 

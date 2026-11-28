@@ -231,28 +231,56 @@ fn apply_eof_observation(
     true
 }
 
-/// 轮询兜底：`poll_properties` 每拍实时读一次 `eof-reached`，读到的值必须走与属性通知
-/// **同一个入口**（[`apply_eof_observation`]）——`stale_eof` 过滤、`Ended` 去重、
-/// `loaded` 丢弃都照旧生效，不能在这里绕过。
+/// 轮询兜底：**只处理 `eof-reached=false`**。
 ///
-/// 为什么需要它：`stale_eof` 只有两条清除路径（观察到 `eof-reached=false`、新的
-/// `end-file`），一旦 mpv 漏发那条 `eof-reached=false`，它就一辈子为真，之后真的播到
-/// 片尾时 `Ended` 会被当成“旧观察”吞掉，界面永远停在“播放中”。
+/// `false` 只会把状态往“没到片尾”方向修：读到它就清掉 `stale_eof` / `reported`
+/// （同 [`apply_eof_observation`] 的 `false` 路径）。属性通知丢失时（mpv 漏发那条
+/// `eof-reached=false`），`stale_eof` 才不会一辈子为真、把之后真的片尾当成旧观察吞掉。
 ///
-/// `read = None`（读不到属性）时什么都不做：不能凭“读不到”推断“没到片尾”。
+/// `true` **不走轮询**，原因两条：
 ///
-/// 返回 `true` = 这次片尾要报 `Ended`。
+/// - 轮询读到的是“此刻”的实时值，却只能配上一拍的 `last_time_pos`。拖到 100% 时那条
+///   `time-pos` 事件可能还没处理到，`eof_position` 会被写成 seek **之前**的位置（偏低），
+///   于是“拖回中段”被位置守卫（`Player::engine_at_eof`）误判成片尾；
+/// - `FileLoaded` 里 `poll_properties` 排在播种 `time-pos` 之前（极短文件就会在这一步
+///   读到 `true`），那时 `last_time_pos` 还是 `None`，`eof_position` 会永久是 `None`，
+///   位置守卫也就永久失效（`reported` 已经置位，后面播种完再读也只会被当成重复观察）。
+///
+/// 所以 `eof-reached=true` 只走三条路径：属性观察（`on_property`）、`end-file`、
+/// `FileLoaded` 播种 `time-pos` 之后的 [`Worker::handle_eof`]。
 fn apply_polled_eof(
     shared: &Mutex<SharedState>,
     ended: &mut EndedGuard,
     loaded: bool,
     read: Option<bool>,
+) {
+    // `None`（读不到）同样什么都不做：不能拿未知读数当 `false` 去清标记。
+    if read != Some(false) {
+        return;
+    }
+    apply_eof_observation(shared, ended, loaded, false, None);
+}
+
+/// `FileLoaded` 里的 eof 处理（顺序就是修复点，所以抽成纯函数，方便单测）。
+///
+/// `time_pos` 是**刚播种**的位置（`FileLoaded` 之前 `last_time_pos` 是空的）。
+/// 返回 `true` = 这次片尾要报 `Ended`。
+///
+/// 硬性顺序：先用播种好的位置落地这一次 `eof-reached`，再让轮询兜底看同一个读数
+/// （它只处理 `false`）。反过来（先轮询）时，极短文件会以 `time_pos = None` 报出
+/// `Ended` 并置位 `reported`，`eof_position` 永久是 `None`，位置守卫永久失效
+/// （`Player::engine_at_eof` 在 `None` 上退回只看 `eof-reached`）。
+fn handle_file_loaded_eof(
+    shared: &Mutex<SharedState>,
+    ended: &mut EndedGuard,
+    loaded: bool,
     time_pos: Option<f64>,
+    read: Option<bool>,
 ) -> bool {
-    let Some(reached) = read else {
-        return false;
-    };
-    apply_eof_observation(shared, ended, loaded, reached, time_pos)
+    let report =
+        read.is_some_and(|reached| apply_eof_observation(shared, ended, loaded, reached, time_pos));
+    apply_polled_eof(shared, ended, loaded, read);
+    report
 }
 
 /// `Command::Seek` 的记账（可单测）：清「已报过片尾」并吞掉队列里的旧观察。
@@ -591,13 +619,18 @@ impl Worker {
                 self.loaded = true;
                 self.trace_shared("file-loaded");
                 self.apply_desired_state();
-                self.poll_properties();
                 // 极短文件的事件顺序可能颠倒：`eof-reached=true` 排在本事件之前被
                 // `loaded` 过滤当成上一部片子的残留丢掉，mpv 之后不会再补发。
                 // 实时读一次作为初值，做法同 [`MpvEvent::PlaybackRestart`]。
                 // 同时补一次 `time-pos` 作为片尾位置的初值：此刻 `last_time_pos`
                 // 刚在 `open` 里清空，不补的话 `eof_position` 会是 `None`，
                 // `engine_at_eof` 就退化成只看 `eof-reached`。
+                //
+                // **顺序**：播种 `time-pos` → `handle_eof` → `poll_properties`。
+                // `poll_properties` 也会读 `eof-reached`（轮询兜底只处理 `false`），
+                // 但极短文件在这里就能读到 `true`；它必须排在播种之后，否则那一次
+                // `Ended` 带的是 `last_time_pos = None`，`eof_position` 永久是 `None`、
+                // 位置守卫永久失效。
                 if let Some(seconds) = self
                     .handle
                     .get_string("time-pos")
@@ -606,11 +639,17 @@ impl Worker {
                 {
                     self.last_time_pos = Some(seconds);
                 }
-                if let Some(reached) = self.read_eof() {
-                    if self.handle_eof(reached) {
-                        self.events.emit(EngineEvent::Ended);
-                    }
+                let eof_now = self.read_eof();
+                if handle_file_loaded_eof(
+                    &self.shared,
+                    &mut self.ended,
+                    self.loaded,
+                    self.last_time_pos,
+                    eof_now,
+                ) {
+                    self.events.emit(EngineEvent::Ended);
                 }
+                self.poll_properties();
             }
             MpvEvent::VideoReconfig => self.trace_shared("video-reconfig"),
             MpvEvent::PlaybackRestart => {
@@ -773,21 +812,12 @@ impl Worker {
             }
         }
 
-        // `eof-reached` 的轮询兜底（见 [`apply_polled_eof`]）：属性通知可能整个丢掉
-        // （mpv 漏发 `eof-reached=false`），`stale_eof` 就再也清不掉。每拍实时读一次，
-        // 走与属性观察相同的入口，`Ended` 由 [`EndedGuard`] 去重。
-        // 这里不调 `handle_eof` 的 debug 日志：停在片尾时每 250ms 都会读到 `true`，
-        // 那条“忽略重复的…”会刷屏。
+        // `eof-reached` 的轮询兜底（见 [`apply_polled_eof`]）：**只清 `false`**。
+        // `poll_properties` 除了 250ms 定时一拍，还会被 `FileLoaded` 和
+        // `PlaybackRestart` 调用；`true` 只走属性观察 / `end-file` /
+        // `FileLoaded` 播种之后的 `handle_eof`，不在这里报。
         let eof_now = self.read_eof();
-        if apply_polled_eof(
-            &self.shared,
-            &mut self.ended,
-            self.loaded,
-            eof_now,
-            self.last_time_pos,
-        ) {
-            self.events.emit(EngineEvent::Ended);
-        }
+        apply_polled_eof(&self.shared, &mut self.ended, self.loaded, eof_now);
     }
 
     fn assert_hwdec(&mut self, active: Option<&str>) {
@@ -982,6 +1012,10 @@ impl Worker {
     }
 
     /// 实时读一次 mpv 的 `eof-reached`。三态：读不到或读到未知值都按 `None` 处理。
+    ///
+    /// 走 `get_string`（会分配 + `mpv_free`）而不是 `get_i64`：ffi 里没有 flag 读取接口，
+    /// 而 `eof-reached` 是 flag 属性，**实测**（mpv 0.42）用 `MPV_FORMAT_INT64` 读它返回
+    /// `None`（`mpv_get_property` 不做 flag → int64 的转换），所以这里保持字符串形式。
     fn read_eof(&self) -> Option<bool> {
         match self.handle.get_string("eof-reached").as_deref() {
             Some("yes") => Some(true),
@@ -1367,62 +1401,120 @@ mod tests {
     /// `stale_eof` 以前只会在“观察到 `eof-reached=false`”或“新的 `end-file`”时清掉，
     /// 而 `poll_properties` 不采样 `eof-reached`：一旦那条通知丢失，`stale_eof` 一辈子为真，
     /// 之后真的播到片尾时 `Ended` 被当成旧观察吞掉，界面永远停在“播放中”。
-    /// 现在轮询每拍实时读一次（[`apply_polled_eof`]），读到 `false` 就清标记。
+    /// 现在轮询每拍实时读一次（[`apply_polled_eof`]），**读到 `false`** 就清标记。
     #[test]
     fn polled_eof_false_clears_the_stale_flag_so_the_next_end_reports() {
         let shared = Mutex::new(SharedState::new("auto".to_string()));
         let mut ended = EndedGuard::default();
         // 播到片尾并报过 Ended（`keep-open` 下由 `eof-reached=true` 报）。
-        assert!(apply_polled_eof(
+        assert!(apply_eof_observation(
             &shared,
             &mut ended,
             true,
-            Some(true),
+            true,
             Some(120.0)
         ));
 
         // 用户拖回中段：旧观察要吞掉，而 `eof-reached=false` 这条通知丢了。
         begin_seek(&mut ended);
         assert!(ended.stale_eof, "用例前提：seek 之后旧观察要吞掉");
-        // 轮询读到 seek 之前那一刻的 `true`：照样被 stale 过滤吞掉（没绕过）。
-        assert!(!apply_polled_eof(
-            &shared,
-            &mut ended,
-            true,
-            Some(true),
-            Some(120.0)
-        ));
 
         // 轮询读到 `false`（seek 真的生效了）：标记必须清掉，取消“已到片尾”。
-        assert!(!apply_polled_eof(
-            &shared,
-            &mut ended,
-            true,
-            Some(false),
-            None
-        ));
+        apply_polled_eof(&shared, &mut ended, true, Some(false));
         assert!(
             !ended.stale_eof,
             "轮询读到 eof-reached=false 必须清掉 stale_eof"
         );
         assert!(!lock_shared_state(&shared).eof);
 
-        // 之后真的播到片尾：必须报 Ended，且仍然只报一次。
+        // 之后真的播到片尾（属性观察那条路）：必须报 Ended，且仍然只报一次。
         assert!(
-            apply_polled_eof(&shared, &mut ended, true, Some(true), Some(300.0)),
+            apply_eof_observation(&shared, &mut ended, true, true, Some(300.0)),
             "stale 清掉之后，真的播到片尾必须报 Ended"
         );
-        assert!(!apply_polled_eof(
+        assert!(
+            !apply_eof_observation(&shared, &mut ended, true, true, Some(300.0)),
+            "EndedGuard 去重：同一次片尾只报一次"
+        );
+    }
+
+    /// 回归（复审 🔴）：轮询读到 `eof-reached=true` 时**什么都不做**——既不报 `Ended`，
+    /// 也不写共享状态。
+    ///
+    /// 轮询的实时 `true` 只能配上一拍的 `last_time_pos`：拖到 100% 时那条 `time-pos`
+    /// 事件可能还没处理到，`eof_position` 会被写成 seek **之前**的位置（偏低），
+    /// “拖回中段”于是被位置守卫误判成片尾。`FileLoaded` 里更糟：轮询排在播种
+    /// `time-pos` 之前，极短片会以 `last_time_pos = None` 报 Ended，`eof_position`
+    /// 永久是 `None`。所以 `true` 只走属性观察 / `end-file` / 播种之后的 `handle_eof`。
+    #[test]
+    fn polled_eof_true_neither_reports_nor_writes_the_shared_state() {
+        let shared = Mutex::new(SharedState::new("auto".to_string()));
+        let mut ended = EndedGuard::default();
+        // 极短文件在 `FileLoaded` 里此刻的 `last_time_pos` 还是 `None`。
+        apply_polled_eof(&shared, &mut ended, true, Some(true));
+        assert!(!ended.reported, "轮询读到 true 不能报 Ended");
+        assert!(
+            !lock_shared_state(&shared).eof,
+            "轮询读到 true 不能写共享状态"
+        );
+        assert_eq!(lock_shared_state(&shared).eof_position, None);
+
+        // 拖动之后轮询读到真实的 `true`：同样不写状态、不报 Ended，
+        // “旧观察要吞掉”也不因为它而变（`stale_eof` 仍在）。
+        assert!(apply_eof_observation(
             &shared,
             &mut ended,
             true,
-            Some(true),
-            Some(300.0)
+            true,
+            Some(120.0)
         ));
-        assert!(
-            !apply_polled_eof(&shared, &mut ended, true, Some(true), Some(300.0)),
-            "EndedGuard 去重：停在片尾时每拍都读到 true 也不能重复报"
+        begin_seek(&mut ended);
+        apply_polled_eof(&shared, &mut ended, true, Some(true));
+        assert!(ended.stale_eof, "轮询读到 true 不能清掉 stale_eof");
+        assert_eq!(
+            lock_shared_state(&shared).eof_position,
+            Some(Duration::from_secs(120)),
+            "轮询不能改写片尾位置（seek 之前的那份要留着）"
         );
+    }
+
+    /// 回归（复审 🔴）：`FileLoaded` 的顺序是“播种 `time-pos` → `handle_eof` →
+    /// `poll_properties`”。极短文件在这里第一次读到 `eof-reached=true` 时，`time-pos`
+    /// 已经播种好，`eof_position` 必须是 `Some`——否则位置守卫（`Player::engine_at_eof`）
+    /// 永久失效：`reported` 已置位，后面再也补不上。
+    #[test]
+    fn file_loaded_order_keeps_the_eof_position() {
+        let shared = Mutex::new(SharedState::new("auto".to_string()));
+        let mut ended = EndedGuard::default();
+        // `FileLoaded` 的顺序：播种 `time-pos`（0.2s 片源刚播完）→ eof 处理 → 轮询。
+        // 这一步现在就能读到 `eof-reached=true`（极短文件的事件顺序会颠倒）。
+        assert!(
+            handle_file_loaded_eof(&shared, &mut ended, true, Some(0.2), Some(true)),
+            "FileLoaded 播种之后读到 true 必须报 Ended"
+        );
+        assert_eq!(
+            lock_shared_state(&shared).eof_position,
+            Some(Duration::from_millis(200)),
+            "极短文件的 eof_position 不能是 None（位置守卫靠它）"
+        );
+        // 紧跟的一次 `poll_properties` 读到同一个 `true`：去重，不动共享状态。
+        apply_polled_eof(&shared, &mut ended, true, Some(true));
+        assert_eq!(
+            lock_shared_state(&shared).eof_position,
+            Some(Duration::from_millis(200))
+        );
+        assert!(lock_shared_state(&shared).eof);
+        assert!(ended.reported);
+        // `file-loaded` 之前（`loaded=false`）什么都不落地。
+        let mut fresh = EndedGuard::default();
+        assert!(!handle_file_loaded_eof(
+            &shared,
+            &mut fresh,
+            false,
+            Some(0.2),
+            Some(true)
+        ));
+        assert!(!fresh.reported);
     }
 
     /// 轮询读不到 `eof-reached`（三态里的 `None`）时**不清**标记：不能拿一份未知读数
@@ -1431,33 +1523,29 @@ mod tests {
     fn polled_eof_read_failure_keeps_the_stale_flag() {
         let shared = Mutex::new(SharedState::new("auto".to_string()));
         let mut ended = EndedGuard::default();
-        assert!(apply_polled_eof(
+        assert!(apply_eof_observation(
             &shared,
             &mut ended,
             true,
-            Some(true),
+            true,
             Some(60.0)
         ));
         begin_seek(&mut ended);
 
-        assert!(!apply_polled_eof(&shared, &mut ended, true, None, None));
+        apply_polled_eof(&shared, &mut ended, true, None);
         assert!(
             ended.stale_eof,
             "读不到 eof-reached 不能当成 false 去清标记"
         );
         assert!(
-            !apply_polled_eof(&shared, &mut ended, true, Some(true), Some(60.0)),
+            !apply_eof_observation(&shared, &mut ended, true, true, Some(60.0)),
             "读不到之后的旧观察仍然要吞掉"
         );
-
-        // 换片之前（`file-loaded` 还没到）轮询读到 `true` 也不能写共享状态。
-        assert!(!apply_polled_eof(
-            &shared,
-            &mut ended,
-            false,
-            Some(true),
-            Some(60.0)
-        ));
+        assert_eq!(
+            lock_shared_state(&shared).eof_position,
+            Some(Duration::from_secs(60)),
+            "轮询没读到东西时不能改写共享状态"
+        );
     }
 
     #[test]

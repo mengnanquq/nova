@@ -534,9 +534,11 @@ Idle → Opening（黑底 + 标题 + 转圈，超过 400ms 才显示转圈，避
      真实片尾，第二条同样命中不了）。换片时 `file-loaded` 之前收到的 `eof-reached`
      观察属于上一部片子，一律丢弃；`file-loaded` 之后 worker 会实时读一次
      `eof-reached` 作为初值（极短文件的事件顺序可能颠倒），过期的观察既不会再报一次
-     `Ended`、也不会写回引擎侧的 `eof`。**轮询兜底**：定时采样（`poll_properties`，
-     250ms 一拍）也实时读一次 `eof-reached`，走与属性通知相同的入口；属性通知丢失
-     时靠它清掉 `stale_eof`、并补报漏掉的 `Ended`（细节见下面「播完之后」的第 3 条）。
+     `Ended`、也不会写回引擎侧的 `eof`。**轮询兜底**：实时采样（`poll_properties`：
+     250ms 定时一拍，另加 `FileLoaded` 与 `PlaybackRestart` 各一次）也会读一次
+     `eof-reached`，但它**只用来清 `false`**（属性通知丢失时清掉 `stale_eof`）；
+     `true` 仍然只走属性观察 / `end-file` / `FileLoaded` 播种之后这三条路径
+     （细节与理由见下面「播完之后」的第 3 条）。
   这一条在宿主侧判断，**不依赖界面视图**：`view.player` 是节流推送的，控制层隐藏 /
   那一拍刚好没推时，靠界面的 `player_finished` 判断会漏掉。
 - 错误卡（`PlayerView::error` 非空）上的 `Enter` / `Space` / 控制层播放键 = 卡上的「重试」，
@@ -598,12 +600,20 @@ Idle → Opening（黑底 + 标题 + 转圈，超过 400ms 才显示转圈，避
    **轮询兜底**（`worker::apply_polled_eof`）：上面这些清除路径全靠 mpv 把
    `eof-reached=false`（或新的 `end-file`）送出来。一旦那条属性通知丢失（理论上可能，
    没法在真机上稳定复现），`stale_eof` 就永远为真，之后真的播到片尾时 `Ended` 会被当成
-   旧观察吞掉，界面停在「播放中」。所以 `poll_properties`（250ms 一拍）也实时读一次
-   `eof-reached`，读到的值走与属性通知**同一个入口**（`apply_eof_observation`）：
-   `stale` 过滤与 `EndedGuard` 去重、`loaded` 丢弃都照旧生效，读到 `false` 就把
-   `stale_eof` 清掉。读不到属性（三态里的 `None`）时什么都不做——不能拿一份未知读数
-   当成 `false` 去清标记。停在片尾时每拍都会读到 `true`，去重靠 `EndedGuard`（不会再报
-   第二次 `Ended`）。
+   旧观察吞掉，界面停在「播放中」。所以 `poll_properties` 也实时读一次
+   `eof-reached`：它除了 250ms 定时一拍，还会被 `FileLoaded` 与 `PlaybackRestart`
+   调用。轮询**只处理 `false`**（清掉 `stale_eof` / `reported`，同
+   `apply_eof_observation` 的 `false` 路径）；`true` **不走轮询**，原因两条：
+   1. 轮询读的是“此刻”的实时值，却只能配着一拍的 `last_time_pos`。拖到 100% 时那条
+      `time-pos` 事件可能还没处理到，`eof_position` 会被写成 seek **之前**的位置
+      （偏低），“拖回中段”于是被位置守卫误判成片尾；
+   2. `FileLoaded` 里 `poll_properties` 排在播种 `time-pos` 之前，极短文件会在这里就读到
+      `true`，那时 `last_time_pos` 还是 `None`：`eof_position` 永久是 `None`，位置守卫
+      也就永久失效（`reported` 已经置位，后面播种完再读只会被当成重复观察）。
+   所以 `eof-reached=true` 仍然只走三条路：属性观察、`end-file`、`FileLoaded` 播种
+   `time-pos` 之后的 `handle_eof`（`worker::handle_file_loaded_eof` 把这三步的顺序钉住：
+   先用播种好的位置落地这一次读数，再让轮询看同一个读数）。读不到属性（三态里的
+   `None`）时轮询什么都不做——不能拿一份未知读数当成 `false` 去清标记。
    用**累积**是因为片尾后可能连着拖两次：第二次拖时 `reported` 已经是 `false`，覆盖赋值会把
    第一次设下的“吞掉旧观察”清掉，队列里更早的 `eof-reached=true` 又被当成新片尾误报。
    已经停在 `Ended` 时重复收到的 `Ended` 也不再补报一条 `Pause` 进度（`Player::pump_events`）。
@@ -613,6 +623,8 @@ Idle → Opening（黑底 + 标题 + 转圈，超过 400ms 才显示转圈，避
    `seek_keeps_the_shared_eof_so_the_position_guard_still_works` /
    `stale_eof_observation_does_not_rewrite_the_shared_state` /
    `polled_eof_false_clears_the_stale_flag_so_the_next_end_reports` /
+   `polled_eof_true_neither_reports_nor_writes_the_shared_state` /
+   `file_loaded_order_keeps_the_eof_position` /
    `polled_eof_read_failure_keeps_the_stale_flag` /
    `late_eof_observation_from_the_previous_file_does_not_mark_the_new_one` /
    `player::tests::duplicate_ended_does_not_report_again` /
@@ -756,7 +768,9 @@ hero 上那种深色圆钮（`rgba(22,22,22,.7)` + 描边）**不用于播放器
   预期服务端会把这条上报当作无效会话丢弃（这次续播点不准；**推测，未在服务端验证**）。取直链（`stream_target`）只按
   已有资源拼地址、**不再取** `PlaybackInfo`，所以后续拿到直链也补不回标识；要补只能再取一次
   `PlaybackInfo`，而服务端会给一个**新**标识、多出一个会话，所以不补。
-  这条降级路径有单测（`player::tests::startup_refresh_timeout_*`）。
+  这条降级路径有单测（`player::tests::startup_refresh_timeout_*` 证明走的是 400ms
+  超时分支，`player::tests::startup_refresh_failure_*` 证明立即报错分支不会跟着等满
+  400ms）。
 - 上报节奏：播放中每 10 秒、暂停/切轨/退出时立即、seek 后立即。player 的 8ms 心跳不直接
   每拍调 `submit`，而是先用 `Progress::tick_due`（判据来自 `ProgressReporter::next_tick_at`）
   门控：不到上报间隔（或补发退避到期）就不调，避免每拍一条注定 `Skipped` 的 debug 日志。

@@ -33,6 +33,12 @@ GL 上下文用 `libEGL` 的 surfaceless 平台建，音轨固定 `ao=null`（**
 所以不需要窗口；带 `NOVA_JELLYFIN_URL` 的用例仍然要串行（`--test-threads=1`，同一
 `DeviceId` 再登录会吊销旧令牌）。
 
+真实 mpv 会按时送 `eof-reached` 属性通知，所以 `live_short_clip_*` **不**能证明
+“属性通知丢失时轮询兜底生效”（那个场景在真机上无法稳定复现）。轮询的语义由单测
+锁住（`worker::tests::polled_eof_*` / `file_loaded_order_keeps_the_eof_position`）：
+轮询只用来清 `false`（`poll_properties` 除 250ms 定时一拍，另在 `FileLoaded` 与
+`PlaybackRestart` 各调一次）；`true` 只走属性观察 / `end-file` / `FileLoaded` 播种之后。
+
 ## 异步等待：轮询条件，不睡固定时长
 
 后台任务（图片预取、`begin()` 投递 `OpenReady`）的完成时间取决于机器负载，
