@@ -960,6 +960,10 @@ hero 上那种深色圆钮（`rgba(22,22,22,.7)` + 描边）**不用于播放器
   这条降级路径有单测（`player::tests::startup_refresh_timeout_*` 证明走的是 400ms
   超时分支，`player::tests::startup_refresh_failure_*` 证明立即报错分支不会跟着等满
   400ms）。
+- **起播前刷新成功时把 `item` + `sources` 写回缓存**（`Player::cache_refreshed` →
+  `Local::cache_item_and_sources`）：**只写缓存，不碰界面模型**（`state.detail/series`、
+  焦点都不动）。从首页 hero、继续观看、搜索、`--play` 直接起播的条目因此也能把播放源
+  存下来（离线可重播），错误卡「重试」成功后也能自愈（以前只有从详情页起播才会写）。
 - 上报节奏：播放中每 10 秒、暂停/切轨/退出时立即、seek 后立即。player 的 8ms 心跳不直接
   每拍调 `submit`，而是先用 `Progress::tick_due`（判据来自 `ProgressReporter::next_tick_at`）
   门控：不到上报间隔（或补发退避到期）就不调，避免每拍一条注定 `Skipped` 的 debug 日志。

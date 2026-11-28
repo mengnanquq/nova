@@ -765,8 +765,8 @@ pub(crate) struct Player {
     ///
     /// 在起播前那次 `PlaybackInfo` 成功返回的那一刻记下来（[`Player::refresh_before_play`]），
     /// 由 [`Player::build_progress_at`] 写进每条进度。不能依赖 provider 的
-    /// "条目最近一次"映射：同一部片播放期间详情页也会取 `PlaybackInfo`
-    /// （`Shell::spawn_detail`），会把条目上的记录覆盖成第三个标识。
+    /// "条目最近一次"映射：同一部片重播（或任何一次再取 `PlaybackInfo`）都会把
+    /// 条目上的记录覆盖成别人的标识。
     ///
     /// `None` 表示**不知道**（起播前刷新超时 / 失败，没有拿到 `PlaybackInfo`）。
     play_session_id: Option<String>,
@@ -1870,9 +1870,14 @@ impl Player {
         });
         match refreshed {
             Some((fresh, fresh_sources, session)) if !fresh_sources.is_empty() => {
+                self.cache_refreshed(&fresh, &fresh_sources);
                 (fresh, fresh_sources, session)
             }
-            Some((fresh, _, session)) => (fresh, sources, session),
+            Some((fresh, _fresh_sources, session)) => {
+                // 刷新有条目但没有播放源：条目照写，播放源沿用缓存里的（可能为空）。
+                self.cache_refreshed(&fresh, &sources);
+                (fresh, sources, session)
+            }
             // 刷新失败 / 超时：拿不到本会话的标识。行为（见 `docs/ui-architecture.md`）：
             // 本会话的进度 `play_session_id` 是 `None`，入队时 `sink::Progress::stamp`
             // 退回 provider 的"条目最近一次"映射——那可能是上一次会话的旧标识，
@@ -1881,6 +1886,21 @@ impl Player {
             // 后续拿到直链也补不回来；要补只能再取一次 `PlaybackInfo`，而服务端会给
             // 一个**新**会话标识，补记反而多出一个会话，不做。
             None => (item, sources, None),
+        }
+    }
+
+    /// 起播前刷新拿到的条目 / 播放源写回缓存。
+    ///
+    /// **只写缓存，不碰界面模型**（`state.detail/series`、焦点都不动）。从首页 hero、
+    /// 继续观看、搜索、`--play` 直接起播的条目以前永远没有播放源，离线重播不了；
+    /// 错误卡「重试」也靠这里把播放源补上。
+    fn cache_refreshed(&self, item: &nova_core::MediaItem, sources: &[nova_core::MediaSource]) {
+        if let Err(error) = self.local.cache_item_and_sources(item, sources) {
+            tracing::warn!(
+                %error,
+                item = item.id.as_str(),
+                "起播刷新写缓存失败（本次仍用刷新到的数据起播）"
+            );
         }
     }
 
@@ -1904,7 +1924,7 @@ impl Player {
             session_seq: self.session_seq,
             // 服务端会话标识（`PlaySessionId`）绑在**本会话**上：起播时（
             // `refresh_before_play`）就快照进 `Player`，这里原样带走。不能等到发送时
-            // 按条目去查"最近一次"——同一部片播放期间详情页刷新、重播都会覆盖它。
+            // 按条目去查"最近一次"——重播 / 任何一次再取 `PlaybackInfo` 都会覆盖它。
             play_session_id: self.play_session_id.clone(),
             item_id: target.item_id.clone(),
             source_id: target.source_id.clone(),
@@ -3226,6 +3246,83 @@ mod tests {
         (dir, local, player, runtime)
     }
 
+    fn local_without_sources(local: &Arc<Local>, id: &str) {
+        let server = local.server_id().expect("服务器");
+        local
+            .db
+            .delete_items(&server, &[ItemId::new(id)])
+            .expect("删条目");
+        local
+            .db
+            .upsert_items(&server, &[session_item(&ItemId::new(id))], 1)
+            .expect("重写条目");
+        assert!(
+            local
+                .db
+                .sources(&server, &ItemId::new(id))
+                .expect("读播放源")
+                .is_empty(),
+            "前提：这条条目没有缓存的播放源"
+        );
+    }
+
+    /// 起播前刷新拿到的 `item` + `sources` 要写进缓存：从首页 hero / 继续观看 /
+    /// 搜索直接起播的条目以前永远没有播放源，离线重播不了。
+    #[test]
+    fn startup_refresh_caches_item_and_sources() {
+        let (_dir, local, mut player, _runtime) = switch_fixture();
+        local_without_sources(&local, "a");
+        let provider = Arc::new(SessionProvider::new(&["sess-cache"]));
+        player.provider = Some(Arc::clone(&provider) as Arc<dyn nova_provider::MediaProvider>);
+        let post: Post = Arc::new(|_| {});
+
+        player.begin("a", None, None, &post);
+
+        let server = local.server_id().expect("服务器");
+        assert!(
+            !local
+                .db
+                .sources(&server, &ItemId::new("a"))
+                .expect("读播放源")
+                .is_empty(),
+            "起播前刷新拿到的播放源必须写回缓存"
+        );
+    }
+
+    /// 错误卡「重试」：第一次起播拿不到播放源，刷新成功后要能把缓存补上并继续。
+    #[test]
+    fn retry_after_no_source_self_heals_by_caching_sources() {
+        let (_dir, local, mut player, _runtime) = switch_fixture();
+        local_without_sources(&local, "a");
+        player.provider =
+            Some(Arc::new(SessionProvider::new(&[]).failing())
+                as Arc<dyn nova_provider::MediaProvider>);
+        let post: Post = Arc::new(|_| {});
+        player.begin("a", None, None, &post);
+        let server = local.server_id().expect("服务器");
+        assert!(
+            local
+                .db
+                .sources(&server, &ItemId::new("a"))
+                .expect("读播放源")
+                .is_empty(),
+            "前提：第一次起播没有拿到播放源"
+        );
+
+        player.provider = Some(Arc::new(SessionProvider::new(&["sess-retry"]))
+            as Arc<dyn nova_provider::MediaProvider>);
+        player.retry();
+
+        assert!(
+            !local
+                .db
+                .sources(&server, &ItemId::new("a"))
+                .expect("读播放源")
+                .is_empty(),
+            "重试成功后播放源要进缓存（错误卡能自愈）"
+        );
+    }
+
     /// 换片必须先结束旧会话：`Exit` 进度交给上报队列，服务端收到 `stop`。
     ///
     /// 以前 `begin` 开头只有 `session.reset()`：旧片最后一段进度（上一次定时上报之后的
@@ -3340,7 +3437,8 @@ mod tests {
         served: std::sync::Mutex<Vec<String>>,
         /// 当前"条目最近一次"的标识：真 provider 的 `play_sessions` 也是这样被覆盖的。
         latest: std::sync::Mutex<Option<String>>,
-        /// 起播那次 `PlaybackInfo` 之后、player 用上标识之前，再插一次「详情页刷新」：
+        /// 起播那次 `PlaybackInfo` 之后、player 用上标识之前，再插一次别人的
+        /// `PlaybackInfo`（模拟重播 / 另一次刷新）：
         /// 条目上的“最近一次”于是变成**别人的**标识（旧实现「先 `sources()`、再查最近一次」
         /// 就会拿到它）。
         interleaved: bool,
@@ -3541,7 +3639,7 @@ mod tests {
             let play_session_id = self.take_session();
             if self.interleaved {
                 // 响应回来了，但 player 用上标识之前又插了一次 `PlaybackInfo`
-                // （详情页刷新 / 重播）：条目上的“最近一次”变成别人的标识。
+                // （重播 / 另一次 PlaybackInfo）：条目上的“最近一次”变成别人的标识。
                 self.take_session();
             }
             Ok(nova_provider::PlaybackSources {
@@ -3602,8 +3700,8 @@ mod tests {
     /// 审查 🟡1：会话标识要跟着**会话**走，而不是跟着条目（provider 的"最近一次"）。
     ///
     /// 以前 `build_progress_at` 不写标识，靠 `sink::Progress::stamp` 在入队那一刻去查
-    /// 条目上的"最近一次"。但同一部片播放期间详情页也会取 `PlaybackInfo`
-    /// （`Shell::spawn_detail` → `provider.sources()`），把映射覆盖成**第三个**标识：
+    /// 条目上的"最近一次"。但同一部片重播 / 另一次 `PlaybackInfo` 会把映射覆盖成
+    /// **第三个**标识：
     /// 之后入队的 `Exit` 带的就是详情刷新那个标识，服务端关错会话。
     ///
     /// 现在 player 在起播拿到 `PlaybackInfo` 的那一刻就把标识记进本会话，每条进度
@@ -3644,7 +3742,7 @@ mod tests {
         );
         player.report(ProgressTrigger::Seek);
 
-        // 播放中详情页刷新：条目上的"最近一次"被覆盖，但本会话的进度不能跟着变。
+        // 播放中另一次 `PlaybackInfo`：条目上的"最近一次"被覆盖，但本会话的进度不能跟着变。
         let item = ItemId::new("a");
         runtime
             .block_on(nova_provider::MediaProvider::sources(
@@ -3710,7 +3808,7 @@ mod tests {
     /// 起播那次 `PlaybackInfo` 是**原子**的：资源与会话标识来自同一个响应。
     ///
     /// 以前 player 先 `sources()`、再 `latest_play_session_id()`：两次调用之间如果插进
-    /// 一次详情页刷新，本会话就会拿到**别人的**标识（那次刷新的），退出时关错会话。
+    /// 一次别人的 `PlaybackInfo`（重播等），本会话就会拿到**别人的**标识，退出时关错会话。
     /// 现在 `sources_with_session()` 把标识随资源一起带回，player 直接用这个值。
     #[test]
     fn startup_snapshot_uses_the_same_playback_info_response() {
