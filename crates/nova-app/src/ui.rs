@@ -26,9 +26,9 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 
-use nova_core::{ItemId, MediaItem, MediaKind, UserPreferences};
+use nova_core::{ItemId, MediaKind, UserPreferences};
 use nova_images::DecodedImage;
-use nova_provider::{ItemQuery, MediaProvider};
+use nova_provider::{ChildrenReport, ItemQuery, MediaProvider};
 use nova_secrets::SecretString;
 use nova_ui::{
     AddServerError, App, AppWindow, BannerData, BannerLevel, DetailView, HomeView, ImageKey,
@@ -105,6 +105,8 @@ enum UiMessage {
         generation: u64,
         /// 剧集 id。
         item_id: String,
+        /// 这次结果对应的季 id（比对“最近请求的季”，晚到的旧季结果要丢弃）。
+        season_id: String,
         /// 重建好的选集数据；`None` 表示条目已不是剧集 / 缓存没了。
         series: Option<Box<views::SeriesEpisodes>>,
     },
@@ -244,6 +246,11 @@ pub(crate) struct Shell {
     detail_generation: RefCell<u64>,
     /// 详情 / 选集按需拉取失败的 warn 节流（服务端抖动时不刷满日志）。
     fetch_warn: Arc<WarnThrottle>,
+    /// 最近一次切季请求的 `(剧集 id, 季 id)`。
+    ///
+    /// 切季没有取消机制：连续点季 1、季 2 时季 1 的响应可能后到，用它比对丢弃，
+    /// 否则 `selected` 会被改回季 1，面板上高亮的季与集列表对不上。
+    season_request: RefCell<Option<(String, String)>>,
 }
 
 /// 跨线程消息通道：队列 + 唤醒事件循环用的弱窗口句柄。
@@ -371,6 +378,7 @@ pub fn run_window(
         library_sort: RefCell::new(views::LibrarySort::default()),
         detail_generation: RefCell::new(0),
         fetch_warn: Arc::new(WarnThrottle::default()),
+        season_request: RefCell::new(None),
     });
     SHELL.with(|slot| {
         *slot.borrow_mut() = Some(Rc::clone(&shell));
@@ -1471,6 +1479,7 @@ impl Shell {
             library_sort: RefCell::new(views::LibrarySort::default()),
             detail_generation: RefCell::new(0),
             fetch_warn: Arc::new(WarnThrottle::default()),
+            season_request: RefCell::new(None),
         }
     }
 
@@ -2134,6 +2143,7 @@ impl Shell {
         &self,
         generation: u64,
         item_id: String,
+        season_id: String,
         series: Option<views::SeriesEpisodes>,
     ) {
         let route = self.app.current_route();
@@ -2144,6 +2154,15 @@ impl Shell {
             &item_id,
         ) {
             tracing::debug!(item = item_id, generation, ?route, "丢弃过期的选集结果");
+            return;
+        }
+        // 第二道：连续点季 1、季 2 时，季 1 晚到的结果不能把 `selected` 改回去。
+        if !accept_season(self.season_request.borrow().as_ref(), &item_id, &season_id) {
+            tracing::debug!(
+                item = item_id,
+                season = season_id,
+                "丢弃过期（不是最近请求的季）的选集结果"
+            );
             return;
         }
         self.state.borrow_mut().series = series;
@@ -2278,7 +2297,14 @@ impl Shell {
                 state.detail = Some(placeholder);
                 state.series = series;
             }
-            Err(error) => tracing::warn!(%error, "读取详情缓存失败"),
+            Err(error) => {
+                // 缓存读失败时不能留下上一部剧集的季 / 集：详情页已经换成别的
+                // 条目（或占位），残留的选集会让 `view` 与选集面板显示错内容。
+                let mut state = self.state.borrow_mut();
+                state.detail = None;
+                state.series = None;
+                tracing::warn!(%error, "读取详情缓存失败");
+            }
         }
         self.spawn_detail(item_id.to_owned(), generation);
     }
@@ -2346,12 +2372,7 @@ impl Shell {
                 move || -> Result<Option<(DetailView, Option<views::SeriesEpisodes>)>, AppError> {
                     build_local.cache_item_and_sources(&item, &sources)?;
                     if let Some(fetched) = &fetched {
-                        // 只缓存**完整**列表（`complete = true`）：服务端这次没返回的
-                        // 季 / 集连着子树一起删，被删掉的集不会留在缓存里。
-                        build_local.cache_children(&id, &fetched.seasons, true)?;
-                        if let Some(season) = &fetched.season {
-                            build_local.cache_children(season, &fetched.episodes, true)?;
-                        }
+                        cache_fetched_series(&build_local, &id, fetched)?;
                     }
                     let Some(detail) = build_local.detail(&view_id)? else {
                         return Ok(None);
@@ -2390,6 +2411,9 @@ impl Shell {
         {
             self.state.borrow_mut().series = Some(series);
         }
+        // 记下“最近请求的季”：连续点季 1、季 2 时，季 1 晚到的结果不能把 `selected`
+        // 改回去（结果落地时比对，见 [`Shell::apply_series`]）。
+        *self.season_request.borrow_mut() = Some((series_id.to_owned(), season_id.to_owned()));
         let Some(provider) = online_provider(&self.local.status(), self.local.provider_dyn())
         else {
             return;
@@ -2400,14 +2424,20 @@ impl Shell {
         let warn = Arc::clone(&self.fetch_warn);
         let series_id = series_id.to_owned();
         let series = ItemId::new(series_id.clone());
-        let season = ItemId::new(season_id.to_owned());
+        let season_id = season_id.to_owned();
+        let season = ItemId::new(season_id.clone());
         self.runtime.spawn(async move {
             let Some(episodes) = fetch_children(&provider, &season, &local, &warn).await else {
                 return;
             };
             let build = tokio::task::spawn_blocking(
                 move || -> Result<Option<views::SeriesEpisodes>, AppError> {
-                    local.cache_children(&season, &episodes, true)?;
+                    // 失败 / 有缺失集时都不删缓存（同 `spawn_detail`）。
+                    local.cache_children(
+                        &season,
+                        &episodes.items,
+                        children_complete(&season, &episodes),
+                    )?;
                     local.series_episodes_selected(series.as_str(), Some(season.as_str()))
                 },
             )
@@ -2416,6 +2446,7 @@ impl Shell {
                 Ok(Ok(series)) => channel.post(UiMessage::Series {
                     generation,
                     item_id: series_id,
+                    season_id,
                     series: series.map(Box::new),
                 }),
                 Ok(Err(error)) => tracing::warn!(%error, "切季写缓存失败"),
@@ -3056,8 +3087,9 @@ fn apply_message(message: UiMessage) {
         UiMessage::Series {
             generation,
             item_id,
+            season_id,
             series,
-        } => shell.apply_series(generation, item_id, series.map(|series| *series)),
+        } => shell.apply_series(generation, item_id, season_id, series.map(|series| *series)),
         UiMessage::Search { generation, view } => shell.apply_search_message(generation, *view),
         // `drain` 会把图片收进批次统一处理；这里保留单张的回退路径。
         UiMessage::Image { key, decoded } => shell.apply_images(vec![(key, decoded)]),
@@ -3199,6 +3231,18 @@ pub(crate) fn accept_detail(
     }
 }
 
+/// 一条切季结果是否仍对应“最近请求的那个季”。
+///
+/// 切季没有取消机制：连续点季 1、季 2 时季 1 的响应可能后到。`latest` 是最后一次
+/// 请求的 `(剧集 id, 季 id)`；不匹配就丢弃（否则 `selected` 会被改回旧季）。
+pub(crate) fn accept_season(
+    latest: Option<&(String, String)>,
+    item_id: &str,
+    season_id: &str,
+) -> bool {
+    latest.is_some_and(|(series, season)| series == item_id && season == season_id)
+}
+
 /// 这次请求要不要真的联网：只有已连接（令牌可用）时才用 provider。
 ///
 /// 搜索、详情按需刷新、图片下载共用这一道门。离线（未登录 / 令牌过期 / 没有
@@ -3258,29 +3302,36 @@ impl WarnThrottle {
     }
 }
 
-/// 一次剧集详情按需拉取的产物（只含**成功拿到**的层）。
+/// 一次剧集详情按需拉取的产物。
+///
+/// **失败与空列表必须分开**：请求失败时不能拿一个空 `Vec` 去按“完整列表”清理缓存
+/// （那会把整季已缓存的集删光）。所以季永远来自一次成功的响应，集用 `Option` 表示
+/// “这次到底有没有拿到”。
 struct FetchedSeries {
     /// 剧集的直接子项（季）。
-    seasons: Vec<MediaItem>,
+    seasons: ChildrenReport,
     /// 默认季的 id（没有季时为 `None`）。
     season: Option<ItemId>,
-    /// 默认季的集。
-    episodes: Vec<MediaItem>,
+    /// 默认季的集；`None` = 这一层没拉到（失败 / 没有季），此时不写缓存。
+    episodes: Option<ChildrenReport>,
 }
 
 /// 拉一个容器的直接子项（季 / 集）；失败返回 `None`。
 ///
+/// 返回 `Some(report)` 只表示**请求成功**——`report.items` 可能是空列表，那是
+/// “服务端确实没有子项”。调用方必须用 [`children_complete`] 判断能不能清理缓存。
+///
 /// 错误语义统一在这里：`NoToken` 只 debug（请求根本没发出去），`Unauthorized`
 /// 交给 [`Local::mark_expired`]（与详情主请求同一条规则），其余错误写一条**节流的**
-/// warn。调用方不弹错误卡，季 / 集为空即可。
+/// warn。调用方不弹错误卡。
 async fn fetch_children(
     provider: &Arc<dyn MediaProvider>,
     parent: &ItemId,
     local: &Arc<Local>,
     warn: &WarnThrottle,
-) -> Option<Vec<MediaItem>> {
-    match provider.children(parent).await {
-        Ok(items) => Some(items),
+) -> Option<ChildrenReport> {
+    match provider.children_report(parent).await {
+        Ok(report) => Some(report),
         Err(nova_provider::ProviderError::NoToken) => {
             tracing::debug!(parent = parent.as_str(), "本机没有令牌，跳过季 / 集拉取");
             None
@@ -3291,18 +3342,57 @@ async fn fetch_children(
         }
         Err(error) => {
             if warn.allow() {
-                tracing::warn!(parent = parent.as_str(), %error, "拉取季 / 集失败，选集先空着");
+                tracing::warn!(parent = parent.as_str(), %error, "拉取季 / 集失败，沿用缓存");
             }
             None
         }
     }
 }
 
+/// 这次响应能不能当“完整列表”去清理本地缓存。
+///
+/// 只有“请求成功且没有一条因为 `LocationType=Virtual` 被丢弃”才算完整：缺失集通常
+/// 意味着服务端暂时看不到文件（NAS / 挂载点掉线时整季都会变 `Virtual`），按完整列表
+/// 删缓存会把已有集全清掉，恢复后还得重新拉。这种情况只 upsert、不删。
+///
+/// 被丢弃的条数按父项写一条 debug 日志，写明“只写不删”的原因。
+fn children_complete(parent: &ItemId, report: &ChildrenReport) -> bool {
+    if report.dropped_virtual == 0 {
+        return true;
+    }
+    tracing::debug!(
+        parent = parent.as_str(),
+        dropped = report.dropped_virtual,
+        kept = report.items.len(),
+        "有缺失集（LocationType=Virtual）被丢弃，本次只写缓存不清理（服务端可能只是暂时看不到文件）"
+    );
+    false
+}
+
+/// 把一次按需拉取的结果写回缓存（`spawn_detail` 用）。
+///
+/// **只有真正拿到的层才写**：集请求失败（`episodes == None`）时连 `cache_children`
+/// 都不调，已有缓存原样保留。`complete` 见 [`children_complete`]：有缺失集被丢弃
+/// 时只写不删。
+fn cache_fetched_series(
+    local: &Local,
+    series: &ItemId,
+    fetched: &FetchedSeries,
+) -> Result<(), AppError> {
+    let complete = children_complete(series, &fetched.seasons);
+    local.cache_children(series, &fetched.seasons.items, complete)?;
+    if let (Some(season), Some(episodes)) = (&fetched.season, &fetched.episodes) {
+        let complete = children_complete(season, episodes);
+        local.cache_children(season, &episodes.items, complete)?;
+    }
+    Ok(())
+}
+
 /// 剧集详情页按需拉取的**顺序**：`children(剧集)` → 季；`children(默认季)` → 集。
 ///
 /// 离线（`provider == None`）时**一条请求都不发**，返回 `None`，界面继续用缓存
-/// （离线浏览是设计目标）。任何一层失败都只返回已经拿到的部分：季失败 → `None`，
-/// 集失败 → 季照常写缓存、集为空。
+/// （离线浏览是设计目标）。季失败 → `None`（一层都不写缓存）；集失败 →
+/// `episodes = None`，季照常写缓存、集保持原样。
 async fn fetch_series(
     provider: Option<Arc<dyn MediaProvider>>,
     series: &ItemId,
@@ -3311,12 +3401,10 @@ async fn fetch_series(
 ) -> Option<FetchedSeries> {
     let provider = provider?;
     let seasons = fetch_children(&provider, series, local, warn).await?;
-    let season = views::default_season(&seasons).map(|season| season.id.clone());
+    let season = views::default_season(&seasons.items).map(|season| season.id.clone());
     let episodes = match &season {
-        Some(season) => fetch_children(&provider, season, local, warn)
-            .await
-            .unwrap_or_default(),
-        None => Vec::new(),
+        Some(season) => fetch_children(&provider, season, local, warn).await,
+        None => None,
     };
     Some(FetchedSeries {
         seasons,
@@ -3391,7 +3479,7 @@ mod tests {
         AuthState, ItemId, Language, MediaItem, MediaKind, ServerId, ServerInfo, ServerKind,
         UserData,
     };
-    use nova_provider::Library;
+    use nova_provider::{ChildrenReport, Library};
 
     use slint::ComponentHandle;
 
@@ -4474,6 +4562,167 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["s1-0-1"],
             "切到特别篇要换成特别篇的集"
+        );
+    }
+
+    /// 回归：**集请求失败**时不能把整季已缓存的集删掉。
+    ///
+    /// 修复前 `fetch_series` 用 `unwrap_or_default()` 把失败折成空 `Vec`，
+    /// `spawn_detail` 随后仍以 `complete = true` 调 `cache_children`，于是这一季的集
+    /// 全被当成“服务端删了”清理掉。这里直接打 `cache_fetched_series` 这个接缝：
+    /// `episodes = None`（失败）必须一条不删。
+    #[test]
+    fn failed_episode_fetch_keeps_cached_episodes() {
+        let dir = tempfile::tempdir().expect("临时目录");
+        let local = local_with_cached_series(&dir, "http://127.0.0.1:1");
+        let cached = |id: &str| {
+            local
+                .db
+                .item(&ServerId::new("srv-series"), &ItemId::new(id))
+                .expect("读条目")
+                .is_some()
+        };
+        assert!(cached("s1-1-1") && cached("s1-1-2"), "前提：集已经在缓存里");
+
+        // 季拉到了，集这一层失败（`None`）：只写季，集一条不能删。
+        let fetched = super::FetchedSeries {
+            seasons: ChildrenReport {
+                items: vec![{
+                    let mut season = item("s1-1", "第一季", "s1");
+                    season.kind = MediaKind::Season;
+                    season.index_number = Some(1);
+                    season
+                }],
+                dropped_virtual: 0,
+            },
+            season: Some(ItemId::new("s1-1")),
+            episodes: None,
+        };
+        super::cache_fetched_series(&local, &ItemId::new("s1"), &fetched).expect("写缓存");
+
+        assert!(
+            cached("s1-1-1") && cached("s1-1-2"),
+            "集请求失败不能删已有集"
+        );
+        assert!(
+            !cached("s1-0") && !cached("s1-2"),
+            "季请求成功且完整时，没返回的季按完整列表清理"
+        );
+
+        // 对照：修复前的行为等价于“把失败折成空列表再按完整列表写缓存”——那会删掉
+        // 整季的集，说明这条断言确实能抓住那个 bug。
+        local
+            .cache_children(&ItemId::new("s1-1"), &[], true)
+            .expect("按空列表写缓存");
+        assert!(
+            !cached("s1-1-1") && !cached("s1-1-2"),
+            "把失败折成空列表会删掉整季的集（这就是修复前的 bug）"
+        );
+    }
+
+    /// 有缺失集（`LocationType=Virtual`）被丢弃时，**不能**按完整列表清理缓存。
+    ///
+    /// NAS / 挂载点掉线会让整季的集都变成 `Virtual`：此时按“服务端删了这些集”
+    /// 清理，缓存里的整季集就没了。所以只要丢过一条就只 upsert、不删。
+    #[test]
+    fn virtual_items_disable_cache_pruning() {
+        let complete = |dropped: usize| {
+            super::children_complete(
+                &ItemId::new("s1-1"),
+                &ChildrenReport {
+                    items: vec![item("s1-1-1", "第 1 集", "s1-1")],
+                    dropped_virtual: dropped,
+                },
+            )
+        };
+        assert!(complete(0), "没有缺失集时按完整列表处理");
+        assert!(!complete(1), "丢过一条就只能写不能删");
+
+        let dir = tempfile::tempdir().expect("临时目录");
+        let local = local_with_cached_series(&dir, "http://127.0.0.1:1");
+        let fetched = super::FetchedSeries {
+            seasons: ChildrenReport {
+                items: vec![{
+                    let mut season = item("s1-1", "第一季", "s1");
+                    season.kind = MediaKind::Season;
+                    season.index_number = Some(1);
+                    season
+                }],
+                dropped_virtual: 0,
+            },
+            season: Some(ItemId::new("s1-1")),
+            episodes: Some(ChildrenReport {
+                // 整季都变 Virtual：items 空、dropped_virtual = 2。
+                items: Vec::new(),
+                dropped_virtual: 2,
+            }),
+        };
+        super::cache_fetched_series(&local, &ItemId::new("s1"), &fetched).expect("写缓存");
+        assert!(
+            local
+                .db
+                .item(&ServerId::new("srv-series"), &ItemId::new("s1-1-1"))
+                .expect("读条目")
+                .is_some(),
+            "整季变 Virtual 时不能把已缓存的集清掉"
+        );
+    }
+
+    /// 切季：晚到的旧季结果不能把 `selected` 改回去。
+    #[test]
+    fn stale_season_result_is_rejected() {
+        // 连续点季 1、季 2：只认最后一次请求。
+        let latest = Some(("s1".to_owned(), "s1-2".to_owned()));
+        assert!(!super::accept_season(latest.as_ref(), "s1", "s1-1"));
+        assert!(super::accept_season(latest.as_ref(), "s1", "s1-2"));
+        // 没点过季 / 换了剧集：都不接受。
+        assert!(!super::accept_season(None, "s1", "s1-2"));
+        assert!(!super::accept_season(latest.as_ref(), "s9", "s1-2"));
+    }
+
+    /// 走真实的 `Shell`：先点季 1、再点季 2，季 1 的晚到结果被丢弃。
+    #[test]
+    fn late_season_result_does_not_undo_the_newer_season() {
+        init_test_backend();
+        let dir = tempfile::tempdir().expect("临时目录");
+        let local = local_with_cached_series(&dir, "http://127.0.0.1:1");
+        let app = Rc::new(App::new_with(AppWindow::new().expect("窗口")));
+        // 只推路由（`for_test` 没装 `open_detail` 回调），让 `apply_series` 的路由门放过。
+        app.open_detail("s1");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let shell = Rc::new(super::Shell::for_test(
+            Rc::clone(&app),
+            Arc::clone(&local),
+            runtime.handle().clone(),
+        ));
+
+        shell.load_season("s1", "s1-1");
+        shell.load_season("s1", "s1-2");
+        assert_eq!(
+            shell
+                .state
+                .borrow()
+                .series
+                .as_ref()
+                .and_then(|s| s.selected.clone()),
+            Some("s1-2".to_owned()),
+            "前提：缓存路径已经选中最后一季"
+        );
+
+        // 季 1 的响应晚到：必须被丢弃，`selected` 仍是季 2。
+        let stale = local
+            .series_episodes_selected("s1", Some("s1-1"))
+            .expect("读缓存")
+            .expect("是剧集");
+        shell.apply_series(0, "s1".to_owned(), "s1-1".to_owned(), Some(stale));
+        let state = shell.state.borrow();
+        assert_eq!(
+            state.series.as_ref().and_then(|s| s.selected.clone()),
+            Some("s1-2".to_owned()),
+            "晚到的季 1 结果不能把 selected 改回去"
         );
     }
 

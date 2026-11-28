@@ -8,7 +8,7 @@
 
 use std::fmt;
 
-use nova_core::{ItemId, MediaKind, ServerKind, SourceId};
+use nova_core::{ItemId, MediaItem, MediaKind, ServerKind, SourceId};
 
 /// 条目列表的排序字段。
 ///
@@ -127,6 +127,19 @@ impl<T> Page<T> {
             .saturating_add(u32::try_from(self.items.len()).unwrap_or(u32::MAX))
             < self.total
     }
+}
+
+/// 一次直接子项查询（`children()`）的报告。
+///
+/// 为什么要带 `dropped_virtual`：缺失集（`LocationType == "Virtual"`，服务端没抓到
+/// 文件）会被丢弃，但它们**不能被当成“服务端删了这些集”**——NAS / 挂载点掉线时
+/// 整季都会变成 `Virtual`。调用方拿这个计数决定能不能按“完整列表”去清理本地缓存。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ChildrenReport {
+    /// 映射后的子项（缺失集已被丢弃）。
+    pub items: Vec<MediaItem>,
+    /// 因为 `LocationType == "Virtual"` 被丢弃的条数。
+    pub dropped_virtual: usize,
 }
 
 /// 媒体库（服务端上的一个顶层视图）。

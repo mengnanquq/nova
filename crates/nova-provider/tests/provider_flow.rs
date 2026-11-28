@@ -796,10 +796,15 @@ async fn children_drop_virtual_items_and_keep_played_percentage() {
         .mount(&server)
         .await;
 
-    let children = provider
-        .children(&ItemId::new(SEASON_ID))
+    let report = provider
+        .children_report(&ItemId::new(SEASON_ID))
         .await
         .expect("应当能列出子条目");
+    assert_eq!(
+        report.dropped_virtual, 1,
+        "丢掉了几条要报给上层：调用方拿它决定能不能按完整列表清理缓存"
+    );
+    let children = report.items;
     assert_eq!(
         children
             .iter()

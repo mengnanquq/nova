@@ -28,7 +28,7 @@ use nova_core::{
 use nova_secrets::SecretString;
 
 use crate::error::ProviderError;
-use crate::types::{ImageRequest, ItemQuery, Library, Page, StreamTarget};
+use crate::types::{ChildrenReport, ImageRequest, ItemQuery, Library, Page, StreamTarget};
 
 /// 媒体服务器统一接口。
 ///
@@ -101,7 +101,24 @@ pub trait MediaProvider: Send + Sync {
     ///
     /// 返回空 `Vec` 表示该容器确实是空的；条目本身不存在时返回
     /// [`ProviderError::NotFound`]。
+    ///
+    /// 缺失集（`LocationType == "Virtual"`）已经在这里被丢弃；需要知道丢了多少条时
+    /// 用 [`children_report`](Self::children_report)。
     async fn children(&self, id: &ItemId) -> Result<Vec<MediaItem>, ProviderError>;
+
+    /// 同 [`children`](Self::children)，但把“因缺失集被丢弃的条数”一并带回。
+    ///
+    /// 调用方拿这个计数判断这次响应能不能当**完整列表**去清理本地缓存：整季都变成
+    /// `Virtual`（NAS / 挂载点掉线）时不能按“服务端删了这些集”处理，否则缓存里的
+    /// 集会被清空，恢复后还得重新拉。
+    ///
+    /// 默认实现不报丢弃数（`0`）：不关心缺失集的实现（测试假 provider）行为不变。
+    async fn children_report(&self, id: &ItemId) -> Result<ChildrenReport, ProviderError> {
+        Ok(ChildrenReport {
+            items: self.children(id).await?,
+            dropped_virtual: 0,
+        })
+    }
 
     /// 取条目的可播放资源（同一部片的多个版本各算一个）。
     ///

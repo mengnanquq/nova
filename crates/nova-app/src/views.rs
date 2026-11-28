@@ -422,26 +422,23 @@ pub fn series_episodes_selected(
             .collect(),
         None => Vec::new(),
     };
+    // 集数：服务端的 `ChildCount` 优先；缺了就用**一次**分组查询统计缓存里的集数
+    // （以前每个季各调一次 `children()`，季多的时候就是 N+1 次查库 + 解码整季）。
+    let parents: Vec<ItemId> = seasons.iter().map(|season| season.id.clone()).collect();
+    let cached_counts = match db.child_counts(server_id, &parents, &[MediaKind::Episode]) {
+        Ok(counts) => counts,
+        Err(error) => {
+            tracing::warn!(%error, "统计季的集数失败，缺 ChildCount 的季按 0 显示");
+            std::collections::HashMap::new()
+        }
+    };
     let summaries = seasons
         .iter()
         .map(|season| {
-            let count = season.child_count.unwrap_or_else(|| {
-                if selected_item.is_some_and(|selected| selected.id == season.id) {
-                    u32::try_from(episodes.len()).unwrap_or(u32::MAX)
-                } else {
-                    db.children(server_id, Some(&season.id))
-                        .map(|children| {
-                            u32::try_from(
-                                children
-                                    .iter()
-                                    .filter(|child| child.kind == MediaKind::Episode)
-                                    .count(),
-                            )
-                            .unwrap_or(u32::MAX)
-                        })
-                        .unwrap_or(0)
-                }
-            });
+            let count = season
+                .child_count
+                .or_else(|| cached_counts.get(&season.id).copied())
+                .unwrap_or(0);
             SeasonSummary {
                 item_id: season.id.as_str().to_owned(),
                 index_number: season.index_number,
@@ -1744,6 +1741,27 @@ mod tests {
             series_episodes(&db, &server.info.id, "nope")
                 .expect("读选集")
                 .is_none()
+        );
+    }
+
+    /// 季没有服务端 `ChildCount` 时，集数退回缓存里的统计（一次分组查询，不是每季一查）。
+    #[test]
+    fn season_episode_count_falls_back_to_cached_children() {
+        let (db, server) = series_db("s1", &[Some(1)]);
+        // 把季的 `child_count` 抹掉（模拟服务端没给）。
+        let mut season = item("s1-1", "第 1 季", MediaKind::Season, Duration::ZERO, None);
+        season.parent_id = Some(ItemId::new("s1"));
+        season.index_number = Some(1);
+        season.child_count = None;
+        db.upsert_items(&server.info.id, &[season], 1)
+            .expect("写季");
+
+        let series = series_episodes(&db, &server.info.id, "s1")
+            .expect("读选集")
+            .expect("是剧集");
+        assert_eq!(
+            series.seasons[0].episode_count, 2,
+            "缺 ChildCount 时按缓存里的集数显示"
         );
     }
 }

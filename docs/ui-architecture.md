@@ -459,9 +459,15 @@ model，库行按 `library_id` 匹配，所以行内 `PosterCard` 实例不会�
 - 打开剧集详情（`Shell::open_detail`）先用缓存渲染，再 `Shell::spawn_detail` 按需拉：
   `children(剧集)` → 季，`children(默认季)` → 集，写回缓存后重建 `DetailView` 与
   `SeriesEpisodes`。离线（`online_provider` 为 `None`）**不发请求**，只用缓存。
+  写缓存时**只有“请求成功且没有缺失集被丢弃”才算完整列表**（才允许删旧子项）：
+  集请求失败时一条不删、有 `LocationType=Virtual` 被丢弃时也只写不删（NAS 掉线会
+  让整季变 `Virtual`，按完整列表清理会清空缓存）。详情缓存读失败时清空
+  `state.series`，不留上一部剧集的季 / 集。
 - 拉取失败**不弹错误卡**：季 / 集为空即可，只写一条 warn（60 秒节流）。
 - 切季接口 `Shell::load_season(series, season)` 已就位（目前只有 Rust API、没有界面
-  入口）：离线时只重排缓存，在线时 `children(季)` 写回再重建。
+  入口）：离线时只重排缓存，在线时 `children(季)` 写回再重建。结果落地时按
+  **最近请求的季**比对（`accept_season`）：连续点季 1、季 2 时，季 1 晚到的结果不会把
+  `selected` 改回去。
 - 缺失集（服务端 `LocationType == "Virtual"`，没抓到文件）在 provider 层就被丢弃：
   不显示、不写缓存。
 - 调试通道 `view` 的 `detail.seasons` / `detail.selected_season` /

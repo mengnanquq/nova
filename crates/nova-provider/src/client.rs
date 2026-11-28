@@ -49,7 +49,9 @@ use crate::mapping::{
     map_items, map_library, map_sources, play_method_to_api,
 };
 use crate::provider::MediaProvider;
-use crate::types::{ImageRequest, ItemQuery, Library, Page, PlaybackSources, StreamTarget};
+use crate::types::{
+    ChildrenReport, ImageRequest, ItemQuery, Library, Page, PlaybackSources, StreamTarget,
+};
 use crate::{CLIENT_NAME, CLIENT_VERSION};
 
 /// 默认的单次请求超时。
@@ -1005,6 +1007,10 @@ impl MediaProvider for Provider {
     }
 
     async fn children(&self, id: &ItemId) -> Result<Vec<MediaItem>, ProviderError> {
+        Ok(self.children_report(id).await?.items)
+    }
+
+    async fn children_report(&self, id: &ItemId) -> Result<ChildrenReport, ProviderError> {
         let user_id = self.user_id().await?;
         let url = self.url(
             &["Users", &user_id, "Items"],
@@ -1026,23 +1032,29 @@ impl MediaProvider for Provider {
         log_child_fields(id, &response.items);
         // 缺失集（`LocationType == "Virtual"`）不显示也不写缓存：它只能播出一张
         // 错误卡（服务端没抓到文件）。按 `raw` 过滤后再映射，避免把整页弄空。
+        //
+        // 丢了多少条要报给调用方：整季都变 `Virtual`（NAS 掉线）时，调用方不能把这
+        // 次结果当成“完整列表”去删本地缓存，否则那些集全从缓存里消失。
         let total = response.items.len();
         let raws: Vec<RawItem> = response
             .items
             .into_iter()
             .filter(|raw| !raw.is_virtual())
             .collect();
-        let dropped = total.saturating_sub(raws.len());
-        if dropped > 0 {
+        let dropped_virtual = total.saturating_sub(raws.len());
+        if dropped_virtual > 0 {
             tracing::debug!(
                 parent = id.as_str(),
-                dropped,
+                dropped = dropped_virtual,
                 total,
                 "丢弃缺失集（LocationType=Virtual）"
             );
         }
         // `ParentId=id&Recursive=false`：这些都是 `id` 的直接子项，父项就是 `id`。
-        Ok(map_items(&raws, &self.base, Some(id)))
+        Ok(ChildrenReport {
+            items: map_items(&raws, &self.base, Some(id)),
+            dropped_virtual,
+        })
     }
 
     async fn sources(&self, id: &ItemId) -> Result<Vec<MediaSource>, ProviderError> {

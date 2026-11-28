@@ -1329,3 +1329,42 @@ fn unreachable_prune_keeps_cached_seasons_and_episodes_with_live_parents() {
         );
     }
 }
+
+/// 选集面板的“每季多少集”：一次查询统计多个父项的子项数。
+#[test]
+fn child_counts_groups_by_parent_and_filters_kinds() {
+    let db = Database::open_in_memory().expect("内存库");
+    db.upsert_server(&server_info(), 1).expect("写服务器");
+    let items = vec![
+        item("s1", MediaKind::Series, Some("lib"), None),
+        item("s1-1", MediaKind::Season, Some("s1"), Some(1)),
+        item("s1-2", MediaKind::Season, Some("s1"), Some(2)),
+        item("s1-1-e1", MediaKind::Episode, Some("s1-1"), Some(1)),
+        item("s1-1-e2", MediaKind::Episode, Some("s1-1"), Some(2)),
+        item("s1-2-e1", MediaKind::Episode, Some("s1-2"), Some(1)),
+        // 季下混着别的类型（真实服务端会有 Trailer / 花絮）：不计入集数。
+        item("s1-2-extra", MediaKind::Movie, Some("s1-2"), None),
+    ];
+    db.upsert_items(&server_id(), &items, 1).expect("写条目");
+
+    let counts = db
+        .child_counts(
+            &server_id(),
+            &[ItemId::new("s1"), ItemId::new("s1-1"), ItemId::new("s1-2")],
+            &[MediaKind::Episode],
+        )
+        .expect("统计集数");
+    assert_eq!(counts.get(&ItemId::new("s1-1")).copied(), Some(2));
+    assert_eq!(counts.get(&ItemId::new("s1-2")).copied(), Some(1));
+    assert_eq!(
+        counts.get(&ItemId::new("s1")).copied(),
+        None,
+        "没有集的父项不出现在结果里"
+    );
+
+    // 空父项列表不能拼出 `IN ()`（语法错误）。
+    let empty = db
+        .child_counts(&server_id(), &[], &[MediaKind::Episode])
+        .expect("空列表");
+    assert!(empty.is_empty());
+}

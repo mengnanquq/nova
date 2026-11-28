@@ -285,6 +285,47 @@ impl Database {
         read_ids(&mut rows, &wanted)
     }
 
+    /// 一次查出**多个父项**下指定类型的直接子项数量（父项 → 数量）。
+    ///
+    /// 选集面板要显示“每季多少集”：以前对每个季各来一次 `children()`，季多的时候
+    /// 就是 N+1 次查库（每次都解码整季的 payload）。这里只读 `parent_id` / `kind`
+    /// 两列，按父项在 Rust 侧计数；结果里没有的父项表示“缓存里一集都没有”。
+    ///
+    /// `parents` 为空时直接返回空表：不能在 SQL 里拼出 `IN ()`（语法错误）。
+    pub fn child_counts(
+        &self,
+        server_id: &ServerId,
+        parents: &[ItemId],
+        kinds: &[MediaKind],
+    ) -> Result<std::collections::HashMap<ItemId, u32>> {
+        if parents.is_empty() {
+            return Ok(std::collections::HashMap::new());
+        }
+        let wanted = kind_texts(kinds)?;
+        let placeholders = vec!["?"; parents.len()].join(",");
+        let sql = format!(
+            "SELECT parent_id, kind FROM items \
+             WHERE server_id = ?1 AND parent_id IN ({placeholders})"
+        );
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(&sql)?;
+        let mut values: Vec<&str> = Vec::with_capacity(parents.len() + 1);
+        values.push(server_id.as_str());
+        values.extend(parents.iter().map(ItemId::as_str));
+        let mut rows = stmt.query(rusqlite::params_from_iter(values))?;
+        let mut counts: std::collections::HashMap<ItemId, u32> = std::collections::HashMap::new();
+        while let Some(row) = rows.next()? {
+            let parent: String = row.get(0)?;
+            let kind: String = row.get(1)?;
+            if !wanted.is_empty() && !wanted.iter().any(|candidate| candidate == &kind) {
+                continue;
+            }
+            let entry = counts.entry(ItemId::new(parent)).or_default();
+            *entry = entry.saturating_add(1);
+        }
+        Ok(counts)
+    }
+
     /// 列出"父项不可用、任何视图都摆不正确"的条目 id。
     ///
     /// 判定规则（`libraries` 是调用方已知的媒体库 id——库不在 `items` 表里，

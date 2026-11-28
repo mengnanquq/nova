@@ -163,10 +163,20 @@ TLS：`reqwest` 使用 `rustls-tls-native-roots`，默认校验证书与主机�
 1. `children(剧集)` → 季，`Local::cache_children(剧集, 季, complete = true)` 写缓存；
 2. 默认季（第一个季号 > 0 的季，没有就第一季）→ `children(季)` → 集，同样写缓存。
 
-`cache_children` 的清理只在 `complete = true`（服务端一次给了完整列表）时发生：
+`cache_children` 的清理只在 `complete = true` 时发生：
 **只删这个父项下本次没返回的直接子项，并递归删子树**（季被删时它的集一起走）。
-`complete = false`（分页 / 部分成功）只 upsert，一条不删。删除范围永远限定在
-`parent_id = <这个父项>`，不会波及别的季 / 别的剧集。
+删除范围永远限定在 `parent_id = <这个父项>`，不会波及别的季 / 别的剧集。
+
+`complete` 的判定（`ui::children_complete`）只有两个条件都成立才为真：
+
+1. **请求成功**。请求失败（网络 / 5xx / 没令牌）时**完全不写缓存**——集这一层失败时
+   连 `cache_children` 都不调，否则“失败”会被折成空列表，整季已缓存的集按“服务端
+   删了”全清掉（`failed_episode_fetch_keeps_cached_episodes` 锁这条）。
+2. **没有一条因为 `LocationType == "Virtual"` 被丢弃**。缺失集通常意味着服务端暂时
+   看不到文件（NAS / 挂载点掉线时整季都会变 `Virtual`），这时只 upsert、一条不删，
+   debug 日志会写明“只写不删”的原因（`virtual_items_disable_cache_pruning`）。
+
+其余情况（分页 / 部分成功 / 有缺失集）一律只 upsert，一条不删。
 
 刷新后的 `prune_unreachable` **不会**误删这些缓存：`unreachable_item_ids` 对季 / 集
 的判据是“父项不是本地条目”（层级断了），父项还在的季 / 集一条都不进清理名单
