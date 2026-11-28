@@ -42,6 +42,20 @@ impl SourceOption {
     }
 }
 
+/// 把季号变成选集面板里的季标签：`≥1` → 「第 N 季」，`0` → 「特别篇」。
+///
+/// 服务端没给季号（老库 / 部分 Jellyfin 版本）时退回它自己的标题，不编号——
+/// 猜一个季号会把它排到错误的位置（排序在 `nova-app` 侧按季号做）。`nova-app` 的
+/// `apply_series_to_detail` 与界面共用这一份实现，不各写一份。
+pub fn season_label(index_number: Option<u32>, title: &str) -> String {
+    match index_number {
+        Some(0) => "特别篇".to_string(),
+        Some(number) => format!("第 {number} 季"),
+        None if title.trim().is_empty() => "其他".to_string(),
+        None => title.to_string(),
+    }
+}
+
 /// 选集面板里的一季。
 #[derive(Clone, Debug, PartialEq)]
 pub struct SeasonRow {

@@ -440,8 +440,11 @@ model，库行按 `library_id` 匹配，所以行内 `PosterCard` 实例不会�
 
 ### 选集面板（S2）
 
-位置：版本区之后，只在 `episodes.length > 0` 时整块实例化。结构：标题「选集」→
-季选择器（只在 `seasons.length > 1` 时；写法照版本下拉）→ 每一集一行。
+位置：版本区之后，`seasons.length > 1 || episodes.length > 0` 时整块实例化。结构：
+标题「选集」→ 季选择器（只在 `seasons.length > 1` 时；写法照版本下拉，展开的选项也在
+**流动布局**里，不做绝对定位浮层——浮层会被后面的集行盖住、点击落到集行上起播）→
+每一集一行。**季选择器不依赖集列表**：某一季的集拉取失败 / 全被过滤时仍显示季选择器
+（用户还能切季），下方给一行空态文案（`Theme.detail-episodes-empty`）。
 
 - **每一集一行**：集号（大字、固定列宽）→ 16:9 缩略图（逻辑宽 `Theme.detail-episode-thumb-w`
   = 224px，右下角细进度条只在 `progress > 0` 时画）→ 标题 + 时长 → 简介（最多 2 行，
@@ -450,7 +453,9 @@ model，库行按 `library_id` 匹配，所以行内 `PosterCard` 实例不会�
 - 尺寸全部是 `theme.slint` 的 token（`detail-episode-*` / `detail-season-*`），取值与
   推导过程见 `docs/ui-netflix-1to1.md` §10.13（全部标「推导」：官方详情页要登录，
   拿不到一手 CSS）。
-- **焦点 / 滚动**：`↓` / `↑` 逐集移动（每一集是独立的一行），焦点行由 `.slint` 自己
+- **焦点 / 滚动**：`episodes` 为空时只有 hero 行与季选择器两格（`episode-base` 仍是
+  `1 + (seasons.length > 1)`，Rust 与 Slint 同一口径）；有集时 `↓` / `↑` 逐集移动
+  （每一集是独立的一行），焦点行由 `.slint` 自己
   按 `absolute-position` 滚进视口（`scroll-to-index` → 命中的那一行 `ensure-episode-visible`）；
   Rust 的 `scroll_focus_into_view` 在详情页这一支把「第几集」下发给
   `AppWindow::scroll-detail-to-index`。季选择器展开时方向键只在季菜单里移动光标

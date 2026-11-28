@@ -413,10 +413,12 @@ player 的每拍（8ms）先问 `Progress::tick_due`，不到上报间隔（默�
   （`play_episode` → `Shell::play`：取直链、开 mpv、按续播点起播、上报 Started），
   同样撤不回来——恢复器没法把会话“退回”到没播过。集行可以在详情页上手动
   `click {"target":"detail.episode.2"}` 验证，但**不要**在 `sweep` 里点。
-  季选择器（`detail.season` 与 `detail.season.option.N`）是**纯界面操作**：只展开 /
-  收起菜单、发一个切季回调（缓存立即生效，联网再拉这一季的集），不改会话，所以照常扫；
-  `sweep` 会把季菜单的展开态一起快照 / 恢复（`ViewSnapshot.detail_season_open`），
-  否则点完入口菜单关着、后面季选项行的坐标就全落空了。
+  季**选项**行（`detail.season.option.N`，按前缀匹配）也不是纯界面操作：点下去会发
+  切季回调，上层 `Shell::load_season` 立刻按缓存换集、联网时还会**拉这一季的集并写
+  缓存**，恢复器回不去（旧一季的集列表已经被替换）。所以整类跳过。季选择器**入口**
+  （`detail.season`）只展开 / 收起菜单，是纯界面操作，照常扫；`sweep` 会把季菜单的
+  展开态一起快照 / 恢复（`ViewSnapshot.detail_season_open`），点完入口不会把菜单留在
+  屏幕上（也就不会让后面的目标坐标错位）。
 
 结果里它们照样出现，带 `skipped:true`、`changed:false`，不算 dead、也不进 `dead` 命令的
 `results`。要验证行为，请手动 `click {"target":"..."}`（或者直接用人点）。

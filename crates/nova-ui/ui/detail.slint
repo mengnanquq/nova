@@ -616,13 +616,14 @@ export component DetailPage inherits Rectangle {
                         }
                 }
 
-                // ---- 选集面板（只在有集时实例化）----
+                // ---- 选集面板（有季或有集时实例化）----
                 //
                 // 位置：版本区之后。结构：标题「选集」→ 季选择器（只在多季时）→
                 // 每一集一行（集号 / 16:9 缩略图 + 进度条 / 标题 + 时长 / 简介）。
-                // 行高、缩略图尺寸、行间距全是 theme token，`scroll-to-index`
-                // （上面的函数）用**同一套 token** 推导行坐标，不去读重复元素的 `y`。
-                if (root.data.episodes.length > 0) :
+                // 季选择器**不依赖集列表**：默认季的集拉取失败时用户仍要能切季，所以
+                // 面板在 `seasons.length > 1 || episodes.length > 0` 时就实例化，
+                // 集为空时给一行空态文案。
+                if (root.data.seasons.length > 1 || root.data.episodes.length > 0) :
                 episodes := VerticalLayout {
                     width: parent.width;
                     height: self.preferred-height;
@@ -649,15 +650,22 @@ export component DetailPage inherits Rectangle {
                     }
 
                     // 季选择器：只在多于一个季时出现（一季时没有可切的东西）。
+                    //
+                    // 入口与展开的选项**都在流动布局里**（与版本下拉同一写法），
+                    // 不用绝对定位浮层：浮层声明在 `for episode` 之前时，Slint 按声明
+                    // 顺序绘制、命中测试逆序，集行会盖住选项——点选项会落到集行上直接
+                    // 起播（回归：`clicking_a_season_option_does_not_hit_the_episode_rows`）。
+                    // 代价是展开时把集列表往下推：集行的滚动 / 探针按 `absolute-position`
+                    // 现算，不依赖固定行坐标，所以没有几何假设需要同步。
                     if (root.data.seasons.length > 1) :
-                    Rectangle {
+                    VerticalLayout {
                         width: Theme.detail-season-entry-w;
-                        height: Theme.detail-season-entry-h;
-                        background: transparent;
+                        height: self.preferred-height;
+                        spacing: 0;
 
                         season-entry := Rectangle {
                             width: parent.width;
-                            height: parent.height;
+                            height: Theme.detail-season-entry-h;
                             border-radius: Theme.radius-button;
                             background: season-entry-area.has-hover
                                 ? Theme.surface-raised : Theme.btn-secondary-bg;
@@ -704,14 +712,9 @@ export component DetailPage inherits Rectangle {
                             }
                         }
 
-                        // 展开的季选项：**绝对定位浮在入口下方**，不进父布局——
-                        // 集行的 y 只由行高 token 推导，展开 / 收起下拉不会把整份
-                        // 集列表推下去（滚动与探针几何保持稳定）。
                         if (root.season-open) :
                         VerticalLayout {
-                            x: 0;
-                            y: parent.height;
-                            width: parent.width;
+                            width: 100%;
                             height: self.preferred-height;
                             spacing: 0;
 
@@ -781,6 +784,19 @@ export component DetailPage inherits Rectangle {
                                 }
                             }
                         }
+                    }
+
+                    // 空态：有季但这一季没有可显示的集（默认季拉取失败 / 集全被过滤）。
+                    // 季选择器仍在上面，用户可以直接切到别的季。
+                    if (root.data.episodes.length == 0) :
+                    Text {
+                        width: parent.width;
+                        height: Theme.detail-episode-empty-h;
+                        text: Theme.detail-episodes-empty;
+                        color: Theme.text-faint;
+                        font-family: Theme.font-family;
+                        font-size: Theme.font-14;
+                        vertical-alignment: center;
                     }
 
                     // 每一集一行。集号大字 → 16:9 缩略图（右下角细进度条）→

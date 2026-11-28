@@ -7,6 +7,9 @@ use crate::AppWindow;
 use crate::pages::assets::ImageStore;
 use crate::pages::convert;
 use crate::viewmodel::DetailView;
+// 季标签的实现在视图模型层（`nova-app` 也用它）；这里转出一份，界面绑定层与
+// 原有调用点都还能按 `pages::detail::season_label` 取到。
+pub use crate::viewmodel::detail::season_label;
 
 /// 把详情页视图模型写进 Slint。
 pub fn apply(ui: &AppWindow, view: &DetailView, images: &ImageStore) {
@@ -20,19 +23,6 @@ pub fn apply(ui: &AppWindow, view: &DetailView, images: &ImageStore) {
 /// （`detail.slint` 的 `episode-base`），Rust 与界面不各算一份。
 pub fn episode_base(view: &DetailView) -> usize {
     1 + usize::from(view.seasons.len() > 1)
-}
-
-/// 把季号变成选集面板里的季标签：`≥1` → 「第 N 季」，`0` → 「特别篇」。
-///
-/// 服务端没给季号（老库 / 部分 Jellyfin 版本）时退回它自己的标题，不编号——
-/// 猜一个季号会把它排到错误的位置（`nova-app` 侧已按季号排序）。
-pub fn season_label(index_number: Option<u32>, title: &str) -> String {
-    match index_number {
-        Some(0) => "特别篇".to_string(),
-        Some(number) => format!("第 {number} 季"),
-        None if title.trim().is_empty() => "其他".to_string(),
-        None => title.to_string(),
-    }
 }
 
 /// 详情页焦点行：能播时是「播放按钮 + 每个版本一格」（`0` = 播放，`1..N` = 版本

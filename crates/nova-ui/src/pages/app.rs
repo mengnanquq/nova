@@ -534,9 +534,12 @@ const SWEEP_NEVER_CLICK: &[&str] = &["dialog.connect", "player.back", "player.re
 /// （`player.menu.audio.row.N`）或固定后缀（`*.off` / `*.delay-up` / `*.delay-down`），
 /// 写死 id 会漏掉随轨道变化的行，所以整类都跳过（理由见上面的条列）；选集面板的
 /// 集行（`detail.episode.N`）点下去直接起播这一集（取直链 / 开 mpv / 上报 Started），
-/// 是会话级副作用，同样整类跳过——季选择器（`detail.season*`）只是纯界面操作，照常扫。
+/// 是会话级副作用；季选项（`detail.season.option.N`）也不是纯界面操作——它会让上层
+/// `load_season` 联网拉新一季、写缓存、换掉集列表，恢复器回不去。两类都整类跳过；
+/// 只有季选择器**入口**（`detail.season`，只展开 / 收起菜单）照常扫。
 const SWEEP_NEVER_CLICK_PREFIXES: &[&str] = &[
     "detail.episode.",
+    "detail.season.option.",
     "player.menu.audio.",
     "player.menu.subtitle.",
 ];
@@ -643,8 +646,8 @@ struct ViewSnapshot {
     library: LibraryView,
     search: SearchView,
     search_text: String,
-    /// 详情页季选择器的展开态。点季入口 / 季选项会改它（纯界面操作），
-    /// 恢复时写回扫描前的值，后面的目标才按同一套坐标点。
+    /// 详情页季选择器的展开态。点季入口会改它（纯界面操作）；季选项行进清单时
+    /// 菜单本来就是开着的，恢复时写回扫描前的值，后面的目标才按同一套坐标点。
     detail_season_open: bool,
 }
 
@@ -1588,6 +1591,12 @@ impl App {
         };
         if reset_focus {
             self.ui.set_detail_focus(0);
+            // 季菜单是 `.slint` 的页面局部状态：换条目必须收起并复位光标。
+            // 否则新条目（可能连季选择器都没有）上残留的「展开」会被
+            // `handle_season_menu_key` 当成有效状态，把方向键截去移动季光标，
+            // 焦点再也走不到集行。
+            self.ui.set_detail_season_open(false);
+            self.ui.set_detail_season_cursor(0);
         }
     }
 
@@ -2795,6 +2804,10 @@ fn handle_season_menu_key(ui: &AppWindow, state: &Rc<RefCell<State>>, command: K
     let next = match command {
         KeyCommand::Left | KeyCommand::Up => current.saturating_sub(1),
         KeyCommand::Right | KeyCommand::Down => (current + 1).min(count - 1),
+        // `app.slint` 在季菜单展开时已把 Esc / Backspace 吃掉（只收菜单、不发
+        // `key-intent`），所以正常按键路径走不到这里。保留它是为了直接调用
+        // `handle_key(KeyCommand::Back)` 的入口（测试 / 调试通道 / 以后的键位表）：
+        // 那时也应当是“先收起菜单”，而不是带着展开的菜单返回上一页。
         KeyCommand::Back => {
             ui.set_detail_season_open(false);
             return true;
@@ -3390,9 +3403,12 @@ fn activate_detail(ui: &AppWindow, state: &Rc<RefCell<State>>) -> bool {
     };
     if playable {
         // 电影 / 单集：播放按钮的语义不变（Enter 起播当前条目）。
-        let item_id = match state.borrow().nav.current() {
-            Some(Route::Detail { item_id }) => Some(item_id.clone()),
-            _ => None,
+        let item_id = {
+            let state = state.borrow();
+            match state.nav.current() {
+                Some(Route::Detail { item_id }) => Some(item_id.clone()),
+                _ => None,
+            }
         };
         return match item_id {
             Some(item_id) => play(ui, state, &item_id),

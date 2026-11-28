@@ -599,7 +599,8 @@ pub fn apply_series_to_detail(view: &mut DetailView, series: &SeriesEpisodes) {
         .iter()
         .map(|season| SeasonRow {
             id: season.item_id.clone(),
-            label: season_label(season),
+            // 季标签只保留一份实现（`nova-ui`）：季号为 0 → 「特别篇」。
+            label: nova_ui::viewmodel::season_label(season.index_number, &season.title),
             episode_count: season.episode_count as usize,
         })
         .collect();
@@ -641,16 +642,6 @@ pub fn apply_series_to_detail(view: &mut DetailView, series: &SeriesEpisodes) {
             }
         })
         .collect();
-}
-
-/// 季的显示标签（`SeasonSummary` → 选集面板 / 季选择器上的文案）。
-fn season_label(season: &SeasonSummary) -> String {
-    match season.index_number {
-        Some(0) => "特别篇".to_string(),
-        Some(number) => format!("第 {number} 季"),
-        None if season.title.trim().is_empty() => "其他".to_string(),
-        None => season.title.clone(),
-    }
 }
 
 /// 把条目压成播放页视图模型。

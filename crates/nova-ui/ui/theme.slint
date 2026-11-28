@@ -111,6 +111,8 @@ export global Theme {
     in property <length> space-5: 24px;
     in property <length> space-6: 40px;
     in property <length> space-8: 48px;
+    // 发丝线粗细（分隔线 / 细节描边），与 `hairline` / `hairline-strong` 配套。
+    in property <length> hairline-width: 1px;
     // 页面左右留白：4vw（1280 → 51px），≥1920 固定 60px。
     // 只剩「贴窗口边缘的装饰 / 空态面板最大宽度」在用；正文列留白见 `content-gutter`。
     in property <length> gutter: root.viewport-width >= 1920px ? 60px : root.viewport-width * 0.04;
@@ -349,8 +351,13 @@ export global Theme {
     in property <length> detail-season-entry-w: 240px;
     // 展开后的季选项行高（与版本下拉的行同一档 48px）。
     in property <length> detail-season-option-h: 48px;
+    // 「这一季暂时没有可显示的集」这一行的行高。
+    in property <length> detail-episode-empty-h: 80px;
+    // 空态文案。仓库里没有 strings 表（用户可见文案一律内联在 `.slint`），这条是
+    // 选集面板的错误/空态语气，集中放在这里便于以后统一迁移。
+    in property <string> detail-episodes-empty: "这一季暂时没有可显示的集";
     // 行分隔线粗细（`Theme.hairline` 色）。
-    in property <length> hairline-width: 1px;
+
     // 顶栏搜索框：展开宽度 / 高度。
     in property <length> search-box-width: 240px;
     in property <length> search-box-height: 36px;
