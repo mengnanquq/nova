@@ -1194,7 +1194,11 @@ impl Player {
             self.dirty = true;
         }
         let progress = self.build_progress();
-        if let Some(progress) = progress {
+        if let Some(progress) = progress
+            && self.progress.tick_due(progress.session_seq)
+        {
+            // 只有到了上报间隔（或补发退避到期）才提交：这一拍（8ms）提交上去的
+            // 进度，reporter 也只会判成 `Skipped`，白刷一条 debug 日志。
             self.progress.submit(ProgressTrigger::Tick, progress);
         }
     }
@@ -2116,7 +2120,7 @@ fn pick_source(
 mod tests {
     use super::*;
     use nova_core::{MediaSource, SourceId};
-    use nova_playback::{ProgressSink, ReportError};
+    use nova_playback::{ManualClock, ProgressSink, ReportError};
 
     fn source(id: &str) -> MediaSource {
         MediaSource {
@@ -2801,6 +2805,54 @@ mod tests {
             1,
             "重复的 Ended 不能再补报一条进度"
         );
+    }
+
+    /// 体检 R9-D2：`Tick` 进度由调用方按上报间隔门控，不能每 8ms 一拍都进一次 `submit`。
+    ///
+    /// 旧实现每拍都 `submit(Tick, ..)`，reporter 再把它们判成 `Skipped` 并打一条
+    /// debug 日志：`NOVA_LOG=debug` 下一个 10 秒的会话就能刷出上千行（实测峰值
+    /// 128 行/秒、单个会话 27609 行），把真有用的日志淹掉。
+    #[test]
+    fn tick_progress_is_gated_to_the_report_interval() {
+        let (_dir, local, mut player, runtime) = switch_fixture();
+        let recorder = Arc::new(RecordingSink::default());
+        let clock = Arc::new(ManualClock::new());
+        player.progress = sink::Progress::for_test_with_clock(
+            &local,
+            runtime.handle(),
+            Arc::clone(&recorder) as Arc<dyn ProgressSink>,
+            clock.clone(),
+        );
+
+        // 起播并出首帧：`build_progress` 只有本次打开真的出过画面后才给进度。
+        let post: Post = Arc::new(|_| {});
+        player.begin("a", None, None, &post);
+        player.target = player.pending.take();
+        player.request = Some(OpenRequest::new("http://127.0.0.1:1/Videos/a/stream"));
+        player.session.handle(EngineEvent::FirstFrame);
+
+        // 10 秒假时钟、每 8ms 一拍（1250 拍）：上报间隔是默认的 10 秒。
+        let step = Duration::from_millis(8);
+        for _ in 0..1250 {
+            clock.advance(step);
+            player.session.advance_position(step);
+            player.session_ticks();
+        }
+        // 等 worker 把排队的提交处理完（`flush` 也在同一个队列里，处理完它意味着
+        // 前面的提交都已经到达 reporter）。
+        player.progress.flush();
+
+        let submits = player.progress.submit_count();
+        assert!(
+            submits <= 3,
+            "10 秒内 Tick 提交次数必须有上限（实际 {submits} 次；修复前是 1250 次）"
+        );
+        let reports = recorder.reports().len();
+        assert!(
+            reports <= 3,
+            "10 秒内实际上报次数必须有上限（实际 {reports} 次）"
+        );
+        assert!(reports >= 1, "进度仍然要真的上报，不能因为门控就不报了");
     }
 
     /// 记录上报调用的假 sink（换片收尾必须能被观测到）。

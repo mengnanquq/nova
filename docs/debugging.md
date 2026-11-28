@@ -244,6 +244,13 @@ NOVA_LOG=warn,nova_playback_mpv=debug nova-desktop
 带 `submitted` / `flushed` / `failed` / `queued`）；换片是
 `结束播放会话：进度已交给上报 worker（换片不等待补发）`（debug 级，只有 `submitted`）。
 
+播放中的定时进度是同一条 `播放进度上报`（debug 级），`trigger=Tick`。它**不是**每拍都打：
+player 的每拍（8ms）先问 `Progress::tick_due`，不到上报间隔（默认 10 秒，见偏好
+`progress_report_interval`，最少 5 秒）就不调 `submit`。所以正常情况下这条日志每 10 秒才一条，
+`outcome=Skipped` 只在"位置没动被去重"或"补发退避还没到期"时按同一个间隔出现，
+**不再是每拍一条**（体检 R9-D2 曾是一个 10 秒的会话刷出上千行）。
+暂停 / 切轨 / seek / 退出照样立即上报（`trigger=Pause` / `TrackChange` / `Seek` / `Exit`）。
+
 ## 用 `targets` + `sweep` 找"死按钮"
 
 1. 起一个真实窗口（**必须**真实窗口：无头后端不跑异步刷新，卡片坐标也可能不同）：

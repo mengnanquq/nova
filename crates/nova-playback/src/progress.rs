@@ -6,6 +6,8 @@
 //! # 节奏
 //!
 //! - 播放中按 [`UserPreferences::effective_report_interval`]（默认 10 秒，最少 5 秒）上报；
+//!   调用方的定时驱动可能快得多（播放器每 8ms 一拍），按 [`ProgressReporter::next_tick_at`]
+//!   门控就行：不到时刻的 `submit(Tick, ..)` 一定是 `Skipped`，只会白刷日志；
 //! - 暂停 / 切轨 / seek / 退出立即上报（[`ProgressTrigger`]）；
 //! - 位置与状态都没变的重复上报会被去重掉——但 [`ProgressTrigger::Exit`] 例外，
 //!   规范要求"退出前必须提交一次进度"，宁可多一条请求。
@@ -174,6 +176,11 @@ pub struct ProgressReporter {
     /// （代号变了），上一会话的待发项不会把新会话的第一条上报压成 `refresh_pending`。
     last_target: Option<SessionKey>,
     last_report_at: Option<Instant>,
+    /// 上一次提交 [`ProgressTrigger::Tick`] 的时刻（不论最后有没有发出去）。
+    ///
+    /// [`Self::next_tick_at`] 用它给被去重 / 被丢弃的 `Tick` 兜底：那些情况不更新
+    /// `last_report_at`，只看它的话门控会一直开着。
+    last_tick_at: Option<Instant>,
 }
 
 impl ProgressReporter {
@@ -188,6 +195,7 @@ impl ProgressReporter {
             last_attempt: None,
             last_target: None,
             last_report_at: None,
+            last_tick_at: None,
         }
     }
 
@@ -220,6 +228,33 @@ impl ProgressReporter {
     /// 补发文件路径。
     pub fn pending_path(&self) -> Option<&std::path::Path> {
         self.pending_path.as_deref()
+    }
+
+    /// 下一次定时上报（[`ProgressTrigger::Tick`]）最早可以在什么时候提交。
+    ///
+    /// 调用方的心跳可能远快于上报间隔（播放器每 8ms 一拍）：早于这个时刻的
+    /// `submit(Tick, ..)` 一定被判成 [`ReportOutcome::Skipped`]，只会白刷日志。
+    ///
+    /// - 队列里有发不出去的上报时按退避时刻：补发是搭 `Tick` 的车走的，门控不能把它往后推；
+    /// - 否则取"上一次成功上报"与"上一次提交 `Tick`"里更晚的那个再加一个间隔。
+    ///   两者都要看：成功时刻比提交时刻晚（请求有耗时），而被去重 / 被丢弃的那一次
+    ///   不会更新 `last_report_at`，只能靠 `last_tick_at` 顺延，否则位置不变的暂停态
+    ///   会让每一拍都来问一次。
+    ///
+    /// 新会话（换片 / 重播）不在这里判断：新会话的第一条进度必须立刻放行，
+    /// 这件事由调用方的门控按 [`PlaybackProgress::session_seq`] 处理。
+    pub fn next_tick_at(&self) -> Instant {
+        if let Some(retry) = self.next_retry_at {
+            return retry;
+        }
+        match (self.last_report_at, self.last_tick_at) {
+            // 上报成功比提交晚（请求有耗时），两个都看：成功就按成功算，被去重 / 被
+            // 丢弃的那一次只更新了提交时刻。
+            (Some(report), Some(tick)) => report.max(tick) + self.interval,
+            (Some(at), None) | (None, Some(at)) => at + self.interval,
+            // 还什么都没提交过：立刻可发。
+            (None, None) => self.clock.now(),
+        }
     }
 
     /// 这一次要不要真的上报。
@@ -259,6 +294,12 @@ impl ProgressReporter {
         trigger: ProgressTrigger,
         progress: &PlaybackProgress,
     ) -> ReportOutcome {
+        if trigger == ProgressTrigger::Tick {
+            // 门控（[`Self::next_tick_at`]）靠它顺延：被去重 / 被丢弃时 `last_report_at`
+            // 不动，只看成功时刻会让调用方每一拍都来问一次。
+            self.last_tick_at = Some(self.clock.now());
+        }
+
         // 定时驱动时顺带补发，这样调用方不需要额外的定时任务。
         let drained = if trigger == ProgressTrigger::Exit {
             if self.queue.is_empty() {
@@ -687,6 +728,42 @@ mod tests {
         let clock = Arc::new(ManualClock::new());
         let reporter = ProgressReporter::new(&UserPreferences::default(), clock.clone());
         (reporter, clock)
+    }
+
+    /// 调用方门控用的时刻：先按间隔，补发退避更早时以退避为准。
+    #[tokio::test]
+    async fn next_tick_at_follows_interval_and_retry_backoff() {
+        let (mut reporter, clock) = reporter();
+        let sink = RecordingSink::new();
+
+        // 还没报过：立刻可发。
+        assert_eq!(reporter.next_tick_at(), clock.now());
+
+        let outcome = reporter
+            .submit(&sink, ProgressTrigger::Tick, &progress(0, false))
+            .await;
+        assert_eq!(outcome, ReportOutcome::Sent);
+        assert_eq!(
+            reporter.next_tick_at(),
+            clock.now() + Duration::from_secs(10)
+        );
+
+        // 上报失败进队列：退避（1s）比间隔更早，门控要跟着退避走。
+        let failing = RecordingSink::always_failing(ReportError::Transient);
+        clock.advance(Duration::from_secs(10));
+        let outcome = reporter
+            .submit(&failing, ProgressTrigger::Tick, &progress(10, false))
+            .await;
+        assert_eq!(
+            outcome,
+            ReportOutcome::Queued {
+                retry_in: Duration::from_secs(1)
+            }
+        );
+        assert_eq!(
+            reporter.next_tick_at(),
+            clock.now() + Duration::from_secs(1)
+        );
     }
 
     #[tokio::test]

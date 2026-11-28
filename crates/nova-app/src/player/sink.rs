@@ -11,12 +11,12 @@ use std::sync::Arc;
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use nova_core::{PlaybackProgress, UserPreferences};
 use nova_playback::{
-    FlushOutcome, ProgressReporter, ProgressSink, ProgressTrigger, ReportError, SystemClock,
+    Clock, FlushOutcome, ProgressReporter, ProgressSink, ProgressTrigger, ReportError, SystemClock,
 };
 use nova_provider::{MediaProvider, ProviderError};
 use tokio::runtime::Handle;
@@ -196,6 +196,61 @@ fn is_transient(error: &ProviderError) -> bool {
     }
 }
 
+/// `Tick` 门控：调用方每 8ms 一拍，只有到了下一次该上报的时刻才值得调 `submit`。
+///
+/// 判据本来就在 worker 里的 [`ProgressReporter`]（上报间隔、补发退避），但它跑在别的
+/// 线程上。所以 worker 每处理完一条命令就把 [`ProgressReporter::next_tick_at`] 写进这里，
+/// 界面线程只读一个 `Mutex<Option<..>>`，不阻塞、不请求。
+///
+/// 为什么需要它：`submit(Tick, ..)` 的节流与去重在 reporter 里，调用方不门控的话
+/// 每一拍都会进一次 `submit` 并打一条 `outcome=Skipped` 的 debug 日志，
+/// `NOVA_LOG=debug` 下每秒上百行。
+struct TickGate {
+    clock: Arc<dyn Clock>,
+    interval: Duration,
+    /// `(会话代号, 下一次可以提交 `Tick` 的时刻)`；`None` = 还没有任何上报，立刻可发。
+    next: Mutex<Option<(u64, Instant)>>,
+}
+
+impl TickGate {
+    fn new(clock: Arc<dyn Clock>, interval: Duration) -> Self {
+        Self {
+            clock,
+            interval,
+            next: Mutex::new(None),
+        }
+    }
+
+    /// 这个会话现在可以提交 `Tick` 了吗。
+    ///
+    /// 会话代号变了（换片 / 重播）立刻放行：新会话的第一条进度必须马上上报，
+    /// 不能因为上一会话刚报过就被按住一个间隔。
+    fn due(&self, session_seq: u64) -> bool {
+        match *lock(&self.next) {
+            Some((seq, at)) => seq != session_seq || self.clock.now() >= at,
+            None => true,
+        }
+    }
+
+    /// worker 算出的下一次时刻（以刚处理的那条进度所属会话为准）。
+    fn schedule(&self, session_seq: u64, at: Instant) {
+        *lock(&self.next) = Some((session_seq, at));
+    }
+
+    /// 刚把一条 `Tick` 交给 worker：在它算出下一次时刻之前先按住一个上报间隔，
+    /// 免得这次请求还在路上时每拍都塞一条注定被节流掉的进度。
+    fn sent(&self, session_seq: u64) {
+        self.schedule(session_seq, self.clock.now() + self.interval);
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    match mutex.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
 /// 上报 worker 的命令。
 enum Command {
     /// 到点了，报一次。
@@ -210,6 +265,8 @@ enum Command {
 pub(crate) struct Progress {
     commands: Option<UnboundedSender<Command>>,
     runtime: Handle,
+    /// `Tick` 的门控（见 [`TickGate`]）。
+    gate: Arc<TickGate>,
     /// 入队时给**没带**会话标识的进度盖一个兜底标识的 provider（未登录 / 离线时为 `None`）。
     ///
     /// 正常路径的标识由 player 在起播时快照进进度（[`PlaybackProgress::play_session_id`]），
@@ -237,6 +294,10 @@ impl Progress {
             return Self {
                 commands: None,
                 runtime: runtime.clone(),
+                gate: Arc::new(TickGate::new(
+                    Arc::new(SystemClock),
+                    local.preferences.effective_report_interval(),
+                )),
                 provider: None,
                 #[cfg(test)]
                 flushes: Arc::new(AtomicUsize::new(0)),
@@ -245,7 +306,7 @@ impl Progress {
             };
         };
         let sink = Arc::new(ProviderSink::new(Arc::clone(&provider)));
-        Self::with_sink(local, runtime, sink, Some(provider))
+        Self::with_sink(local, runtime, sink, Some(provider), Arc::new(SystemClock))
     }
 
     /// 用测试注入的 sink 起 worker（与 [`Progress::start`] 同一条路径）。
@@ -258,7 +319,19 @@ impl Progress {
         runtime: &Handle,
         sink: Arc<dyn ProgressSink>,
     ) -> Self {
-        Self::with_sink(local, runtime, sink, None)
+        Self::with_sink(local, runtime, sink, None, Arc::new(SystemClock))
+    }
+
+    /// 同上，带上可注入的时钟：验证“10 秒里 `Tick` 提交几次”这类节奏问题
+    /// 不能真的`sleep`，`TickGate` 与 reporter 必须看同一个假时钟。
+    #[cfg(test)]
+    pub(crate) fn for_test_with_clock(
+        local: &Arc<Local>,
+        runtime: &Handle,
+        sink: Arc<dyn ProgressSink>,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
+        Self::with_sink(local, runtime, sink, None, clock)
     }
 
     /// 测试：带 provider 的上报句柄。
@@ -272,7 +345,7 @@ impl Progress {
         sink: Arc<dyn ProgressSink>,
         provider: Arc<dyn MediaProvider>,
     ) -> Self {
-        Self::with_sink(local, runtime, sink, Some(provider))
+        Self::with_sink(local, runtime, sink, Some(provider), Arc::new(SystemClock))
     }
 
     fn with_sink(
@@ -280,13 +353,19 @@ impl Progress {
         runtime: &Handle,
         sink: Arc<dyn ProgressSink>,
         provider: Option<Arc<dyn MediaProvider>>,
+        clock: Arc<dyn Clock>,
     ) -> Self {
         let prefs: UserPreferences = local.preferences.clone();
         let pending_path = local.data_dir.join("pending-progress.json");
+        let gate = Arc::new(TickGate::new(
+            Arc::clone(&clock),
+            prefs.effective_report_interval(),
+        ));
         let (commands, mut receiver) = unbounded_channel();
+        let worker_gate = Arc::clone(&gate);
         runtime.spawn(async move {
-            let mut reporter = ProgressReporter::new(&prefs, Arc::new(SystemClock))
-                .with_pending_path(pending_path);
+            let mut reporter =
+                ProgressReporter::new(&prefs, Arc::clone(&clock)).with_pending_path(pending_path);
             match reporter.load_pending() {
                 Ok(0) => {}
                 Ok(loaded) => {
@@ -306,6 +385,9 @@ impl Progress {
                     Command::Submit(trigger, progress) => {
                         let outcome = reporter.submit(sink.as_ref(), trigger, &progress).await;
                         tracing::debug!(?trigger, ?outcome, "播放进度上报");
+                        // 把下一次值得提交 `Tick` 的时刻交给界面侧门控：不到这个时刻
+                        // 提交一定被判成 `Skipped`（或只为补发队列更新一下）。
+                        worker_gate.schedule(progress.session_seq, reporter.next_tick_at());
                         if trigger == ProgressTrigger::Exit {
                             // 结束会话是独立的一步：Jellyfin 靠它落盘续播点。
                             // 失败也只记日志——退出路径上不值得再阻塞用户。
@@ -330,6 +412,7 @@ impl Progress {
         Self {
             commands: Some(commands),
             runtime: runtime.clone(),
+            gate,
             provider,
             #[cfg(test)]
             flushes: Arc::new(AtomicUsize::new(0)),
@@ -361,9 +444,22 @@ impl Progress {
         };
         #[cfg(test)]
         self.submits.fetch_add(1, Ordering::SeqCst);
-        commands
+        let session_seq = progress.session_seq;
+        let sent = commands
             .send(Command::Submit(trigger, self.stamp(progress)))
-            .is_ok()
+            .is_ok();
+        if sent && trigger == ProgressTrigger::Tick {
+            self.gate.sent(session_seq);
+        }
+        sent
+    }
+
+    /// 现在值得提交一条定时进度（[`ProgressTrigger::Tick`]）吗。
+    ///
+    /// 播放器的每拍（8ms）都问一次。不到上报间隔 / 补发退避到期的时刻，
+    /// `submit` 一定被判成 `Skipped`，调不调都一样，只会白刷一条 debug 日志。
+    pub(crate) fn tick_due(&self, session_seq: u64) -> bool {
+        self.commands.is_some() && self.gate.due(session_seq)
     }
 
     /// 退出前尽力补发；最多等 [`FLUSH_TIMEOUT`]。
@@ -415,6 +511,7 @@ impl Progress {
 mod tests {
     use super::*;
     use nova_core::{ItemId, MediaItem, MediaSource, ServerInfo, ServerKind, SourceId};
+    use nova_playback::ManualClock;
     use nova_provider::{ImageRequest, ItemQuery, Library, Page, StreamTarget};
 
     #[test]
@@ -425,6 +522,17 @@ mod tests {
         assert!(!is_transient(&ProviderError::Http { status: 400 }));
         assert!(!is_transient(&ProviderError::Unauthorized));
         assert!(!is_transient(&ProviderError::NotFound));
+    }
+
+    /// 门控按上报间隔放电，但**换会话立刻放行**：新会话的第一条进度不能
+    /// 因为上一会话刚报过就被按住一个间隔。
+    #[test]
+    fn tick_gate_releases_the_first_tick_of_a_new_session() {
+        let gate = TickGate::new(Arc::new(ManualClock::new()), Duration::from_secs(10));
+        assert!(gate.due(1), "还没上报过：立刻可发");
+        gate.sent(1);
+        assert!(!gate.due(1), "同一个会话里刚发过：按住一个间隔");
+        assert!(gate.due(2), "换片 / 重播是新会话：第一条 Tick 必须立刻放行");
     }
 
     /// 只记录三个上报端点，其余方法测试用不到。
@@ -811,6 +919,10 @@ mod tests {
         let handle = Progress {
             commands: None,
             runtime: Handle::current(),
+            gate: Arc::new(TickGate::new(
+                Arc::new(SystemClock),
+                Duration::from_secs(10),
+            )),
             provider: Some(Arc::clone(&provider) as Arc<dyn MediaProvider>),
             flushes: Arc::new(AtomicUsize::new(0)),
             submits: Arc::new(AtomicUsize::new(0)),
@@ -854,6 +966,10 @@ mod tests {
         let handle = Progress {
             commands: None,
             runtime: Handle::current(),
+            gate: Arc::new(TickGate::new(
+                Arc::new(SystemClock),
+                Duration::from_secs(10),
+            )),
             provider: None,
             flushes: Arc::new(AtomicUsize::new(0)),
             submits: Arc::new(AtomicUsize::new(0)),
