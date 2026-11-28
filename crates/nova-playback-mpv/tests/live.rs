@@ -795,9 +795,9 @@ fn live_reopen_after_exit_pause_starts_playing() {
 ///
 /// 顺便在真实 mpv 上把片尾之后的几条路径走一遍：
 ///
-/// - `eof-reached` 的**轮询兜底**（`poll_properties` 每 250ms 实时读一次，走与属性通知
-///   相同的入口）：停在片尾再泵 600ms，不能重复报 `Ended`；
-/// - 拖到 100%：必须报 `Ended`（相位的 `eof-reached` 通知可能只由轮询看到）；
+/// - `eof-reached` 的**轮询兜底**（`poll_properties` 每 250ms 实时读一次，只用来清
+///   `false`）：停在片尾再泵 600ms，不能重复报 `Ended`；
+/// - 拖到 100%：必须报 `Ended`（靠 `eof-reached` 属性通知；轮询不处理 `true`）；
 /// - 拖回中段：位置要明显往回退、不能报 `Ended`，之后真的播到片尾要**再报一次**；
 /// - 拖到 100% 后重播（seek 回 0 + play）：位置从 0 继续推进，不残留“已到片尾”。
 ///
@@ -872,7 +872,7 @@ fn live_short_clip_reports_ended_with_eof_position_and_survives_seeks() {
     );
     assert_eq!(playing.ends, 0, "还没到片尾就报了 Ended：{playing:?}");
 
-    // ---- 3) 拖到 100%：必须报 Ended（`eof-reached` 通知 + 轮询兜底）----
+    // ---- 3) 拖到 100%：必须报 Ended（靠 `eof-reached` 属性通知，轮询只清 false）----
     block_on(engine.seek(Duration::from_secs(4))).expect("seek 到 100% 失败");
     let mut at_end = Pumped::default();
     pump(&mut engine, &mut at_end, Duration::from_secs(10), |state| {

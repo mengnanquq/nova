@@ -614,6 +614,8 @@ Idle → Opening（黑底 + 标题 + 转圈，超过 400ms 才显示转圈，避
    `time-pos` 之后的 `handle_eof`（`worker::handle_file_loaded_eof` 把这三步的顺序钉住：
    先用播种好的位置落地这一次读数，再让轮询看同一个读数）。读不到属性（三态里的
    `None`）时轮询什么都不做——不能拿一份未知读数当成 `false` 去清标记。
+   代价：`keep-open` 下片尾没有 `end-file`，若 mpv 漏发 `eof-reached=true` 的通知，轮询
+   不会补报这次 `Ended`（位置正确优先）；这时按播放仍可由基于 `duration` 的判据兜住。
    用**累积**是因为片尾后可能连着拖两次：第二次拖时 `reported` 已经是 `false`，覆盖赋值会把
    第一次设下的“吞掉旧观察”清掉，队列里更早的 `eof-reached=true` 又被当成新片尾误报。
    已经停在 `Ended` 时重复收到的 `Ended` 也不再补报一条 `Pause` 进度（`Player::pump_events`）。
