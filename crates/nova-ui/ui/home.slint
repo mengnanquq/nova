@@ -1106,14 +1106,19 @@ export component HomePage inherits Rectangle {
                                 }
                             }
 
-                            // ▶ 播放：白底黑字。主推是剧集（本体没有可播版本）时整个不实例化。
+                            // ▶ 播放：白底黑字。主推条目没有播放入口（剧集算不出下一集 /
+                            // 加载失败）时整个不实例化。
                             //
                             // 条件子树里的目标不会“本来就登记着”：只有 `TargetBus.gen` 推进
                             // 才重跑上面的 `changed`。所以刚变出来的按钮要等
                             // `App::refresh_targets` 推进一代（它当场跑完全部登记回调）才能
                             // 补上登记，不推进 gen 就永远登记不上。
                             if (root.data.hero-playable) : Rectangle {
-                                width: Theme.play-button-width;
+                                // 剧集 hero 的文案是「播放 / 继续 第X季第Y集」，比默认的
+                                // 「播放」长；按钮宽度跟文案走（同详情页的播放按钮）。
+                                width: root.data.hero-play-label == "播放"
+                                    ? Theme.play-button-width
+                                    : hero-play-text.preferred-width + Theme.space-5;
                                 height: Theme.button-primary-height;
                                 // 官方 Hawkins `Button-BorderRadius: 0.25rem` = 4px。
                                 border-radius: Theme.radius-button;
@@ -1126,7 +1131,7 @@ export component HomePage inherits Rectangle {
                                         TargetBus.register({
                                             id: "home.hero.play",
                                             kind: "button",
-                                            label: "▶  播放",
+                                            label: "▶  " + root.data.hero-play-label,
                                             x: hero-play-area.absolute-position.x,
                                             y: hero-play-area.absolute-position.y,
                                             width: hero-play-area.width,
@@ -1163,10 +1168,10 @@ export component HomePage inherits Rectangle {
                                     }
                                 }
 
-                                Text {
+                                hero-play-text := Text {
                                     width: parent.width;
                                     height: parent.height;
-                                    text: "▶  播放";
+                                    text: "▶  " + root.data.hero-play-label;
                                     color: Theme.btn-primary-fg;
                                     font-family: Theme.font-family;
                                     font-size: Theme.font-14;

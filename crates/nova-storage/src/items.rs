@@ -14,6 +14,7 @@
 //! - 过滤与排序留在 SQL 侧（可以走索引），不用把整张表读进内存再筛。
 
 use rusqlite::{Connection, OptionalExtension, params};
+use std::time::Duration;
 
 use nova_core::{ItemId, MediaItem, MediaKind, ServerId};
 
@@ -60,6 +61,38 @@ impl Database {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// 只更新一条条目的观看状态（`played` / 续播点），返回是否找到了这个条目。
+    ///
+    /// 退出播放时把刚看到的续播点写回本地（与服务端上报同一个位置与「看完」判定）：
+    /// 返回详情页时集行进度 / hero 文案直接从缓存读，离线也成立。`payload` 是读取
+    /// 的唯一来源，必须一起重写；`updated_at` 不动（见 [`schema::SQL_UPDATE_RESUME`]）。
+    pub fn set_resume_position(
+        &self,
+        server_id: &ServerId,
+        id: &ItemId,
+        resume: Duration,
+        played: bool,
+    ) -> Result<bool> {
+        let Some(mut item) = self.item(server_id, id)? else {
+            return Ok(false);
+        };
+        item.user_data.resume_position = resume;
+        item.user_data.played = played;
+        let payload = codec::encode(&item)?;
+        let conn = self.conn()?;
+        let updated = conn.execute(
+            schema::SQL_UPDATE_RESUME,
+            params![
+                server_id.as_str(),
+                id.as_str(),
+                if played { 1_i64 } else { 0_i64 },
+                codec::millis(Some(resume)),
+                payload,
+            ],
+        )?;
+        Ok(updated > 0)
     }
 
     /// 读一条条目；不存在返回 `None`。

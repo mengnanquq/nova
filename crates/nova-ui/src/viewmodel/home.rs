@@ -67,8 +67,9 @@ impl HomeView {
         keys
     }
 
-    /// hero 是否可以直接播放：hero 取的是「继续观看 / 最近添加」的第一条，可能是
-    /// 剧集（本体没有可播版本），此时首页不该给「▶ 播放」。
+    /// hero 是否有播放入口：hero 取的是「继续观看 / 最近添加」的第一条，可能是
+    /// 剧集。电影 / 单集直接可播；剧集要能算出下一集（`play_target`）才有入口，
+    /// 缓存里没有这一季的集时保持 `false`（界面不给「▶ 播放」）。
     pub fn hero_playable(&self) -> bool {
         self.hero.as_ref().is_some_and(|hero| hero.playable)
     }

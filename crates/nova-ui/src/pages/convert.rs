@@ -158,6 +158,14 @@ pub fn home_data(view: &HomeView, images: &ImageStore, previous: Option<&HomeDat
         hero: hero.unwrap_or_default(),
         has_hero,
         hero_playable: view.hero_playable(),
+        // 剧集 hero 的按钮文案（「播放 第1季第2集」/「继续 第1季第2集」）；
+        // 电影 / 单集与旧视图没有文案时回到「播放」。
+        hero_play_label: view
+            .hero
+            .as_ref()
+            .and_then(|hero| hero.play_label.clone())
+            .unwrap_or_else(|| "播放".to_owned())
+            .into(),
         continue_watching: reuse_model(
             previous.map(|previous| &previous.continue_watching),
             view.continue_watching
@@ -278,6 +286,7 @@ pub fn detail_data(view: &DetailView, images: &ImageStore) -> DetailData {
         ),
         play_label: view.play_label.clone().into(),
         playable: view.playable,
+        play_target: view.play_target.clone().unwrap_or_default().into(),
         badge: view.badge.clone().unwrap_or_default().into(),
         initial: CardView::new(view.item_id.clone(), view.title.clone())
             .initial()

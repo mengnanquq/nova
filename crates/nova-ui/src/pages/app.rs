@@ -2127,18 +2127,37 @@ fn wire(ui: &AppWindow, state: &Rc<RefCell<State>>) {
         let state = state.clone();
         ui.on_hero_play(move || {
             if let Some(ui) = weak.upgrade() {
-                let item_id = {
+                let picked = {
                     let state = state.borrow();
                     // 鼠标/键盘都走这条回调，调试通道的 `click` 也能直接触发：
-                    // 「播放」按钮条件实例化还不够，这里也要门控（主推是剧集时
+                    // 「播放」按钮条件实例化还不够，这里也要门控（没有起播条目时
                     // 不能凭空压入一个只会显示错误卡的播放路由）。
                     if !hero_playable(&state) {
                         return;
                     }
-                    state.home.hero.as_ref().map(|hero| hero.item_id.clone())
+                    state
+                        .home
+                        .hero
+                        .as_ref()
+                        .map(|hero| (hero.item_id.clone(), hero.play_target.clone()))
                 };
-                if let Some(item_id) = item_id {
-                    play(&ui, &state, &item_id);
+                if let Some((item_id, target)) = picked {
+                    match target {
+                        // 剧集 hero：起播下一集（`play_episode` 校验它确实是当前 hero
+                        // 的目标，且不做路由 target 纠正）。
+                        Some(target) if target != item_id => {
+                            play_episode(&ui, &state, &target);
+                        }
+                        // 电影 / 单集：起播条目自身。
+                        Some(_) => {
+                            play(&ui, &state, &item_id);
+                        }
+                        // 旧视图 / 演示数据没带起播条目（`nova-app` 的电影 hero
+                        // 一定带）：退回“播条目自身”，与 S4 之前的行为一致。
+                        None => {
+                            play(&ui, &state, &item_id);
+                        }
+                    }
                 }
             }
         });
@@ -3370,7 +3389,8 @@ fn play_current(ui: &AppWindow, state: &Rc<RefCell<State>>) -> bool {
 /// 详情页 Enter：按当前焦点分派。
 ///
 /// 焦点行依次是 hero 按钮行（`0`）→ 季选择器（多季时 `1`）→ 每一集一行。
-/// 剧集详情没有播放按钮（`DetailView.playable` = false，R9-A2），所以在剧集页上：
+/// 剧集只有当前季里有可播的单集时才有播放按钮（`DetailView.playable`，按钮起播
+/// `play_target` = 下一集）；没集 / 加载失败时按钮与这一行都不存在，所以在剧集页上：
 ///
 /// - 焦点在「我的列表」（`0`）→ 切换我的列表（旧的“Enter 一律切列表”收窄到这里）；
 /// - 焦点在季选择器（`1`，仅多季）→ 展开 / 收起季菜单；
@@ -3410,18 +3430,26 @@ fn activate_detail(ui: &AppWindow, state: &Rc<RefCell<State>>) -> bool {
             state.callbacks.season.clone(),
         )
     };
-    if playable {
-        // 电影 / 单集：播放按钮的语义不变（Enter 起播当前条目）。
-        let item_id = {
+    // 只有焦点在 hero 播放按钮上才走播放入口：剧集页的播放按钮与选集面板同时
+    // 存在，焦点落在某一集上时 Enter 必须播那一集（`episode` 分支）。
+    if playable && focus == 0 {
+        // 电影 / 单集：起播当前条目（`play_target` 就是自身 id）。剧集：起播
+        // `play_target`（下一集）——不能走 `play()`，它的 R7-D3 路由纠正会把目标
+        // 覆盖成路由里的剧集本体。
+        let (item_id, play_target) = {
             let state = state.borrow();
-            match state.nav.current() {
+            let item_id = match state.nav.current() {
                 Some(Route::Detail { item_id }) => Some(item_id.clone()),
                 _ => None,
-            }
+            };
+            (item_id, state.detail.play_target.clone())
         };
-        return match item_id {
-            Some(item_id) => play(ui, state, &item_id),
-            None => false,
+        return match (item_id, play_target) {
+            (Some(route_id), Some(target)) if target != route_id => {
+                play_episode(ui, state, &target)
+            }
+            (Some(route_id), _) => play(ui, state, &route_id),
+            (None, _) => false,
         };
     }
     // 季菜单展开：Enter 确认光标所在的季（关闭菜单；真正的切季数据由上层
@@ -3464,26 +3492,36 @@ fn activate_detail(ui: &AppWindow, state: &Rc<RefCell<State>>) -> bool {
     false
 }
 
-/// 选集面板起播某一集。
+/// 选集面板 / 剧集 hero 起播某一集。
 ///
 /// **不做路由 target 纠正**（R7-D3 的纠正只属于整片起播）：把路由里的剧集 id
 /// 覆盖到目标上会播到剧集本身、落到错误卡。目标就是点到的集。
 ///
 /// 但仍然要防「迟到的详情」：点到的集必须属于**当前路由剧集**已经渲染出来的集
 /// 列表——旧剧集 / 旧一季的界面在路由换了之后晚到一拍时，直接拒绝（不起播）。
+/// 首页 hero 的剧集走同一个函数：目标必须等于**当前 hero 的 `play_target`**
+/// （那份目标由 `nova-app` 从这部剧自己的缓存集里算出来，见
+/// `views::series_play_target`）。
 fn play_episode(ui: &AppWindow, state: &Rc<RefCell<State>>, item_id: &str) -> bool {
     let allowed = {
         let state = state.borrow();
-        let same_item = matches!(
-            state.nav.current(),
-            Some(Route::Detail { item_id: route }) if *route == state.detail.item_id
-        );
-        let belongs = state
-            .detail
-            .episodes
-            .iter()
-            .any(|episode| episode.item_id == item_id);
-        same_item && belongs
+        match state.nav.current() {
+            Some(Route::Detail { item_id: route }) => {
+                *route == state.detail.item_id
+                    && state
+                        .detail
+                        .episodes
+                        .iter()
+                        .any(|episode| episode.item_id == item_id)
+            }
+            // 首页 hero（首页没有加载选集，可播目标就是 hero 上带下来的那一集）。
+            Some(Route::Home) | None => state
+                .home
+                .hero
+                .as_ref()
+                .is_some_and(|hero| hero.play_target.as_deref() == Some(item_id)),
+            _ => false,
+        }
     };
     if !allowed {
         return false;

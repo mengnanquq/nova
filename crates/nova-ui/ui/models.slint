@@ -81,9 +81,13 @@ export struct EpisodeData {
 export struct HomeData {
     hero: CardData,
     has-hero: bool,
-    // hero 本身能否直接播放（电影 / 单集）。false 时「▶ 播放」整个不实例化，
-    // hero 按钮行只剩「更多信息」（主推是剧集时就是这种情况）。
+    // hero 是否有播放入口：电影 / 单集直接可播；剧集要能从缓存里算出下一集
+    // （`hero-play-label` 带出「播放 / 继续 第X季第Y集」）才有。false 时
+    // 「▶ 播放」整个不实例化，hero 按钮行只剩「更多信息」。
     hero-playable: bool,
+    // hero 播放按钮文案（电影 / 单集是「播放」；剧集是「播放 第1季第2集」
+    // 或「继续 第1季第2集」）。空串等同「播放」。
+    hero-play-label: string,
     continue-watching: [CardData],
     recently-added: [CardData],
     // 各媒体库前 20 条的行（16:9，标题 = 库名）。
@@ -118,8 +122,12 @@ export struct DetailData {
     overview: string,
     genres: [string],
     play-label: string,
-    // 是否有播放入口：剧集本体没有（片源挂在单集上，从选集面板播），
-    // 电影离线时片源可能暂时为空但仍能播。false 时播放按钮不实例化。
+    // 播放按钮的起播条目：电影 / 单集是自身 id；剧集是下一集的 id。
+    // 剧集 hero 的按钮走 `play-episode`（不做路由纠正，否则会播到剧集本体）；
+    // 电影 / 单集仍走 `play-item`（保留 R7-D3 的路由纠正）。
+    play-target: string,
+    // 是否有播放入口：剧集只有当前季里有可播的单集时才为 true；电影 / 单集恒为
+    // true（片源挂在单集上不影响电影）。false 时播放按钮不实例化。
     playable: bool,
     badge: string,
     initial: string,

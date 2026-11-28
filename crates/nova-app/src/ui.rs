@@ -884,6 +884,42 @@ impl Shell {
         self.timer.stop();
         // 播放页退场：停止往窗口画 mpv，否则回到首页会是最后一帧视频。
         self.host.borrow_mut().set_player_active(false);
+        // 返回详情页前刷新：退出时 `Player::end_session` 已把续播点写回本地缓存，
+        // 这里从缓存重建详情（集行进度 + hero 文案），不必等下一次联网刷新。
+        self.refresh_detail_after_playback();
+    }
+
+    /// 退出播放后重建当前条目的详情页。
+    ///
+    /// 为什么不走 `open_detail`：那会再发一次联网详情刷新，服务端此刻可能还没收到
+    /// 刚提交的 `Exit` 进度（上报在 worker 线程上），晚到的旧快照反而会把刚写回的
+    /// 续播点盖掉。这里只读缓存；代次 +1 让起播时那次 `spawn_detail` 的旧结果作废。
+    fn refresh_detail_after_playback(&self) {
+        // 栈顶是 `Player{正在播的条目}`，下面那一层才是返回后要看到的详情页：
+        // 剧集播放时栈顶是**集**、下面一层是**剧集**，要刷新的是后者（集自身的
+        // 详情页单集起播时从来不会出现）。
+        let item_id = {
+            let nav = self.app.navigator();
+            let stack = nav.stack();
+            match stack
+                .len()
+                .checked_sub(2)
+                .and_then(|index| stack.get(index))
+            {
+                Some(Route::Detail { item_id }) => Some(item_id.clone()),
+                _ => None,
+            }
+        };
+        // 兜底：已经在详情页（例如调试通道直接收尾会话）时刷新当前条目。
+        let item_id = match item_id {
+            Some(item_id) => item_id,
+            None => match self.app.current_route() {
+                Some(Route::Detail { item_id }) => item_id,
+                _ => return,
+            },
+        };
+        let _ = self.next_detail_generation();
+        self.show_cached_detail(&item_id);
     }
 
     /// 退出播放页 / 关窗时的收尾。
@@ -1047,6 +1083,12 @@ impl Shell {
                     "detail": state.detail.as_ref().map(|view| serde_json::json!({
                         "item": view.item_id,
                         "title": view.title,
+                        // hero 播放按钮：起播条目（剧集是下一集的 id，电影是自身）与
+                        // 文案（`"播放 第1季第1集"` / `"继续 第1季第2集"`）。真机核对
+                        // 「打开剧集详情时按钮指向的是哪一集」用它。
+                        "play_target": view.play_target,
+                        "play_label": view.play_label,
+                        "playable": view.playable,
                         // 是否已在「我的列表」（以界面属性为准：切换是即时生效的）。
                         "in_my_list": ui.get_detail_in_my_list(),
                         // 选集数据（剧集）：季号 + 每季集数、默认（选中）季、集数。
@@ -2126,7 +2168,9 @@ impl Shell {
         // 之前填，集缩略图（`ImageKey::thumb`）才会一起进 Detail scope。
         let mut detail = detail;
         if let Some(series) = series.as_ref() {
-            views::apply_series_to_detail(&mut detail, series);
+            // hero 播放按钮的下一集规则要读续播阈值（与 `detail_view` 同一份偏好）。
+            let prefs = views::preferences_or_default(&self.local.db);
+            views::apply_series_to_detail(&mut detail, series, &prefs);
         }
         let keys = detail.image_keys();
         // 服务端回灌的详情永远把第一个版本标成选中（`detail_from_item` 的行为），
@@ -2197,7 +2241,11 @@ impl Shell {
         if detail_view.item_id != item_id {
             return;
         }
-        views::apply_series_to_detail(detail_view, &series);
+        views::apply_series_to_detail(
+            detail_view,
+            &series,
+            &views::preferences_or_default(&self.local.db),
+        );
         let keys = detail_view.image_keys();
         // 切季后焦点**停在季选择器上**（多季时；单季没有选择器，落在第一集）。
         // 不跟着数据跳到第一集：真机上键盘焦点跟走后用户以为还在原处，一按
@@ -2320,6 +2368,15 @@ impl Shell {
             return;
         }
         let generation = self.next_detail_generation();
+        self.show_cached_detail(item_id);
+        self.spawn_detail(item_id.to_owned(), generation);
+    }
+
+    /// 用本地缓存装配详情页（含选集与 hero 播放按钮），不联网。
+    ///
+    /// 入口：`open_detail`（随后再联网刷新）、以及从播放页返回时的
+    /// [`Shell::refresh_detail_after_playback`]（播放器退出时已把续播点写回本地）。
+    fn show_cached_detail(&self, item_id: &str) {
         // 季 / 集同样先从缓存取：离线时详情页只能靠这一份（联网后 `spawn_detail`
         // 会拉季 + 默认季的集再重建）。
         let series = match self.local.series_episodes(item_id) {
@@ -2333,7 +2390,8 @@ impl Shell {
             Ok(Some(mut detail)) => {
                 // 缓存路径同样先填选集（离线时选集面板只能靠这份缓存）。
                 if let Some(series) = series.as_ref() {
-                    views::apply_series_to_detail(&mut detail, series);
+                    let prefs = views::preferences_or_default(&self.local.db);
+                    views::apply_series_to_detail(&mut detail, series, &prefs);
                 }
                 let keys = detail.image_keys();
                 self.app.set_detail(&detail);
@@ -2359,7 +2417,6 @@ impl Shell {
                 tracing::warn!(%error, "读取详情缓存失败");
             }
         }
-        self.spawn_detail(item_id.to_owned(), generation);
     }
 
     /// 下一次详情请求的代次。
@@ -2369,8 +2426,8 @@ impl Shell {
         *generation
     }
 
-    /// 详情页按需联网：`item()` + `sources()`，剧集再拉季 + 默认季的集；
-    /// 全部写回缓存后重建详情与选集视图。
+    /// 详情页按需联网：`item()` + （可播条目才取）`sources()`，剧集再拉季 +
+    /// 默认季的集；全部写回缓存后重建详情与选集视图。
     fn spawn_detail(&self, item_id: String, generation: u64) {
         // 门控读 `Local` 的即时状态（不是 `self.state` 里可能更旧的快照）：
         // 离线时不联网，详情页继续用缓存渲染。
@@ -2382,69 +2439,15 @@ impl Shell {
         let channel = Arc::clone(&self.channel);
         let warn = Arc::clone(&self.fetch_warn);
         self.runtime.spawn(async move {
-            let id = ItemId::new(item_id.clone());
-            let item = match provider.item(&id).await {
-                Ok(item) => item,
-                Err(nova_provider::ProviderError::NoToken) => {
-                    tracing::debug!(item = id.as_str(), "本机没有令牌，跳过详情联网刷新");
-                    return;
-                }
-                Err(nova_provider::ProviderError::Unauthorized) => {
-                    local.mark_expired();
-                    return;
-                }
-                Err(error) => {
-                    tracing::warn!(item = id.as_str(), %error, "拉取条目失败");
-                    return;
-                }
+            let Some((detail, series)) = fetch_detail_data(provider, &item_id, &local, &warn).await
+            else {
+                return;
             };
-            let sources = match provider.sources(&id).await {
-                Ok(sources) => sources,
-                Err(nova_provider::ProviderError::NoToken) => {
-                    tracing::debug!(item = id.as_str(), "本机没有令牌，跳过播放源刷新");
-                    return;
-                }
-                Err(nova_provider::ProviderError::Unauthorized) => {
-                    local.mark_expired();
-                    return;
-                }
-                Err(error) => {
-                    tracing::warn!(item = id.as_str(), %error, "拉取播放源失败，仅显示元数据");
-                    Vec::new()
-                }
-            };
-            // 剧集：季 → 默认季的集（离线 / 失败都只是“季集为空”，不弹错误卡）。
-            let fetched = if item.kind == MediaKind::Series {
-                fetch_series(Some(Arc::clone(&provider)), &id, &local, &warn).await
-            } else {
-                None
-            };
-            let build_local = Arc::clone(&local);
-            let view_id = item_id.clone();
-            let build = tokio::task::spawn_blocking(
-                move || -> Result<Option<(DetailView, Option<views::SeriesEpisodes>)>, AppError> {
-                    build_local.cache_item_and_sources(&item, &sources)?;
-                    if let Some(fetched) = &fetched {
-                        cache_fetched_series(&build_local, &id, fetched)?;
-                    }
-                    let Some(detail) = build_local.detail(&view_id)? else {
-                        return Ok(None);
-                    };
-                    let series = build_local.series_episodes(&view_id)?;
-                    Ok(Some((detail, series)))
-                },
-            )
-            .await;
-            match build {
-                Ok(Ok(Some((detail, series)))) => channel.post(UiMessage::Detail {
-                    generation,
-                    view: Box::new(detail),
-                    series: series.map(Box::new),
-                }),
-                Ok(Ok(None)) => tracing::debug!(item = item_id, "详情写回后仍读不到条目"),
-                Ok(Err(error)) => tracing::warn!(%error, "详情写缓存失败"),
-                Err(error) => tracing::warn!(%error, "详情构建任务失败"),
-            }
+            channel.post(UiMessage::Detail {
+                generation,
+                view: Box::new(detail),
+                series: series.map(Box::new),
+            });
         });
     }
 
@@ -3486,6 +3489,95 @@ async fn fetch_series(
     })
 }
 
+/// 详情页联网刷新的一次完整工作：`item()` →（可播条目才）`sources()` → 剧集拉
+/// 季 + 默认季的集 → 写回缓存 → 重建成详情与选集视图。
+///
+/// **`sources()` 只对可播条目发**（电影 / 单集）：剧集 / 季的片源挂在单集上，
+/// Emby 对它们的 `PlaybackInfo` 回 HTTP 500（`client.rs` 只把 400/404 当“容器
+/// 条目，空结果”），发了也只会失败——幂等 GET 还会按 5xx 重试（最多 3 次），
+/// 详情页因此多等几百毫秒，还留下一条「拉取播放源失败」的 warn。回归测试见
+/// `series_detail_does_not_ask_for_playback_sources`（计数 provider）。
+async fn fetch_detail_data(
+    provider: Arc<dyn MediaProvider>,
+    item_id: &str,
+    local: &Arc<Local>,
+    warn: &WarnThrottle,
+) -> Option<(DetailView, Option<views::SeriesEpisodes>)> {
+    let id = ItemId::new(item_id.to_owned());
+    let item = match provider.item(&id).await {
+        Ok(item) => item,
+        Err(nova_provider::ProviderError::NoToken) => {
+            tracing::debug!(item = id.as_str(), "本机没有令牌，跳过详情联网刷新");
+            return None;
+        }
+        Err(nova_provider::ProviderError::Unauthorized) => {
+            local.mark_expired();
+            return None;
+        }
+        Err(error) => {
+            tracing::warn!(item = id.as_str(), %error, "拉取条目失败");
+            return None;
+        }
+    };
+    let sources = if item.kind.is_playable() {
+        match provider.sources(&id).await {
+            Ok(sources) => sources,
+            Err(nova_provider::ProviderError::NoToken) => {
+                tracing::debug!(item = id.as_str(), "本机没有令牌，跳过播放源刷新");
+                return None;
+            }
+            Err(nova_provider::ProviderError::Unauthorized) => {
+                local.mark_expired();
+                return None;
+            }
+            Err(error) => {
+                tracing::warn!(item = id.as_str(), %error, "拉取播放源失败，仅显示元数据");
+                Vec::new()
+            }
+        }
+    } else {
+        // 剧集 / 季：片源挂在单集上，本体一条都不取（Emby 回 500）。
+        Vec::new()
+    };
+    // 剧集：季 → 默认季的集（离线 / 失败都只是“季集为空”，不弹错误卡）。
+    let fetched = if item.kind == MediaKind::Series {
+        fetch_series(Some(Arc::clone(&provider)), &id, local, warn).await
+    } else {
+        None
+    };
+    let build_local = Arc::clone(local);
+    let view_id = item_id.to_owned();
+    let build = tokio::task::spawn_blocking(
+        move || -> Result<Option<(DetailView, Option<views::SeriesEpisodes>)>, AppError> {
+            build_local.cache_item_and_sources(&item, &sources)?;
+            if let Some(fetched) = &fetched {
+                cache_fetched_series(&build_local, &id, fetched)?;
+            }
+            let Some(detail) = build_local.detail(&view_id)? else {
+                return Ok(None);
+            };
+            let series = build_local.series_episodes(&view_id)?;
+            Ok(Some((detail, series)))
+        },
+    )
+    .await;
+    match build {
+        Ok(Ok(Some(pair))) => Some(pair),
+        Ok(Ok(None)) => {
+            tracing::debug!(item = item_id, "详情写回后仍读不到条目");
+            None
+        }
+        Ok(Err(error)) => {
+            tracing::warn!(%error, "详情写缓存失败");
+            None
+        }
+        Err(error) => {
+            tracing::warn!(%error, "详情构建任务失败");
+            None
+        }
+    }
+}
+
 /// 这次状态变化是不是“从离线恢复成在线”（重新登录 / 刷新成功）。
 ///
 /// 只有这个方向才作废图片的永久失败记录（见 [`ImageService::clear_failures`]）：
@@ -3552,7 +3644,7 @@ mod tests {
         AuthState, ItemId, Language, MediaItem, MediaKind, ServerId, ServerInfo, ServerKind,
         UserData,
     };
-    use nova_provider::{ChildrenReport, Library};
+    use nova_provider::{ChildrenReport, Library, MediaProvider};
 
     use slint::ComponentHandle;
 
@@ -4531,9 +4623,13 @@ mod tests {
             let mut episode = item("s1-1-1", "第 1 集", "s1-1");
             episode.kind = MediaKind::Episode;
             episode.index_number = Some(1);
+            // 集行进度 / 「继续」判定要时长（Emby 的 children 响应可能不带，
+            // 这里给一份稳定的测试数据）。
+            episode.runtime = Some(std::time::Duration::from_secs(2700));
             let mut episode2 = item("s1-1-2", "第 2 集", "s1-1");
             episode2.kind = MediaKind::Episode;
             episode2.index_number = Some(2);
+            episode2.runtime = Some(std::time::Duration::from_secs(2700));
             let mut special = item("s1-0-1", "特别篇 1", "s1-0");
             special.kind = MediaKind::Episode;
             special.index_number = Some(1);
@@ -4549,6 +4645,198 @@ mod tests {
             credentials: CredentialMode::Memory,
         };
         Arc::new(crate::local::Local::open(&env, None).expect("打开状态目录"))
+    }
+
+    /// 计数 provider：只实现详情刷新用到的几个方法，`sources()` 每次都记一笔。
+    struct DetailProvider {
+        item: MediaItem,
+        sources_calls: Mutex<Vec<String>>,
+    }
+
+    impl DetailProvider {
+        fn new(item: MediaItem) -> Self {
+            Self {
+                item,
+                sources_calls: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn sources_calls(&self) -> Vec<String> {
+            match self.sources_calls.lock() {
+                Ok(calls) => calls.clone(),
+                Err(poisoned) => poisoned.into_inner().clone(),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl nova_provider::MediaProvider for DetailProvider {
+        fn kind(&self) -> ServerKind {
+            ServerKind::Jellyfin
+        }
+
+        fn base_url(&self) -> &str {
+            "http://127.0.0.1:1"
+        }
+
+        fn server_info(&self) -> ServerInfo {
+            server_info()
+        }
+
+        async fn public_info_as_server_info(
+            &self,
+        ) -> Result<ServerInfo, nova_provider::ProviderError> {
+            unreachable!("测试只关心详情刷新")
+        }
+
+        async fn public_info(
+            &self,
+        ) -> Result<nova_provider::PublicServerInfo, nova_provider::ProviderError> {
+            unreachable!("测试只关心详情刷新")
+        }
+
+        async fn authenticate(
+            &self,
+            _user: &str,
+            _password: &nova_secrets::SecretString,
+        ) -> Result<ServerInfo, nova_provider::ProviderError> {
+            unreachable!("测试只关心详情刷新")
+        }
+
+        async fn libraries(&self) -> Result<Vec<Library>, nova_provider::ProviderError> {
+            unreachable!("测试只关心详情刷新")
+        }
+
+        async fn items(
+            &self,
+            _query: nova_provider::ItemQuery,
+        ) -> Result<nova_provider::Page<MediaItem>, nova_provider::ProviderError> {
+            unreachable!("测试只关心详情刷新")
+        }
+
+        async fn item(&self, _id: &ItemId) -> Result<MediaItem, nova_provider::ProviderError> {
+            Ok(self.item.clone())
+        }
+
+        async fn children(
+            &self,
+            _id: &ItemId,
+        ) -> Result<Vec<MediaItem>, nova_provider::ProviderError> {
+            Ok(Vec::new())
+        }
+
+        async fn children_report(
+            &self,
+            _id: &ItemId,
+        ) -> Result<ChildrenReport, nova_provider::ProviderError> {
+            Ok(ChildrenReport::default())
+        }
+
+        async fn sources(
+            &self,
+            id: &ItemId,
+        ) -> Result<Vec<nova_core::MediaSource>, nova_provider::ProviderError> {
+            match self.sources_calls.lock() {
+                Ok(mut calls) => calls.push(id.as_str().to_owned()),
+                Err(poisoned) => poisoned.into_inner().push(id.as_str().to_owned()),
+            }
+            Ok(Vec::new())
+        }
+
+        async fn stream_target(
+            &self,
+            _item: &ItemId,
+            _source: &nova_core::SourceId,
+        ) -> Result<nova_provider::StreamTarget, nova_provider::ProviderError> {
+            unreachable!("测试只关心详情刷新")
+        }
+
+        async fn report_started(
+            &self,
+            _progress: &nova_core::PlaybackProgress,
+        ) -> Result<(), nova_provider::ProviderError> {
+            Ok(())
+        }
+
+        async fn report_stopped(
+            &self,
+            _progress: &nova_core::PlaybackProgress,
+        ) -> Result<(), nova_provider::ProviderError> {
+            Ok(())
+        }
+
+        async fn report_progress(
+            &self,
+            _progress: &nova_core::PlaybackProgress,
+        ) -> Result<(), nova_provider::ProviderError> {
+            Ok(())
+        }
+
+        async fn image(
+            &self,
+            _request: nova_provider::ImageRequest,
+        ) -> Result<Vec<u8>, nova_provider::ProviderError> {
+            unreachable!("测试只关心详情刷新")
+        }
+
+        async fn logout(&self) -> Result<(), nova_provider::ProviderError> {
+            Ok(())
+        }
+    }
+
+    /// S4 bug：打开**剧集**详情时不能对剧集本体调 `PlaybackInfo`。
+    ///
+    /// Emby 对剧集 / 季的 `PlaybackInfo` 回 HTTP 500（`client.rs` 只把 400 / 404 当
+    /// 「容器条目，空结果」），而幂等 GET 遇到 5xx 会重试（最多 3 次）：修复前这里
+    /// 白白发 3 个请求、详情页多等几百毫秒，还留一条「拉取播放源失败」的 warn。
+    /// 修复后剧集 / 季的片源直接记空（`fetch_detail_data`），电影仍取一次。
+    #[test]
+    fn series_detail_does_not_ask_for_playback_sources() {
+        init_test_backend();
+        let dir = tempfile::tempdir().expect("临时目录");
+        let local = local_with_cached_series(&dir, "http://127.0.0.1:1");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let mut series = item("s9", "另一部剧", "lib-tv");
+        series.kind = MediaKind::Series;
+        let provider = Arc::new(DetailProvider::new(series));
+        let dyn_provider: Arc<dyn MediaProvider> = provider.clone();
+        let warn = super::WarnThrottle::default();
+
+        let refreshed =
+            runtime.block_on(super::fetch_detail_data(dyn_provider, "s9", &local, &warn));
+        assert!(refreshed.is_some(), "剧集详情应当写回缓存并重建");
+        assert!(
+            provider.sources_calls().is_empty(),
+            "剧集 / 季不该取 PlaybackInfo（Emby 回 500）：{:?}",
+            provider.sources_calls()
+        );
+    }
+
+    /// 同一道接缝：电影照旧取一次片源（行为不变）。
+    #[test]
+    fn movie_detail_still_asks_for_playback_sources_once() {
+        init_test_backend();
+        let dir = tempfile::tempdir().expect("临时目录");
+        let local = local_with_cached_series(&dir, "http://127.0.0.1:1");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let movie = item("m1", "电影", "lib-movie");
+        let provider = Arc::new(DetailProvider::new(movie));
+        let dyn_provider: Arc<dyn MediaProvider> = provider.clone();
+        let warn = super::WarnThrottle::default();
+
+        let refreshed =
+            runtime.block_on(super::fetch_detail_data(dyn_provider, "m1", &local, &warn));
+        let (detail, series) = refreshed.expect("电影详情应当写回缓存并重建");
+        assert_eq!(provider.sources_calls(), ["m1"], "电影要取一次片源");
+        assert!(detail.playable, "电影保留播放入口");
+        assert_eq!(detail.play_target.as_deref(), Some("m1"));
+        assert!(series.is_none(), "电影没有选集");
     }
 
     /// 离线时剧集详情只读缓存：一条请求都不发（本地监听端口零连接），
@@ -4693,6 +4981,97 @@ mod tests {
             app.current_route(),
             Some(nova_ui::Route::Player { item_id }) if item_id == "s1-1-2"
         ));
+    }
+
+    /// S4：退出播放时上报了续播点，返回详情后集行进度与 hero 文案都要刷新。
+    ///
+    /// 真机链路的顺序：`nova-ui` 的 `player_exit` 先回调 `Shell::exit_player`
+    /// （`Player::end_session` 提交进度并把续播点写回本地，`Shell` 再从缓存重建
+    /// 详情），然后才 `go_back()` 回详情页。这里走同一条路径。
+    #[test]
+    fn exit_playback_refreshes_episode_progress_and_hero_label() {
+        use slint::Model as _;
+
+        init_test_backend();
+        let dir = tempfile::tempdir().expect("临时目录");
+        let local = local_with_cached_series(&dir, "http://127.0.0.1:1");
+        let app = Rc::new(App::new_with(AppWindow::new().expect("窗口")));
+        // 多线程 runtime（与生产 `build_runtime` 一致）：退出播放会 `flush()` 有界地
+        // 等上报 worker 收尾，current_thread 上等不到另一条任务。
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let shell = Rc::new(super::Shell::for_test(
+            Rc::clone(&app),
+            Arc::clone(&local),
+            runtime.handle().clone(),
+        ));
+
+        // 与 `open_detail` 的落地路径同构：路由 + 缓存详情 / 选集。
+        app.open_detail("s1");
+        let detail = local.detail("s1").expect("读详情").expect("有详情");
+        let series = local
+            .series_episodes("s1")
+            .expect("读选集")
+            .expect("是剧集");
+        shell.apply_detail(0, detail, Some(series));
+        assert_eq!(
+            app.ui().get_detail().play_label.as_str(),
+            "播放 第1季第1集",
+            "前提：还没看过时 hero 是「播放 第 1 集」"
+        );
+
+        // 起播第 1 集（选集起播路径；路由压的是 `Player{集 id}`）。
+        app.ui().invoke_play_episode("s1-1-1".into());
+        assert!(
+            matches!(
+                app.current_route(),
+                Some(Route::Player { item_id }) if item_id == "s1-1-1"
+            ),
+            "前提：起播的是点到的这一集"
+        );
+
+        // 播放器会话：看到 10:00（这一集 45 分钟），退出。
+        shell.install_player_for_test();
+        shell.with_player(move |player| {
+            player.start_session_at_for_test(
+                "s1-1-1",
+                std::time::Duration::from_secs(600),
+                std::time::Duration::from_secs(2700),
+            );
+        });
+        shell.exit_player(std::time::Duration::from_secs(600));
+
+        // 本地 `items` 表已写回续播点（离线也成立）。
+        let stored = local
+            .db
+            .item(&ServerId::new("srv-series"), &ItemId::new("s1-1-1"))
+            .expect("读条目")
+            .expect("条目存在");
+        assert_eq!(
+            stored.user_data.resume_position,
+            std::time::Duration::from_secs(600),
+            "退出播放要把续播点写回本地"
+        );
+
+        // 返回详情页：不重新打开、不联网，hero 文案与集行进度已经更新。
+        assert!(app.go_back());
+        assert_eq!(app.page(), Page::Detail);
+        let view = app.ui().get_detail();
+        assert_eq!(
+            view.play_label.as_str(),
+            "继续 第1季第1集",
+            "返回后 hero 文案要跟着续播点刷新"
+        );
+        assert_eq!(view.episodes.row_count(), 2);
+        let first = view.episodes.row_data(0).expect("第 1 集");
+        assert!(
+            (first.progress - 600.0 / 2700.0).abs() < 1e-6,
+            "集行进度要跟着续播点刷新：{}",
+            first.progress
+        );
     }
 
     /// S2：切季落地后详情视图换成新一季的集；焦点**停在季选择器上**（不跟数据

@@ -305,7 +305,7 @@ export struct Target {
   顶栏（navbar）   ← / → 在「标签 0..N-1 → 搜索按钮」之间移动，Enter 激活，↓ 回下一层
       ↑↓
   hero（hero）     首页 billboard 的「▶ 播放」/「更多信息」，← / → 切换，Enter 激活
-                  （主推是剧集时没有播放入口，只剩「更多信息」）
+                  （剧集 hero 算不出下一集时没有播放入口，只剩「更多信息」）
       ↑↓
   内容（content）  卡片 / 网格（原来的扁平焦点）
 ```
@@ -325,18 +325,21 @@ export struct Target {
 | 搜索页 `Esc` | 清空查询并回首页 |
 
 详情页没有顶栏（页内就是 hero + 按钮行 + 选集面板），它的按钮行、季选择器与每一集
-都在内容层的扁平焦点里，`↑` 仍是行间上移。焦点行依次是：**hero 按钮行**（能播时 `0` 是
-「▶ 播放」，后面是版本行；不能播时 `0` 是「我的列表」）→ **季选择器**（只在
+都在内容层的扁平焦点里，`↑` 仍是行间上移。焦点行依次是：**hero 按钮行**（有播放入口时
+`0` 是「▶ 播放」，后面是版本行；没有时 `0` 是「我的列表」）→ **季选择器**（只在
 `seasons.length > 1` 时存在）→ **每一集一行**；`.slint` 里的焦点环与滚动用派生属性
 `episode-base = 1 + (seasons.length > 1 ? 1 : 0)`，Rust 侧的 `focus_rows` / `episode_base`
 用同一个口径，两边不各算一份。剧集详情里 `Enter` 按焦点分派：焦点在「我的列表」
 （`0`）时切换列表、在季选择器上展开 / 收起季菜单、在某一集上**播放这一集**（见
-「详情页」与「起播与页面导航」）；电影 / 单集的 `Enter` 仍是起播整片。首页 hero 的
-槽位数同样按条目类型缩：主推是剧集时没有「▶ 播放」，
-`hero_slots` 返回 `1`，「更多信息」就是槽位 `0`（`←` / `→` 不动，`Enter` 打开详情，
-调试通道直接派发 `hero-play` 也会被 Rust 侧门控掉）。播放页有自己的快捷键表，见 `docs/debugging.md`。
+「详情页」与「起播与页面导航」）；播放按钮（剧集是「播放 / 继续 第X季第Y集」）起播的是
+`play_target`（见「剧集 hero 的播放按钮」），电影 / 单集的 `Enter` 仍是起播整片。
+首页 hero 的槽位数跟着**有没有播放入口**走：剧集 hero 只有从缓存里算出了下一集才有
+「▶ 播放」，否则 `hero_slots` 返回 `1`，「更多信息」就是槽位 `0`（`←` / `→` 不动，
+`Enter` 打开详情，调试通道直接派发 `hero-play` 也会被 Rust 侧门控掉）。播放页有自己的
+快捷键表，见 `docs/debugging.md`。
 
-hero 的槽位在**数据刷新**时（`App::set_home`，与悬停规则同一入口）也跟着条目类型走：
+hero 的槽位在**数据刷新**时（`App::set_home`，与悬停规则同一入口）也跟着
+「有没有播放入口」走（`hero-playable`；剧集 hero 看缓存里能不能算出下一集）：
 
 - 可播 → 不可播：焦点从「▶ 播放」退回「更多信息」（槽位 `0`）；
 - 不可播 → 可播：「更多信息」从槽位 `0` 挪到 `1`，停在它上面的焦点也跟到 `1`；
@@ -416,24 +419,24 @@ model，库行按 `library_id` 匹配，所以行内 `PosterCard` 实例不会�
 
 ## 详情页：选集面板 + 按片源实例化的版本区
 
-**剧集详情从选集面板起播，hero 暂时不显示播放按钮**（hero 的「播放 / 继续 第X季第Y集」
-是 S4，单独提交）。片源挂在单集上，剧集本体没有任何可播版本；真机实测（R9-A2：真实
-数据目录、条目 `18778`「X局密档」、`kind = series`、`sources = []`）点剧集本体的
-「播放」只会压入一个 `Player` 路由，页面显示错误卡「这个条目没有可播放的版本：确认
-服务端上文件还在」。所以：
+**剧集的 hero 播放按钮起播的是「下一集」**（S4，规则见「剧集 hero 的播放按钮」）：
+文案「播放 / 继续 第X季第Y集」，`play_target` 是单集的 id。片源挂在单集上，剧集本体
+没有任何可播版本；真机实测（R9-A2：真实数据目录、条目 `18778`「X局密档」、
+`kind = series`、`sources = []`）点剧集本体的「播放」只会压入一个 `Player` 路由，页面
+显示错误卡「这个条目没有可播放的版本：确认服务端上文件还在」。所以：
 
-- `DetailView.playable` 由生产方（`nova-app` 的 `detail_from_item`）按
-  **条目类型**（`MediaKind::is_playable()`）填写：只有电影与单集是 `true`，剧集和
-  季都是 `false`。**不能按「片源为空」判断**：
+- `DetailView.playable` / `play_target` 由生产方（`nova-app`）填：电影 / 单集可播、
+  `play_target` 是自身；剧集只有**当前季里有可播的单集**时才 `true`，`play_target` 是下一集。
+  没有集（离线且没缓存 / 拉取失败）时下架按钮。**不能按「片源为空」判断电影**：
   电影离线时 `sources` 也可能为空，联网后能播，播放按钮要保留。
 - 详情页的**加载占位**（`detail_placeholder`，“正在加载…”）显式 `playable = false`：
   占位不知道条目类型，用 `DetailView::default()` 的默认值会先闪一下可点的「播放」。
 - `playable = false` 时 `ui/detail.slint` 里播放按钮**整个不实例化**（`if (root.data.playable)`），
   也不登记 `detail.play`。只写 `visible: false` 不够：不可见的 Slint 元素仍有宽高，仍会被
   命中测试判为可点，清单里也照样留着它。
-- 焦点模型：`pages::detail::focus_rows` 返回 `vec![1 + sources.len()]`（能播）或
-  `vec![1]`（不能播，焦点 `0` = 「我的列表」），后面接季选择器（多季时一格）与每一集
-  一格。剧集页的 `Enter` 只在焦点落到「我的列表」上时切列表（`activate_detail`），
+- 焦点模型：`pages::detail::focus_rows` 返回 `vec![1 + sources.len()]`（有播放入口）或
+  `vec![1]`（没有，焦点 `0` = 「我的列表」），后面接季选择器（多季时一格）与每一集
+  一格。剧集页的 `Enter` 在焦点落到「我的列表」上时切列表（`activate_detail`），
   不会复活一个界面上不存在的播放按钮。
 - 电影与单集（`MediaKind::Movie` / `MediaKind::Episode`）不受影响：`sources` 为空时
   播放按钮照常在。
@@ -475,17 +478,54 @@ model，库行按 `library_id` 匹配，所以行内 `PosterCard` 实例不会�
   焦点落在第一集。
 
 **首页 hero 的播放入口用同一个判据。** hero 取的是「继续观看 / 最近添加」的第一条，
-可能是剧集：`CardView.playable` 由 `card_view` 按 `item.kind.is_playable()` 填写，
-`HomeView::hero_playable()` 汇总给 `HomeData.hero-playable`。false 时 `home.slint` 里
-「▶ 播放」整个不实例化、不登记 `home.hero.play`，hero 按钮行只剩「更多信息」；
-`pages::app` 的 `hero_slots` 随之变成 `1`，焦点只落在「更多信息」上，`on_hero_play`
-也做门控（调试通道的 `click` 绕不过去）。
+可能是剧集：电影 / 单集的 `CardView.playable` 由 `card_view` 按
+`item.kind.is_playable()` 填写；剧集由 `views::home_view` 从**缓存**里读出默认季的集、
+按同一份 `views::series_play_target` 算出下一集，再填 `playable` /
+`play_target` / `play_label`（首页不加载选集，缓存里没有集时保持不显示按钮，**不联网拉**）。
+`HomeView::hero_playable()` 汇总给 `HomeData.hero-playable`，`HomeData.hero-play-label`
+带出按钮文案。false 时 `home.slint` 里「▶ 播放」整个不实例化、不登记 `home.hero.play`，
+hero 按钮行只剩「更多信息」；`pages::app` 的 `hero_slots` 随之变成 `1`，焦点只落在
+「更多信息」上，`on_hero_play` 也做门控（调试通道的 `click` 绕不过去）。剧集 hero 的
+按钮走 `play_episode(play_target)`：归属校验要求目标**等于当前 hero 的 `play_target`**
+（那份目标由 `nova-app` 从这部剧自己的缓存集里算出来），并且不做 R7-D3 的路由纠正
+（纠正会把目标覆盖成剧集本体、落到错误卡）。
 
 **版本区只在有片源时显示。** 整段版本入口（`NETFLIX` 风格的下拉 + 展开面板）包在
 `if (root.data.sources.length > 0)` 里：片源为空时既没有版本行，也没有那个只剩
 「播放版本：  ▾」的空下拉（R9-A2 的原始症状）。`detail.drop` 与展开后的
 `detail.source.N` 一样在条件子树里经 `TargetBus.register` 登记，入口消失时一起从
 `targets` 里消失（调试通道 `targets` / `sweep` 都看不到它）。
+
+### 剧集 hero 的播放按钮（S4）
+
+按钮文案是「播放 第X季第Y集」/「继续 第X季第Y集」，起播的是 `DetailView.play_target`
+（一部**单集**的 id），不是剧集本体。`play_target` / `play_label` / `playable` 由
+`views::apply_series_to_detail` 在填选集时一起算（`views::series_play_target` 是唯一的
+规则实现，详情页与首页共用）：
+
+1. 有**续播点**的集 →「继续」。续播点一律复用 `nova_playback::resume_position_for_item`
+   （阈值 / 「已看完」判定与服务端上报同源，不另写一套）；多集都有续播点时取**最近看的
+   那集**——`MediaItem` 里没有 `LastPlayedDate`（只有 `played` / `resume_position` /
+   `played_percentage`），拿不到时间戳，所以退化为**集号最大**的那一集；
+2. 否则取第一个未看完（`played == false`）的集 →「播放」；
+3. 全部看完 → 这一季第 1 集；没有集（离线且没缓存 / 拉取失败）→ 下架按钮
+   （`playable = false`、`play_target = None`），焦点行随之少一格。
+
+**只看当前已加载的那一季**（本轮不调 NextUp）：上一季全部看完时不会跳到下一季；这是
+已知限制，已记进 `.claude/pipeline/backlog.md` 的「NextUp 跨季」。
+
+点击 / `Enter` 的路径（`app.slint` 详情页的 `play` 回调）：`play_target != item-id` 时走
+`play-episode`（即 `play_episode`，归属校验 + 不做 R7-D3 的路由纠正）；否则仍走
+`play-item`（电影 / 单集，保留路由纠正）。首页剧集 hero 的按钮同样走 `play_episode`。
+
+**返回后刷新**：`Player::end_session`（退出播放页 / 换片）把这次的续播点用
+`Database::set_resume_position` 写回本地 `items` 表（只改 `played` / `resume_ms` /
+`payload`，不动 `updated_at`——那是「最近添加」的排序键），位置与「看完」判定来自
+`build_progress()`，与上报服务端的是同一份。`Shell::exit_player` 随后按**导航栈顶下面
+那一层**的 `Detail{item_id}`（剧集播放时是剧集、电影是电影）从缓存重建详情与选集，
+代次 +1 让起播时那次 `spawn_detail` 的旧快照作废。所以返回详情页时集行进度与 hero 文案
+立刻反映刚才看到的位置，离线也成立；不额外发一次联网详情刷新（服务端此刻可能还没收到
+刚提交的 `Exit` 进度）。
 
 ### 选集数据流（季 / 集从哪来）
 
@@ -504,6 +544,10 @@ model，库行按 `library_id` 匹配，所以行内 `PosterCard` 实例不会�
 - 打开剧集详情（`Shell::open_detail`）先用缓存渲染，再 `Shell::spawn_detail` 按需拉：
   `children(剧集)` → 季，`children(默认季)` → 集，写回缓存后重建 `DetailView` 与
   `SeriesEpisodes`。离线（`online_provider` 为 `None`）**不发请求**，只用缓存。
+  **`sources()`（`PlaybackInfo`）只对可播条目发**（电影 / 单集）：剧集 / 季的片源挂在
+  单集上，Emby 对它们的 `PlaybackInfo` 回 HTTP 500（`client.rs` 只把 400 / 404 当“容器
+  条目，空结果”），发了也只会失败（幂等 GET 还会按 5xx 重试最多 3 次），白等几百毫秒
+  还留一条 warn。
   写缓存时**只有“请求成功且没有缺失集被丢弃”才算完整列表**（才允许删旧子项）：
   集请求失败时一条不删、有 `LocationType=Virtual` 被丢弃时也只写不删（NAS 掉线会
   让整季变 `Virtual`，按完整列表清理会清空缓存）。详情缓存读失败时清空

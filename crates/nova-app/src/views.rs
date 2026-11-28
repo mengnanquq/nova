@@ -175,6 +175,26 @@ pub fn home_view(
         .first()
         .cloned()
         .or_else(|| view.recently_added.first().cloned());
+    // 剧集 hero 的播放入口：从缓存里已有的这一季算下一集（首页不加载选集，只读
+    // 缓存——没缓存过集时保持不显示按钮，不去联网拉）。规则与详情页同一份
+    // [`series_play_target`]。
+    if let Some(hero) = view.hero.as_mut()
+        && !hero.playable
+    {
+        match series_episodes(db, server_id, &hero.item_id) {
+            Ok(Some(series)) => {
+                if let Some((target, label)) =
+                    series_play_target(&series.episodes, series.selected_index, preferences)
+                {
+                    hero.playable = true;
+                    hero.play_target = Some(target);
+                    hero.play_label = Some(label);
+                }
+            }
+            Ok(None) => {}
+            Err(error) => tracing::warn!(%error, "读取 hero 的选集缓存失败"),
+        }
+    }
 
     apply_home_search(&mut view, search);
     // 同一条理由：缓存里没有该库的条目、或搜索把所有卡都过滤掉了，这一行就不给界面
@@ -528,6 +548,8 @@ pub fn card_view(item: &MediaItem) -> CardView {
     let mut card = CardView::new(item.id.as_str(), item.title.clone());
     // 首页 hero 取的是第一条卡：主推可能是剧集，播放按钮要按条目类型下架。
     card.playable = item.kind.is_playable();
+    // 电影 / 单集的起播条目就是自身；剧集 hero 的下一集由 `home_view` 从缓存补。
+    card.play_target = card.playable.then(|| item.id.as_str().to_owned());
     if let Some(subtitle) = subtitle_for(item) {
         card = card.with_subtitle(subtitle);
     }
@@ -552,6 +574,8 @@ pub fn detail_from_item(
     // 单集上，从选集面板播），点剧集本体的「播放」只会落到错误卡（真机 R9-A2 实测）；
     // 单集与电影可以直接播。电影离线时片源也可能为空，但联网后能播，不能按片源判断。
     view.playable = item.kind.is_playable();
+    // 电影 / 单集的起播条目就是自身；剧集由 `apply_series_to_detail` 换成下一集。
+    view.play_target = view.playable.then(|| item.id.as_str().to_owned());
     view.original_title = item.original_title.clone();
     view.meta_line = detail_meta_line(item.year, item.runtime, &item.genres);
     view.overview = item.overview.clone();
@@ -579,6 +603,59 @@ pub fn detail_from_item(
     view
 }
 
+/// 剧集 hero 的播放目标：从**已加载的那一季**里挑一集。
+///
+/// 规则（用户已拍板；本轮不调 NextUp，所以只看当前加载的季）：
+/// 1. 有续播点的集 → 「继续」。多集都有时取**最近看的那集**；数据模型里没有
+///    `LastPlayedDate`（`MediaItem` 只有 `played` / `resume_position` /
+///    `played_percentage`），拿不到时间戳，所以退化为「集号最大」的那一集；
+/// 2. 否则取第一个未看完（`played == false`）的集 → 「播放」；
+/// 3. 全部看完 → 这一季第 1 集。
+///
+/// 续播点一律复用 [`resume_position_for_item`]（续播阈值 / 「已看完」判定与
+/// 服务端上报同源，不另写一套）。没有集时返回 `None`，调用方下架播放按钮。
+///
+/// 返回值是 `(起播集 id, 按钮文案)`。文案的季号取当前选中季的 `index_number`
+/// （`0` 是「特别篇」）；季号缺失时省掉季部分。
+///
+/// **已知限制**：只看当前加载的季——上一季全部看完时不会跳到下一季（真正的
+/// 「下一集」需要 NextUp 接口），跨季判断写进 `docs/ui-architecture.md`。
+pub fn series_play_target(
+    episodes: &[MediaItem],
+    season_number: Option<u32>,
+    prefs: &UserPreferences,
+) -> Option<(String, String)> {
+    let number_of = |index: usize, episode: &MediaItem| -> u32 {
+        episode
+            .index_number
+            .unwrap_or_else(|| u32::try_from(index + 1).unwrap_or(u32::MAX))
+    };
+    // 有续播点的插：取集号最大的一集（没有时间戳时「最近看的那集」的退化）。
+    let resumable = episodes
+        .iter()
+        .enumerate()
+        .filter(|(_, episode)| !resume_position_for_item(episode, prefs).is_zero())
+        .max_by_key(|(index, episode)| number_of(*index, episode));
+    let (index, episode, verb) = match resumable {
+        Some((index, episode)) => (index, episode, "继续"),
+        None => match episodes
+            .iter()
+            .enumerate()
+            .find(|(_, episode)| !episode.user_data.played)
+        {
+            Some((index, episode)) => (index, episode, "播放"),
+            None => (0, episodes.first()?, "播放"),
+        },
+    };
+    let episode_number = number_of(index, episode);
+    let label = match season_number {
+        Some(0) => format!("{verb} 特别篇第{episode_number}集"),
+        Some(season) => format!("{verb} 第{season}季第{episode_number}集"),
+        None => format!("{verb} 第{episode_number}集"),
+    };
+    Some((episode.id.as_str().to_owned(), label))
+}
+
 /// 把剧集的季 / 集填进详情视图模型（`DetailView.seasons` / `selected_season` /
 /// `episodes`）。
 ///
@@ -593,7 +670,11 @@ pub fn detail_from_item(
 ///
 /// 不是剧集（没有季 / 集）时把这三个字段清空：详情页复用同一个
 /// `DetailView`，残留的选集会让面板显示上一部剧的内容。
-pub fn apply_series_to_detail(view: &mut DetailView, series: &SeriesEpisodes) {
+pub fn apply_series_to_detail(
+    view: &mut DetailView,
+    series: &SeriesEpisodes,
+    prefs: &UserPreferences,
+) {
     view.seasons = series
         .seasons
         .iter()
@@ -642,6 +723,20 @@ pub fn apply_series_to_detail(view: &mut DetailView, series: &SeriesEpisodes) {
             }
         })
         .collect();
+    // hero 播放按钮：剧集本体不可播，入口是这一季的**下一集**
+    // （[`series_play_target`]）。没有集（离线且没缓存 / 拉取失败）时下架按钮。
+    match series_play_target(&series.episodes, series.selected_index, prefs) {
+        Some((target, label)) => {
+            view.playable = true;
+            view.play_target = Some(target);
+            view.play_label = label;
+        }
+        None => {
+            view.playable = false;
+            view.play_target = None;
+            view.play_label = "播放".to_owned();
+        }
+    }
 }
 
 /// 把条目压成播放页视图模型。
@@ -1229,11 +1324,18 @@ mod tests {
             movie_detail.playable,
             "电影即使暂时没有片源也要保留播放入口"
         );
+        assert_eq!(
+            movie_detail.play_target.as_deref(),
+            Some("m"),
+            "电影的起播条目是自身（S4 前后行为不变）"
+        );
+        assert_eq!(movie_detail.play_label, "播放");
 
         let series_detail = detail_view(&db, &server.info.id, "s")
             .expect("读详情")
             .expect("条目存在");
-        assert!(!series_detail.playable, "剧集详情不该有播放入口");
+        assert!(!series_detail.playable, "还没填选集时剧集没有播放入口");
+        assert_eq!(series_detail.play_target, None);
 
         let season_detail = detail_view(&db, &server.info.id, "s1")
             .expect("读详情")
@@ -1247,6 +1349,11 @@ mod tests {
             .expect("读详情")
             .expect("条目存在");
         assert!(episode_detail.playable, "单集可以直接播");
+        assert_eq!(
+            episode_detail.play_target.as_deref(),
+            Some("e1"),
+            "单集的起播条目是自身"
+        );
     }
 
     /// 选集数据 → 详情视图模型：季标签 / 集号 / 时长 / 进度 / 缩略图键。
@@ -1309,7 +1416,7 @@ mod tests {
 
         let mut view = DetailView::new("s1", "X局密档");
         view.playable = false;
-        apply_series_to_detail(&mut view, &series);
+        apply_series_to_detail(&mut view, &series, &UserPreferences::default());
 
         assert_eq!(
             view.seasons
@@ -1349,11 +1456,196 @@ mod tests {
             "缩略图键是集自身的 Primary"
         );
 
+        assert!(view.playable, "有集时剧集 hero 的播放按钮要出现");
+        assert_eq!(
+            view.play_target.as_deref(),
+            Some("s1-1-1"),
+            "第 1 集有有效续播点（45s），第 3 集的 10s 低于续播阈值"
+        );
+        // 第 1 集时长只有 100s、续播点 45s：剩余 55s ≤ finished_threshold(90s)，
+        // 续播判定视为看完，所以文案是「播放」（阈值与服务端上报同源）。
+        assert_eq!(view.play_label, "播放 第2季第1集", "文案用选中季的季号");
+
         // 同一份 DetailView 复用给电影时必须清空选集，否则会显示上一部剧的集。
         let mut movie = DetailView::new("m1", "沙丘");
-        apply_series_to_detail(&mut movie, &SeriesEpisodes::default());
+        apply_series_to_detail(
+            &mut movie,
+            &SeriesEpisodes::default(),
+            &UserPreferences::default(),
+        );
         assert!(movie.seasons.is_empty() && movie.episodes.is_empty());
         assert_eq!(movie.selected_season, 0);
+    }
+
+    /// 剧集的 hero 播放目标（S4）：新建一天，不调 NextUp，只在**已加载的那一季**
+    /// 里按「续播点 → 第一个未看完 → 第 1 集」挑。
+    #[test]
+    fn series_play_target_follows_the_next_episode_rules() {
+        let prefs = UserPreferences::default();
+        let episode = |id: &str, number: u32, resume: u64, played: bool| {
+            let mut item = item(
+                id,
+                "",
+                MediaKind::Episode,
+                Duration::from_secs(resume),
+                Some(2700),
+            );
+            item.index_number = Some(number);
+            item.user_data.played = played;
+            item
+        };
+
+        // 全新剧集：全部未看、没有续播点 → 第 1 集「播放」。
+        let fresh = vec![
+            episode("e1", 1, 0, false),
+            episode("e2", 2, 0, false),
+            episode("e3", 3, 0, false),
+        ];
+        assert_eq!(
+            series_play_target(&fresh, Some(1), &prefs),
+            Some(("e1".to_owned(), "播放 第1季第1集".to_owned()))
+        );
+
+        // 有续播点 → 「继续」那一集。
+        let mut resumed = fresh.clone();
+        resumed[1].user_data.resume_position = Duration::from_secs(600);
+        assert_eq!(
+            series_play_target(&resumed, Some(1), &prefs),
+            Some(("e2".to_owned(), "继续 第1季第2集".to_owned()))
+        );
+
+        // 多集都有续播点：模型里没有时间戳，退化为「集号最大」的那一集。
+        resumed[0].user_data.resume_position = Duration::from_secs(300);
+        assert_eq!(
+            series_play_target(&resumed, Some(1), &prefs),
+            Some(("e2".to_owned(), "继续 第1季第2集".to_owned()))
+        );
+        resumed[2].user_data.resume_position = Duration::from_secs(900);
+        assert_eq!(
+            series_play_target(&resumed, Some(1), &prefs),
+            Some(("e3".to_owned(), "继续 第1季第3集".to_owned()))
+        );
+
+        // 看完一部分：第一个未看完的集。
+        let partial = vec![
+            episode("e1", 1, 0, true),
+            episode("e2", 2, 0, false),
+            episode("e3", 3, 0, false),
+        ];
+        assert_eq!(
+            series_play_target(&partial, Some(1), &prefs),
+            Some(("e2".to_owned(), "播放 第1季第2集".to_owned()))
+        );
+
+        // 全部看完 → 这一季第 1 集。
+        let all = vec![episode("e1", 1, 0, true), episode("e2", 2, 0, true)];
+        assert_eq!(
+            series_play_target(&all, Some(1), &prefs),
+            Some(("e1".to_owned(), "播放 第1季第1集".to_owned()))
+        );
+
+        // 只有特别篇（季号 0）。
+        let specials = vec![episode("sp1", 1, 0, false)];
+        assert_eq!(
+            series_play_target(&specials, Some(0), &prefs),
+            Some(("sp1".to_owned(), "播放 特别篇第1集".to_owned()))
+        );
+
+        // 没有集 / 服务端没给季号：前者没有播放入口，后者省掉季部分。
+        assert_eq!(series_play_target(&[], Some(1), &prefs), None);
+        assert_eq!(
+            series_play_target(&fresh, None, &prefs),
+            Some(("e1".to_owned(), "播放 第1集".to_owned()))
+        );
+    }
+
+    /// 剧集详情填上选集后，`playable` / `play_target` / `play_label` 一起就位；
+    /// 没有集（离线且没缓存 / 拉取失败）时下架按钮。
+    #[test]
+    fn series_detail_play_button_follows_the_loaded_episodes() {
+        let prefs = UserPreferences::default();
+        let mut episode = item(
+            "e1",
+            "第 1 集",
+            MediaKind::Episode,
+            Duration::from_secs(600),
+            Some(2700),
+        );
+        episode.index_number = Some(1);
+        let series = SeriesEpisodes {
+            seasons: vec![SeasonSummary {
+                item_id: "s1-1".to_owned(),
+                index_number: Some(1),
+                title: "第一季".to_owned(),
+                episode_count: 1,
+            }],
+            selected: Some("s1-1".to_owned()),
+            selected_index: Some(1),
+            episodes: vec![episode],
+        };
+        let mut view = DetailView::new("s1", "剧集");
+        view.playable = false;
+        apply_series_to_detail(&mut view, &series, &prefs);
+        assert!(view.playable, "有可播的单集时剧集 hero 要有播放入口");
+        assert_eq!(view.play_target.as_deref(), Some("e1"));
+        assert_eq!(view.play_label, "继续 第1季第1集");
+
+        let mut empty = DetailView::new("s1", "剧集");
+        empty.playable = true;
+        apply_series_to_detail(&mut empty, &SeriesEpisodes::default(), &prefs);
+        assert!(!empty.playable, "没有集时不能留一个会落到错误卡的按钮");
+        assert_eq!(empty.play_target, None);
+        assert_eq!(empty.play_label, "播放");
+    }
+
+    /// 首页 hero 主推是剧集：缓存里有这一季的集时，「▶ 播放」指向下一集；
+    /// 缓存里没有集时保持不显示（首页不联网拉选集）。
+    #[test]
+    fn series_home_hero_plays_the_next_cached_episode() {
+        let db = Database::open_in_memory().expect("内存库");
+        let server = server("srv-hero-series");
+        db.upsert_server(&server.info, 1).expect("写服务器");
+        let series = item("h", "主推剧", MediaKind::Series, Duration::ZERO, None);
+        db.upsert_items(&server.info.id, std::slice::from_ref(&series), 1)
+            .expect("写条目");
+
+        let build = || {
+            home_view(
+                &db,
+                &server.info.id,
+                &UserPreferences::default(),
+                &Status::NoServer,
+                Vec::new(),
+                None,
+            )
+            .expect("构建首页")
+        };
+        // 还没有缓存任何一季的集：保持不显示按钮。
+        let home = build();
+        assert!(!home.hero_playable());
+        assert_eq!(
+            home.hero.as_ref().and_then(|hero| hero.play_target.clone()),
+            None
+        );
+
+        let mut season = item("h-1", "第一季", MediaKind::Season, Duration::ZERO, None);
+        season.index_number = Some(1);
+        season.child_count = Some(2);
+        season.parent_id = Some(ItemId::new("h"));
+        let mut first = item("h-1-1", "", MediaKind::Episode, Duration::ZERO, Some(2700));
+        first.index_number = Some(1);
+        first.parent_id = Some(ItemId::new("h-1"));
+        let mut second = item("h-1-2", "", MediaKind::Episode, Duration::ZERO, Some(2700));
+        second.index_number = Some(2);
+        second.parent_id = Some(ItemId::new("h-1"));
+        db.upsert_items(&server.info.id, &[season, first, second], 1)
+            .expect("写季 / 集");
+
+        let home = build();
+        let hero = home.hero.as_ref().expect("hero");
+        assert!(home.hero_playable(), "缓存里有集时剧集 hero 要有播放入口");
+        assert_eq!(hero.play_target.as_deref(), Some("h-1-1"));
+        assert_eq!(hero.play_label.as_deref(), Some("播放 第1季第1集"));
     }
 
     /// 卡片的 `playable` 跟着条目类型走（首页 hero 靠它决定要不要给播放入口）。
@@ -1367,11 +1659,17 @@ mod tests {
         ] {
             let card = card_view(&item("i", "条目", kind, Duration::ZERO, Some(6000)));
             assert_eq!(card.playable, playable, "kind = {kind:?}");
+            assert_eq!(
+                card.play_target.is_some(),
+                playable,
+                "可播卡片的起播条目是自身（剧集 hero 的下一集由 home_view 补）"
+            );
         }
     }
 
-    /// 首页 hero 取「继续观看 / 最近添加」的第一条：主推是剧集时 `hero_playable()`
-    /// 必须是 false（界面上没有「▶ 播放」），电影仍是 true。
+    /// 首页 hero 取「继续观看 / 最近添加」的第一条：主推是剧集、缓存里又没有这一季
+    /// 的集时 `hero_playable()` 必须是 false（界面上没有「▶ 播放」），电影仍是 true。
+    /// 有缓存集的正例见 `series_home_hero_plays_the_next_cached_episode`。
     #[test]
     fn home_hero_playable_follows_the_hero_item_kind() {
         for (kind, playable) in [(MediaKind::Movie, true), (MediaKind::Series, false)] {

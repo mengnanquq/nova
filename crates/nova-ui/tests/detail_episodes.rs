@@ -635,3 +635,59 @@ fn sample(app: &App, x: f32, y: f32) -> [u8; 3] {
     let pixel = buffer.as_slice()[(py * buffer.width() + px) as usize];
     [pixel.r, pixel.g, pixel.b]
 }
+
+/// S4：剧集算出下一集后 hero 有了播放按钮——焦点行 `0` 从「我的列表」换成
+/// 「▶ 播放」，`Enter` 起播的是 `play_target`（下一集），不是路由里的剧集本体。
+#[test]
+fn series_hero_enter_plays_the_next_episode() {
+    let app = window();
+    let mut view = series_detail_view();
+    view.playable = true;
+    view.play_target = Some("s1-1-2".to_string());
+    view.play_label = "继续 第1季第2集".to_string();
+    show_series(&app, &view);
+    settle(&app);
+
+    let played = Rc::new(RefCell::new(None::<String>));
+    let sink = Rc::clone(&played);
+    app.on_play(move |id| *sink.borrow_mut() = Some(id.to_string()));
+
+    // 多季 → 季选择器占 1，第一集从 2 开始；hero 播放按钮仍是 0。
+    assert_eq!(app.ui().get_detail_episode_base(), 2);
+    app.ui().set_detail_focus(0);
+    press(&app, Key::Return);
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(40));
+
+    assert_eq!(
+        played.borrow().as_deref(),
+        Some("s1-1-2"),
+        "hero 播放按钮要起播 play_target（下一集），不是剧集本体"
+    );
+    assert!(matches!(
+        app.current_route(),
+        Some(Route::Player { item_id }) if item_id == "s1-1-2"
+    ));
+}
+
+/// 没有可播的集（离线且没缓存 / 拉取失败）时按钮下架：焦点行 `0` 回到
+/// 「我的列表」，`Enter` 仍是切换列表（不会复活一个不存在的播放按钮）。
+#[test]
+fn series_without_episodes_keeps_my_list_on_the_first_row() {
+    let app = window();
+    let mut view = series_detail_view();
+    view.episodes.clear();
+    view.playable = false;
+    view.play_target = None;
+    show_series(&app, &view);
+    settle(&app);
+
+    let hits = Rc::new(RefCell::new(0));
+    let sink = Rc::clone(&hits);
+    app.on_detail_my_list_toggle(move || *sink.borrow_mut() += 1);
+
+    app.ui().set_detail_focus(0);
+    press(&app, Key::Return);
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(40));
+    assert_eq!(*hits.borrow(), 1, "焦点 0 是「我的列表」，Enter 切换列表");
+    assert_eq!(app.page(), Page::Detail, "不能起播");
+}

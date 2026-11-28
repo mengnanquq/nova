@@ -100,19 +100,22 @@ pub struct DetailView {
     pub meta_line: String,
     /// 简介。
     pub overview: Option<String>,
-    /// 播放按钮文案：`"播放"` / `"从 12:34 继续"`。
+    /// 播放按钮文案：电影 / 单集是 `"播放"` / `"从 12:34 继续"`；剧集是
+    /// `"播放 第1季第2集"` / `"继续 第1季第2集"`（下一集规则见
+    /// `views::series_play_target`）。
     pub play_label: String,
-    /// 是否有播放入口：按条目类型判断——**电影 / 单集可播，剧集 / 季不可播**
-    /// （`MediaKind::is_playable`）。片源挂在单集上，剧集 / 季本体没有任何可播版本，
-    /// 点「播放」只会落到错误卡上（真机 R9-A2 实测：「这个条目没有可播放的版本」）。
-    /// 剧集的播放入口是选集面板（`episodes`），本体仍然不下架播放按钮——否则点它
-    /// 只会落到错误卡。电影离线时也可能暂时没有片源，但联网后能播，不能按
-    /// 「片源为空」下架，只能按条目类型判断。
+    /// 是否有播放入口。电影 / 单集恒为 `true`（片源挂在单集上并不影响电影：离线时
+    /// 也可能暂时没有片源，但联网后能播）；剧集只有**当前季里有可播的单集**时才是
+    /// `true`——入口起播的是下一集（`play_target`），不是剧集本体（R9-A2：点剧集
+    /// 本体会落到「这个条目没有可播放的版本」错误卡）。
     ///
-    /// 由生产方（nova-app 的 `detail_from_item`）按条目类型填；界面上没有
-    /// 播放按钮的条目，键盘 Enter 也不会复活它（见 `activate_detail`：剧集页的
-    /// Enter 按焦点分派到「我的列表」/ 季选择器 / 某一集）。
+    /// 由生产方（nova-app 的 `detail_from_item` / `apply_series_to_detail`）填；
+    /// false 时界面上没有播放按钮，键盘 Enter 也不会复活它（见 `activate_detail`：
+    /// 剧集页的 Enter 按焦点分派到「我的列表」/ 季选择器 / 某一集）。
     pub playable: bool,
+    /// 播放按钮的起播条目：电影 / 单集是自身 id；剧集是下一集的 id。
+    /// `None` 表示没有可用的起播条目（剧集没有集 / 加载失败）。
+    pub play_target: Option<String>,
     /// 是否已在「我的列表」（本地持久化，不同步服务端）。
     pub in_my_list: bool,
     /// 可播放版本。
@@ -141,6 +144,7 @@ impl Default for DetailView {
             // 默认按「能播」处理：这个结构大多由测试 / 演示直接构造，缺省值
             // 保持旧行为；nova-app 的装配函数会按条目类型覆写。
             playable: true,
+            play_target: None,
             in_my_list: false,
             sources: Vec::new(),
             genres: Vec::new(),

@@ -95,6 +95,23 @@ mod tests {
         assert_eq!(focus_rows(&view), vec![1, 1, 1, 1]);
     }
 
+    /// S4：剧集的 hero 播放按钮与选集面板并存——`0` 是「▶ 播放」，季选择器与
+    /// 每一集随后；`episode_base` 不因为多出播放入口而变。
+    #[test]
+    fn playable_series_keeps_the_play_row_before_episodes() {
+        let mut view = DetailView::new("s1", "剧集");
+        view.playable = true;
+        view.play_target = Some("e1".to_string());
+        view.seasons = vec![season("s1-1", "第 1 季")];
+        view.episodes = vec![episode("e1")];
+        assert_eq!(episode_base(&view), 1, "单季没有季选择器");
+        assert_eq!(focus_rows(&view), vec![1, 1], "播放按钮 + 一集");
+
+        view.seasons.push(season("s1-2", "第 2 季"));
+        assert_eq!(episode_base(&view), 2);
+        assert_eq!(focus_rows(&view), vec![1, 1, 1], "播放 + 季选择器 + 一集");
+    }
+
     #[test]
     fn playable_detail_keeps_the_play_row() {
         let mut view = DetailView::new("m1", "电影");

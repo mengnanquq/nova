@@ -21,9 +21,15 @@ pub struct CardView {
     pub badge: Option<String>,
     /// 简介：只有首页 billboard 用到（最多 3 行）。
     pub overview: Option<String>,
-    /// 条目自身能否直接播放（电影 / 单集）。首页 hero 据此决定要不要给「▶ 播放」：
-    /// hero 取的是「继续观看 / 最近添加」的第一条，可能是剧集（片源挂在单集上）。
+    /// 是否有播放入口。首页 hero 据此决定要不要给「▶ 播放」：电影 / 单集直接可播；
+    /// 主推是剧集时，只有从缓存里算出了「下一集」（`play_target`）才有入口。
     pub playable: bool,
+    /// 播放入口的起播条目：剧集 hero 是下一集的 id（见 `views::series_play_target`）；
+    /// 电影 / 单集是条目自身。`None` 表示没有播放入口或起播条目未知。
+    pub play_target: Option<String>,
+    /// 播放入口文案：`"播放 第1季第2集"` / `"继续 第1季第2集"`。
+    /// `None` 表示用默认的「播放」。
+    pub play_label: Option<String>,
 }
 
 impl CardView {
@@ -63,6 +69,17 @@ impl CardView {
     /// 设置条目能否直接播放（首页 hero 的播放入口用）。
     pub fn with_playable(mut self, playable: bool) -> Self {
         self.playable = playable;
+        self
+    }
+
+    /// 设置播放入口的起播条目与文案（剧集 hero 的下一集）。
+    pub fn with_play_target(
+        mut self,
+        play_target: impl Into<String>,
+        play_label: impl Into<String>,
+    ) -> Self {
+        self.play_target = Some(play_target.into());
+        self.play_label = Some(play_label.into());
         self
     }
 

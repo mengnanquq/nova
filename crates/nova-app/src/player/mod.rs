@@ -1761,6 +1761,9 @@ impl Player {
         // 补发队列（之前没发出去的）这次发出去了几条。旧日志把补发条数写成 `sent`，
         // 正常（无需补发）时永远是 0，被误读成"退出时没有上报进度"。
         let submitted = if let Some(progress) = self.build_progress() {
+            // 本地缓存先写回（与服务端上报同一个位置 / 同一个「看完」判定）：
+            // 返回详情页时集行进度与 hero 文案立刻反映刚才看到的位置，离线也成立。
+            self.persist_resume(&progress);
             // `Exit` 交给 worker 就是 fire-and-forget：worker 收到后会先 `stop`
             // 再自己补发积压的队列（`ProgressReporter::submit` 对 `Exit` 会 drain），
             // 所以换片路径不需要界面线程在这里等。
@@ -1796,9 +1799,33 @@ impl Player {
     /// 进程退出前的收尾（落盘补发文件）。
     pub(crate) fn shutdown(&mut self) {
         if let Some(progress) = self.build_progress() {
+            self.persist_resume(&progress);
             self.progress.submit(ProgressTrigger::Exit, progress);
         }
         self.progress.shutdown();
+    }
+
+    /// 把这次会话的续播点写回本地缓存（读的是 `items` 表的同一条条目）。
+    ///
+    /// 只改观看状态（`played` / `resume_ms` / `payload`），不动 `updated_at`：
+    /// 那是「最近添加」的排序键。写完详情页就能从缓存重建成新进度（见
+    /// `Shell::refresh_detail_after_playback`），不必等服务端下一次刷新。
+    fn persist_resume(&self, progress: &PlaybackProgress) {
+        let Some(server) = self.local.server_id() else {
+            return;
+        };
+        let resume = if progress.played {
+            Duration::ZERO
+        } else {
+            progress.position
+        };
+        if let Err(error) =
+            self.local
+                .db
+                .set_resume_position(&server, &progress.item_id, resume, progress.played)
+        {
+            tracing::warn!(%error, item = progress.item_id.as_str(), "写回本地续播点失败");
+        }
     }
 
     // ---- 内部 ----
@@ -2001,6 +2028,28 @@ impl Player {
     pub(crate) fn start_session_for_test(&mut self) {
         self.session
             .begin(Duration::ZERO, Some(Duration::from_secs(60)));
+        self.session.handle(EngineEvent::FirstFrame);
+    }
+
+    /// 测试：开一个有**起播目标**与给定位置的占位会话。
+    ///
+    /// `build_progress()` 需要 `target` 才能产出进度（本地续播点写回、上报都用它），
+    /// 所以“退出播放写回本地”的回归测试要能构造出这个状态。
+    #[cfg(test)]
+    pub(crate) fn start_session_at_for_test(
+        &mut self,
+        item_id: &str,
+        position: Duration,
+        duration: Duration,
+    ) {
+        self.target = Some(Target {
+            item_id: ItemId::new(item_id),
+            source_id: nova_core::SourceId::new("src-test"),
+            title: "测试".to_owned(),
+            subtitle: None,
+            duration: Some(duration),
+        });
+        self.session.begin(position, Some(duration));
         self.session.handle(EngineEvent::FirstFrame);
     }
 

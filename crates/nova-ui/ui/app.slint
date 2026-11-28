@@ -594,7 +594,16 @@ export component AppWindow inherits Window {
                 }
                 play => {
                     root.focus-global();
-                    root.play-item(root.detail.item-id);
+                    // 剧集 hero 的起播目标是**下一集**：不能走 `play-item`（它按路由
+                    // 纠正 target，会把目标覆盖成剧集本体，落到错误卡）；走
+                    // `play-episode`，归属校验与选集面板同一条路径。
+                    // 电影 / 单集的 `play-target` 就是自身 id，仍走 `play-item`，
+                    // 保留 R7-D3 的路由纠正。
+                    if (root.detail.play-target != "" && root.detail.play-target != root.detail.item-id) {
+                        root.play-episode(root.detail.play-target);
+                    } else {
+                        root.play-item(root.detail.item-id);
+                    }
                 }
                 source-selected(id) => {
                     root.focus-global();

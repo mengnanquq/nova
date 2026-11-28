@@ -654,6 +654,43 @@ fn series_hero_has_no_play_target_but_keeps_more_info() {
     assert_eq!(app.current_route(), Some(Route::Home));
 }
 
+/// 新功能（S4）：首页 hero 是剧集、并且 `nova-app` 已经从缓存算出下一集时，
+/// 「▶ 播放」回来了；文案带集号，点击起播的是**那一集**（走 `play-episode`，不做
+/// 路由 target 纠正，不会播到剧集本体）。归属校验：目标必须等于 hero 上带的
+/// `play_target`，别的集一律拒绝。
+#[test]
+fn series_hero_plays_the_next_episode() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let app = window_sized(WINDOW_W, WINDOW_H);
+    let mut home = home_filled();
+    let hero = home.hero.clone().expect("hero");
+    home.hero = Some(
+        hero.with_playable(true)
+            .with_play_target("s1-1-2", "继续 第1季第2集"),
+    );
+    app.set_home(&home);
+    app.show_home();
+
+    let played = Rc::new(RefCell::new(None::<String>));
+    let sink = Rc::clone(&played);
+    app.on_play(move |id| *sink.borrow_mut() = Some(id.to_string()));
+
+    // 不是 hero 那一集：归属校验拒绝，路由留在首页。
+    app.ui().invoke_play_episode("s1-1-9".into());
+    assert_eq!(app.current_route(), Some(Route::Home));
+    assert!(played.borrow().is_none(), "不能起播不属于 hero 的集");
+
+    // hero 的「▶ 播放」：起播 hero 的 `play_target`。
+    app.ui().invoke_hero_play();
+    assert_eq!(played.borrow().as_deref(), Some("s1-1-2"));
+    assert!(matches!(
+        app.current_route(),
+        Some(Route::Player { item_id }) if item_id == "s1-1-2"
+    ));
+}
+
 #[test]
 fn home_targets_cover_hero_rows_and_navbar() {
     // 首页内容比一屏高：给一个高窗口，让三条行（继续观看 / 最近添加 / 各库行）
