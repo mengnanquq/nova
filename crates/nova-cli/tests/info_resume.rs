@@ -49,6 +49,7 @@ fn server_info() -> ServerInfo {
 /// `played = true` + 45:47 的中段续播点（片长 91:23，离片尾还很远）。
 fn played_item_with_mid_resume_point() -> MediaItem {
     MediaItem {
+        parent_index_number: None,
         id: ItemId::new(ITEM_ID),
         kind: MediaKind::Movie,
         title: "看完又拖回中段的片子".to_owned(),

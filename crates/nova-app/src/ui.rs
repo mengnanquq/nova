@@ -943,6 +943,7 @@ impl Shell {
         let local = Arc::clone(&self.local);
         let channel = Arc::clone(&self.channel);
         let runtime = self.runtime.clone();
+        let warn_throttle = Arc::clone(&self.fetch_warn);
         // 只**提交** `Exit`：完成信号与后续回拉都在闭包里交给后台任务。动作被重入
         // 延后时也一样——接收者不经过外部 `Cell`，不会被误判成“没有上报通道”。
         self.with_player(move |player| {
@@ -958,6 +959,7 @@ impl Shell {
                         channel,
                         epoch,
                         epoch_shared,
+                        warn: warn_throttle,
                     },
                 ),
                 None => tracing::info!("退出播放时没有当前条目，跳过服务端回拉"),
@@ -1239,6 +1241,11 @@ impl Shell {
                         "play_target": view.play_target,
                         "play_label": view.play_label,
                         "playable": view.playable,
+                        // hero 的播放目标从哪来：`next_up`（服务端 NextUp）/
+                        // `local`（本地规则）/ `fallback_first`（整部看完 →
+                        // 默认季第 1 集）。真机核对“hero 到底按哪个口径算”用它。
+                        "play_source": shell.local.series_hero_play(&view.item_id)
+                            .map(|play| play.source.as_str()),
                         // 是否已在「我的列表」（以界面属性为准：切换是即时生效的）。
                         "in_my_list": ui.get_detail_in_my_list(),
                         // 选集数据（剧集）：季号 + 每季集数、默认（选中）季、集数。
@@ -2322,9 +2329,9 @@ impl Shell {
         // 之前填，集缩略图（`ImageKey::thumb`）才会一起进 Detail scope。
         let mut detail = detail;
         if let Some(series) = series.as_ref() {
-            // hero 播放按钮的下一集规则要读续播阈值（与 `detail_view` 同一份偏好）。
-            let prefs = views::preferences_or_default(&self.local.db);
-            views::apply_series_to_detail(&mut detail, series, &prefs);
+            // hero 播放按钮：服务端 NextUp 优先（规则在 `views::hero_play`）。
+            let hero = self.local.series_hero_play(&detail.item_id);
+            views::apply_series_to_detail(&mut detail, series, hero.as_ref());
         }
         let keys = detail.image_keys();
         // 服务端回灌的详情永远把第一个版本标成选中（`detail_from_item` 的行为），
@@ -2395,11 +2402,10 @@ impl Shell {
         if detail_view.item_id != item_id {
             return;
         }
-        views::apply_series_to_detail(
-            detail_view,
-            &series,
-            &views::preferences_or_default(&self.local.db),
-        );
+        // hero 不跟着选中季走：`series_hero_play` 一律按**整部剧**算
+        // （NextUp / 本地规则都只看默认季），切季不会改变它。
+        let hero = self.local.series_hero_play(&item_id);
+        views::apply_series_to_detail(detail_view, &series, hero.as_ref());
         let keys = detail_view.image_keys();
         // 切季后焦点**停在季选择器上**（多季时；单季没有选择器，落在第一集）。
         // 不跟着数据跳到第一集：真机上键盘焦点跟走后用户以为还在原处，一按
@@ -2417,6 +2423,34 @@ impl Shell {
             self.app.ui().invoke_scroll_detail_to_season();
         }
         self.request_images(ImageScope::Detail, keys);
+    }
+
+    /// 把选集数据写进 `state.series` 与详情视图模型：重贴界面、请求新一季的缩略图。
+    ///
+    /// 不动焦点（调用方决定：切季结果落地停在季选择器上，切季那一刻的缓存快照
+    /// 也不该抢焦点）。条目对不上（路由换了 / 详情还没到）时什么都不贴。
+    fn apply_series_data(
+        &self,
+        item_id: &str,
+        series: views::SeriesEpisodes,
+    ) -> Option<DetailView> {
+        let mut detail = {
+            let mut state = self.state.borrow_mut();
+            state.series = Some(series.clone());
+            state.detail.clone()
+        };
+        let view = detail.as_mut()?;
+        if view.item_id != item_id {
+            return None;
+        }
+        let hero = self.local.series_hero_play(item_id);
+        views::apply_series_to_detail(view, &series, hero.as_ref());
+        let keys = view.image_keys();
+        let applied = view.clone();
+        self.app.set_detail(&applied);
+        self.state.borrow_mut().detail = Some(applied.clone());
+        self.request_images(ImageScope::Detail, keys);
+        Some(applied)
     }
 
     /// 一批解码完成的图片：先全部放进 store，最后**只重贴当前路由**的视图一次。
@@ -2551,8 +2585,8 @@ impl Shell {
             Ok(Some(mut detail)) => {
                 // 缓存路径同样先填选集（离线时选集面板只能靠这份缓存）。
                 if let Some(series) = series.as_ref() {
-                    let prefs = views::preferences_or_default(&self.local.db);
-                    views::apply_series_to_detail(&mut detail, series, &prefs);
+                    let hero = self.local.series_hero_play(&detail.item_id);
+                    views::apply_series_to_detail(&mut detail, series, hero.as_ref());
                 }
                 let keys = detail.image_keys();
                 self.app.set_detail(&detail);
@@ -2621,11 +2655,16 @@ impl Shell {
     ///
     /// 入口：选集面板的季选择器（`App::on_season_selected` → 这里）。
     fn load_season(self: &Rc<Self>, series_id: &str, season_id: &str) {
+        // 选中季的那一刻就把缓存贴上：缓存里有这一季的集就直接显示，没有就**清空**
+        // 集列表（面板显示「正在加载…」/ 空态），等拉取结果落地再贴。
+        //
+        // 以前这里只改 `state.series`、不重贴详情视图：选第 2 季之后界面上「第 2 季」
+        // 的标签配着**第 1 季的集**好几秒，这期间按 Enter 还能播到旧季的集（QA 观察）。
         if let Ok(Some(series)) = self
             .local
             .series_episodes_selected(series_id, Some(season_id))
         {
-            self.state.borrow_mut().series = Some(series);
+            self.apply_series_data(series_id, series);
         }
         // 记下“最近请求的季”：连续点季 1、季 2 时，季 1 晚到的结果不能把 `selected`
         // 改回去（结果落地时比对，见 [`Shell::apply_series`]）。
@@ -3533,6 +3572,8 @@ struct ResumeFollowup {
     channel: Arc<UiChannel>,
     epoch: u64,
     epoch_shared: Arc<AtomicU64>,
+    /// 拉 NextUp 失败时的 warn 节流（与详情刷新同一份规则）。
+    warn: Arc<WarnThrottle>,
 }
 
 fn spawn_resume_followup(runtime: tokio::runtime::Handle, followup: ResumeFollowup) {
@@ -3544,6 +3585,7 @@ fn spawn_resume_followup(runtime: tokio::runtime::Handle, followup: ResumeFollow
         channel,
         epoch,
         epoch_shared,
+        warn,
     } = followup;
     let Some(exit) = exit else {
         tracing::info!(
@@ -3657,6 +3699,7 @@ fn spawn_resume_followup(runtime: tokio::runtime::Handle, followup: ResumeFollow
             );
             return;
         }
+        let played_id = id.clone();
         let build_local = Arc::clone(&local);
         let fetch =
             tokio::task::spawn_blocking(move || build_local.refresh_item_watch_state(&item)).await;
@@ -3681,6 +3724,32 @@ fn spawn_resume_followup(runtime: tokio::runtime::Handle, followup: ResumeFollow
                     "退出播放：写回任务失败，沿用缓存"
                 );
                 return;
+            }
+        }
+        // 看完一集，下一集会变：按剧集刷一次 NextUp（电影 / 本身不是集时跳过）。
+        // 失败不影响回拉：不写缓存，hero 沿用上一份结论或本地规则。
+        let lookup_local = Arc::clone(&local);
+        let series =
+            tokio::task::spawn_blocking(move || lookup_local.series_for_episode(&played_id))
+                .await
+                .ok()
+                .flatten();
+        if let Some(series) = series {
+            if let Some(outcome) = fetch_next_up(&provider, &series, &local, &warn).await {
+                let store_local = Arc::clone(&local);
+                let store_series = series.clone();
+                let stored = tokio::task::spawn_blocking(move || {
+                    store_local.apply_next_up(&store_series, outcome)
+                })
+                .await;
+                match stored {
+                    Ok(accepted) => tracing::debug!(
+                        series = series.as_str(),
+                        accepted,
+                        "退出播放：已刷新这个剧集的 NextUp"
+                    ),
+                    Err(error) => tracing::warn!(%error, "退出播放：写回 NextUp 任务失败"),
+                }
             }
         }
         // 通知主线程前再守一次：新的播放会话已经开始就不要动当前界面。
@@ -3869,6 +3938,48 @@ fn cache_fetched_series(
     Ok(())
 }
 
+/// 拉一次服务端 `NextUp`（**只发请求**，不碰缓存）：整部剧的下一集。
+///
+/// `Some(Empty)` = 服务端明确说“没有下一集”（整部看完），`None` = 这次拿不到结论
+/// （离线 / 失败 / provider 不支持）：hero 退回本地规则，**不弹错误卡**。
+/// 401 与详情 / 选集同一条规则（[`Local::mark_expired`]），403 只是权限不足。
+async fn fetch_next_up(
+    provider: &Arc<dyn MediaProvider>,
+    series: &ItemId,
+    local: &Arc<Local>,
+    warn: &WarnThrottle,
+) -> Option<views::NextUpOutcome> {
+    match provider.next_up(series).await {
+        Ok(Some(item)) => Some(views::NextUpOutcome::Episode(Box::new(item))),
+        Ok(None) => Some(views::NextUpOutcome::Empty),
+        Err(nova_provider::ProviderError::NoToken) => {
+            tracing::debug!(series = series.as_str(), "本机没有令牌，跳过 NextUp");
+            None
+        }
+        Err(nova_provider::ProviderError::Unauthorized) => {
+            local.mark_expired();
+            None
+        }
+        Err(nova_provider::ProviderError::Unsupported(_)) => {
+            tracing::debug!(
+                series = series.as_str(),
+                "provider 不支持 NextUp，hero 用本地规则"
+            );
+            None
+        }
+        Err(error) => {
+            if warn.allow() {
+                tracing::warn!(
+                    series = series.as_str(),
+                    %error,
+                    "拉取 NextUp 失败，hero 用本地规则"
+                );
+            }
+            None
+        }
+    }
+}
+
 /// 剧集详情页按需拉取的**顺序**：`children(剧集)` → 季；`children(默认季)` → 集。
 ///
 /// 离线（`provider == None`）时**一条请求都不发**，返回 `None`，界面继续用缓存
@@ -3945,10 +4056,15 @@ async fn fetch_detail_data(
         Vec::new()
     };
     // 剧集：季 → 默认季的集（离线 / 失败都只是“季集为空”，不弹错误卡）。
-    let fetched = if item.kind == MediaKind::Series {
-        fetch_series(Some(Arc::clone(&provider)), &id, local, warn).await
+    // 剧集：季 → 默认季的集，以及整部剧的 NextUp（hero 的下一集）。两条**同时发**
+    // （`join!`），打开一次剧集详情最多就多这一个请求。
+    let (fetched, next_up) = if item.kind == MediaKind::Series {
+        let series = fetch_series(Some(Arc::clone(&provider)), &id, local, warn);
+        let next_up = fetch_next_up(&provider, &id, local, warn);
+        let (series, next_up) = tokio::join!(series, next_up);
+        (series, next_up)
     } else {
-        None
+        (None, None)
     };
     let build_local = Arc::clone(local);
     let view_id = item_id.to_owned();
@@ -3957,6 +4073,10 @@ async fn fetch_detail_data(
             build_local.cache_item_and_sources(&item, &sources)?;
             if let Some(fetched) = &fetched {
                 cache_fetched_series(&build_local, &id, fetched)?;
+            }
+            // 归属校验要读刚写进来的季，所以放在 `cache_fetched_series` 之后。
+            if let Some(outcome) = next_up {
+                build_local.apply_next_up(&id, outcome);
             }
             let Some(detail) = build_local.detail(&view_id)? else {
                 return Ok(None);
@@ -5000,6 +5120,17 @@ mod tests {
         dir: &tempfile::TempDir,
         base_url: &str,
     ) -> Arc<crate::local::Local> {
+        local_with_cached_series_opts(dir, base_url, true)
+    }
+
+    /// 同 [`local_with_cached_series`]，但可以选择**第二季的集要不要预先缓存**。
+    ///
+    /// 不缓存时用来复现「选中第 2 季、集列表还没拉回来」的那段窗口。
+    fn local_with_cached_series_opts(
+        dir: &tempfile::TempDir,
+        base_url: &str,
+        cache_second_season_episodes: bool,
+    ) -> Arc<crate::local::Local> {
         use crate::env::{CredentialMode, Env};
         use nova_storage::Database;
 
@@ -5047,22 +5178,12 @@ mod tests {
             let mut special = item("s1-0-1", "特别篇 1", "s1-0");
             special.kind = MediaKind::Episode;
             special.index_number = Some(1);
-            db.upsert_items(
-                &server_id,
-                &[
-                    series,
-                    specials,
-                    first,
-                    second,
-                    episode,
-                    episode2,
-                    previous_season,
-                    previous_season2,
-                    special,
-                ],
-                1,
-            )
-            .expect("写条目");
+            let mut items = vec![series, specials, first, second, episode, episode2, special];
+            if cache_second_season_episodes {
+                items.push(previous_season);
+                items.push(previous_season2);
+            }
+            db.upsert_items(&server_id, &items, 1).expect("写条目");
         }
         let env = Env {
             data_dir: dir.path().to_path_buf(),
@@ -5083,6 +5204,12 @@ mod tests {
     struct DetailProvider {
         item: MediaItem,
         sources_calls: Mutex<Vec<String>>,
+        /// `next_up()` 拿到的剧集 id（每个请求记一笔）。
+        next_up_calls: Mutex<Vec<String>>,
+        /// `next_up()` 的返回值（`None` = 服务端说“整部看完”）。
+        next_up: Option<MediaItem>,
+        /// `children_report()` 能返回的子项（按父项过滤；默认空）。
+        children: Vec<MediaItem>,
         /// 顺序断言用：`item()` 被调用时记一笔。
         log: Option<Arc<Mutex<Vec<&'static str>>>>,
         item_failure: ItemFailure,
@@ -5095,9 +5222,31 @@ mod tests {
             Self {
                 item,
                 sources_calls: Mutex::new(Vec::new()),
+                next_up_calls: Mutex::new(Vec::new()),
+                next_up: None,
+                children: Vec::new(),
                 log: None,
                 item_failure: ItemFailure::None,
                 gate: None,
+            }
+        }
+
+        /// `NextUp` 返回这一集（`None` = 服务端说整部看完）。
+        fn with_next_up(mut self, item: Option<MediaItem>) -> Self {
+            self.next_up = item;
+            self
+        }
+
+        /// `children_report()` 返回的子项（季 / 集）。
+        fn with_children(mut self, children: Vec<MediaItem>) -> Self {
+            self.children = children;
+            self
+        }
+
+        fn next_up_calls(&self) -> Vec<String> {
+            match self.next_up_calls.lock() {
+                Ok(calls) => calls.clone(),
+                Err(poisoned) => poisoned.into_inner().clone(),
             }
         }
 
@@ -5217,9 +5366,28 @@ mod tests {
 
         async fn children_report(
             &self,
-            _id: &ItemId,
+            id: &ItemId,
         ) -> Result<ChildrenReport, nova_provider::ProviderError> {
-            Ok(ChildrenReport::default())
+            Ok(ChildrenReport {
+                items: self
+                    .children
+                    .iter()
+                    .filter(|child| child.parent_id.as_ref() == Some(id))
+                    .cloned()
+                    .collect(),
+                dropped_virtual: 0,
+            })
+        }
+
+        async fn next_up(
+            &self,
+            series: &ItemId,
+        ) -> Result<Option<MediaItem>, nova_provider::ProviderError> {
+            match self.next_up_calls.lock() {
+                Ok(mut calls) => calls.push(series.as_str().to_owned()),
+                Err(poisoned) => poisoned.into_inner().push(series.as_str().to_owned()),
+            }
+            Ok(self.next_up.clone())
         }
 
         async fn sources(
@@ -5413,6 +5581,203 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["s1-0-1"],
             "切到特别篇要换成特别篇的集"
+        );
+    }
+
+    /// S4b：打开剧集详情时和季 / 集一起拉一次 `NextUp`（整部剧的下一集），
+    /// hero 的文案与 `play_target` 用它的结论；季号缺失时按季 id 查缓存补。
+    ///
+    /// 修复前 hero 只看默认季（本地规则），第 1 季看完时不会跳到第 2 季。
+    #[test]
+    fn series_detail_fetches_next_up_and_the_hero_uses_it() {
+        init_test_backend();
+        let dir = tempfile::tempdir().expect("临时目录");
+        let local = local_with_cached_series(&dir, "http://127.0.0.1:1");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+
+        let mut series = item("s9", "另一部剧", "lib-tv");
+        series.kind = MediaKind::Series;
+        let mut first = item("s9-1", "第一季", "s9");
+        first.kind = MediaKind::Season;
+        first.index_number = Some(1);
+        let mut second = item("s9-2", "第二季", "s9");
+        second.kind = MediaKind::Season;
+        second.index_number = Some(2);
+        let mut watched = item("s9-1-1", "第 1 集", "s9-1");
+        watched.kind = MediaKind::Episode;
+        watched.index_number = Some(1);
+        watched.user_data.played = true;
+        // 服务端的下一集在第 2 季（默认季是第 1 季），**没给季号**。
+        let mut next = item("s9-2-1", "第二季第 1 集", "s9-2");
+        next.kind = MediaKind::Episode;
+        next.index_number = Some(1);
+        let provider = Arc::new(
+            DetailProvider::new(series)
+                .with_children(vec![first, second, watched])
+                .with_next_up(Some(next)),
+        );
+        let dyn_provider: Arc<dyn MediaProvider> = provider.clone();
+        let warn = super::WarnThrottle::default();
+
+        let refreshed =
+            runtime.block_on(super::fetch_detail_data(dyn_provider, "s9", &local, &warn));
+        let (_detail, series) = refreshed.expect("剧集详情应当写回缓存并重建");
+        assert_eq!(
+            provider.next_up_calls(),
+            ["s9"],
+            "打开剧集详情要和季 / 集一起发一次 NextUp（整部剧，不是某一季）"
+        );
+        assert!(series.is_some(), "选集数据照常");
+        // hero 由 `Shell::apply_detail` 用这份缓存填（`apply_series_to_detail`）。
+        let hero = local.series_hero_play("s9").expect("hero");
+        assert_eq!(
+            hero.target, "s9-2-1",
+            "第 1 季看完 → 第 2 季第 1 集（跨季；本地规则做不到）"
+        );
+        assert_eq!(hero.label, "播放 第2季第1集", "季号由缓存里的季补上");
+        assert_eq!(
+            hero.source,
+            views::HeroPlaySource::NextUp,
+            "服务端结论已经生效"
+        );
+        assert!(
+            local
+                .db
+                .item(&ServerId::new("srv-series"), &ItemId::new("s9-2-1"))
+                .expect("读条目")
+                .is_some(),
+            "NextUp 的集要写进缓存：`play_episode` 的归属校验与起播都要找得到它"
+        );
+    }
+
+    /// QA 观察（S4b 顺带修）：选中第 2 季之后，集列表还带着第 1 季的集好几秒。
+    ///
+    /// 修复前 `load_season` 只改 `state.series`、不重贴详情视图：界面上「第 2 季」的
+    /// 标签配着上一季的集，这期间按 Enter 还能播到旧季的集。修复后选中季的那一刻就
+    /// 按缓存重贴：缓存里没有这一季的集 → 列表立刻清空（面板给「正在加载…」/ 空态）。
+    #[test]
+    fn switching_to_an_uncached_season_clears_the_old_episode_list() {
+        init_test_backend();
+        let dir = tempfile::tempdir().expect("临时目录");
+        // 第 2 季的集不在缓存里（模拟还没拉回来的那一小段时间）。
+        let local = local_with_cached_series_opts(&dir, "http://127.0.0.1:1", false);
+        let app = Rc::new(App::new_with(AppWindow::new().expect("窗口")));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let shell = Rc::new(super::Shell::for_test(
+            Rc::clone(&app),
+            Arc::clone(&local),
+            runtime.handle().clone(),
+        ));
+
+        shell.show_cached_detail("s1", None);
+        {
+            let state = shell.state.borrow();
+            let detail = state.detail.as_ref().expect("详情");
+            let ids: Vec<&str> = detail
+                .episodes
+                .iter()
+                .map(|episode| episode.item_id.as_str())
+                .collect();
+            assert_eq!(ids, ["s1-1-1", "s1-1-2"], "前提：先贴的是第 1 季的集");
+        }
+
+        shell.load_season("s1", "s1-2");
+
+        let state = shell.state.borrow();
+        assert_eq!(
+            state
+                .series
+                .as_ref()
+                .and_then(|series| series.selected_index),
+            Some(2),
+            "选中季已经切到第 2 季"
+        );
+        let detail = state.detail.as_ref().expect("详情");
+        assert!(
+            detail.episodes.is_empty(),
+            "缓存里没有第 2 季的集时要立刻清空列表，不能留着第 1 季的集：{:?}",
+            detail
+                .episodes
+                .iter()
+                .map(|episode| episode.item_id.as_str())
+                .collect::<Vec<_>>()
+        );
+    }
+
+    /// S4b：hero 按**整部剧**算，切季不改变它（服务端 NextUp 与面板选中的季无关）。
+    #[test]
+    fn switching_season_does_not_change_the_hero() {
+        init_test_backend();
+        let dir = tempfile::tempdir().expect("临时目录");
+        let local = local_with_cached_series(&dir, "http://127.0.0.1:1");
+        // 服务端的下一集落在第 2 季，有续播点。
+        let mut next = item("s1-2-1", "上一季第 1 集", "s1-2");
+        next.kind = MediaKind::Episode;
+        next.index_number = Some(1);
+        next.parent_index_number = Some(2);
+        next.user_data.resume_position = std::time::Duration::from_secs(120);
+        assert!(local.apply_next_up(
+            &ItemId::new("s1"),
+            views::NextUpOutcome::Episode(Box::new(next))
+        ));
+
+        let app = Rc::new(App::new_with(AppWindow::new().expect("窗口")));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let shell = Rc::new(super::Shell::for_test(
+            Rc::clone(&app),
+            Arc::clone(&local),
+            runtime.handle().clone(),
+        ));
+
+        shell.show_cached_detail("s1", None);
+        let before = {
+            let state = shell.state.borrow();
+            let detail = state.detail.as_ref().expect("详情");
+            (
+                detail.play_target.clone(),
+                detail.play_label.clone(),
+                detail.playable,
+            )
+        };
+        assert_eq!(
+            before,
+            (
+                Some("s1-2-1".to_owned()),
+                "继续 第2季第1集".to_owned(),
+                true
+            ),
+            "hero 用服务端的下一集"
+        );
+
+        shell.load_season("s1", "s1-1");
+
+        let state = shell.state.borrow();
+        assert_eq!(
+            state
+                .series
+                .as_ref()
+                .and_then(|series| series.selected_index),
+            Some(1),
+            "面板已经切到第 1 季"
+        );
+        let detail = state.detail.as_ref().expect("详情");
+        assert_eq!(
+            (
+                detail.play_target.clone(),
+                detail.play_label.clone(),
+                detail.playable
+            ),
+            before,
+            "切季不改变 hero：它按整部剧算"
         );
     }
 
@@ -6310,9 +6675,11 @@ mod tests {
             ["s1-2-1", "s1-2-2"],
             "集列表仍是第 2 季"
         );
-        assert_eq!(detail.play_label, "播放 第2季第1集");
+        // hero 按**整部剧**算（S4b）：停在第 2 季也不改变它的文案，这里没有
+        // NextUp 结论（离线缓存路径）→ 本地规则落在默认季第 1 集。
+        assert_eq!(detail.play_label, "播放 第1季第1集");
         assert!(app.go_back());
-        assert_eq!(app.ui().get_detail().play_label.as_str(), "播放 第2季第1集");
+        assert_eq!(app.ui().get_detail().play_label.as_str(), "播放 第1季第1集");
         assert_eq!(app.ui().get_detail().episodes.row_count(), 2);
     }
 
@@ -7020,6 +7387,7 @@ mod tests {
 
     fn item(id: &str, title: &str, parent: &str) -> MediaItem {
         MediaItem {
+            parent_index_number: None,
             id: ItemId::new(id),
             kind: MediaKind::Movie,
             title: title.to_owned(),

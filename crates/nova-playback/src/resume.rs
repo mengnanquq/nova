@@ -176,6 +176,7 @@ mod tests {
     #[test]
     fn item_helper_uses_runtime() {
         let item = |resume_secs: u64, runtime_secs: Option<u64>| MediaItem {
+            parent_index_number: None,
             id: ItemId::new("1"),
             kind: MediaKind::Movie,
             title: "T".into(),

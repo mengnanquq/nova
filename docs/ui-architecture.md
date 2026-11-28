@@ -426,9 +426,10 @@ model，库行按 `library_id` 匹配，所以行内 `PosterCard` 实例不会�
 显示错误卡「这个条目没有可播放的版本：确认服务端上文件还在」。所以：
 
 - `DetailView.playable` / `play_target` 由生产方（`nova-app`）填：电影 / 单集可播、
-  `play_target` 是自身；剧集只有**当前季里有可播的单集**时才 `true`，`play_target` 是下一集。
-  没有集（离线且没缓存 / 拉取失败）时下架按钮。**不能按「片源为空」判断电影**：
-  电影离线时 `sources` 也可能为空，联网后能播，播放按钮要保留。
+  `play_target` 是自身；剧集只要算出了**整部剧的下一集**（服务端 NextUp 优先，其次默认季
+  的本地规则）就 `true`，`play_target` 是那一集。默认季没有集（离线且没缓存 / 拉取失败）
+  时下架按钮。**不能按「片源为空」判断电影**：电影离线时 `sources` 也可能为空，联网后能
+  播，播放按钮要保留。
 - 详情页的**加载占位**（`detail_placeholder`，“正在加载…”）显式 `playable = false`：
   占位不知道条目类型，用 `DetailView::default()` 的默认值会先闪一下可点的「播放」。
 - `playable = false` 时 `ui/detail.slint` 里播放按钮**整个不实例化**（`if (root.data.playable)`），
@@ -465,13 +466,20 @@ model，库行按 `library_id` 匹配，所以行内 `PosterCard` 实例不会�
   `scroll-detail-to-season`。季选择器展开时方向键只在季菜单里移动光标
   （`handle_season_menu_key`），`Enter` 确认、`Esc` 只收起菜单不返回上一页。
 - **起播**：点击某一行 / 焦点在这一行按 `Enter` → `play_episode`。它**不做**路由 target
-  纠正（R7-D3 的纠正只属于整片起播：路由里是剧集 id，纠正会把剧集本体当目标），但要
-  求点到的集属于**当前路由剧集已经渲染出来的集列表**——迟到的详情（路由换成 A、界面
-  还贴着 B）直接拒绝。播放页的返回仍回到剧集详情（栈里压的是 `Player{集 id}`）。
+  纠正（R7-D3 的纠正只属于整片起播：路由里是剧集 id，纠正会把剧集本体当目标），并要
+  求点到的集在**当前路由剧集已经渲染出来的集列表**里——迟到的详情（路由换成 A、界面
+  还贴着 B）直接拒绝。hero 的播放入口走同一个回调，但判据放宽为「等于
+  `nova-app` 算好的 `play_target`」（它可能属于还没加载的那一季，见「剧集 hero 的播放
+  按钮」）；别的剧的集两条都不满足。播放页的返回仍回到剧集详情（栈里压的是
+  `Player{集 id}`）。
 - **切季**：季选择器选中 → `season-selected(季 id)` → `nova-app` 的
   `Shell::select_season` → `Shell::load_season`（缓存立即生效，联网再拉这一季）。
+  **选中季的那一刻就按缓存重贴集列表**：缓存里有这一季的集就立刻贴上，没有就**清空**
+  集列表（面板给空态 /「正在加载…」），等拉取结果落地再贴——以前只改 `state.series`、
+  不重贴详情，界面会带着「第 2 季」的标签继续显示第 1 季的集好几秒（QA 观察），这期间
+  按 `Enter` 还能播到旧季的集（集行的归属校验看的就是这份渲染列表，列表清了自然拒绝）。
   结果落地时 `apply_series` 同时更新 `state.series` 与详情视图的季 / 集、重贴界面、
-  请求新一季缩略图。**切季后焦点停在季选择器上**（键盘确认与鼠标点选都一样），
+  请求新一季缩略图（hero 不受影响：它按整部剧算）。**切季后焦点停在季选择器上**（键盘确认与鼠标点选都一样），
   不跟着数据跳到第一集——真机上焦点跟走后用户以为还在原处，一按 `Enter` 就误播了
   第一集；`↓` 才进第一集。切季同时把季选择器滚回视口（季菜单是流动布局，展开 /
   收起会改内容高度，body 又是底端锚定，入口位置会跟着变）。单季（没有选择器）时
@@ -479,18 +487,19 @@ model，库行按 `library_id` 匹配，所以行内 `PosterCard` 实例不会�
 
 **首页 hero 的播放入口用同一个判据。** hero 取的是「继续观看 / 最近添加」的第一条，
 可能是剧集：电影 / 单集的 `CardView.playable` 由 `card_view` 按
-`item.kind.is_playable()` 填写；剧集由 `Local::home` 的 `fill_hero_play` 从**缓存**里
-读出默认季的集、按同一份 `views::series_play_target` 算出下一集，再填 `playable` /
-`play_target` / `play_label`（首页不加载选集，缓存里没有集时保持不显示按钮，**不联网拉**）。
-结果按 `(剧集 id, Database::content_generation())` 缓存：每次搜索输入 / 切标签重建
-首页时命中缓存，只有条目真的写 / 删过（刷新、切季、退出播放回拉）才重算一次。
+`item.kind.is_playable()` 填写；剧集由 `Local::home` 的 `fill_hero_play` →
+`Local::series_hero_play` 算下一集（内存里的 NextUp 结论优先，没有就按默认季的本地
+规则），再填 `playable` / `play_target` / `play_label`。首页**不联网**：NextUp 的结论
+是打开详情 / 退出播放后的刷新写进内存的，缓存里也没有默认季的集时保持不显示按钮。
+结果按 `(剧集 id, Database::content_generation(), NextUp 代次)` 缓存：每次搜索输入 /
+切标签重建首页时命中缓存，只有条目真的写 / 删过或 NextUp 结论变了才重算一次。
 `HomeView::hero_playable()` 汇总给 `HomeData.hero-playable`，`HomeData.hero-play-label`
 带出按钮文案。false 时 `home.slint` 里「▶ 播放」整个不实例化、不登记 `home.hero.play`，
 hero 按钮行只剩「更多信息」；`pages::app` 的 `hero_slots` 随之变成 `1`，焦点只落在
 「更多信息」上，`on_hero_play` 也做门控（调试通道的 `click` 绕不过去）。剧集 hero 的
 按钮走 `play_episode(play_target)`：归属校验要求目标**等于当前 hero 的 `play_target`**
-（那份目标由 `nova-app` 从这部剧自己的缓存集里算出来），并且不做 R7-D3 的路由纠正
-（纠正会把目标覆盖成剧集本体、落到错误卡）。
+（那份目标由 `nova-app` 按整部剧算出来：NextUp 优先，见「剧集 hero 的播放按钮」），
+并且不做 R7-D3 的路由纠正（纠正会把目标覆盖成剧集本体、落到错误卡）。
 
 **版本区只在有片源时显示。** 整段版本入口（`NETFLIX` 风格的下拉 + 展开面板）包在
 `if (root.data.sources.length > 0)` 里：片源为空时既没有版本行，也没有那个只剩
@@ -501,24 +510,41 @@ hero 按钮行只剩「更多信息」；`pages::app` 的 `hero_slots` 随之变
 ### 剧集 hero 的播放按钮（S4）
 
 按钮文案是「播放 第X季第Y集」/「继续 第X季第Y集」，起播的是 `DetailView.play_target`
-（一部**单集**的 id），不是剧集本体。`play_target` / `play_label` / `playable` 由
-`views::apply_series_to_detail` 在填选集时一起算（`views::series_play_target` 是唯一的
-规则实现，详情页与首页共用）：
+（一部**单集**的 id），不是剧集本体。**「下一集」按整部剧算**：优先用服务端的 NextUp，
+拿不到才退回本地规则。规则实现是 `views::hero_play`（详情页与首页共用同一份），
+`play_target` / `play_label` / `playable` 由 `views::apply_series_to_detail` 一起填：
 
-1. 有**续播点**的集 →「继续」。续播点一律复用 `nova_playback::resume_position_for_item`
-   （阈值 / 「已看完」判定与服务端上报同源，不另写一套）；多集都有续播点时取**最近看的
-   那集**——`MediaItem` 里没有 `LastPlayedDate`（只有 `played` / `resume_position` /
-   `played_percentage`），拿不到时间戳，所以退化为**集号最大**的那一集；
-2. 否则取第一个未看完（`played == false`）的集 →「播放」；
-3. 全部看完 → 这一季第 1 集；没有集（离线且没缓存 / 拉取失败）→ 下架按钮
-   （`playable = false`、`play_target = None`），焦点行随之少一格。
+1. **服务端 `NextUp` 给了一集**（`GET /Shows/NextUp?SeriesId=…&Limit=1`，参数见
+   `nova-provider` 的 `MediaProvider::next_up`）→ 就用它，**跨季也对**（第 1 季全部看完
+   时服务端返回第 2 季第 1 集）。那一集有**续播点**时文案是「继续」，否则「播放」；起播
+   位置仍由 `nova_playback::resume_position_for_item` 决定（阈值 / 「已看完」判定与服务端
+   上报同源）。季号优先用服务端的 `ParentIndexNumber`，没给时按集的季 id 去缓存里查；
+2. **服务端明确说没有下一集**（整部看完，响应是空列表）→ 默认季第 1 集，文案「播放」
+   （重看；调试 `play_source = fallback_first`）；
+3. **拿不到 NextUp 结论**（离线 / 请求失败 / provider 不支持）→ 本地规则
+   `views::series_play_target`，只在**默认季**的集里按「有续播点的集（多集时取集号最大
+   的）→ 第一个未看完的集 → 这一季第 1 集」挑（`play_source = local`）；
+4. 默认季一集都没有（离线且没缓存 / 拉取失败）→ 下架按钮（`playable = false`、
+   `play_target = None`），焦点行随之少一格。
 
-**只看当前已加载的那一季**（本轮不调 NextUp）：上一季全部看完时不会跳到下一季；这是
-已知限制，已记进 `.claude/pipeline/backlog.md` 的「NextUp 跨季」。
+**hero 与详情页选中的季无关**：`hero_play` 的输入是默认季的集与内存里的 NextUp 结论，
+所以在选集面板切季**不会**改变 hero（以前 hero 跟随选中季，切季就换成「播放 第2季第1集」，
+这条行为已删除）。
 
-**详情页 hero 跟随当前选中的季**（现行行为）：在选集面板切到第 2 季时，hero 立刻变成
-「播放 第2季第1集」；切回第 1 季再恢复。这是按「在已加载的季里判断下一集」的规则推出来
-的，是否符合产品预期待用户确认。首页 hero 没有季选择，用缓存里的默认季。
+**NextUp 在什么时候查、结果记在哪**：打开剧集详情时，`fetch_detail_data` 把
+`children(剧集)` / `children(默认季)` 与 `next_up(剧集)` **并行**发出（最多多一个请求）；
+退出播放、回拉观看状态**成功**之后，后台任务再按「集的季的父」找到剧集刷一次
+（看完一集，下一集会变）。结论按剧集 id 存在 `Local` 的**内存**里（`NextUpState`：
+`Episode{item, season_number}` 或 `Empty`）——首页重建不联网，只读这份缓存，没有就用
+本地规则。持久化不做：重启后第一次打开详情会重新查。
+
+**归属校验放宽为「属于这部剧」**：`play_episode` 对**集行**仍要求目标在当前渲染出来的集
+列表里；对 **hero** 只要求目标等于 `nova-app` 算好的 `play_target`（它可能属于还没加载的
+那一季）。「属于这部剧」由 `nova-app` 采纳 NextUp 时校验：该集的季的父必须是这部剧
+（不在缓存里的季按「剧集的直接子项」再查一次），不属于的集不采纳、hero 退回本地规则。
+NextUp 的集如果还没进缓存（例如属于还没加载的季），先按这条写进缓存，起播
+（`player_with_preferences`）才找得到它；已经在缓存里的条目**不覆盖**（NextUp 的响应缺
+图片 / 时长）。
 
 **续播点以服务端为准后，“同一集一直显示继续”基本消失**：Emby / Jellyfin 会在接近片尾
 （默认 90%）时清掉续播点，下一集规则随之落到「第一个未看完 / 下一集」；本地不再自己写
@@ -528,6 +554,8 @@ hero 按钮行只剩「更多信息」；`pages::app` 的 `hero_slots` 随之变
 点击 / `Enter` 的路径（`app.slint` 详情页的 `play` 回调）：`play_target != item-id` 时走
 `play-episode`（即 `play_episode`，归属校验 + 不做 R7-D3 的路由纠正）；否则仍走
 `play-item`（电影 / 单集，保留路由纠正）。首页剧集 hero 的按钮同样走 `play_episode`。
+`play_episode` 对集行要求「在渲染出来的集列表里」，对 hero 只要求「等于 `play_target`」
+（可能属于还没加载的那一季，所有权在 `nova-app` 采纳 NextUp 时校验）。
 
 **返回后刷新（以服务端为准）**：续播点由 Emby / Jellyfin 按服务端配置裁剪（默认低于
 5% 不存、到 90% 标记已看，管理员可改），本地没法复刻，所以退出播放**不自己写续播点**。
@@ -588,8 +616,10 @@ hero 按钮行只剩「更多信息」；`pages::app` 的 `hero_slots` 随之变
   一季都没有为 `None`。全看完也**不**跳季。**特别篇（季号 `0`）保留、不默认选中、
   在季列表里排最后**。
 - 打开剧集详情（`Shell::open_detail`）先用缓存渲染，再 `Shell::spawn_detail` 按需拉：
-  `children(剧集)` → 季，`children(默认季)` → 集，写回缓存后重建 `DetailView` 与
-  `SeriesEpisodes`。离线（`online_provider` 为 `None`）**不发请求**，只用缓存。
+  `children(剧集)` → 季，`children(默认季)` → 集，以及**整部剧的 `next_up(剧集)`**
+  （hero 的下一集，与季 / 集并行发出，最多多一个请求），写回缓存后重建 `DetailView` 与
+  `SeriesEpisodes`，并把 NextUp 结论记进 `Local` 的内存缓存（见「剧集 hero 的播放
+  按钮」）。离线（`online_provider` 为 `None`）**不发请求**，只用缓存。
   **`sources()`（`PlaybackInfo`）只对可播条目发**（电影 / 单集）：剧集 / 季的片源挂在
   单集上，Emby 对它们的 `PlaybackInfo` 回 HTTP 500（`client.rs` 只把 400 / 404 当“容器
   条目，空结果”），发了也只会失败（幂等 GET 还会按 5xx 重试最多 3 次），白等几百毫秒
@@ -607,7 +637,8 @@ hero 按钮行只剩「更多信息」；`pages::app` 的 `hero_slots` 随之变
   不显示、不写缓存。
 - 调试通道 `view` 的 `detail.seasons` / `detail.selected_season` /
   `detail.episodes_count` 读的是 `SeriesEpisodes`（季号 + 每季集数），`detail.episodes`
-  读的是面板实际渲染的集（id / 集号 / 进度），见 `docs/debugging.md`。
+  读的是面板实际渲染的集（id / 集号 / 进度），`detail.play_source` 是 hero 目标的来源
+  （`next_up` / `local` / `fallback_first`），见 `docs/debugging.md`。
 
 ## 视觉规范
 

@@ -1057,6 +1057,52 @@ impl MediaProvider for Provider {
         })
     }
 
+    /// 整部剧的下一集（`GET /Shows/NextUp`）：按整部剧算，不是按某一季。
+    ///
+    /// 参数只留两家都认的四个（外加 `Limit=1`）：`EnableResumable` /
+    /// `EnableRewatching` / `NextUpDateCutoff` 是 Jellyfin 独有的，Emby 不认；
+    /// Jellyfin 的默认值 `EnableResumable=true` / `EnableRewatching=false` 正好是
+    /// 我们要的（有续播点的那一集优先），所以**两边都不传**，行为保持一致。
+    ///
+    /// `UserId` 两家都传：Emby 缺它是错误（Jellyfin 能从令牌推出，但显式传更稳）。
+    /// 空列表 = 服务端认为没有下一集（整部看完）。
+    async fn next_up(&self, series: &ItemId) -> Result<Option<MediaItem>, ProviderError> {
+        let user_id = self.user_id().await?;
+        let url = self.url(
+            &["Shows", "NextUp"],
+            &[
+                ("SeriesId", series.as_str()),
+                ("UserId", &user_id),
+                ("Fields", "Overview"),
+                ("EnableUserData", "true"),
+                ("Limit", "1"),
+            ],
+        )?;
+        let response: RawItemsResponse = self.get_json(url).await?;
+        let Some(raw) = response.items.first() else {
+            return Ok(None);
+        };
+        let mut item = map_item(raw, &self.base)?;
+        // NextUp 的集可能只给 `SeasonId` 不给 `ParentId`：归属校验（集的季是不是
+        // 这部剧）与「按季 id 查季号」都要 `parent_id` 指向季。
+        if item.parent_id.is_none() {
+            item.parent_id = raw
+                .season_id
+                .as_deref()
+                .filter(|id| !id.is_empty())
+                .map(ItemId::new);
+        }
+        tracing::debug!(
+            series = series.as_str(),
+            episode = item.id.as_str(),
+            season = item.parent_index_number,
+            index = item.index_number,
+            resumable = !item.user_data.resume_position.is_zero(),
+            "服务端给出的下一集"
+        );
+        Ok(Some(item))
+    }
+
     async fn sources(&self, id: &ItemId) -> Result<Vec<MediaSource>, ProviderError> {
         Ok(self.playback_info(id).await?.sources)
     }

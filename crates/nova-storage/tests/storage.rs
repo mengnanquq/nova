@@ -36,6 +36,7 @@ fn server_info() -> ServerInfo {
 
 fn item(id: &str, kind: MediaKind, parent: Option<&str>, index: Option<u32>) -> MediaItem {
     MediaItem {
+        parent_index_number: None,
         id: ItemId::new(id),
         kind,
         title: format!("Title {id}"),

@@ -833,3 +833,190 @@ async fn children_drop_virtual_items_and_keep_played_percentage() {
         "没有时长时进度必须来自 played_percentage"
     );
 }
+
+/// S4b：`next_up` 打的是 `GET /Shows/NextUp`，参数只留两家都认的那几个。
+///
+/// 断言的是**实际发出的请求**：`SeriesId` / `UserId` / `Fields=Overview` /
+/// `EnableUserData=true` / `Limit=1` 必须在，Jellyfin 独有的 `EnableResumable` /
+/// `EnableRewatching` / `NextUpDateCutoff` 必须不在（Emby 不认，传了会让两家行为
+/// 分叉；Jellyfin 的默认值正好是我们要的）。
+///
+/// 顺带钉住映射：季号（`ParentIndexNumber`）、集号、续播点，以及只给 `SeasonId`
+/// 不给 `ParentId` 时 `parent_id` 要回填到季（归属校验靠它）。
+#[tokio::test]
+async fn next_up_asks_the_series_endpoint_with_shared_parameters() {
+    const SERIES_ID: &str = "series-abc";
+    const SEASON_ID: &str = "season-2abc";
+    let server = MockServer::start().await;
+    let store = Arc::new(MemoryStore::new());
+    let provider = provider(&server, Flavor::Jellyfin, Arc::clone(&store));
+
+    common::mount_login(&server, Flavor::Jellyfin).await;
+    provider
+        .authenticate("tester", &SecretString::new("correct horse"))
+        .await
+        .expect("登录应当成功");
+
+    use wiremock::matchers::query_param_is_missing;
+    Mock::given(method("GET"))
+        .and(path("/Shows/NextUp"))
+        .and(query_param("SeriesId", SERIES_ID))
+        .and(query_param("UserId", USER_ID))
+        .and(query_param("Fields", "Overview"))
+        .and(query_param("EnableUserData", "true"))
+        .and(query_param("Limit", "1"))
+        .and(query_param_is_missing("EnableResumable"))
+        .and(query_param_is_missing("EnableRewatching"))
+        .and(query_param_is_missing("NextUpDateCutoff"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "Items": [{
+                "Id": "ep-s2-1",
+                "Name": "第二季第一集",
+                "Type": "Episode",
+                // 只给 SeasonId，不给 ParentId：parent_id 要回填成季。
+                "SeasonId": SEASON_ID,
+                "ParentIndexNumber": 2,
+                "IndexNumber": 1,
+                "Overview": "新的开始。",
+                "UserData": {
+                    "Played": false,
+                    "PlaybackPositionTicks": 3000000000_i64,
+                    "PlayedPercentage": 30.0
+                }
+            }],
+            "TotalRecordCount": 1
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let item = provider
+        .next_up(&ItemId::new(SERIES_ID))
+        .await
+        .expect("应当能查到下一集")
+        .expect("服务端给了一集");
+    assert_eq!(item.id.as_str(), "ep-s2-1");
+    assert_eq!(item.kind, MediaKind::Episode);
+    assert_eq!(item.parent_index_number, Some(2), "季号为「第2季」文案服务");
+    assert_eq!(item.index_number, Some(1));
+    assert_eq!(
+        item.parent_id.as_ref().map(ItemId::as_str),
+        Some(SEASON_ID),
+        "只给 SeasonId 时要回填到季，归属校验与季号兜底都靠它"
+    );
+    assert_eq!(item.overview.as_deref(), Some("新的开始。"));
+    assert_eq!(
+        item.user_data.resume_position,
+        Duration::from_secs(300),
+        "有续播点的集 → hero 文案是「继续」"
+    );
+}
+
+/// 同一道接缝在 Emby 上：`UserId` 必传（Emby 缺它直接报错），参数集合与 Jellyfin
+/// 完全一致（不传 Jellyfin 独有的开关）。
+#[tokio::test]
+async fn emby_next_up_sends_the_user_id_and_no_jellyfin_only_flags() {
+    const SERIES_ID: &str = "series-emby";
+    let server = MockServer::start().await;
+    let store = Arc::new(MemoryStore::new());
+    let provider = provider(&server, Flavor::Emby, Arc::clone(&store));
+
+    // Emby 4.10 只认 `Pw`（`mount_login` 的 Emby 分支发的是 `Password`，这里自己挂）。
+    Mock::given(method("POST"))
+        .and(path("/Users/AuthenticateByName"))
+        .and(common::auth_header("x-emby-authorization", None))
+        .and(body_partial_json(json!({
+            "Username": "tester",
+            "Pw": "correct horse"
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json_fixture("auth_emby")))
+        .expect(1)
+        .mount(&server)
+        .await;
+    provider
+        .authenticate("tester", &SecretString::new("correct horse"))
+        .await
+        .expect("登录应当成功");
+
+    use wiremock::matchers::query_param_is_missing;
+    Mock::given(method("GET"))
+        .and(path("/Shows/NextUp"))
+        .and(common::auth_header(
+            "x-emby-authorization",
+            Some(EMBY_TOKEN),
+        ))
+        .and(query_param("SeriesId", SERIES_ID))
+        .and(query_param("UserId", EMBY_USER_ID))
+        .and(query_param("Fields", "Overview"))
+        .and(query_param("EnableUserData", "true"))
+        .and(query_param("Limit", "1"))
+        .and(query_param_is_missing("EnableResumable"))
+        .and(query_param_is_missing("EnableRewatching"))
+        .and(query_param_is_missing("NextUpDateCutoff"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "Items": [{
+                "Id": "ep-emby-1",
+                "Name": "第一集",
+                "Type": "Episode",
+                "ParentId": "season-emby-1",
+                "IndexNumber": 1,
+                "UserData": { "Played": false }
+            }],
+            "TotalRecordCount": 1
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let item = provider
+        .next_up(&ItemId::new(SERIES_ID))
+        .await
+        .expect("应当能查到下一集")
+        .expect("服务端给了一集");
+    assert_eq!(item.id.as_str(), "ep-emby-1");
+    assert_eq!(
+        item.parent_id.as_ref().map(ItemId::as_str),
+        Some("season-emby-1")
+    );
+    assert_eq!(
+        item.parent_index_number, None,
+        "服务端没给季号：由上层按季 id 去缓存里补"
+    );
+    assert!(
+        item.user_data.resume_position.is_zero(),
+        "没有续播点 → 文案是「播放」"
+    );
+}
+
+/// 空列表 = 整部看完：返回 `Ok(None)`，不是错误。
+#[tokio::test]
+async fn next_up_returns_none_when_the_series_is_finished() {
+    let server = MockServer::start().await;
+    let store = Arc::new(MemoryStore::new());
+    let provider = provider(&server, Flavor::Jellyfin, Arc::clone(&store));
+
+    common::mount_login(&server, Flavor::Jellyfin).await;
+    provider
+        .authenticate("tester", &SecretString::new("correct horse"))
+        .await
+        .expect("登录应当成功");
+
+    Mock::given(method("GET"))
+        .and(path("/Shows/NextUp"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "Items": [],
+            "TotalRecordCount": 0
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let item = provider
+        .next_up(&ItemId::new("series-done"))
+        .await
+        .expect("空结果是正常情况");
+    assert!(
+        item.is_none(),
+        "整部看完时是 None：上层据此显示第 1 季第 1 集"
+    );
+}

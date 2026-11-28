@@ -12,7 +12,7 @@
 //! - **认证**：[`authenticate`](MediaProvider::authenticate)。
 //! - **浏览**：[`libraries`](MediaProvider::libraries)、[`items`](MediaProvider::items)、
 //!   [`item`](MediaProvider::item)、[`children`](MediaProvider::children)、
-//!   [`image`](MediaProvider::image)。
+//!   [`next_up`](MediaProvider::next_up)、[`image`](MediaProvider::image)。
 //! - **播放**：[`sources`](MediaProvider::sources)、
 //!   [`sources_with_session`](MediaProvider::sources_with_session)、
 //!   [`stream_target`](MediaProvider::stream_target)、
@@ -118,6 +118,21 @@ pub trait MediaProvider: Send + Sync {
             items: self.children(id).await?,
             dropped_virtual: 0,
         })
+    }
+
+    /// 整部剧的「下一集」（`GET /Shows/NextUp?SeriesId=…&Limit=1`）。
+    ///
+    /// 与服务端自己的「下一集」口径一致：按**整部剧**算，不是按某一季。
+    /// 返回 `Ok(None)` 表示服务端认为没有下一集（整部看完）。
+    ///
+    /// 返回的条目带季号（`parent_index_number`）与集号（`index_number`），
+    /// hero 的「第X季第Y集」文案与续播点（`user_data`）都从它来。
+    ///
+    /// 默认实现返回 [`ProviderError::Unsupported`]：不实现这个端点的 provider
+    /// （测试假 provider、离线方言）行为不变，上层退回本地规则，不会把“没有实现”
+    /// 当成“全部看完”。
+    async fn next_up(&self, _series: &ItemId) -> Result<Option<MediaItem>, ProviderError> {
+        Err(ProviderError::Unsupported("NextUp"))
     }
 
     /// 取条目的可播放资源（同一部片的多个版本各算一个）。

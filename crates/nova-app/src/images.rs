@@ -946,6 +946,7 @@ mod tests {
 
     fn item_with_images(poster: Option<&str>, backdrop: Option<&str>) -> MediaItem {
         MediaItem {
+            parent_index_number: None,
             id: ItemId::new("item-1"),
             kind: MediaKind::Episode,
             title: "Pilot".to_owned(),

@@ -277,6 +277,13 @@ pub(crate) struct RawItem {
     pub(crate) run_time_ticks: Option<i64>,
     #[serde(default)]
     pub(crate) parent_id: Option<String>,
+    /// 所属季号（集的 `ParentIndexNumber`）。`/Shows/NextUp` 的「第X季」靠它。
+    #[serde(default)]
+    pub(crate) parent_index_number: Option<i64>,
+    /// 所属季的条目 id（`SeasonId`）：`/Shows/NextUp` 的响应里集可能不带
+    /// `ParentId`，用它兜底，归属校验才能查到“集的季是不是这部剧”。
+    #[serde(default)]
+    pub(crate) season_id: Option<String>,
     #[serde(default)]
     pub(crate) index_number: Option<i64>,
     #[serde(default)]
@@ -736,6 +743,7 @@ pub(crate) fn map_item(raw: &RawItem, base: &Url) -> Result<MediaItem, ProviderE
             .as_deref()
             .filter(|id| !id.is_empty())
             .map(ItemId::new),
+        parent_index_number: raw.parent_index_number.and_then(|n| u32::try_from(n).ok()),
         index_number: raw.index_number.and_then(|n| u32::try_from(n).ok()),
         index_number_end: raw.index_number_end.and_then(|n| u32::try_from(n).ok()),
         child_count: raw.child_count.and_then(|n| u32::try_from(n).ok()),

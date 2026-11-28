@@ -28,8 +28,8 @@ use nova_secrets::CredentialStore;
 /// 「首页」标签的哨兵 id（与真实库 id 不会冲突）。
 pub const HOME_TAB_ID: &str = "@home";
 
-/// 首页 hero 下一集的缓存：`(剧集 id, 条目代次, 目标 / 文案)`。
-type HeroPlayCache = Option<(String, u64, Option<(String, String)>)>;
+/// 首页 hero 下一集的缓存：`(剧集 id, 条目代次, NextUp 代次, 结果)`。
+type HeroPlayCache = Option<(String, u64, u64, Option<views::HeroPlay>)>;
 use nova_storage::{Database, StoredServer};
 use nova_ui::{
     DetailView, HomeView, ImageKey, LibraryTab, LibraryView, PlayerShellView, SearchView,
@@ -72,8 +72,16 @@ pub struct Local {
     ///
     /// 首页在每次搜索输入 / 切标签时都会重建，季 / 集的查询与续播规则不必每次都算；
     /// 代次由 `Database` 在写 / 删条目时推进（刷新、切季、退出播放回拉都会推），
-    /// 所以只会在数据真的变了之后重算一次。
+    /// `next_up_generation` 在 NextUp 结论变化时推，所以只会在数据真的变了之后重算。
     hero_play: Mutex<HeroPlayCache>,
+    /// 服务端 `NextUp` 的结论（按剧集 id）。
+    ///
+    /// **只在内存里**：首页渲染不联网，`Local::home` 只读这份缓存，没有就退回本地
+    /// 规则（见 [`views::hero_play`]）。写入只有两个地方：打开剧集详情时的详情刷新，
+    /// 以及退出播放回拉成功后的刷新（看完一集，下一集会变）。
+    next_up: Mutex<std::collections::HashMap<String, views::NextUpState>>,
+    /// NextUp 结论的代次（`hero_play` 缓存的键之一）。
+    next_up_generation: std::sync::atomic::AtomicU64,
 }
 
 /// 状态变化回调：参数是刚刚生效的 [`Status`]。
@@ -177,6 +185,8 @@ impl Local {
             status_listener: Mutex::new(None),
             libraries: Mutex::new(libraries),
             hero_play: Mutex::new(None),
+            next_up: Mutex::new(std::collections::HashMap::new()),
+            next_up_generation: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -289,10 +299,10 @@ impl Local {
         }
     }
 
-    /// 剧集 hero 的播放入口：从缓存里按 [`views::series_play_target`] 算下一集。
+    /// 剧集 hero 的播放入口（首页）：读下一次 `NextUp` 结论 + 本地规则。
     ///
-    /// 结果按 `(剧集 id, 条目代次)` 缓存：搜索输入 / 切标签重建首页时命中缓存，
-    /// 不重复查季 / 集。缓存代次变了（刷新、切季、退出播放回拉）才重算一次。
+    /// **不联网**：`NextUp` 的结果由打开详情 / 退出播放后的刷新记在内存里
+    /// （[`Local::apply_next_up`]），这里只用缓存；没有缓存就是本地规则。
     /// 电影 / 单集的 `playable` 已经是 `true`，不碰。
     fn fill_hero_play(&self, view: &mut HomeView) {
         let Some(hero) = view.hero.as_mut() else {
@@ -302,49 +312,190 @@ impl Local {
             return;
         }
         let series_id = hero.item_id.clone();
-        let Some((target, label)) = self.hero_play_target(&series_id) else {
+        let Some(play) = self.series_hero_play(&series_id) else {
             return;
         };
         hero.playable = true;
-        hero.play_target = Some(target);
-        hero.play_label = Some(label);
+        hero.play_target = Some(play.target);
+        hero.play_label = Some(play.label);
     }
 
-    fn hero_play_target(&self, series_id: &str) -> Option<(String, String)> {
+    /// 剧集 hero 的播放目标：服务端 `NextUp` 优先，退回本地规则
+    /// （规则本体在 [`views::hero_play`]，这里只负责取数据）。
+    ///
+    /// 详情页与首页共用这一份：`episodes` 一律是**默认季**的集，所以切季不会改变
+    /// hero。结果按 `(剧集 id, 条目代次, NextUp 代次)` 缓存，避免每次重建首页都
+    /// 查一遍季 / 集。
+    pub fn series_hero_play(&self, series_id: &str) -> Option<views::HeroPlay> {
         let generation = self.db.content_generation();
+        let next_up_generation = self
+            .next_up_generation
+            .load(std::sync::atomic::Ordering::SeqCst);
         // 锁只在下面这个表达式里活着：先把命中结果取出来放锁，再去查库
         // （查库要拿数据库锁；两个 Mutex 套着等会放大争用）。
-        let cached = self
-            .hero_play
-            .lock()
-            .ok()
-            .map(|cached| match cached.as_ref() {
-                Some((id, cached_generation, target))
-                    if id == series_id && *cached_generation == generation =>
-                {
-                    (true, target.clone())
-                }
-                _ => (false, None),
+        let cached = lock(&self.hero_play)
+            .as_ref()
+            .map(|(id, content, next_up, _play)| {
+                id == series_id && *content == generation && *next_up == next_up_generation
             });
-        if let Some((true, target)) = cached {
-            return target;
+        if cached == Some(true) {
+            return lock(&self.hero_play)
+                .as_ref()
+                .and_then(|(_, _, _, play)| play.clone());
         }
-        let target = match self.series_episodes(series_id) {
-            Ok(Some(series)) => views::series_play_target(
+        let next_up = lock(&self.next_up).get(series_id).cloned();
+        let play = match self.series_episodes(series_id) {
+            Ok(Some(series)) => views::hero_play(
+                next_up.as_ref(),
                 &series.episodes,
                 series.selected_index,
                 &self.preferences,
             ),
             Ok(None) => None,
             Err(error) => {
-                tracing::warn!(%error, "读取首页 hero 的选集缓存失败");
+                tracing::warn!(%error, "读取 hero 的选集缓存失败");
                 None
             }
         };
-        if let Ok(mut cached) = self.hero_play.lock() {
-            *cached = Some((series_id.to_owned(), generation, target.clone()));
+        *lock(&self.hero_play) = Some((
+            series_id.to_owned(),
+            generation,
+            next_up_generation,
+            play.clone(),
+        ));
+        play
+    }
+
+    /// 采纳一次 `NextUp` 查询的结论：校验归属 → 必要时缓存那一集 → 记住季号。
+    ///
+    /// 归属校验是**放宽后的判据**：这一集的季的父是这部剧（[`Local::episode_belongs_to_series`]），
+    /// 不要求它已经在选集面板渲染出来的那一季里。不属于这部剧的集一律不采纳
+    /// （返回 `false`，hero 退回本地规则）。
+    ///
+    /// `NextUp` 给回来的可能是**还没加载过的那一季**的集：先把它写进缓存（只在这一条
+    /// 不在缓存里时写，别用稀疏的 NextUp 响应覆盖已有的完整行），`play_episode` 的
+    /// 归属校验与起播（`player_with_preferences`）才找得到它。
+    pub fn apply_next_up(&self, series: &nova_core::ItemId, outcome: views::NextUpOutcome) -> bool {
+        match outcome {
+            views::NextUpOutcome::Empty => {
+                self.set_next_up(series.as_str(), views::NextUpState::Empty);
+                true
+            }
+            views::NextUpOutcome::Episode(item) => {
+                if !self.episode_belongs_to_series(series, item.as_ref()) {
+                    tracing::warn!(
+                        series = series.as_str(),
+                        episode = item.id.as_str(),
+                        season = item.parent_id.as_ref().map(|id| id.as_str()).unwrap_or(""),
+                        "NextUp 返回了不属于这部剧的集，忽略（hero 退回本地规则）"
+                    );
+                    return false;
+                }
+                let season_number = item.parent_index_number.or_else(|| {
+                    item.parent_id
+                        .as_ref()
+                        .and_then(|season| self.season_number(season))
+                });
+                if let Err(error) = self.cache_item_if_missing(item.as_ref()) {
+                    tracing::warn!(%error, "缓存 NextUp 的集失败（季还没加载时可能播不了）");
+                }
+                self.set_next_up(
+                    series.as_str(),
+                    views::NextUpState::Episode {
+                        item,
+                        season_number,
+                    },
+                );
+                true
+            }
         }
-        target
+    }
+
+    /// 这一集是否属于这部剧：集的季的父就是这部剧。
+    ///
+    /// `NextUp` 是**整部剧**的下一集，可能在还没加载的那一季里，所以不能按
+    /// 「已在渲染的集列表里」判断；但也不能接受别的剧的集。季不在缓存里时按
+    /// 「剧集的直接子项」再查一次，仍找不到就当不属于（宁可退回本地规则）。
+    pub fn episode_belongs_to_series(&self, series: &nova_core::ItemId, item: &MediaItem) -> bool {
+        if item.kind != MediaKind::Episode {
+            return false;
+        }
+        let Some(season_id) = item.parent_id.as_ref() else {
+            return false;
+        };
+        let Some(server) = self.server() else {
+            return false;
+        };
+        match self.db.item(&server.info.id, season_id) {
+            Ok(Some(season)) => {
+                season.kind == MediaKind::Season
+                    && season.parent_id.as_ref().map(|id| id.as_str()) == Some(series.as_str())
+            }
+            Ok(None) => match self.db.children(&server.info.id, Some(series)) {
+                Ok(seasons) => seasons.iter().any(|season| &season.id == season_id),
+                Err(error) => {
+                    tracing::warn!(%error, "读取季缓存失败，无法校验 NextUp 的归属");
+                    false
+                }
+            },
+            Err(error) => {
+                tracing::warn!(%error, "读取季失败，无法校验 NextUp 的归属");
+                false
+            }
+        }
+    }
+
+    /// 这一集属于哪部剧（集的季的父）。不是集 / 缓存里查不到时返回 `None`。
+    ///
+    /// 退出播放回拉成功后要按剧集刷 `NextUp`（看完一集，下一集会变）：播放页路由里
+    /// 只有集的 id，剧集 id 得从缓存的层级关系走上来。
+    pub fn series_for_episode(&self, episode: &nova_core::ItemId) -> Option<nova_core::ItemId> {
+        let server = self.server()?;
+        let item = self.db.item(&server.info.id, episode).ok().flatten()?;
+        if item.kind != MediaKind::Episode {
+            return None;
+        }
+        let season = self
+            .db
+            .item(&server.info.id, item.parent_id.as_ref()?)
+            .ok()
+            .flatten()?;
+        season.parent_id
+    }
+
+    /// 季号（按季的条目 id 查缓存）。
+    fn season_number(&self, season: &nova_core::ItemId) -> Option<u32> {
+        let server = self.server()?;
+        match self.db.item(&server.info.id, season) {
+            Ok(Some(item)) => item.index_number,
+            Ok(None) => None,
+            Err(error) => {
+                tracing::warn!(%error, "读取季号失败，hero 文案省略季部分");
+                None
+            }
+        }
+    }
+
+    /// 只在这一条**不在缓存里**时写它（`NextUp` 的响应字段不全：没有图片 / 时长）。
+    fn cache_item_if_missing(&self, item: &MediaItem) -> Result<(), AppError> {
+        let Some(server) = self.server() else {
+            return Ok(());
+        };
+        if self.db.item(&server.info.id, &item.id)?.is_some() {
+            return Ok(());
+        }
+        self.db.upsert_items(
+            &server.info.id,
+            std::slice::from_ref(item),
+            nova_storage::unix_now(),
+        )?;
+        Ok(())
+    }
+
+    fn set_next_up(&self, series_id: &str, state: views::NextUpState) {
+        lock(&self.next_up).insert(series_id.to_owned(), state);
+        self.next_up_generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// 用缓存构建媒体库页。
@@ -880,6 +1031,7 @@ mod tests {
 
     fn movie(id: &str, title: &str) -> MediaItem {
         MediaItem {
+            parent_index_number: None,
             id: nova_core::ItemId::new(id),
             kind: MediaKind::Movie,
             title: title.to_owned(),
@@ -1397,5 +1549,167 @@ mod tests {
             vec!["s1", "s1-1", "s1-1-e2", "s9", "s9-1", "s9-1-e1"],
             "季下的集按本次返回求差集，季与其它剧集不动"
         );
+    }
+
+    /// S4b：hero 优先用服务端 NextUp。季号由服务端 `ParentIndexNumber` 给出时直接用；
+    /// 没给时按集的 `SeasonId`（`parent_id`）去缓存里查季的季号——「第2季第1集」的
+    /// 文案就靠这一步。
+    #[test]
+    fn next_up_episode_is_adopted_and_drives_the_series_hero() {
+        let dir = tempfile::tempdir().expect("临时目录");
+        let local = local_with_series_tree(&dir);
+        let before = local
+            .series_hero_play("s1")
+            .expect("本地规则也能给出下一集");
+        assert_eq!(
+            before.source,
+            views::HeroPlaySource::Local,
+            "还没查过 NextUp：来源是本地规则"
+        );
+
+        // 服务端的下一集在第 2 季（默认季是第 1 季），有续播点，**没给季号**。
+        let mut next = child("s1-2-e1", MediaKind::Episode, Some("s1-2"), Some(1));
+        next.parent_index_number = None;
+        next.user_data.resume_position = std::time::Duration::from_secs(120);
+        assert!(
+            local.apply_next_up(
+                &nova_core::ItemId::new("s1"),
+                views::NextUpOutcome::Episode(Box::new(next))
+            ),
+            "属于这部剧的集要采纳"
+        );
+
+        let hero = local.series_hero_play("s1").expect("hero");
+        assert_eq!(hero.target, "s1-2-e1", "跨季：用服务端给的下一集");
+        assert_eq!(hero.label, "继续 第2季第1集", "有续播点 → 「继续」");
+        assert_eq!(hero.source, views::HeroPlaySource::NextUp);
+        assert_eq!(
+            hero.label,
+            local.series_hero_play("s1").expect("hero").label,
+            "同一份缓存再读一次结论不变"
+        );
+    }
+
+    /// 服务端给的季号优先于缓存（`NextUp` 与本地季数据分叉时以服务端为准）。
+    #[test]
+    fn next_up_season_number_from_the_server_wins() {
+        let dir = tempfile::tempdir().expect("临时目录");
+        let local = local_with_series_tree(&dir);
+        let mut next = child("s1-2-e1", MediaKind::Episode, Some("s1-2"), Some(1));
+        next.parent_index_number = Some(2);
+        assert!(local.apply_next_up(
+            &nova_core::ItemId::new("s1"),
+            views::NextUpOutcome::Episode(Box::new(next))
+        ));
+        let hero = local.series_hero_play("s1").expect("hero");
+        assert_eq!(hero.label, "播放 第2季第1集");
+    }
+
+    /// 归属校验放宽为「属于这部剧」：**别的剧**的集仍然不采纳（hero 退回本地规则）。
+    #[test]
+    fn next_up_refuses_an_episode_from_another_series() {
+        let dir = tempfile::tempdir().expect("临时目录");
+        let local = local_with_series_tree(&dir);
+        let foreign = child("s9-1-e1", MediaKind::Episode, Some("s9-1"), Some(1));
+        assert!(
+            !local.episode_belongs_to_series(&nova_core::ItemId::new("s1"), &foreign),
+            "s9 的集不属于 s1"
+        );
+        assert!(
+            !local.apply_next_up(
+                &nova_core::ItemId::new("s1"),
+                views::NextUpOutcome::Episode(Box::new(foreign))
+            ),
+            "不属于这部剧的集不能采纳"
+        );
+        assert_eq!(
+            local.series_hero_play("s1").expect("hero").source,
+            views::HeroPlaySource::Local,
+            "没采纳就还是本地规则"
+        );
+    }
+
+    /// `NextUp` 的集可能属于**还没加载过集**的那一季：先把它缓存下来，
+    /// `play_episode` 的归属校验与起播（`player_with_preferences`）才找得到它。
+    /// 已经在缓存里的条目**不覆盖**（NextUp 的响应缺图片 / 时长）。
+    #[test]
+    fn next_up_caches_a_missing_episode_but_never_overwrites_a_cached_one() {
+        let dir = tempfile::tempdir().expect("临时目录");
+        let local = local_with_series_tree(&dir);
+        let series = nova_core::ItemId::new("s1");
+
+        // 第 2 季第 2 集：季在缓存里，这一集还没加载过。
+        let mut missing = child("s1-2-e2", MediaKind::Episode, Some("s1-2"), Some(2));
+        missing.parent_index_number = Some(2);
+        assert!(local.apply_next_up(
+            &series,
+            views::NextUpOutcome::Episode(Box::new(missing.clone()))
+        ));
+        let stored = local
+            .db
+            .item(&ServerId::new("srv-a"), &missing.id)
+            .expect("读条目")
+            .expect("NextUp 的集要写进缓存");
+        assert_eq!(stored.index_number, Some(2));
+
+        // 已经在缓存里的一集：NextUp 响应里的标题不能覆盖缓存。
+        let mut cached = child("s1-2-e1", MediaKind::Episode, Some("s1-2"), Some(1));
+        cached.title = "来自 NextUp 的标题".to_owned();
+        assert!(local.apply_next_up(&series, views::NextUpOutcome::Episode(Box::new(cached))));
+        let stored = local
+            .db
+            .item(&ServerId::new("srv-a"), &nova_core::ItemId::new("s1-2-e1"))
+            .expect("读条目")
+            .expect("条目还在");
+        assert_eq!(stored.title, "s1-2-e1", "稀疏的 NextUp 响应不能覆盖缓存");
+    }
+
+    /// 服务端明确说“整部看完” → 默认季第 1 集（重看），来源 `fallback_first`。
+    #[test]
+    fn empty_next_up_falls_back_to_the_first_episode_of_the_default_season() {
+        let dir = tempfile::tempdir().expect("临时目录");
+        let local = local_with_series_tree(&dir);
+        assert!(local.apply_next_up(&nova_core::ItemId::new("s1"), views::NextUpOutcome::Empty));
+        let hero = local.series_hero_play("s1").expect("hero");
+        assert_eq!(hero.target, "s1-1-e1", "默认季（第 1 季）第 1 集");
+        assert_eq!(hero.label, "播放 第1季第1集");
+        assert_eq!(hero.source, views::HeroPlaySource::FallbackFirst);
+    }
+
+    /// 首页 hero 用**缓存里**的 NextUp：`Local::home` 不联网，读的是
+    /// [`Local::apply_next_up`] 记下的结论（详情刷新 / 退出播放后刷新才会写）。
+    #[test]
+    fn home_hero_uses_the_cached_next_up() {
+        let dir = tempfile::tempdir().expect("临时目录");
+        let local = local_with_series_tree(&dir);
+        let home = local.home(None).expect("首页");
+        let hero = home.hero.clone().expect("缓存里有剧集主推");
+        let series_id = hero.item_id.clone();
+        assert!(
+            hero.playable,
+            "没有 NextUp 结论时用本地规则，缓存里默认季有集就该有入口"
+        );
+
+        let mut next = child(
+            &format!("{series_id}-1-e1"),
+            MediaKind::Episode,
+            Some(&format!("{series_id}-1")),
+            Some(1),
+        );
+        next.parent_index_number = Some(1);
+        next.user_data.resume_position = std::time::Duration::from_secs(300);
+        assert!(local.apply_next_up(
+            &nova_core::ItemId::new(series_id.clone()),
+            views::NextUpOutcome::Episode(Box::new(next))
+        ));
+
+        let home = local.home(None).expect("首页");
+        let hero = home.hero.as_ref().expect("hero");
+        assert_eq!(
+            hero.play_target.as_deref(),
+            Some(format!("{series_id}-1-e1").as_str()),
+            "首页 hero 用缓存里的 NextUp 结论"
+        );
+        assert_eq!(hero.play_label.as_deref(), Some("继续 第1季第1集"));
     }
 }

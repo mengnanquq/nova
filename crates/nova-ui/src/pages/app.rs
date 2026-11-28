@@ -3497,22 +3497,28 @@ fn activate_detail(ui: &AppWindow, state: &Rc<RefCell<State>>) -> bool {
 /// **不做路由 target 纠正**（R7-D3 的纠正只属于整片起播）：把路由里的剧集 id
 /// 覆盖到目标上会播到剧集本身、落到错误卡。目标就是点到的集。
 ///
-/// 但仍然要防「迟到的详情」：点到的集必须属于**当前路由剧集**已经渲染出来的集
-/// 列表——旧剧集 / 旧一季的界面在路由换了之后晚到一拍时，直接拒绝（不起播）。
-/// 首页 hero 的剧集走同一个函数：目标必须等于**当前 hero 的 `play_target`**
-/// （那份目标由 `nova-app` 从这部剧自己的缓存集里算出来，见
-/// `views::series_play_target`）。
+/// 归属校验分两条路（都要求路由就是当前详情的那部剧）：
+///
+/// - **集行**：点到的集必须在**已渲染的集列表**里（迟到的详情 / 旧一季的界面
+///   直接拒绝）；
+/// - **hero**（选集面板上方的「播放 / 继续 第X季第Y集」与首页 hero）：目标必须
+///   等于 `nova-app` 算好的 `play_target`。它可能属于**还没加载的那一季**
+///   （服务端 NextUp 按整部剧算），所以不能要求它在渲染出来的集列表里；
+///   “属于这部剧”由 `nova-app` 在采纳 NextUp 时校验（集的季的父是这部剧）。
+///
+/// 别的剧的集两条都不满足，照样被拒绝。
 fn play_episode(ui: &AppWindow, state: &Rc<RefCell<State>>, item_id: &str) -> bool {
     let allowed = {
         let state = state.borrow();
         match state.nav.current() {
             Some(Route::Detail { item_id: route }) => {
                 *route == state.detail.item_id
-                    && state
+                    && (state
                         .detail
                         .episodes
                         .iter()
                         .any(|episode| episode.item_id == item_id)
+                        || state.detail.play_target.as_deref() == Some(item_id))
             }
             // 首页 hero（首页没有加载选集）：校验依据是 `nova-app` 从**这部剧自己的
             // 缓存集**里算出、随首页视图下发的 `hero.play_target`——目标必须与它

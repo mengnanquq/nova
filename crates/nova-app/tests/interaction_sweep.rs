@@ -95,6 +95,7 @@ fn server_info() -> ServerInfo {
 
 fn movie(id: &str, title: &str, year: u16, progress: u64) -> MediaItem {
     MediaItem {
+        parent_index_number: None,
         id: ItemId::new(id),
         kind: MediaKind::Movie,
         title: title.to_owned(),

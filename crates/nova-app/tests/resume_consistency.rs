@@ -19,6 +19,7 @@ use nova_playback::{resume_label, resume_position_for_item};
 
 fn item(played: bool, resume_secs: u64, runtime_secs: u64) -> MediaItem {
     MediaItem {
+        parent_index_number: None,
         id: ItemId::new("6489"),
         kind: MediaKind::Movie,
         title: "测试片".to_owned(),

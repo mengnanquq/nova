@@ -691,3 +691,100 @@ fn series_without_episodes_keeps_my_list_on_the_first_row() {
     assert_eq!(*hits.borrow(), 1, "焦点 0 是「我的列表」，Enter 切换列表");
     assert_eq!(app.page(), Page::Detail, "不能起播");
 }
+
+/// S4b（新功能）：剧集 hero 的 `play_target` 可能是**还没加载的那一季**的集
+/// （服务端 `NextUp` 按整部剧算，与面板选中的季无关）。归属校验因此放宽为
+/// 「属于这部剧」：目标等于 `nova-app` 算好的 `detail.play_target` 就能起播，
+/// 不再要求它出现在渲染出来的集列表里。
+///
+/// 修复前：`play_episode` 只认 `detail.episodes`，hero 指向第 2 季时按 `Enter`
+/// 一点反应都没有（这里断言的路由不会变成播放页）。
+#[test]
+fn hero_play_target_outside_the_rendered_season_plays() {
+    let app = window();
+    let mut view = series_detail_view();
+    // 面板停在第 1 季（`s1-1-*`），hero 指向第 2 季第 1 集。
+    view.playable = true;
+    view.play_target = Some("s1-2-1".to_string());
+    view.play_label = "播放 第2季第1集".to_string();
+    show_series(&app, &view);
+    settle(&app);
+
+    let played = Rc::new(RefCell::new(Vec::<String>::new()));
+    let sink = Rc::clone(&played);
+    app.on_play(move |id| sink.borrow_mut().push(id.to_string()));
+
+    app.ui().invoke_play_episode("s1-2-1".into());
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(40));
+
+    assert_eq!(
+        played.borrow().as_slice(),
+        ["s1-2-1"],
+        "hero 的起播目标必须真的起播（放宽到「属于这部剧」）"
+    );
+    assert!(
+        matches!(app.current_route(), Some(Route::Player { item_id }) if item_id == "s1-2-1"),
+        "路由要压到这一集：{:?}",
+        app.current_route()
+    );
+}
+
+/// 放宽之后的边界：**别的剧**的集（既不在渲染列表里、也不是 hero 的
+/// `play_target`）仍然被拒绝。归属校验只在 `nova-app` 采纳 `NextUp` 时按
+/// 「集的季的父是这部剧」放宽，界面这一层不接受任意 id。
+#[test]
+fn episodes_from_another_series_are_still_rejected() {
+    let app = window();
+    let mut view = series_detail_view();
+    view.playable = true;
+    view.play_target = Some("s1-2-1".to_string());
+    view.play_label = "播放 第2季第1集".to_string();
+    show_series(&app, &view);
+    settle(&app);
+
+    let played = Rc::new(RefCell::new(Vec::<String>::new()));
+    let sink = Rc::clone(&played);
+    app.on_play(move |id| sink.borrow_mut().push(id.to_string()));
+
+    app.ui().invoke_play_episode("s9-1-1".into());
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(40));
+
+    assert!(played.borrow().is_empty(), "别的剧的集不能起播");
+    assert_eq!(
+        app.current_route(),
+        Some(Route::Detail {
+            item_id: "s1".to_string()
+        }),
+        "路由必须留在当前剧集上"
+    );
+}
+
+/// S4b（切季窗口）：选集面板切到还没拉回来的那一季时集列表被清空，旧季的集行
+/// 不能再起播——即使旧行的 id 还留在某处（迟到的一帧 / 程序化派发），归属校验也只认
+/// 当前渲染出来的集，外加 hero 的 `play_target`。
+#[test]
+fn stale_episode_rows_are_rejected_after_the_list_is_cleared() {
+    let app = window();
+    let mut view = series_detail_view();
+    view.selected_season = 1; // 切到「第 2 季」
+    view.episodes = Vec::new(); // 这一季的集还没拉回来
+    view.playable = true;
+    view.play_target = Some("s1-2-1".to_string());
+    view.play_label = "播放 第2季第1集".to_string();
+    show_series(&app, &view);
+    settle(&app);
+
+    let played = Rc::new(RefCell::new(Vec::<String>::new()));
+    let sink = Rc::clone(&played);
+    app.on_play(move |id| sink.borrow_mut().push(id.to_string()));
+
+    // 旧季（第 1 季）的集：不在渲染列表里，也不是 hero 的起播目标。
+    app.ui().invoke_play_episode("s1-1-2".into());
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(40));
+    assert!(
+        played.borrow().is_empty(),
+        "清空集列表后不能播旧季的集：{:?}",
+        played.borrow()
+    );
+    assert_eq!(app.page(), Page::Detail);
+}

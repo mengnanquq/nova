@@ -298,6 +298,7 @@ mod tests {
 
     fn sample_item() -> MediaItem {
         MediaItem {
+            parent_index_number: None,
             id: ItemId::new("i1"),
             kind: MediaKind::Movie,
             title: "片段".to_owned(),

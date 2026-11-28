@@ -544,6 +544,7 @@ mod tests {
             let db = nova_storage::Database::open(dir.path().join("nova.db")).expect("建库");
             db.upsert_server(&server_info(), 1).expect("写服务器");
             let item = MediaItem {
+                parent_index_number: None,
                 id: ItemId::new("m1"),
                 kind: MediaKind::Movie,
                 title: "缓存电影".to_owned(),
@@ -637,6 +638,7 @@ mod paging_tests {
 
     fn media_item(id: &str, kind: MediaKind, parent: Option<&str>) -> MediaItem {
         MediaItem {
+            parent_index_number: None,
             id: ItemId::new(id),
             kind,
             title: format!("片 {id}"),

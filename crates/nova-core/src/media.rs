@@ -113,6 +113,14 @@ pub struct MediaItem {
     pub runtime: Option<Duration>,
     /// 父条目：集的父是季，季的父是剧集，电影的父为空。
     pub parent_id: Option<ItemId>,
+    /// 所属季号（集的 `ParentIndexNumber`）：季 / 电影 / 剧集为 `None`。
+    ///
+    /// 与 `index_number`（集号）配套，用来拼「第X季第Y集」文案。选集面板每季单独
+    /// 查询时用不到它（季号来自被查询的季），只有 `GET /Shows/NextUp` 这类跨季返回
+    /// 单集的端点要用：服务端没给 `ParentIndexNumber` 时由调用方按 `parent_id`（季）
+    /// 去缓存里补。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_index_number: Option<u32>,
     /// 季号 / 集号。
     pub index_number: Option<u32>,
     /// 集号区间结束（多集合并成一个文件时使用）。
@@ -180,6 +188,7 @@ mod tests {
         played: bool,
     ) -> MediaItem {
         MediaItem {
+            parent_index_number: None,
             id: ItemId::new("1"),
             kind,
             title: "T".into(),

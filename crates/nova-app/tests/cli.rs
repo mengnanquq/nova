@@ -50,6 +50,7 @@ fn server_info() -> ServerInfo {
 
 fn movie(id: &str, title: &str) -> MediaItem {
     MediaItem {
+        parent_index_number: None,
         id: ItemId::new(id),
         kind: MediaKind::Movie,
         title: title.to_owned(),

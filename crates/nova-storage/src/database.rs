@@ -210,6 +210,7 @@ mod tests {
         };
         db.upsert_server(&server, 1).expect("写服务器");
         let item = MediaItem {
+            parent_index_number: None,
             id: ItemId::new("m-atomic"),
             kind: MediaKind::Movie,
             title: "条目".to_owned(),
@@ -240,6 +241,7 @@ mod tests {
             .expect("破坏 payload");
 
         let mut fresh = MediaItem {
+            parent_index_number: None,
             id: ItemId::new("m-atomic"),
             kind: MediaKind::Movie,
             title: "条目".to_owned(),
@@ -299,6 +301,7 @@ mod tests {
         };
         db.upsert_server(&server, 1).expect("写服务器");
         let cached = MediaItem {
+            parent_index_number: None,
             id: ItemId::new("m-watch"),
             kind: MediaKind::Movie,
             title: "条目".to_owned(),
@@ -326,6 +329,7 @@ mod tests {
 
         // 服务端回拉的单条响应：只带观看状态，其它字段都缺。
         let mut fresh = MediaItem {
+            parent_index_number: None,
             id: ItemId::new("m-watch"),
             kind: MediaKind::Movie,
             title: "条目".to_owned(),
@@ -400,6 +404,7 @@ mod tests {
         db.upsert_server(&server, 1).expect("写服务器");
         let start = db.content_generation();
         let item = MediaItem {
+            parent_index_number: None,
             id: ItemId::new("m-gen"),
             kind: MediaKind::Movie,
             title: "条目".to_owned(),
@@ -433,6 +438,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("临时目录");
         let path = dir.path().join("nova.db");
         let item = MediaItem {
+            parent_index_number: None,
             id: ItemId::new("m1"),
             kind: MediaKind::Movie,
             title: "旧库里的电影".to_owned(),

@@ -2346,6 +2346,7 @@ mod tests {
             let db = nova_storage::Database::open(dir.path().join("nova.db")).expect("建库");
             db.upsert_server(&server, 1).expect("写服务器");
             let item = nova_core::MediaItem {
+                parent_index_number: None,
                 id: ItemId::new("item-1"),
                 kind: nova_core::MediaKind::Movie,
                 title: "6489".to_owned(),
@@ -2415,6 +2416,7 @@ mod tests {
     /// 用来验“播完 A 之后起播 B”不能被当成重播 A（否则试播位置会被钉成 0）。
     fn second_item() -> nova_core::MediaItem {
         nova_core::MediaItem {
+            parent_index_number: None,
             id: ItemId::new("item-2"),
             kind: nova_core::MediaKind::Movie,
             title: "第二部".to_owned(),
@@ -2745,6 +2747,7 @@ mod tests {
             let db = nova_storage::Database::open(dir.path().join("nova.db")).expect("建库");
             db.upsert_server(&server, 1).expect("写服务器");
             let item = nova_core::MediaItem {
+                parent_index_number: None,
                 id: ItemId::new("b"),
                 kind: nova_core::MediaKind::Movie,
                 title: "新片 B".to_owned(),
@@ -3192,6 +3195,7 @@ mod tests {
             let items: Vec<nova_core::MediaItem> = ["a", "b"]
                 .iter()
                 .map(|id| nova_core::MediaItem {
+                    parent_index_number: None,
                     id: ItemId::new(*id),
                     kind: nova_core::MediaKind::Movie,
                     title: format!("片子 {id}"),
@@ -3528,6 +3532,7 @@ mod tests {
 
     fn session_item(id: &ItemId) -> nova_core::MediaItem {
         nova_core::MediaItem {
+            parent_index_number: None,
             id: id.clone(),
             kind: nova_core::MediaKind::Movie,
             title: format!("片子 {}", id.as_str()),

@@ -24,8 +24,9 @@ pub struct CardView {
     /// 是否有播放入口。首页 hero 据此决定要不要给「▶ 播放」：电影 / 单集直接可播；
     /// 主推是剧集时，只有从缓存里算出了「下一集」（`play_target`）才有入口。
     pub playable: bool,
-    /// 播放入口的起播条目：剧集 hero 是下一集的 id（见 `views::series_play_target`）；
-    /// 电影 / 单集是条目自身。`None` 表示没有播放入口或起播条目未知。
+    /// 播放入口的起播条目：剧集 hero 是**整部剧的下一集**的 id（见
+    /// `views::hero_play`：服务端 NextUp 优先，跨季也对）；电影 / 单集是条目自身。
+    /// `None` 表示没有播放入口或起播条目未知。
     pub play_target: Option<String>,
     /// 播放入口文案：`"播放 第1季第2集"` / `"继续 第1季第2集"`。
     /// `None` 表示用默认的「播放」。
