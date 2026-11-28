@@ -9,6 +9,30 @@
 | 集成测试（真实） | 对真实 Jellyfin 走完整流程：登录 → 媒体库 → 条目 → 资源 → 播放地址 | docker |
 | 真机渲染测试 | `spikes/slint-mpv-gl` 的 Windows/GPU 用例 | GPU + 显示会话 |
 
+## libmpv 真机用例（`nova-playback-mpv/tests/live.rs`）
+
+全部 `#[ignore]`，默认不跑（CI 没有 libmpv / GPU）：
+
+| 用例 | 需要 |
+|---|---|
+| `live_first_frame_hwdec_tracks_seek` | Jellyfin + GPU |
+| `live_drop_without_close_is_clean` | Jellyfin + GPU |
+| `live_hwdec_mismatch_is_reported` | Jellyfin + GPU |
+| `live_reopen_after_exit_pause_starts_playing` | GPU + ffmpeg（素材现生成） |
+| `live_short_clip_reports_ended_with_eof_position_and_survives_seeks` | GPU + ffmpeg（素材现生成） |
+| `live_render_fills_whole_target_with_dirty_host_state` | GPU + ffmpeg（素材现生成） |
+
+```bash
+# 本机实测：Bash 里带着显示会话的环境变量跑
+WAYLAND_DISPLAY=wayland-1 XDG_RUNTIME_DIR=/run/user/1000 \
+  cargo test -p nova-playback-mpv --test live -- --ignored --test-threads=1 \
+  live_short_clip_reports_ended_with_eof_position_and_survives_seeks
+```
+
+GL 上下文用 `libEGL` 的 surfaceless 平台建，音轨固定 `ao=null`（**绝不发出声音**），
+所以不需要窗口；带 `NOVA_JELLYFIN_URL` 的用例仍然要串行（`--test-threads=1`，同一
+`DeviceId` 再登录会吊销旧令牌）。
+
 ## 异步等待：轮询条件，不睡固定时长
 
 后台任务（图片预取、`begin()` 投递 `OpenReady`）的完成时间取决于机器负载，

@@ -790,6 +790,174 @@ fn live_reopen_after_exit_pause_starts_playing() {
     let _ = block_on(engine.close());
 }
 
+/// 极短片源的片尾判定：`FileLoaded` 之后 worker 实时读一次 `eof-reached`（初值），
+/// 0.2s 的文件播完必须报 `Ended`，且 `eof_position` 有值。
+///
+/// 顺便在真实 mpv 上把片尾之后的几条路径走一遍：
+///
+/// - `eof-reached` 的**轮询兜底**（`poll_properties` 每 250ms 实时读一次，走与属性通知
+///   相同的入口）：停在片尾再泵 600ms，不能重复报 `Ended`；
+/// - 拖到 100%：必须报 `Ended`（相位的 `eof-reached` 通知可能只由轮询看到）；
+/// - 拖回中段：位置要明显往回退、不能报 `Ended`，之后真的播到片尾要**再报一次**；
+/// - 拖到 100% 后重播（seek 回 0 + play）：位置从 0 继续推进，不残留“已到片尾”。
+///
+/// 素材用 ffmpeg 现生成，不需要 Jellyfin；但仍然 `#[ignore]`：它要真实 libmpv +
+/// 真实 GPU（EGL surfaceless 上下文）与 ffmpeg（同 `docs/testing.md` 的“真机用例默认跳过”
+/// 策略）。
+#[test]
+#[ignore = "需要真实 libmpv + GPU（EGL surfaceless）与 ffmpeg；不需要 Jellyfin"]
+fn live_short_clip_reports_ended_with_eof_position_and_survives_seeks() {
+    let dir = tempfile::Builder::new()
+        .prefix("nova-eof-")
+        .tempdir()
+        .expect("建临时目录失败");
+    // 0.2s：极短，用来验证 `file-loaded` 时读的 eof 初值与片尾位置。
+    let Some(short) = testsrc_clip(dir.path(), "short.mp4", "0.2") else {
+        eprintln!("跳过：没有可用的 ffmpeg，无法生成测试素材");
+        return;
+    };
+    // 4s：拖动 / 重播才看得出来位置是不是真的动了。
+    let Some(long) = testsrc_clip(dir.path(), "long.mp4", "4") else {
+        eprintln!("跳过：没有可用的 ffmpeg，无法生成测试素材");
+        return;
+    };
+
+    let (functions, _gl) = gl_functions();
+    let mut engine = MpvEngine::new(EngineOptions::new().audio_output("null")).expect("建引擎失败");
+    engine.attach_gl(functions).expect("attach_gl 失败");
+
+    // ---- 1) 0.2s 片源：播完必须报 Ended，并且记下片尾位置 ----
+    block_on(engine.open(OpenRequest::new(short.to_string_lossy().into_owned())))
+        .expect("open 极短片源失败");
+    let mut ended = Pumped::default();
+    pump(&mut engine, &mut ended, Duration::from_secs(15), |state| {
+        state.ends > 0
+    });
+    eprintln!("极短片源（0.2s）：{ended:?}");
+    assert_eq!(ended.ends, 1, "0.2s 的片源播完必须报一次 Ended：{ended:?}");
+    assert!(engine.eof_reached(), "播完之后 eof-reached 必须是 true");
+    let eof_position = engine
+        .eof_position()
+        .expect("片尾位置必须是 Some（位置守卫靠它区分“拖回中段”与“拖到 100%”）");
+    eprintln!("片尾位置：{eof_position:?}");
+    assert!(
+        eof_position <= Duration::from_secs(1),
+        "0.2s 的片源，片尾位置不会超过 1s：{eof_position:?}"
+    );
+
+    // 停在片尾再泵 600ms：轮询每 250ms 都会读到 `eof-reached=true`，`EndedGuard` 必须去重。
+    pump(&mut engine, &mut ended, Duration::from_millis(600), |_| {
+        false
+    });
+    assert_eq!(
+        ended.ends, 1,
+        "停在片尾时轮询读到 true 不能重复报 Ended：{ended:?}"
+    );
+
+    // ---- 2) 4s 片源：播到中段 ----
+    block_on(engine.open(OpenRequest::new(long.to_string_lossy().into_owned())))
+        .expect("open 4s 片源失败");
+    let mut playing = Pumped::default();
+    pump(
+        &mut engine,
+        &mut playing,
+        Duration::from_secs(20),
+        |state| state.max_position >= Duration::from_millis(800),
+    );
+    eprintln!("4s 片源播到中段前：{playing:?}");
+    assert!(playing.errors.is_empty(), "播中段时报错：{playing:?}");
+    assert!(
+        playing.max_position >= Duration::from_millis(800),
+        "4s 片源位置没推进：{playing:?}"
+    );
+    assert_eq!(playing.ends, 0, "还没到片尾就报了 Ended：{playing:?}");
+
+    // ---- 3) 拖到 100%：必须报 Ended（`eof-reached` 通知 + 轮询兜底）----
+    block_on(engine.seek(Duration::from_secs(4))).expect("seek 到 100% 失败");
+    let mut at_end = Pumped::default();
+    pump(&mut engine, &mut at_end, Duration::from_secs(10), |state| {
+        state.ends > 0
+    });
+    eprintln!("拖到 100%：{at_end:?}");
+    assert_eq!(at_end.ends, 1, "拖到 100% 之后必须报 Ended：{at_end:?}");
+    assert!(engine.eof_position().is_some(), "拖到片尾也要记下片尾位置");
+    assert!(
+        engine.eof_reached(),
+        "拖到 100% 之后 eof-reached 必须是 true"
+    );
+
+    // ---- 4) 拖回中段：位置往回退、不许报 Ended（stale 过滤）----
+    // 宿主（`Player::seek`）在 Ended 之后拖动的同一序列：seek + 补一次 play。
+    block_on(engine.seek(Duration::from_millis(1000))).expect("seek 回中段失败");
+    block_on(engine.play()).expect("seek 之后补一次 play 失败");
+    let mut back = Pumped::default();
+    pump(&mut engine, &mut back, Duration::from_secs(10), |state| {
+        state.max_position >= Duration::from_millis(1200)
+    });
+    eprintln!("拖回中段：{back:?}");
+    assert!(back.errors.is_empty(), "拖回中段后报错：{back:?}");
+    assert!(
+        back.max_position >= Duration::from_millis(1200),
+        "拖回中段后位置没有继续推进（还停在片尾？）：{back:?}"
+    );
+    assert_eq!(
+        back.ends, 0,
+        "拖回中段不能算片尾（seek 之前的 eof-reached=true 要被吞掉）：{back:?}"
+    );
+
+    // 接着真的播到片尾：必须**再报一次** Ended（stale 清不掉就会漏报）。
+    let mut second_end = Pumped::default();
+    pump(
+        &mut engine,
+        &mut second_end,
+        Duration::from_secs(20),
+        |state| state.ends > 0,
+    );
+    eprintln!("第二次到片尾：{second_end:?}");
+    assert_eq!(
+        second_end.ends, 1,
+        "拖回中段后真的播到片尾必须再报一次 Ended：{second_end:?}"
+    );
+
+    // ---- 5) 拖到 100% 后重播：seek 回 0 + play，位置从 0 继续推进 ----
+    block_on(engine.seek(Duration::ZERO)).expect("seek 回 0 失败");
+    block_on(engine.play()).expect("重播 play 失败");
+    let mut replay = Pumped::default();
+    pump(&mut engine, &mut replay, Duration::from_secs(10), |state| {
+        state.max_position >= Duration::from_millis(600)
+    });
+    eprintln!("重播：{replay:?}");
+    assert!(replay.errors.is_empty(), "重播时报错：{replay:?}");
+    assert!(
+        replay.max_position >= Duration::from_millis(600),
+        "重播之后位置没有从 0 推进（还停在片尾？）：{replay:?}"
+    );
+    assert_eq!(replay.ends, 0, "重播刚开始不能报 Ended：{replay:?}");
+    assert!(!engine.eof_reached(), "重播之后引擎不能还停在片尾");
+
+    let _ = block_on(engine.close());
+}
+
+/// 用 ffmpeg 生成一段 lavfi `testsrc` 短片；没有 ffmpeg 时返回 `None`（用例跳过）。
+fn testsrc_clip(dir: &std::path::Path, name: &str, seconds: &str) -> Option<std::path::PathBuf> {
+    let path = dir.join(name);
+    let generated = std::process::Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            &format!("testsrc=duration={seconds}:size=320x240:rate=15"),
+            "-pix_fmt",
+            "yuv420p",
+            "-y",
+        ])
+        .arg(&path)
+        .status();
+    matches!(generated, Ok(status) if status.success()).then_some(path)
+}
+
 /// 泵事件 + 按需渲染一帧。
 fn pump(
     engine: &mut MpvEngine,
@@ -806,6 +974,7 @@ fn pump(
                     state.max_position = state.max_position.max(position);
                 }
                 EngineEvent::Error(error) => state.errors.push(format!("{error:?}")),
+                EngineEvent::Ended => state.ends += 1,
                 EngineEvent::FramePresented => {}
                 _ => {}
             }
@@ -830,6 +999,8 @@ struct Pumped {
     first_frames: usize,
     frames: u64,
     max_position: Duration,
+    /// 收到的 `Ended` 条数（片尾去重 / 第二次片尾都看它）。
+    ends: usize,
     errors: Vec<String>,
 }
 

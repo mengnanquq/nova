@@ -3722,7 +3722,19 @@ mod tests {
         );
 
         let post: Post = Arc::new(|_| {});
+        // 必须有耗时断言：`begin` 里那 400ms 超时是**同步阻塞**的，而失败分支
+        // （`item()` 立刻返回 `Err`）会几乎当场返回。只断言“标识是 None”区分不了两者：
+        // 前者是“超时退回缓存”，后者是“刷新失败退回缓存”。
+        // 阈值放宽到 350ms–2s：CI 上机器再忙，400ms 的上限也不会提前到点；
+        // 而立即报错分支只要几百微秒。
+        let started = Instant::now();
         player.begin("a", None, None, &post);
+        let refresh = started.elapsed();
+        assert!(
+            (Duration::from_millis(350)..Duration::from_secs(2)).contains(&refresh),
+            "起播前刷新必须在 400ms 上限上超时（实际耗时 {refresh:?}）：\
+             过短说明走的是立即报错分支，过长说明上限没生效"
+        );
         assert!(
             player.play_session_id.is_none(),
             "起播前刷新超时：本会话的标识必须是 None，不能拿旧标识顶替"

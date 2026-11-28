@@ -534,7 +534,9 @@ Idle → Opening（黑底 + 标题 + 转圈，超过 400ms 才显示转圈，避
      真实片尾，第二条同样命中不了）。换片时 `file-loaded` 之前收到的 `eof-reached`
      观察属于上一部片子，一律丢弃；`file-loaded` 之后 worker 会实时读一次
      `eof-reached` 作为初值（极短文件的事件顺序可能颠倒），过期的观察既不会再报一次
-     `Ended`、也不会写回引擎侧的 `eof`。
+     `Ended`、也不会写回引擎侧的 `eof`。**轮询兜底**：定时采样（`poll_properties`，
+     250ms 一拍）也实时读一次 `eof-reached`，走与属性通知相同的入口；属性通知丢失
+     时靠它清掉 `stale_eof`、并补报漏掉的 `Ended`（细节见下面「播完之后」的第 3 条）。
   这一条在宿主侧判断，**不依赖界面视图**：`view.player` 是节流推送的，控制层隐藏 /
   那一拍刚好没推时，靠界面的 `player_finished` 判断会漏掉。
 - 错误卡（`PlayerView::error` 非空）上的 `Enter` / `Space` / 控制层播放键 = 卡上的「重试」，
@@ -589,10 +591,19 @@ Idle → Opening（黑底 + 标题 + 转圈，超过 400ms 才显示转圈，避
    引擎其实还在播，这时按 `Enter` 会从 0 重播，位置就丢了。旧观察在**确认 seek 已生效**、
    或者**这是一次新片尾**时才失效：`playback-restart` 时读到的 `eof-reached` 已经翻成
    `false`（`EndedGuard::on_playback_restart(Some(false))`，读不到属性按“还不知道”处理）、
-   `eof-reached=false`、新的 `end-file`。`playback-restart` **本身**不再是无条件证据：
+   `eof-reached=false`（含下面轮询兜底读到的 `false`）、新的 `end-file`。`playback-restart` **本身**不再是无条件证据：
    `keep-open` 下它与 `eof-reached=false` 的先后由 mpv 决定，restart 之后仍可能排着一条
    seek 之前产生的 `eof-reached=true`，以前在这里无条件清 `stale_eof` 会把它当成新片尾
    误报第二次 `Ended`（理论风险，事件乱序）。
+   **轮询兜底**（`worker::apply_polled_eof`）：上面这些清除路径全靠 mpv 把
+   `eof-reached=false`（或新的 `end-file`）送出来。一旦那条属性通知丢失（理论上可能，
+   没法在真机上稳定复现），`stale_eof` 就永远为真，之后真的播到片尾时 `Ended` 会被当成
+   旧观察吞掉，界面停在「播放中」。所以 `poll_properties`（250ms 一拍）也实时读一次
+   `eof-reached`，读到的值走与属性通知**同一个入口**（`apply_eof_observation`）：
+   `stale` 过滤与 `EndedGuard` 去重、`loaded` 丢弃都照旧生效，读到 `false` 就把
+   `stale_eof` 清掉。读不到属性（三态里的 `None`）时什么都不做——不能拿一份未知读数
+   当成 `false` 去清标记。停在片尾时每拍都会读到 `true`，去重靠 `EndedGuard`（不会再报
+   第二次 `Ended`）。
    用**累积**是因为片尾后可能连着拖两次：第二次拖时 `reported` 已经是 `false`，覆盖赋值会把
    第一次设下的“吞掉旧观察”清掉，队列里更早的 `eof-reached=true` 又被当成新片尾误报。
    已经停在 `Ended` 时重复收到的 `Ended` 也不再补报一条 `Pause` 进度（`Player::pump_events`）。
@@ -601,6 +612,8 @@ Idle → Opening（黑底 + 标题 + 转圈，超过 400ms 才显示转圈，避
    `restart_after_eof_is_cleared_*` /
    `seek_keeps_the_shared_eof_so_the_position_guard_still_works` /
    `stale_eof_observation_does_not_rewrite_the_shared_state` /
+   `polled_eof_false_clears_the_stale_flag_so_the_next_end_reports` /
+   `polled_eof_read_failure_keeps_the_stale_flag` /
    `late_eof_observation_from_the_previous_file_does_not_mark_the_new_one` /
    `player::tests::duplicate_ended_does_not_report_again` /
    `player::tests::pressing_play_after_seeking_out_of_the_end_continues_from_the_seek` /
