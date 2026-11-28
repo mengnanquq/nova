@@ -248,8 +248,11 @@ NOVA_LOG=warn,nova_playback_mpv=debug nova-desktop
 player 的每拍（8ms）先问 `Progress::tick_due`，不到上报间隔（默认 10 秒，见偏好
 `progress_report_interval`，最少 5 秒）就不调 `submit`。所以正常情况下这条日志每 10 秒才一条，
 `outcome=Skipped` 只在"位置没动被去重"或"补发退避还没到期"时按同一个间隔出现，
-**不再是每拍一条**（体检 R9-D2 曾是一个 10 秒的会话刷出上千行）。
+不会每拍一条。
 暂停 / 切轨 / seek / 退出照样立即上报（`trigger=Pause` / `TrackChange` / `Seek` / `Exit`）。
+暂停或缓冲期间被去重的 Tick 也会顺延门控：恢复播放后的第一条定时上报最晚在一个间隔后发出，
+所以进程在恢复播放后、下一次上报前被强行杀掉时，服务端续播点最多落后一个间隔
+（暂停点本身已由 `Pause` 立即上报；正常退出有 `Exit` 补交，不受影响）。
 
 ## 用 `targets` + `sweep` 找"死按钮"
 

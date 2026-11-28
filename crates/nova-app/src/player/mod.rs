@@ -2843,8 +2843,9 @@ mod tests {
         player.progress.flush();
 
         let submits = player.progress.submit_count();
+        // 首拍 + 10 秒那一拍：最多 2 次。上限收紧到 2，才抓得到同一间隔里的重复提交。
         assert!(
-            submits <= 3,
+            submits <= 2,
             "10 秒内 Tick 提交次数必须有上限（实际 {submits} 次；修复前是 1250 次）"
         );
         let reports = recorder.reports().len();
