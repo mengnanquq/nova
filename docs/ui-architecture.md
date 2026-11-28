@@ -519,13 +519,17 @@ hero 按钮行只剩「更多信息」；`pages::app` 的 `hero_slots` 随之变
    时服务端返回第 2 季第 1 集）。那一集有**续播点**时文案是「继续」，否则「播放」；起播
    位置仍由 `nova_playback::resume_position_for_item` 决定（阈值 / 「已看完」判定与服务端
    上报同源）。季号优先用服务端的 `ParentIndexNumber`，没给时按集的季 id 去缓存里查；
-2. **服务端明确说没有下一集**（整部看完，响应是空列表）→ 默认季第 1 集，文案「播放」
-   （重看；调试 `play_source = fallback_first`）；
-3. **拿不到 NextUp 结论**（离线 / 请求失败 / provider 不支持）→ 本地规则
-   `views::series_play_target`，只在**默认季**的集里按「有续播点的集（多集时取集号最大
-   的）→ 第一个未看完的集 → 这一季第 1 集」挑（`play_source = local`）；
-4. 默认季一集都没有（离线且没缓存 / 拉取失败）→ 下架按钮（`playable = false`、
+2. **没有 NextUp 结论**（离线 / 请求失败 / provider 不支持 / **服务端回了空列表**）→
+   本地规则 `views::series_play_target`，只在**默认季**的集里按「有续播点的集（多集时取
+   集号最大的）→ 第一个未看完的集 → 这一季第 1 集」挑（`play_source = local`）；
+3. 默认季一集都没有（离线且没缓存 / 拉取失败）→ 下架按钮（`playable = false`、
    `play_target = None`），焦点行随之少一格。
+
+**“空列表”不等于“整部看完”**：真机实测（Emby）对一部**全新、一集没看过**的剧集
+（`67044`）`/Shows/NextUp` 也回空列表。所以空结果只能退回本地规则，不能写死成「第 1 季
+第 1 集 + 播放」——第 1 集看到一半时那会变成「按钮写着播放、实际从续播点起播」（文案与
+起播位置两套判据）。本地规则对这两件事共用 `resume_position_for_item`，不会分叉。空结果
+还会**清掉**这部剧上一份内存结论（否则 hero 一直指着服务端已经不再推荐的那一集）。
 
 **hero 与详情页选中的季无关**：`hero_play` 的输入是默认季的集与内存里的 NextUp 结论，
 所以在选集面板切季**不会**改变 hero（以前 hero 跟随选中季，切季就换成「播放 第2季第1集」，
@@ -534,17 +538,27 @@ hero 按钮行只剩「更多信息」；`pages::app` 的 `hero_slots` 随之变
 **NextUp 在什么时候查、结果记在哪**：打开剧集详情时，`fetch_detail_data` 把
 `children(剧集)` / `children(默认季)` 与 `next_up(剧集)` **并行**发出（最多多一个请求）；
 退出播放、回拉观看状态**成功**之后，后台任务再按「集的季的父」找到剧集刷一次
-（看完一集，下一集会变）。结论按剧集 id 存在 `Local` 的**内存**里（`NextUpState`：
-`Episode{item, season_number}` 或 `Empty`）——首页重建不联网，只读这份缓存，没有就用
-本地规则。持久化不做：重启后第一次打开详情会重新查。
+（看完一集，下一集会变）。结论按剧集 id 存在 `Local` 的**内存**里（`NextUpEpisode`：
+`{item, season_number}`；空结果 / 不属于这部剧的集不写）——首页重建不联网，只读这份
+缓存，没有就用本地规则。持久化不做：重启后第一次打开详情会重新查。
+
+**请求有代次**：每次 NextUp 请求在发出**之前**领一个按剧集 id 记的序号
+（`Local::begin_next_up_request`），落地时 `Local::apply_next_up` 比对——打开详情与退出
+播放后的刷新可能同时在飞，晚发的先回来时以那次为准，早发的旧结果直接丢弃（否则 hero
+会跳回上一集）。
+
+**写缓存与清理**：NextUp 的集如果还没进缓存（例如属于还没加载的季），先写进缓存，起播
+（`player_with_preferences`）才找得到它——但**季不在缓存里就不写**（不产生孤儿行，只保留
+内存结论）。缓存里已经有这一集时**用缓存那一行**（有 `runtime` / 图片），只把服务端刚
+拿到的观看状态覆盖上去：`/Shows/NextUp` 的响应字段不全（`RunTimeTicks` 不在
+`ItemFields` 枚举里，请求也加不上），直接覆盖会削掉时长与图片。`cache_children(complete)`
+把这一集从缓存里删掉时，内存结论同步清空（否则 hero 指向一条缓存里已经没有的条目）。
 
 **归属校验放宽为「属于这部剧」**：`play_episode` 对**集行**仍要求目标在当前渲染出来的集
 列表里；对 **hero** 只要求目标等于 `nova-app` 算好的 `play_target`（它可能属于还没加载的
 那一季）。「属于这部剧」由 `nova-app` 采纳 NextUp 时校验：该集的季的父必须是这部剧
 （不在缓存里的季按「剧集的直接子项」再查一次），不属于的集不采纳、hero 退回本地规则。
-NextUp 的集如果还没进缓存（例如属于还没加载的季），先按这条写进缓存，起播
-（`player_with_preferences`）才找得到它；已经在缓存里的条目**不覆盖**（NextUp 的响应缺
-图片 / 时长）。
+
 
 **续播点以服务端为准后，“同一集一直显示继续”基本消失**：Emby / Jellyfin 会在接近片尾
 （默认 90%）时清掉续播点，下一集规则随之落到「第一个未看完 / 下一集」；本地不再自己写
@@ -638,7 +652,7 @@ NextUp 的集如果还没进缓存（例如属于还没加载的季），先按�
 - 调试通道 `view` 的 `detail.seasons` / `detail.selected_season` /
   `detail.episodes_count` 读的是 `SeriesEpisodes`（季号 + 每季集数），`detail.episodes`
   读的是面板实际渲染的集（id / 集号 / 进度），`detail.play_source` 是 hero 目标的来源
-  （`next_up` / `local` / `fallback_first`），见 `docs/debugging.md`。
+  （`next_up` / `local`），见 `docs/debugging.md`。
 
 ## 视觉规范
 

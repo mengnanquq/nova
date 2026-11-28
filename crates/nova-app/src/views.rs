@@ -583,58 +583,50 @@ pub fn detail_from_item(
     view
 }
 
-/// 剧集 hero 的播放目标：**服务端 NextUp 优先**，退回本地规则。
+/// 剧集 hero 的播放目标：**服务端 NextUp 优先**，其余一律本地规则。
 ///
 /// 规则（用户已拍板）：
-/// 1. 服务端给了下一集（[`NextUpState::Episode`]）→ 用它；那一集有续播点时
-///    文案是「继续」，否则「播放」。续播点一律走
-///    [`resume_position_for_item`]（阈值 / 「已看完」判定与起播同源，不另写
-///    一套），起播位置也由它决定。
-/// 2. 服务端明确说“没有下一集”（整部看完）→ 默认季第 1 集，文案「播放」。
-/// 3. 没查过（离线 / 请求失败 / provider 不支持）→ 本地规则
-///    [`series_play_target`]。
+/// 1. 服务端给了下一集（[`NextUpEpisode`]）→ 用它；那一集有续播点时文案是
+///    「继续」，否则「播放」。续播点一律走 [`resume_position_for_item`]（阈值 /
+///    「已看完」判定与起播同源，不另写一套），起播位置也由它决定。
+/// 2. 没有结论（离线 / 请求失败 / provider 不支持 / **服务端返回空列表**）→
+///    本地规则 [`series_play_target`]：有续播点的集 →「继续」，否则第一个未看完的
+///    集 →「播放」，全看完 → 这一季第 1 集。
+///
+/// 第 2 条不能把“空列表”当成“整部看完”：真机上**全新剧集**的
+/// `/Shows/NextUp` 也回空列表（实测 Emby）。按“整部看完 = 第 1 集 + 播放”写死，
+/// 第 1 集看到一半时就会出现「按钮写着播放、实际从续播点起播」（文案与起播位置
+/// 两套判据）。本地规则对这两件事用同一个 `resume_position_for_item`，不会分叉。
 ///
 /// 与详情页选中的季无关：`episodes` 一律传**默认季**的集（切季不会改变 hero）。
 /// 默认季也没有集（离线且没缓存）时返回 `None`，调用方下架播放按钮。
 pub fn hero_play(
-    next_up: Option<&NextUpState>,
+    next_up: Option<&NextUpEpisode>,
     episodes: &[MediaItem],
     season_number: Option<u32>,
     prefs: &UserPreferences,
 ) -> Option<HeroPlay> {
-    match next_up {
-        Some(NextUpState::Episode {
-            item,
-            season_number,
-        }) => {
-            let verb = if resume_position_for_item(item.as_ref(), prefs).is_zero() {
-                "播放"
-            } else {
-                "继续"
-            };
-            Some(HeroPlay {
-                target: item.id.as_str().to_owned(),
-                label: hero_label(verb, *season_number, item.index_number.unwrap_or(1)),
-                source: HeroPlaySource::NextUp,
-            })
-        }
-        // 整部看完：重看的入口是默认季第 1 集。
-        Some(NextUpState::Empty) => {
-            let first = episodes.first()?;
-            Some(HeroPlay {
-                target: first.id.as_str().to_owned(),
-                label: hero_label("播放", season_number, first.index_number.unwrap_or(1)),
-                source: HeroPlaySource::FallbackFirst,
-            })
-        }
-        None => {
-            series_play_target(episodes, season_number, prefs).map(|(target, label)| HeroPlay {
-                target,
-                label,
-                source: HeroPlaySource::Local,
-            })
-        }
+    if let Some(next) = next_up {
+        let verb = if resume_position_for_item(next.item.as_ref(), prefs).is_zero() {
+            "播放"
+        } else {
+            "继续"
+        };
+        return Some(HeroPlay {
+            target: next.item.id.as_str().to_owned(),
+            label: hero_label(
+                verb,
+                next.season_number,
+                next.item.index_number.unwrap_or(1),
+            ),
+            source: HeroPlaySource::NextUp,
+        });
     }
+    series_play_target(episodes, season_number, prefs).map(|(target, label)| HeroPlay {
+        target,
+        label,
+        source: HeroPlaySource::Local,
+    })
 }
 
 /// 剧集 hero 的播放目标（起播集 + 文案 + 来源）。
@@ -653,19 +645,16 @@ pub struct HeroPlay {
 pub enum HeroPlaySource {
     /// 服务端 `NextUp` 给的下一集。
     NextUp,
-    /// 本地规则（离线 / 请求失败 / 还没查过 NextUp）。
+    /// 本地规则（离线 / 请求失败 / 还没查过 NextUp / 服务端返回空列表）。
     Local,
-    /// 服务端明确说“没有下一集”（整部看完）→ 默认季第 1 集（重看）。
-    FallbackFirst,
 }
 
 impl HeroPlaySource {
-    /// 调试通道里的取值（`next_up` / `local` / `fallback_first`）。
+    /// 调试通道里的取值（`next_up` / `local`）。
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::NextUp => "next_up",
             Self::Local => "local",
-            Self::FallbackFirst => "fallback_first",
         }
     }
 }
@@ -673,10 +662,10 @@ impl HeroPlaySource {
 /// 一次 `NextUp` 查询的结论（`MediaProvider::next_up` 原样返回的那一集）。
 #[derive(Clone, Debug, PartialEq)]
 pub enum NextUpOutcome {
-    /// 服务端认为没有下一集（整部看完）。
+    /// 服务端回了空列表。**不等于“整部看完”**（全新剧集也是空，实测 Emby）：
+    /// 只用来清掉内存里可能过期的旧结论，hero 随后退回本地规则。
     Empty,
-    /// 服务端给的下一集（装箱：`MediaItem` 比 `Empty` 大得多，不装箱会让
-    /// clippy 的 `large_enum_variant` 报错，缓存里也只存一份）。
+    /// 服务端给的下一集。
     Episode(Box<MediaItem>),
 }
 
@@ -684,16 +673,11 @@ pub enum NextUpOutcome {
 ///
 /// 首页渲染不联网：只读这份缓存，没有就退回本地规则。
 #[derive(Clone, Debug, PartialEq)]
-pub enum NextUpState {
-    /// 服务端认为没有下一集（整部看完）。
-    Empty,
-    /// 服务端给的下一集 + 季号（`ParentIndexNumber`，缺了按季 id 查缓存补上）。
-    Episode {
-        /// 下一集。
-        item: Box<MediaItem>,
-        /// 所属季号（`None` = 服务端与缓存都不知道）。
-        season_number: Option<u32>,
-    },
+pub struct NextUpEpisode {
+    /// 下一集。
+    pub item: Box<MediaItem>,
+    /// 所属季号（`None` = 服务端与缓存都不知道）。
+    pub season_number: Option<u32>,
 }
 
 /// 「播放 / 继续 第X季第Y集」文案（季号 `0` 是特别篇）。
@@ -2368,12 +2352,12 @@ mod tests {
         let mut next = item("s1-2-1", "", MediaKind::Episode, Duration::ZERO, Some(2700));
         next.index_number = Some(1);
         next.parent_index_number = Some(2);
-        let state = NextUpState::Episode {
+        let next_up = NextUpEpisode {
             item: Box::new(next),
             season_number: Some(2),
         };
 
-        let hero = hero_play(Some(&state), &episodes, Some(1), &prefs).expect("hero");
+        let hero = hero_play(Some(&next_up), &episodes, Some(1), &prefs).expect("hero");
         assert_eq!(hero.target, "s1-2-1", "跨季：第 1 季看完 → 第 2 季第 1 集");
         assert_eq!(hero.label, "播放 第2季第1集");
         assert_eq!(hero.source, HeroPlaySource::NextUp);
@@ -2393,49 +2377,57 @@ mod tests {
         );
         next.index_number = Some(2);
         next.parent_index_number = Some(1);
-        let state = NextUpState::Episode {
+        let next_up = NextUpEpisode {
             item: Box::new(next),
             season_number: Some(1),
         };
         let episodes = vec![item("s1-1-1", "", MediaKind::Episode, Duration::ZERO, None)];
-        let hero = hero_play(Some(&state), &episodes, Some(1), &prefs).expect("hero");
+        let hero = hero_play(Some(&next_up), &episodes, Some(1), &prefs).expect("hero");
         assert_eq!(hero.label, "继续 第1季第2集");
         assert_eq!(hero.target, "s1-1-2");
         assert_eq!(hero.source, HeroPlaySource::NextUp);
     }
 
-    /// 服务端明确说“没有下一集”（整部看完）→ 默认季第 1 集（重看），来源
-    /// `fallback_first`。没有集（离线且没缓存）时下架按钮。
-    #[test]
-    fn hero_play_falls_back_to_the_first_episode_when_next_up_is_empty() {
-        let prefs = UserPreferences::default();
-        let mut first = item("s1-1-1", "", MediaKind::Episode, Duration::ZERO, Some(2700));
-        first.index_number = Some(1);
-        first.user_data.played = true;
-        let episodes = vec![first];
-        let hero = hero_play(Some(&NextUpState::Empty), &episodes, Some(1), &prefs).expect("hero");
-        assert_eq!(hero.target, "s1-1-1");
-        assert_eq!(hero.label, "播放 第1季第1集");
-        assert_eq!(hero.source, HeroPlaySource::FallbackFirst);
-        assert!(
-            hero_play(Some(&NextUpState::Empty), &[], None, &prefs).is_none(),
-            "默认季没有集时不能留一个会落到错误卡的按钮"
-        );
-    }
-
-    /// 拿不到 NextUp（离线 / 请求失败 / provider 不支持）→ 本地规则，来源 `local`。
+    /// 没有 NextUp 结论（离线 / 请求失败 / provider 不支持 / **服务端回空列表**）
+    /// → 本地规则，来源 `local`。
+    ///
+    /// 文案与起播位置必须用同一个判据：有续播点的一集是「继续」，没有才是「播放」
+    /// （以前“空 = 整部看完”写死成「播放 第1季第1集」，第 1 集看到一半时按钮写着
+    /// 播放、实际却从续播点起播）。
     #[test]
     fn hero_play_falls_back_to_the_local_rule_without_next_up() {
         let prefs = UserPreferences::default();
-        let episodes = vec![item(
+        let mut resumable = item(
             "s1-1-1",
             "",
             MediaKind::Episode,
-            Duration::ZERO,
+            Duration::from_secs(600),
             Some(2700),
-        )];
-        let hero = hero_play(None, &episodes, Some(1), &prefs).expect("hero");
-        assert_eq!(hero.label, "播放 第1季第1集");
+        );
+        resumable.index_number = Some(1);
+        let hero = hero_play(None, &[resumable], Some(1), &prefs).expect("hero");
+        assert_eq!(hero.label, "继续 第1季第1集");
+        assert_eq!(hero.target, "s1-1-1");
         assert_eq!(hero.source, HeroPlaySource::Local);
+
+        let mut third = item(
+            "s1-1-3",
+            "",
+            MediaKind::Episode,
+            Duration::from_secs(600),
+            Some(2700),
+        );
+        third.index_number = Some(3);
+        let hero = hero_play(None, &[third], Some(1), &prefs).expect("hero");
+        assert_eq!(
+            hero.target, "s1-1-3",
+            "本地规则取有续播点的那一集，不是默认季第 1 集"
+        );
+        assert_eq!(hero.label, "继续 第1季第3集");
+
+        assert!(
+            hero_play(None, &[], None, &prefs).is_none(),
+            "默认季没有集时不能留一个会落到错误卡的按钮"
+        );
     }
 }

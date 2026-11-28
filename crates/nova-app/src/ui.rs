@@ -1242,8 +1242,8 @@ impl Shell {
                         "play_label": view.play_label,
                         "playable": view.playable,
                         // hero 的播放目标从哪来：`next_up`（服务端 NextUp）/
-                        // `local`（本地规则）/ `fallback_first`（整部看完 →
-                        // 默认季第 1 集）。真机核对“hero 到底按哪个口径算”用它。
+                        // `local`（拿不到结论或服务端回空列表 → 本地规则）。
+                        // 真机核对“hero 到底按哪个口径算”用它。
                         "play_source": shell.local.series_hero_play(&view.item_id)
                             .map(|play| play.source.as_str()),
                         // 是否已在「我的列表」（以界面属性为准：切换是即时生效的）。
@@ -2427,19 +2427,25 @@ impl Shell {
 
     /// 把选集数据写进 `state.series` 与详情视图模型：重贴界面、请求新一季的缩略图。
     ///
-    /// 不动焦点（调用方决定：切季结果落地停在季选择器上，切季那一刻的缓存快照
-    /// 也不该抢焦点）。条目对不上（路由换了 / 详情还没到）时什么都不贴。
+    /// 不主动改焦点（切季结果落地停在季选择器上，切季那一刻的缓存快照也不该抢焦点），
+    /// 但**焦点落在已经不存在的集行上时要收回来**：切到还没缓存的季时集列表会瞬间
+    /// 清空，留下的焦点行在界面上是空的，方向键与 `Enter` 都会落空。
+    ///
+    /// 条目对不上（路由换了 / 详情还没到）时什么都不贴——包括 `state.series`。
     fn apply_series_data(
         &self,
         item_id: &str,
         series: views::SeriesEpisodes,
     ) -> Option<DetailView> {
-        let mut detail = {
-            let mut state = self.state.borrow_mut();
-            state.series = Some(series.clone());
-            state.detail.clone()
+        let mut detail = self.state.borrow().detail.clone();
+        let Some(view) = detail.as_mut() else {
+            // 详情还没读到（缓存为空 / 占位之前）：只记选集数据，等详情到位再由
+            // `show_cached_detail` / `apply_series` 贴上去。
+            self.state.borrow_mut().series = Some(series);
+            return None;
         };
-        let view = detail.as_mut()?;
+        // 条目对不上（路由换了 / 迟到结果）：`state.series` 也不写，否则调试通道与
+        // 退出播放的季恢复会读到别的剧的选区。
         if view.item_id != item_id {
             return None;
         }
@@ -2448,9 +2454,43 @@ impl Shell {
         let keys = view.image_keys();
         let applied = view.clone();
         self.app.set_detail(&applied);
-        self.state.borrow_mut().detail = Some(applied.clone());
+        {
+            let mut state = self.state.borrow_mut();
+            state.series = Some(series);
+            state.detail = Some(applied.clone());
+        }
         self.request_images(ImageScope::Detail, keys);
+        self.clamp_detail_focus(&applied);
         Some(applied)
+    }
+
+    /// 剧集详情里焦点落在已经不存在的那一行上时收回来。
+    ///
+    /// 多季时收到季选择器（行 1，选中季的那一刻集列表可能刚被清空）；单季时收到
+    /// 最后一行（没有季选择器）。行号口径与 `.slint` / `pages::detail::focus_rows`
+    /// 一致，不各算一份。
+    fn clamp_detail_focus(&self, detail: &DetailView) {
+        let rows = nova_ui::pages::detail::focus_rows(detail).len();
+        if rows == 0 {
+            return;
+        }
+        let current = self.app.ui().get_detail_focus().max(0) as usize;
+        if current < rows {
+            return;
+        }
+        let focus = if detail.seasons.len() > 1 {
+            1
+        } else {
+            rows - 1
+        };
+        tracing::debug!(
+            item = detail.item_id,
+            current,
+            rows,
+            focus,
+            "详情焦点落到已不存在的行上，收回"
+        );
+        self.app.ui().set_detail_focus(focus as i32);
     }
 
     /// 一批解码完成的图片：先全部放进 store，最后**只重贴当前路由**的视图一次。
@@ -3735,11 +3775,11 @@ fn spawn_resume_followup(runtime: tokio::runtime::Handle, followup: ResumeFollow
                 .ok()
                 .flatten();
         if let Some(series) = series {
-            if let Some(outcome) = fetch_next_up(&provider, &series, &local, &warn).await {
+            if let Some((seq, outcome)) = fetch_next_up(&provider, &series, &local, &warn).await {
                 let store_local = Arc::clone(&local);
                 let store_series = series.clone();
                 let stored = tokio::task::spawn_blocking(move || {
-                    store_local.apply_next_up(&store_series, outcome)
+                    store_local.apply_next_up(&store_series, seq, outcome)
                 })
                 .await;
                 match stored {
@@ -3940,18 +3980,24 @@ fn cache_fetched_series(
 
 /// 拉一次服务端 `NextUp`（**只发请求**，不碰缓存）：整部剧的下一集。
 ///
-/// `Some(Empty)` = 服务端明确说“没有下一集”（整部看完），`None` = 这次拿不到结论
-/// （离线 / 失败 / provider 不支持）：hero 退回本地规则，**不弹错误卡**。
-/// 401 与详情 / 选集同一条规则（[`Local::mark_expired`]），403 只是权限不足。
+/// 返回 `(序号, 结论)`：序号由 [`Local::begin_next_up_request`] 在**发请求之前**
+/// 领，落地时（[`Local::apply_next_up`]）比对——打开详情与退出播放后的刷新可能
+/// 同时在飞，晚发的先回来时以那次为准，早发的旧结果丢弃。
+///
+/// `Some(Empty)` = 服务端回了空列表（**不等于“整部看完”**：全新剧集也是空），
+/// `None` = 这次拿不到结论（离线 / 失败 / provider 不支持）：两种情况 hero 都退回
+/// 本地规则，**不弹错误卡**。401 与详情 / 选集同一条规则（[`Local::mark_expired`]），
+/// 403 只是权限不足。
 async fn fetch_next_up(
     provider: &Arc<dyn MediaProvider>,
     series: &ItemId,
     local: &Arc<Local>,
     warn: &WarnThrottle,
-) -> Option<views::NextUpOutcome> {
+) -> Option<(u64, views::NextUpOutcome)> {
+    let seq = local.begin_next_up_request(series.as_str());
     match provider.next_up(series).await {
-        Ok(Some(item)) => Some(views::NextUpOutcome::Episode(Box::new(item))),
-        Ok(None) => Some(views::NextUpOutcome::Empty),
+        Ok(Some(item)) => Some((seq, views::NextUpOutcome::Episode(Box::new(item)))),
+        Ok(None) => Some((seq, views::NextUpOutcome::Empty)),
         Err(nova_provider::ProviderError::NoToken) => {
             tracing::debug!(series = series.as_str(), "本机没有令牌，跳过 NextUp");
             None
@@ -4075,8 +4121,8 @@ async fn fetch_detail_data(
                 cache_fetched_series(&build_local, &id, fetched)?;
             }
             // 归属校验要读刚写进来的季，所以放在 `cache_fetched_series` 之后。
-            if let Some(outcome) = next_up {
-                build_local.apply_next_up(&id, outcome);
+            if let Some((seq, outcome)) = next_up {
+                build_local.apply_next_up(&id, seq, outcome);
             }
             let Some(detail) = build_local.detail(&view_id)? else {
                 return Ok(None);
@@ -5710,6 +5756,45 @@ mod tests {
         );
     }
 
+    /// 切到还没缓存的季时集列表被清空：焦点若停在已经不存在的集行上，要收回季
+    /// 选择器（行 1），否则方向键 / `Enter` 落在一个界面上不存在的行上。
+    #[test]
+    fn clearing_the_episode_list_moves_focus_off_the_missing_rows() {
+        init_test_backend();
+        let dir = tempfile::tempdir().expect("临时目录");
+        let local = local_with_cached_series_opts(&dir, "http://127.0.0.1:1", false);
+        let app = Rc::new(App::new_with(AppWindow::new().expect("窗口")));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let shell = Rc::new(super::Shell::for_test(
+            Rc::clone(&app),
+            Arc::clone(&local),
+            runtime.handle().clone(),
+        ));
+
+        shell.show_cached_detail("s1", None);
+        let base = {
+            let state = shell.state.borrow();
+            let detail = state.detail.as_ref().expect("详情");
+            nova_ui::pages::detail::episode_base(detail)
+        };
+        // 焦点停在某一集上（第 1 季有 2 集，行号 base..base+1）。
+        app.ui().set_detail_focus((base + 1) as i32);
+
+        shell.load_season("s1", "s1-2");
+
+        let state = shell.state.borrow();
+        let detail = state.detail.as_ref().expect("详情");
+        assert!(detail.episodes.is_empty(), "前提：集列表已清空");
+        assert_eq!(
+            app.ui().get_detail_focus(),
+            1,
+            "焦点要收回到季选择器（行 1），不能停在不存在的集行上"
+        );
+    }
+
     /// S4b：hero 按**整部剧**算，切季不改变它（服务端 NextUp 与面板选中的季无关）。
     #[test]
     fn switching_season_does_not_change_the_hero() {
@@ -5722,8 +5807,10 @@ mod tests {
         next.index_number = Some(1);
         next.parent_index_number = Some(2);
         next.user_data.resume_position = std::time::Duration::from_secs(120);
+        let seq = local.begin_next_up_request("s1");
         assert!(local.apply_next_up(
             &ItemId::new("s1"),
+            seq,
             views::NextUpOutcome::Episode(Box::new(next))
         ));
 
