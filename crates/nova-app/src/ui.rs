@@ -1059,6 +1059,10 @@ impl Shell {
                             .collect::<Vec<_>>())
                             .unwrap_or_default(),
                         "selected_season": state.series.as_ref().and_then(|series| series.selected_index),
+                        // 季菜单的展开态 / 光标位置（纯 `.slint` 局部状态，`view` 读即时属性）。
+                        // 真机核对“切季后焦点停在季选择器上”“Enter 重新打开菜单”用它。
+                        "season_open": ui.get_detail_season_open(),
+                        "season_cursor": ui.get_detail_season_cursor(),
                         "episodes_count": state.series.as_ref().map(|series| series.episodes.len()).unwrap_or(0),
                         // 选集面板实际渲染出来的集（id / 集号 / 进度）：核对"点第 3 集
                         // 播的是第 3 集"与"进度条只在 progress > 0 时出现"用。
@@ -2149,7 +2153,8 @@ impl Shell {
     ///
     /// 与详情同一道判定（代次 + 路由）：切到别的条目之后晚到的季集不能盖回来。
     /// 落地时同时更新 `state.series` 与**详情视图里的季 / 集**（重贴界面、请求
-    /// 新一季的缩略图），并把焦点夹回第一集——旧季的集下标在新季里没有意义。
+    /// 新一季的缩略图），并把焦点**停在季选择器上**（旧季的集下标在新季里没有意义；
+    /// 但焦点不能跟着数据跳到第一集，那会导致“以为还在原处、一按 Enter 就误播”）。
     fn apply_series(
         &self,
         generation: u64,
@@ -2177,7 +2182,7 @@ impl Shell {
             return;
         }
         // 切季落地：更新选集数据 + **详情视图里的季 / 集**，然后重贴详情并请求
-        // 新一季的缩略图。焦点夹回第一集（季列表变了，原来的集下标没有意义）。
+        // 新一季的缩略图。焦点停在季选择器上（不跟着数据跳到第一集）。
         let mut detail = {
             let mut state = self.state.borrow_mut();
             state.series = series;
@@ -2194,10 +2199,21 @@ impl Shell {
         }
         views::apply_series_to_detail(detail_view, &series);
         let keys = detail_view.image_keys();
-        let base = nova_ui::pages::detail::episode_base(detail_view);
+        // 切季后焦点**停在季选择器上**（多季时；单季没有选择器，落在第一集）。
+        // 不跟着数据跳到第一集：真机上键盘焦点跟走后用户以为还在原处，一按
+        // Enter 就误播第一集。选择器滚回视口，`↓` 才进第一集。
+        let multi_season = detail_view.seasons.len() > 1;
+        let focus = if multi_season {
+            1
+        } else {
+            nova_ui::pages::detail::episode_base(detail_view)
+        };
         self.app.set_detail(detail_view);
         self.state.borrow_mut().detail = detail;
-        self.app.ui().set_detail_focus(base as i32);
+        self.app.ui().set_detail_focus(focus as i32);
+        if multi_season {
+            self.app.ui().invoke_scroll_detail_to_season();
+        }
         self.request_images(ImageScope::Detail, keys);
     }
 
@@ -4679,7 +4695,8 @@ mod tests {
         ));
     }
 
-    /// S2：切季落地后详情视图换成新一季的集，焦点夹回第一集。
+    /// S2：切季落地后详情视图换成新一季的集；焦点**停在季选择器上**（不跟数据
+    /// 跳到第一集，避免“以为还在原处、一按 Enter 就误播”）。
     #[test]
     fn applying_a_season_updates_the_panel_and_clamps_the_focus() {
         init_test_backend();
@@ -4704,7 +4721,7 @@ mod tests {
             .expect("是剧集");
         shell.apply_detail(0, detail, Some(series));
 
-        // 焦点先放到第二集（不是第一集），切季后必须被夹回第一集。
+        // 焦点先放到第二集（不是第一集），切季后必须回到季选择器。
         app.ui().set_detail_focus(3);
 
         // 走真实的切季入口：`load_season` 先按缓存换一季（记下“最近请求的季”），
@@ -4730,8 +4747,12 @@ mod tests {
             ["s1-0-1"],
             "切到特别篇后集列表要换"
         );
-        let base = nova_ui::pages::detail::episode_base(&detail) as i32;
-        assert_eq!(app.ui().get_detail_focus(), base, "切季后焦点夹回第一集");
+        assert_eq!(
+            app.ui().get_detail_focus(),
+            1,
+            "切季后焦点停在季选择器上（多季）"
+        );
+        assert!(!app.ui().get_detail_season_open(), "季菜单保持收起");
     }
 
     /// 回归：**集请求失败**时不能把整季已缓存的集删掉。

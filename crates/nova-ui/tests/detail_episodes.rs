@@ -313,7 +313,8 @@ fn late_series_detail_cannot_play_episodes_from_another_series() {
 }
 
 /// 新功能测试：季选择器的键盘交互——`Enter` 展开、`↓`/`↑` 移动光标、
-/// `Enter` 确认（回调带出季 id，焦点交回第一集）、`Esc` 关闭。
+/// `Enter` 确认（回调带出季 id，焦点留在季选择器上，再按 `Enter` 重新展开）、
+/// `Esc` 关闭。
 #[test]
 fn season_selector_keyboard_expands_selects_and_closes() {
     let app = window();
@@ -340,10 +341,20 @@ fn season_selector_keyboard_expands_selects_and_closes() {
     assert!(!app.ui().get_detail_season_open(), "确认后菜单收起");
     assert_eq!(picked.borrow().as_slice(), ["s1-2"], "回调要带季 id");
     assert_eq!(
-        app.focus_index() as i32,
-        app.ui().get_detail_episode_base(),
-        "切季后焦点夹回第一集"
+        app.focus_index(),
+        1,
+        "切季后焦点停在季选择器上（不跟数据跳到第一集）"
     );
+    // 再按一次 Enter：焦点还在季选择器上 → 重新打开菜单（不是起播）。
+    press(&app, Key::Return);
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(80));
+    assert!(
+        app.ui().get_detail_season_open(),
+        "焦点在季选择器上时 Enter 重新打开菜单"
+    );
+    press(&app, Key::Escape);
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(40));
+    assert!(!app.ui().get_detail_season_open());
 
     // Esc：展开后第一次 Esc 只关菜单，不返回上一页。
     app.ui().set_detail_focus(1);
@@ -427,6 +438,49 @@ fn clicking_a_season_option_does_not_hit_the_episode_rows() {
     assert_eq!(app.ui().get_detail().selected_season, 1, "选中的季要跟着变");
 }
 
+/// 回归（真机事故）：鼠标点季选项后，焦点必须停在**季选择器**上，不能继续
+/// 停在「我的列表」/ 集行上——否则用户以为焦点没动，一按 Enter 就起播第一集。
+///
+/// 判据：点完 option 再按 Enter，应当**重新打开季菜单**（焦点在季选择器上的语义），
+/// 不能起播、也不能切「我的列表」。
+#[test]
+fn clicking_a_season_option_then_enter_reopens_the_menu() {
+    let app = window();
+    show_series(&app, &series_detail_view());
+    settle(&app);
+
+    let played = Rc::new(RefCell::new(Vec::<String>::new()));
+    let sink = Rc::clone(&played);
+    app.on_play(move |id| sink.borrow_mut().push(id.to_string()));
+
+    // 鼠标打开菜单。
+    let entry = app.target("detail.season").expect("季选择器入口");
+    click(&app, entry.center().0, entry.center().1);
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(80));
+    assert!(app.ui().get_detail_season_open(), "前提：菜单已展开");
+    settle(&app);
+
+    // 鼠标点第二季。
+    let option = app.target("detail.season.option.1").expect("第二季选项");
+    click(&app, option.center().0, option.center().1);
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(80));
+    assert!(!app.ui().get_detail_season_open(), "点选项后菜单收起");
+    assert_eq!(app.ui().get_detail_focus(), 1, "焦点必须停在季选择器上");
+
+    // 再按 Enter：重新打开季菜单，而不是起播。
+    press(&app, Key::Return);
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(80));
+    assert!(
+        app.ui().get_detail_season_open(),
+        "焦点在季选择器上，Enter 应当重新打开季菜单"
+    );
+    assert!(
+        played.borrow().is_empty(),
+        "不能起播（误播：{:?}）",
+        played.borrow()
+    );
+}
+
 /// 回归：季菜单的展开态不能跨条目残留。
 ///
 /// 打开季菜单后离开（条目变化），再打开另一部**单季**剧集：菜单必须已经收起，
@@ -479,6 +533,57 @@ fn season_selector_stays_available_without_episodes() {
     press(&app, Key::Return);
     i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(80));
     assert!(app.ui().get_detail_season_open(), "没有集时季菜单也能展开");
+}
+
+/// 回归：切季后焦点停在季选择器上，并且**选择器要回到视口里**（第一集可能早就
+/// 被滚出视口了；季菜单是流动布局，展开 / 收起还会改内容高度）。
+#[test]
+fn switching_season_brings_the_selector_back_into_view() {
+    let app = window();
+    let mut view = series_detail_view();
+    view.episodes = (1..=12)
+        .map(|index| {
+            episode_row(
+                &format!("s1-1-{index}"),
+                &index.to_string(),
+                &format!("第 {index} 集"),
+            )
+        })
+        .collect();
+    show_series(&app, &view);
+    settle(&app);
+    let base = app.ui().get_detail_episode_base() as usize;
+    let viewport = f64::from(app.ui().get_detail_viewport_h());
+
+    // 焦点滚到很下面的集（季选择器已经离开视口）。
+    app.ui().set_detail_focus((base + 9) as i32);
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(80));
+    assert!(app.ui().get_detail_scroll_y() < 0.0, "前提：页面已滚下去");
+
+    // 焦点回到季选择器：选择器要滚进视口。
+    app.ui().set_detail_focus(1);
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(80));
+    let top = f64::from(app.ui().get_detail_season_top());
+    let bottom = f64::from(app.ui().get_detail_season_bottom());
+    assert!(
+        top >= 0.0 && bottom <= viewport,
+        "季选择器要在视口里：{top}..{bottom} / {viewport}"
+    );
+
+    // 键盘确认切季：焦点留在季选择器上，选择器仍在视口里。
+    press(&app, Key::Return);
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(80));
+    press_n(&app, Key::DownArrow, 1);
+    press(&app, Key::Return);
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(120));
+    assert!(!app.ui().get_detail_season_open());
+    assert_eq!(app.ui().get_detail_focus(), 1, "切季后焦点停在季选择器上");
+    let top = f64::from(app.ui().get_detail_season_top());
+    let bottom = f64::from(app.ui().get_detail_season_bottom());
+    assert!(
+        top >= 0.0 && bottom <= viewport,
+        "切季后季选择器仍要在视口里：{top}..{bottom} / {viewport}"
+    );
 }
 
 /// 新功能测试：没有缩略图时不占位——缩略图那块位置不被预留，文字顶到集号右侧；

@@ -455,10 +455,11 @@ model，库行按 `library_id` 匹配，所以行内 `PosterCard` 实例不会�
   拿不到一手 CSS）。
 - **焦点 / 滚动**：`episodes` 为空时只有 hero 行与季选择器两格（`episode-base` 仍是
   `1 + (seasons.length > 1)`，Rust 与 Slint 同一口径）；有集时 `↓` / `↑` 逐集移动
-  （每一集是独立的一行），焦点行由 `.slint` 自己
-  按 `absolute-position` 滚进视口（`scroll-to-index` → 命中的那一行 `ensure-episode-visible`）；
-  Rust 的 `scroll_focus_into_view` 在详情页这一支把「第几集」下发给
-  `AppWindow::scroll-detail-to-index`。季选择器展开时方向键只在季菜单里移动光标
+  （每一集是独立的一行），焦点行由 `.slint` 自己按 `absolute-position` 滚进视口
+  （`scroll-to-index` → 命中的那一行 `scroll-into-view`）；季选择器也有同样的
+  焦点/滚动反应（`scroll-to-season`）。Rust 的 `scroll_focus_into_view` 在详情页这一支
+  把「第几集 / 季选择器」下发给 `AppWindow::scroll-detail-to-index` /
+  `scroll-detail-to-season`。季选择器展开时方向键只在季菜单里移动光标
   （`handle_season_menu_key`），`Enter` 确认、`Esc` 只收起菜单不返回上一页。
 - **起播**：点击某一行 / 焦点在这一行按 `Enter` → `play_episode`。它**不做**路由 target
   纠正（R7-D3 的纠正只属于整片起播：路由里是剧集 id，纠正会把剧集本体当目标），但要
@@ -467,7 +468,11 @@ model，库行按 `library_id` 匹配，所以行内 `PosterCard` 实例不会�
 - **切季**：季选择器选中 → `season-selected(季 id)` → `nova-app` 的
   `Shell::select_season` → `Shell::load_season`（缓存立即生效，联网再拉这一季）。
   结果落地时 `apply_series` 同时更新 `state.series` 与详情视图的季 / 集、重贴界面、
-  请求新一季缩略图，并把焦点**夹回第一集**（旧季的集下标在新季里没有意义）。
+  请求新一季缩略图。**切季后焦点停在季选择器上**（键盘确认与鼠标点选都一样），
+  不跟着数据跳到第一集——真机上焦点跟走后用户以为还在原处，一按 `Enter` 就误播了
+  第一集；`↓` 才进第一集。切季同时把季选择器滚回视口（季菜单是流动布局，展开 /
+  收起会改内容高度，body 又是底端锚定，入口位置会跟着变）。单季（没有选择器）时
+  焦点落在第一集。
 
 **首页 hero 的播放入口用同一个判据。** hero 取的是「继续观看 / 最近添加」的第一条，
 可能是剧集：`CardView.playable` 由 `card_view` 按 `item.kind.is_playable()` 填写，

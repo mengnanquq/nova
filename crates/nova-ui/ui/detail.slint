@@ -82,6 +82,18 @@ export component DetailPage inherits Rectangle {
     property <int> scroll-request: 0;
     property <int> scroll-target: -1;
 
+    // 把季选择器滚进视口的请求计数（`scroll-to-season` 推一档，入口自己响应）。
+    property <int> scroll-season-request: 0;
+
+    /// 把季选择器滚进视口。
+    ///
+    /// 调用点：切季之后（`activate_detail` / `nova-app` 的 `apply_series`）。季菜单是
+    /// 流动布局，展开 / 收起会改内容高度、body 又是底端锚定，所以入口的位置会跟着变；
+    /// 切季后必须重新保证它在视口里（焦点停在它上面，用户下一次 ↓ 才进第一集）。
+    public function scroll-to-season() {
+        root.scroll-season-request = root.scroll-season-request + 1;
+    }
+
     /// 把第 `index` 集滚进视口（`↓` / `↑` 移动焦点后由 Rust 调用）。
     public function scroll-to-index(index: int) {
         if (index < 0 || index >= root.data.episodes.length) {
@@ -91,10 +103,11 @@ export component DetailPage inherits Rectangle {
         root.scroll-request = root.scroll-request + 1;
     }
 
-    /// 让一集在视口里完整可见（`top` 是这一行相对窗口的上沿）。
+    /// 让一行 / 一个控件在视口里完整可见（`top` 是它相对窗口的上沿）。
     ///
-    /// `content-y` 向下滚为负，所以内容坐标里的行上沿 = `top - content-y`。
-    function ensure-episode-visible(top: length, row-height: length) {
+    /// 集行与季选择器共用：`content-y` 向下滚为负，所以内容坐标里的上沿 =
+    /// `top - content-y`。
+    function scroll-into-view(top: length, row-height: length) {
         let pad = Theme.space-2;
         let view-height = flick.height;
         let row-y = top - flick.content-y;
@@ -137,6 +150,9 @@ export component DetailPage inherits Rectangle {
     out property <int> probe-episode-base: root.episode-base;
     out property <length> probe-focus-top: -1px;
     out property <length> probe-focus-bottom: -1px;
+    // 季选择器入口在视口里的上下沿（`-1px` = 没有季选择器 / 还没算过）。
+    out property <length> probe-season-top: -1px;
+    out property <length> probe-season-bottom: -1px;
     out property <length> probe-scroll-y: flick.content-y;
     out property <length> probe-viewport-h: flick.height;
     out property <length> probe-episode-row-h: Theme.detail-episode-row-height;
@@ -682,9 +698,42 @@ export component DetailPage inherits Rectangle {
 
                             season-entry-area := TouchArea {
                                 clicked => {
+                                    // 鼠标点入口也算「焦点到了季选择器」：否则焦点留在
+                                    // 「我的列表」上，之后按 Enter 会去切我的列表。
+                                    root.focus-index = 1;
                                     root.season-cursor = root.data.selected-season;
                                     root.season-open = !root.season-open;
+                                    if (!root.season-open) {
+                                        root.scroll-to-season();
+                                    }
                                 }
+                            }
+
+                            // 焦点落在季选择器上：滚进视口 + 报几何探针。
+                            property <bool> focused: root.focus-index == 1;
+                            changed focused => {
+                                if (focused) {
+                                    // 先滚再报：`ensure` 会改 `content-y`，报要在滚动
+                                    // 之后读 `absolute-position`，探针才是“视口内”的真值。
+                                    let top = self.absolute-position.y - flick.absolute-position.y;
+                                    root.scroll-into-view(top, self.height);
+                                    let placed = self.absolute-position.y - flick.absolute-position.y;
+                                    root.probe-season-top = placed;
+                                    root.probe-season-bottom = placed + self.height;
+                                } else {
+                                    root.probe-season-top = -1px;
+                                    root.probe-season-bottom = -1px;
+                                }
+                            }
+
+                            // 切季之后（入口自己的高度 / 位置变了）重新滚进视口。
+                            property <int> scroll-season-request: root.scroll-season-request;
+                            changed scroll-season-request => {
+                                let top = self.absolute-position.y - flick.absolute-position.y;
+                                root.scroll-into-view(top, self.height);
+                                let placed = self.absolute-position.y - flick.absolute-position.y;
+                                root.probe-season-top = placed;
+                                root.probe-season-bottom = placed + self.height;
                             }
 
                             property <int> target-gen: TargetBus.gen;
@@ -754,7 +803,12 @@ export component DetailPage inherits Rectangle {
 
                                 season-row := TouchArea {
                                     clicked => {
+                                        // 切季后焦点**停在季选择器上**（真机事故：以前
+                                        // 焦点跟着数据跳回第一集，用户以为还在原处，
+                                        // 一按 Enter 就误播第一集）。`↓` 才进第一集。
+                                        root.focus-index = 1;
                                         root.season-open = false;
+                                        root.scroll-to-season();
                                         root.season-selected(season.id);
                                     }
                                 }
@@ -921,9 +975,10 @@ export component DetailPage inherits Rectangle {
                         changed focused => {
                             if (focused) {
                                 let top = self.absolute-position.y - flick.absolute-position.y;
-                                root.probe-focus-top = top;
-                                root.probe-focus-bottom = top + self.height;
-                                root.ensure-episode-visible(top, self.height);
+                                root.scroll-into-view(top, self.height);
+                                let placed = self.absolute-position.y - flick.absolute-position.y;
+                                root.probe-focus-top = placed;
+                                root.probe-focus-bottom = placed + self.height;
                             } else {
                                 root.probe-focus-top = -1px;
                                 root.probe-focus-bottom = -1px;
@@ -936,9 +991,10 @@ export component DetailPage inherits Rectangle {
                         changed scroll-request => {
                             if (root.scroll-target == i) {
                                 let top = self.absolute-position.y - flick.absolute-position.y;
-                                root.probe-focus-top = top;
-                                root.probe-focus-bottom = top + self.height;
-                                root.ensure-episode-visible(top, self.height);
+                                root.scroll-into-view(top, self.height);
+                                let placed = self.absolute-position.y - flick.absolute-position.y;
+                                root.probe-focus-top = placed;
+                                root.probe-focus-bottom = placed + self.height;
                             }
                         }
 

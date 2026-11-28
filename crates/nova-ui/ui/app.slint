@@ -845,6 +845,11 @@ export component AppWindow inherits Window {
         detail-page.scroll-to-index(index);
     }
 
+    /// 详情页选集：把季选择器滚进视口（切季 / 焦点回到季选择器时由 Rust 调用）。
+    public function scroll-detail-to-season() {
+        detail-page.scroll-to-season();
+    }
+
     out property <length> home-scroll-y: home-page.scroll-y;
     // 测试 / 调试用：首页焦点行的纵向可见性 + 焦点卡的横向可见性
     // （方向键把焦点移出可视区时必须跟随滚动，断言见 `tests/home_focus_scroll.rs`）。
@@ -895,6 +900,8 @@ export component AppWindow inherits Window {
     out property <length> detail-focus-bottom: detail-page.probe-focus-bottom;
     out property <length> detail-scroll-y: detail-page.probe-scroll-y;
     out property <length> detail-viewport-h: detail-page.probe-viewport-h;
+    out property <length> detail-season-top: detail-page.probe-season-top;
+    out property <length> detail-season-bottom: detail-page.probe-season-bottom;
     out property <bool> detail-in-my-list: detail-page.in-my-list;
     // 调试用：对话框里当前聚焦的输入框（0 = 无，1 = 地址，2 = 用户名，3 = 密码）。
     out property <int> add-server-focus: add-server.focus-field;

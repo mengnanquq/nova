@@ -2886,12 +2886,21 @@ fn scroll_focus_into_view(ui: &AppWindow, state: &Rc<RefCell<State>>, page: Page
         }
         Page::Library => ui.invoke_scroll_library_to_index(index as i32),
         Page::Search => ui.invoke_scroll_search_to_index(index as i32),
-        // 详情页选集：焦点落在集行上时把这一集滚进视口（`↓` / `↑` 逐集移动）。
-        // 焦点在 hero 按钮行 / 季选择器上时不动滚动（它们在页面顶部或紧邻其下）。
+        // 详情页选集：焦点落在集行上时把这一集滚进视口（`↓` / `↑` 逐集移动）；
+        // 焦点在季选择器上时把它滚回视口（切季后 / 从下面的集行按 `↑` 回来）。
+        // 焦点在 hero 按钮行（`0`）上时不动滚动。
         Page::Detail => {
-            let base = detail::episode_base(&state.borrow().detail);
+            let (base, seasons) = {
+                let state = state.borrow();
+                (
+                    detail::episode_base(&state.detail),
+                    state.detail.seasons.len(),
+                )
+            };
             if index >= base {
                 ui.invoke_scroll_detail_to_index((index - base) as i32);
+            } else if index == 1 && seasons > 1 {
+                ui.invoke_scroll_detail_to_season();
             }
         }
         Page::Player => {}
@@ -3415,11 +3424,14 @@ fn activate_detail(ui: &AppWindow, state: &Rc<RefCell<State>>) -> bool {
             None => false,
         };
     }
-    // 季菜单展开：Enter 确认光标所在的季（关闭菜单、把焦点交回第一集；
-    // 真正的切季数据由上层 `load_season` 落地）。
+    // 季菜单展开：Enter 确认光标所在的季（关闭菜单；真正的切季数据由上层
+    // `load_season` 落地）。焦点**停在季选择器上**，不跟着切季跳到第一集
+    // （真机事故：焦点跟数据跳动后，用户以为还在原处，一按 Enter 就误播第一集）；
+    // 切季后把选择器滚回视口，`↓` 才进第一集。
     if ui.get_detail_season_open() {
         ui.set_detail_season_open(false);
-        set_focus(ui, state, Page::Detail, base);
+        set_focus(ui, state, Page::Detail, 1);
+        ui.invoke_scroll_detail_to_season();
         return match season_id {
             Some(season_id) => match season_handler {
                 Some(handler) => {
