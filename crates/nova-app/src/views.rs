@@ -175,26 +175,6 @@ pub fn home_view(
         .first()
         .cloned()
         .or_else(|| view.recently_added.first().cloned());
-    // 剧集 hero 的播放入口：从缓存里已有的这一季算下一集（首页不加载选集，只读
-    // 缓存——没缓存过集时保持不显示按钮，不去联网拉）。规则与详情页同一份
-    // [`series_play_target`]。
-    if let Some(hero) = view.hero.as_mut()
-        && !hero.playable
-    {
-        match series_episodes(db, server_id, &hero.item_id) {
-            Ok(Some(series)) => {
-                if let Some((target, label)) =
-                    series_play_target(&series.episodes, series.selected_index, preferences)
-                {
-                    hero.playable = true;
-                    hero.play_target = Some(target);
-                    hero.play_label = Some(label);
-                }
-            }
-            Ok(None) => {}
-            Err(error) => tracing::warn!(%error, "读取 hero 的选集缓存失败"),
-        }
-    }
 
     apply_home_search(&mut view, search);
     // 同一条理由：缓存里没有该库的条目、或搜索把所有卡都过滤掉了，这一行就不给界面
@@ -1600,28 +1580,33 @@ mod tests {
 
     /// 首页 hero 主推是剧集：缓存里有这一季的集时，「▶ 播放」指向下一集；
     /// 缓存里没有集时保持不显示（首页不联网拉选集）。
+    ///
+    /// 入口是 `Local::home`（带 `(剧集 id, 条目代次)` 缓存），不是 `home_view`：
+    /// 首页每次搜索输入 / 切标签都会重建，hero 目标不能每次都重查季 / 集。
     #[test]
     fn series_home_hero_plays_the_next_cached_episode() {
-        let db = Database::open_in_memory().expect("内存库");
-        let server = server("srv-hero-series");
-        db.upsert_server(&server.info, 1).expect("写服务器");
-        let series = item("h", "主推剧", MediaKind::Series, Duration::ZERO, None);
-        db.upsert_items(&server.info.id, std::slice::from_ref(&series), 1)
-            .expect("写条目");
+        use crate::env::{CredentialMode, Env};
 
-        let build = || {
-            home_view(
-                &db,
+        let dir = tempfile::tempdir().expect("临时目录");
+        let server = server("srv-hero-series");
+        {
+            let db = Database::open(dir.path().join("nova.db")).expect("建库");
+            db.upsert_server(&server.info, 1).expect("写服务器");
+            db.upsert_items(
                 &server.info.id,
-                &UserPreferences::default(),
-                &Status::NoServer,
-                Vec::new(),
-                None,
+                &[item("h", "主推剧", MediaKind::Series, Duration::ZERO, None)],
+                1,
             )
-            .expect("构建首页")
+            .expect("写条目");
+        }
+        let env = Env {
+            data_dir: dir.path().to_path_buf(),
+            credentials: CredentialMode::Memory,
         };
+        let local = crate::local::Local::open(&env, None).expect("打开状态目录");
+
         // 还没有缓存任何一季的集：保持不显示按钮。
-        let home = build();
+        let home = local.home(None).expect("构建首页");
         assert!(!home.hero_playable());
         assert_eq!(
             home.hero.as_ref().and_then(|hero| hero.play_target.clone()),
@@ -1638,10 +1623,13 @@ mod tests {
         let mut second = item("h-1-2", "", MediaKind::Episode, Duration::ZERO, Some(2700));
         second.index_number = Some(2);
         second.parent_id = Some(ItemId::new("h-1"));
-        db.upsert_items(&server.info.id, &[season, first, second], 1)
+        local
+            .db
+            .upsert_items(&server.info.id, &[season, first, second], 1)
             .expect("写季 / 集");
 
-        let home = build();
+        // 写条目推进了内容代次 → hero 目标重算一次。
+        let home = local.home(None).expect("构建首页");
         let hero = home.hero.as_ref().expect("hero");
         assert!(home.hero_playable(), "缓存里有集时剧集 hero 要有播放入口");
         assert_eq!(hero.play_target.as_deref(), Some("h-1-1"));

@@ -3514,7 +3514,9 @@ fn play_episode(ui: &AppWindow, state: &Rc<RefCell<State>>, item_id: &str) -> bo
                         .iter()
                         .any(|episode| episode.item_id == item_id)
             }
-            // 首页 hero（首页没有加载选集，可播目标就是 hero 上带下来的那一集）。
+            // 首页 hero（首页没有加载选集）：校验依据是 `nova-app` 从**这部剧自己的
+            // 缓存集**里算出、随首页视图下发的 `hero.play_target`——目标必须与它
+            // 完全相等；界面数据过期 / 被别的页面改过时一律拒绝。
             Some(Route::Home) | None => state
                 .home
                 .hero

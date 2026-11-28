@@ -14,7 +14,6 @@
 //! - 过滤与排序留在 SQL 侧（可以走索引），不用把整张表读进内存再筛。
 
 use rusqlite::{Connection, OptionalExtension, params};
-use std::time::Duration;
 
 use nova_core::{ItemId, MediaItem, MediaKind, ServerId};
 
@@ -60,38 +59,34 @@ impl Database {
             }
         }
         tx.commit()?;
+        self.bump_content_generation();
         Ok(())
     }
 
-    /// 只更新一条条目的观看状态（`played` / 续播点），返回是否找到了这个条目。
+    /// 用服务端回拉的条目更新一条本地条目的**观看状态**，返回是否找到了这个条目。
     ///
-    /// 退出播放时把刚看到的续播点写回本地（与服务端上报同一个位置与「看完」判定）：
-    /// 返回详情页时集行进度 / hero 文案直接从缓存读，离线也成立。`payload` 是读取
-    /// 的唯一来源，必须一起重写；`updated_at` 不动（见 [`schema::SQL_UPDATE_RESUME`]）。
-    pub fn set_resume_position(
-        &self,
-        server_id: &ServerId,
-        id: &ItemId,
-        resume: Duration,
-        played: bool,
-    ) -> Result<bool> {
-        let Some(mut item) = self.item(server_id, id)? else {
-            return Ok(false);
-        };
-        item.user_data.resume_position = resume;
-        item.user_data.played = played;
-        let payload = codec::encode(&item)?;
+    /// 续播点由服务端按它自己的阈值裁剪（默认低于 5% 不存、到 90% 标记已看，管理员
+    /// 可改），本地没法复刻，所以退出播放后不自己写续播点：等 `Exit` 上报确认送达，
+    /// 再 `item()` 回拉一次，用这个函数写回。`payload` 是读取的唯一来源，必须一起
+    /// 重写；`updated_at` **不动**（它是「最近添加」的排序键，看一部片不该让它排到
+    /// 最前）。只更新已存在的行：详情接口的 `ParentId` 是物理父项，不能靠它新建 / 改
+    /// 库归属。
+    pub fn update_item_watch_state(&self, server_id: &ServerId, item: &MediaItem) -> Result<bool> {
+        let payload = codec::encode(item)?;
         let conn = self.conn()?;
         let updated = conn.execute(
-            schema::SQL_UPDATE_RESUME,
+            schema::SQL_UPDATE_WATCH_STATE,
             params![
                 server_id.as_str(),
-                id.as_str(),
-                if played { 1_i64 } else { 0_i64 },
-                codec::millis(Some(resume)),
+                item.id.as_str(),
+                if item.user_data.played { 1_i64 } else { 0_i64 },
+                codec::millis(Some(item.user_data.resume_position)),
                 payload,
             ],
         )?;
+        if updated > 0 {
+            self.bump_content_generation();
+        }
         Ok(updated > 0)
     }
 
@@ -459,6 +454,9 @@ impl Database {
             }
         }
         tx.commit()?;
+        if removed > 0 {
+            self.bump_content_generation();
+        }
         Ok(removed)
     }
 

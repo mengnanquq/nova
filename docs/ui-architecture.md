@@ -479,9 +479,11 @@ model，库行按 `library_id` 匹配，所以行内 `PosterCard` 实例不会�
 
 **首页 hero 的播放入口用同一个判据。** hero 取的是「继续观看 / 最近添加」的第一条，
 可能是剧集：电影 / 单集的 `CardView.playable` 由 `card_view` 按
-`item.kind.is_playable()` 填写；剧集由 `views::home_view` 从**缓存**里读出默认季的集、
-按同一份 `views::series_play_target` 算出下一集，再填 `playable` /
+`item.kind.is_playable()` 填写；剧集由 `Local::home` 的 `fill_hero_play` 从**缓存**里
+读出默认季的集、按同一份 `views::series_play_target` 算出下一集，再填 `playable` /
 `play_target` / `play_label`（首页不加载选集，缓存里没有集时保持不显示按钮，**不联网拉**）。
+结果按 `(剧集 id, Database::content_generation())` 缓存：每次搜索输入 / 切标签重建
+首页时命中缓存，只有条目真的写 / 删过（刷新、切季、退出播放回拉）才重算一次。
 `HomeView::hero_playable()` 汇总给 `HomeData.hero-playable`，`HomeData.hero-play-label`
 带出按钮文案。false 时 `home.slint` 里「▶ 播放」整个不实例化、不登记 `home.hero.play`，
 hero 按钮行只剩「更多信息」；`pages::app` 的 `hero_slots` 随之变成 `1`，焦点只落在
@@ -514,18 +516,34 @@ hero 按钮行只剩「更多信息」；`pages::app` 的 `hero_slots` 随之变
 **只看当前已加载的那一季**（本轮不调 NextUp）：上一季全部看完时不会跳到下一季；这是
 已知限制，已记进 `.claude/pipeline/backlog.md` 的「NextUp 跨季」。
 
+**续播点以服务端为准后，“同一集一直显示继续”基本消失**：Emby / Jellyfin 会在接近片尾
+（默认 90%）时清掉续播点，下一集规则随之落到「第一个未看完 / 下一集」；本地不再自己写
+续播点，所以不会出现“本地留着一个服务端已经清掉的续播点”的情况。集没有 `RunTimeTicks`
+（部分 Emby 响应）时仍只能靠续播点判断“有进度”，但那个续播点本身由服务端维护。
+
 点击 / `Enter` 的路径（`app.slint` 详情页的 `play` 回调）：`play_target != item-id` 时走
 `play-episode`（即 `play_episode`，归属校验 + 不做 R7-D3 的路由纠正）；否则仍走
 `play-item`（电影 / 单集，保留路由纠正）。首页剧集 hero 的按钮同样走 `play_episode`。
 
-**返回后刷新**：`Player::end_session`（退出播放页 / 换片）把这次的续播点用
-`Database::set_resume_position` 写回本地 `items` 表（只改 `played` / `resume_ms` /
-`payload`，不动 `updated_at`——那是「最近添加」的排序键），位置与「看完」判定来自
-`build_progress()`，与上报服务端的是同一份。`Shell::exit_player` 随后按**导航栈顶下面
-那一层**的 `Detail{item_id}`（剧集播放时是剧集、电影是电影）从缓存重建详情与选集，
-代次 +1 让起播时那次 `spawn_detail` 的旧快照作废。所以返回详情页时集行进度与 hero 文案
-立刻反映刚才看到的位置，离线也成立；不额外发一次联网详情刷新（服务端此刻可能还没收到
-刚提交的 `Exit` 进度）。
+**返回后刷新（以服务端为准）**：续播点由 Emby / Jellyfin 按服务端配置裁剪（默认低于
+5% 不存、到 90% 标记已看，管理员可改），本地没法复刻，所以退出播放**不自己写续播点**。
+`Player::end_session(SessionEnd::Exit)` 用上报 worker 的 oneshot
+（`Progress::submit_exit_and_wait`）等这一次 `Exit`（`report` + `stop`）真正处理完
+——不是 sleep，也不只看补发队列：
+
+- **确认送达**（`ReportOutcome::Sent` + `stop` 成功 + 补发队列清空）→
+  `Shell::exit_player` 在后台 `provider.item(正在播的条目)` 回拉一次，用
+  `Local::refresh_item_watch_state` / `Database::update_item_watch_state` **只更新观看
+  状态**（`played` / `resume_ms` / `payload`，不动 `updated_at`——那是「最近添加」的
+  排序键），成功后按当前路由从缓存重建详情与首页。
+- **离线 / 超时 / 进度进了补发队列** → **不回拉**（服务端还没存下新值，读回来只会是
+  旧续播点），只按本地缓存重建，并记一条 info 说明原因。离线播放的进度要等下次联网
+  刷新才显示；上报队列照样会补发。
+- 重建详情按**导航栈顶下面那一层**的 `Detail{item_id}`（剧集播放时是剧集、电影是
+  电影）；多季剧集保留 `state.series.selected`（`series_episodes_selected`），播完
+  第 3 季不会跳回第 1 季。栈是 `[Home, Player]`（首页 hero 起播）时同时重建首页
+  hero / 「继续观看」。代次 +1 让起播时那次 `spawn_detail` 的旧快照作废。
+- 真机 / 测试按 4 秒试播核对：服务端把续播点裁成 0，本地回拉后也是 0（与服务端一致）。
 
 ### 选集数据流（季 / 集从哪来）
 

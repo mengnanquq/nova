@@ -4,6 +4,7 @@
 //! 数据库句柄、连接配置与迁移。
 
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -30,6 +31,11 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 /// 错误而不是 panic；迁移在事务内执行，失败即回滚，不会留下半迁移状态。
 pub struct Database {
     conn: Mutex<Connection>,
+    /// 条目内容的代次：每次写 / 删条目 +1。
+    ///
+    /// 上层用它做「缓存没变就不重算」的键（例如首页 hero 的下一集：每次搜索输入、
+    /// 切标签都会重建首页，但季 / 集没变时结果必然相同）。
+    generation: AtomicU64,
 }
 
 impl std::fmt::Debug for Database {
@@ -68,7 +74,18 @@ impl Database {
         migrate(&mut conn, path)?;
         Ok(Self {
             conn: Mutex::new(conn),
+            generation: AtomicU64::new(0),
         })
+    }
+
+    /// 条目内容的代次：每次写 / 删条目 +1（只用于缓存失效，不保证跨进程持久）。
+    pub fn content_generation(&self) -> u64 {
+        self.generation.load(Ordering::Relaxed)
+    }
+
+    /// 写 / 删条目之后调用，让按代次缓存的视图失效。
+    pub(crate) fn bump_content_generation(&self) {
+        self.generation.fetch_add(1, Ordering::Relaxed);
     }
 
     /// 借用连接。公开 API 只暴露具体方法，连接本身不外流。
@@ -170,6 +187,50 @@ mod tests {
 
     use super::*;
     use crate::codec;
+
+    /// 条目内容代次：每次写 / 删条目都要推进（上层用它做「缓存没变就不重算」的键）。
+    #[test]
+    fn content_generation_advances_on_item_writes() {
+        use nova_core::{AuthState, Language, ServerId, ServerInfo, ServerKind};
+
+        let db = Database::open_in_memory().expect("内存库");
+        let server = ServerInfo {
+            id: ServerId::new("srv-gen"),
+            kind: ServerKind::Jellyfin,
+            name: "测试".to_owned(),
+            base_url: "http://127.0.0.1:8096".to_owned(),
+            version: None,
+            user_id: None,
+            auth: AuthState::Unauthorized,
+            metadata_language: Language::undetermined(),
+        };
+        db.upsert_server(&server, 1).expect("写服务器");
+        let start = db.content_generation();
+        let item = MediaItem {
+            id: ItemId::new("m-gen"),
+            kind: MediaKind::Movie,
+            title: "条目".to_owned(),
+            sort_title: "条目".to_owned(),
+            original_title: None,
+            year: None,
+            overview: None,
+            genres: Vec::new(),
+            runtime: None,
+            parent_id: None,
+            index_number: None,
+            index_number_end: None,
+            child_count: None,
+            images: ImageSet::default(),
+            user_data: UserData::default(),
+        };
+        db.upsert_items(&server.id, &[item], 1).expect("写条目");
+        let after_upsert = db.content_generation();
+        assert!(after_upsert > start, "写条目要推进代次");
+
+        db.delete_items(&server.id, &[ItemId::new("m-gen")])
+            .expect("删条目");
+        assert!(db.content_generation() > after_upsert, "删条目也要推进代次");
+    }
 
     /// v2 旧库一路升到最新版本：`libraries` 表要建出来，旧数据一条不能丢。
     ///

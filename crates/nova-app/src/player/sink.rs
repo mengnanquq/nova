@@ -15,8 +15,10 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use nova_core::{PlaybackProgress, UserPreferences};
+#[cfg(test)]
+use nova_playback::FlushOutcome;
 use nova_playback::{
-    Clock, FlushOutcome, ProgressReporter, ProgressSink, ProgressTrigger, ReportError, SystemClock,
+    Clock, ProgressReporter, ProgressSink, ProgressTrigger, ReportError, ReportOutcome, SystemClock,
 };
 use nova_provider::{MediaProvider, ProviderError};
 use tokio::runtime::Handle;
@@ -266,7 +268,13 @@ enum Command {
     Submit(ProgressTrigger, PlaybackProgress),
     /// 恢复播放：放行下一次 `Tick`（不计上报间隔）。
     Release,
-    /// 退出前尽力补发，结果通过 oneshot 回来。
+    /// 退出播放：报 `Exit` + `stop`，把「进度是否真的落到服务端」通过 oneshot 回来。
+    ///
+    /// `Flush` 只知道补发队列清空没有，看不出**这一次** `Exit` 的 `report` / `stop`
+    /// 有没有被服务端接受；回拉服务端续播点必须等这两个请求都有结果。
+    ExitAndWait(PlaybackProgress, oneshot::Sender<bool>),
+    /// 退出前尽力补发，结果通过 oneshot 回来（只有测试用它观测补发结果）。
+    #[cfg(test)]
     Flush(oneshot::Sender<FlushOutcome>),
     /// 进程退出：落盘后结束任务。
     Shutdown,
@@ -407,6 +415,27 @@ impl Progress {
                             }
                         }
                     }
+                    Command::ExitAndWait(progress, reply) => {
+                        let outcome = reporter
+                            .submit(sink.as_ref(), ProgressTrigger::Exit, &progress)
+                            .await;
+                        worker_gate.schedule(progress.session_seq, reporter.next_tick_at());
+                        let stopped = match sink.stop(&progress).await {
+                            Ok(()) => true,
+                            Err(error) => {
+                                tracing::warn!(?error, "结束会话上报失败（续播点可能不准）");
+                                false
+                            }
+                        };
+                        // 失败项落盘（与退出前的 Flush 同一个动作），但**不**把补发成功
+                        // 当成“这一次 Exit 已经送达”。
+                        let flushed = reporter.flush(sink.as_ref()).await;
+                        let reported = matches!(outcome, ReportOutcome::Sent)
+                            && stopped
+                            && flushed.failed == 0
+                            && flushed.queued == 0;
+                        let _ = reply.send(reported);
+                    }
                     Command::Release => {
                         // 只放行 reporter，不动界面侧门控：同一个边沿上已经由
                         // `TickGate::release` 放行过，随后那一条 `Submit(Tick, ..)`
@@ -416,6 +445,7 @@ impl Progress {
                         // 不要把那一拍改回 `tick_due` 门控。
                         reporter.release_once();
                     }
+                    #[cfg(test)]
                     Command::Flush(reply) => {
                         let outcome = reporter.flush(sink.as_ref()).await;
                         // 接收端可能已经不等了（超时），忽略发送失败。
@@ -474,6 +504,38 @@ impl Progress {
         sent
     }
 
+    /// 退出播放：提交一次 `Exit`（含 `stop`）并**等它真正处理完**，返回服务端是否
+    /// 接受了这条进度与结束会话请求。
+    ///
+    /// 判据在 worker 里（[`Command::ExitAndWait`]）：`report` 必须是 `Sent`、`stop`
+    /// 必须成功、补发队列必须清空。`false` 表示没有上报通道（离线 / 进程退出中）、
+    /// 超时、或进度进了补发队列——这时**不能**回拉服务端续播点，否则会拿回旧值。
+    ///
+    /// 等待有界（[`FLUSH_TIMEOUT`]）：用户在等页面退出，卡一下可以接受。
+    pub(crate) fn submit_exit_and_wait(&self, progress: PlaybackProgress) -> bool {
+        let Some(commands) = &self.commands else {
+            return false;
+        };
+        let (reply, wait) = oneshot::channel();
+        if commands
+            .send(Command::ExitAndWait(progress, reply))
+            .is_err()
+        {
+            return false;
+        }
+        match self
+            .runtime
+            .block_on(async { tokio::time::timeout(FLUSH_TIMEOUT, wait).await })
+        {
+            Ok(Ok(reported)) => reported,
+            Ok(Err(_)) => false,
+            Err(_) => {
+                tracing::warn!("退出播放的进度上报超时，跳过服务端回拉（避免读到旧续播点）");
+                false
+            }
+        }
+    }
+
     /// 现在值得提交一条定时进度（[`ProgressTrigger::Tick`]）吗。
     ///
     /// 播放器的每拍（8ms）都问一次。不到上报间隔 / 补发退避到期的时刻，
@@ -502,6 +564,7 @@ impl Progress {
     ///
     /// **只给离开播放页 / 进程退出用**：它 `block_on` 在界面线程上。换片
     /// （[`Player::begin`](crate::player::Player)）只 `submit`，不等补发。
+    #[cfg(test)]
     pub(crate) fn flush(&self) -> Option<FlushOutcome> {
         #[cfg(test)]
         self.flushes.fetch_add(1, Ordering::SeqCst);

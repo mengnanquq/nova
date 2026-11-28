@@ -166,6 +166,11 @@ pub fn home_data(view: &HomeView, images: &ImageStore, previous: Option<&HomeDat
             .and_then(|hero| hero.play_label.clone())
             .unwrap_or_else(|| "播放".to_owned())
             .into(),
+        // 剧集 hero 的文案带集号（按钮要跟文案变宽）；电影 / 单集是默认「播放」。
+        hero_play_episode: view
+            .hero
+            .as_ref()
+            .is_some_and(|hero| hero.play_label.is_some()),
         continue_watching: reuse_model(
             previous.map(|previous| &previous.continue_watching),
             view.continue_watching

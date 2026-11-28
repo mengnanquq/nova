@@ -1116,9 +1116,9 @@ export component HomePage inherits Rectangle {
                             if (root.data.hero-playable) : Rectangle {
                                 // 剧集 hero 的文案是「播放 / 继续 第X季第Y集」，比默认的
                                 // 「播放」长；按钮宽度跟文案走（同详情页的播放按钮）。
-                                width: root.data.hero-play-label == "播放"
-                                    ? Theme.play-button-width
-                                    : hero-play-text.preferred-width + Theme.space-5;
+                                width: root.data.hero-play-episode
+                                    ? hero-play-text.preferred-width + Theme.space-5
+                                    : Theme.play-button-width;
                                 height: Theme.button-primary-height;
                                 // 官方 Hawkins `Button-BorderRadius: 0.25rem` = 4px。
                                 border-radius: Theme.radius-button;

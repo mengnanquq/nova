@@ -1711,8 +1711,12 @@ impl Player {
     /// `session.position()` 为 0 时的兜底，结果是两边都可能被污染（界面读数基于节流
     /// 推送的视图，缓冲期它就是上一部片子的位置或 0）。现在只提交
     /// `Session::reportable_position()`：本次打开还没出过画面就一条也不发。
-    pub(crate) fn exit(&mut self, _ui_position: Duration) {
-        self.end_session(SessionEnd::Exit);
+    ///
+    /// 返回值：退出这一次的进度（`Exit` + `stop`）是否**真的**被服务端接受了。
+    /// `false` = 没上报通道 / 超时 / 进了补发队列。上层据此决定要不要回拉服务端
+    /// 续播点（失败时回拉会拿到旧值）。
+    pub(crate) fn exit(&mut self, _ui_position: Duration) -> bool {
+        let reported = self.end_session(SessionEnd::Exit);
         // 会话级的错误也属于这次播放：退出播放页必须一并收尾。只 `session.reset()`
         // 不够——起播早退（没有服务器 / 条目不在缓存）走的是 `fail()` 设置的
         // `self.error`，不清理就会一直被调试通道读成「当前错误」，进另一个条目的
@@ -1742,6 +1746,7 @@ impl Player {
         view.reset_session();
         self.pending_view = Some(view);
         self.dirty = true;
+        reported
     }
 
     /// 结束当前会话：停引擎、提交一次 `Exit` 进度（服务端据此把续播点落盘并收到
@@ -1749,7 +1754,7 @@ impl Player {
     ///
     /// 退出播放页（[`Player::exit`]）与换片（[`Player::begin`] 里已有会话）都走这里。
     /// 换片以前只 `session.reset()`：旧会话最后一段进度既没提交，服务端也收不到 `stop`。
-    fn end_session(&mut self, how: SessionEnd) {
+    fn end_session(&mut self, how: SessionEnd) -> bool {
         // **顺序**：先停引擎再提交进度。
         //
         // 以前是「提交 → 有界等待补发 → pause」：换片时界面线程被 `flush()` 的
@@ -1757,75 +1762,47 @@ impl Player {
         let runtime = self.runtime.clone();
         self.host.borrow_mut().pause(&runtime);
 
-        // `submitted` 才是"本次退出有没有把进度交给上报队列"；下面的 `flushed` 只是
-        // 补发队列（之前没发出去的）这次发出去了几条。旧日志把补发条数写成 `sent`，
-        // 正常（无需补发）时永远是 0，被误读成"退出时没有上报进度"。
-        let submitted = if let Some(progress) = self.build_progress() {
-            // 本地缓存先写回（与服务端上报同一个位置 / 同一个「看完」判定）：
-            // 返回详情页时集行进度与 hero 文案立刻反映刚才看到的位置，离线也成立。
-            self.persist_resume(&progress);
-            // `Exit` 交给 worker 就是 fire-and-forget：worker 收到后会先 `stop`
-            // 再自己补发积压的队列（`ProgressReporter::submit` 对 `Exit` 会 drain），
-            // 所以换片路径不需要界面线程在这里等。
-            self.progress.submit(ProgressTrigger::Exit, progress)
-        } else {
-            false
-        };
-        match how {
-            // 离开播放页：这一次**有界**等待（`FLUSH_TIMEOUT`）能把补发文件落盘，
-            // 用户在等页面退出，卡一下可以接受。
-            SessionEnd::Exit => {
-                if let Some(outcome) = self.progress.flush() {
-                    tracing::info!(
-                        submitted,
-                        flushed = outcome.sent,
-                        failed = outcome.failed,
-                        queued = outcome.queued,
-                        "结束播放会话：补发进度"
-                    );
+        let progress = self.build_progress();
+        let reported = match how {
+            // 离开播放页：**有界等待**这一次 `Exit`（`report` + `stop`）真正处理完，
+            // 完成信号是 worker 的 oneshot（不是 sleep，也不是只看补发队列）。
+            // 续播点由服务端按它自己的阈值裁剪，本地无法复刻，所以这里不写本地缓存；
+            // 上层拿到 `true` 后再回拉一次 `item()`，以服务端为准。
+            SessionEnd::Exit => match progress {
+                Some(progress) => {
+                    let reported = self.progress.submit_exit_and_wait(progress);
+                    if reported {
+                        tracing::info!("结束播放会话：退出进度已送达服务端");
+                    } else {
+                        tracing::info!("结束播放会话：退出进度未确认送达，跳过服务端回拉");
+                    }
+                    reported
                 }
-            }
-            // 换片：界面线程一秒都不能停——用户在等着看新片。
+                None => false,
+            },
+            // 换片：界面线程一秒都不能停——用户在等着看新片。`Exit` 交给 worker 就是
+            // fire-and-forget（worker 会先 `stop` 再补发积压），不回拉、不等待。
             SessionEnd::Switch => {
+                let submitted = progress
+                    .map(|progress| self.progress.submit(ProgressTrigger::Exit, progress))
+                    .unwrap_or(false);
                 tracing::debug!(
                     submitted,
                     "结束播放会话：进度已交给上报 worker（换片不等待补发）"
                 );
+                false
             }
-        }
+        };
         self.session.reset();
+        reported
     }
 
     /// 进程退出前的收尾（落盘补发文件）。
     pub(crate) fn shutdown(&mut self) {
         if let Some(progress) = self.build_progress() {
-            self.persist_resume(&progress);
             self.progress.submit(ProgressTrigger::Exit, progress);
         }
         self.progress.shutdown();
-    }
-
-    /// 把这次会话的续播点写回本地缓存（读的是 `items` 表的同一条条目）。
-    ///
-    /// 只改观看状态（`played` / `resume_ms` / `payload`），不动 `updated_at`：
-    /// 那是「最近添加」的排序键。写完详情页就能从缓存重建成新进度（见
-    /// `Shell::refresh_detail_after_playback`），不必等服务端下一次刷新。
-    fn persist_resume(&self, progress: &PlaybackProgress) {
-        let Some(server) = self.local.server_id() else {
-            return;
-        };
-        let resume = if progress.played {
-            Duration::ZERO
-        } else {
-            progress.position
-        };
-        if let Err(error) =
-            self.local
-                .db
-                .set_resume_position(&server, &progress.item_id, resume, progress.played)
-        {
-            tracing::warn!(%error, item = progress.item_id.as_str(), "写回本地续播点失败");
-        }
     }
 
     // ---- 内部 ----
@@ -2031,10 +2008,21 @@ impl Player {
         self.session.handle(EngineEvent::FirstFrame);
     }
 
+    /// 测试：替换进度上报句柄（回拉顺序 / 失败分支要用假 sink 观测 `Exit`）。
+    #[cfg(test)]
+    pub(crate) fn use_progress_for_test(
+        &mut self,
+        local: &Arc<Local>,
+        runtime: &tokio::runtime::Handle,
+        sink: Arc<dyn nova_playback::ProgressSink>,
+    ) {
+        self.progress = sink::Progress::for_test(local, runtime, sink);
+    }
+
     /// 测试：开一个有**起播目标**与给定位置的占位会话。
     ///
-    /// `build_progress()` 需要 `target` 才能产出进度（本地续播点写回、上报都用它），
-    /// 所以“退出播放写回本地”的回归测试要能构造出这个状态。
+    /// `build_progress()` 需要 `target` 才能产出进度（进度上报用它），所以“退出播放
+    /// 上报完再回拉服务端观看状态”的回归测试要能构造出这个状态。
     #[cfg(test)]
     pub(crate) fn start_session_at_for_test(
         &mut self,

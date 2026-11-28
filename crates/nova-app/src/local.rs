@@ -27,6 +27,9 @@ use nova_secrets::CredentialStore;
 
 /// 「首页」标签的哨兵 id（与真实库 id 不会冲突）。
 pub const HOME_TAB_ID: &str = "@home";
+
+/// 首页 hero 下一集的缓存：`(剧集 id, 条目代次, 目标 / 文案)`。
+type HeroPlayCache = Option<(String, u64, Option<(String, String)>)>;
 use nova_storage::{Database, StoredServer};
 use nova_ui::{
     DetailView, HomeView, ImageKey, LibraryTab, LibraryView, PlayerShellView, SearchView,
@@ -65,6 +68,12 @@ pub struct Local {
     /// 状态变化回调（窗口模式用它把新状态投给界面）。
     status_listener: Mutex<Option<StatusListener>>,
     libraries: Mutex<Vec<Library>>,
+    /// 首页 hero 下一集的缓存（见 [`HeroPlayCache`]）。
+    ///
+    /// 首页在每次搜索输入 / 切标签时都会重建，季 / 集的查询与续播规则不必每次都算；
+    /// 代次由 `Database` 在写 / 删条目时推进（刷新、切季、退出播放回拉都会推），
+    /// 所以只会在数据真的变了之后重算一次。
+    hero_play: Mutex<HeroPlayCache>,
 }
 
 /// 状态变化回调：参数是刚刚生效的 [`Status`]。
@@ -167,6 +176,7 @@ impl Local {
             status: Mutex::new(status),
             status_listener: Mutex::new(None),
             libraries: Mutex::new(libraries),
+            hero_play: Mutex::new(None),
         })
     }
 
@@ -263,16 +273,68 @@ impl Local {
         let status = self.status();
         let tabs = self.tabs();
         match self.server() {
-            Some(server) => Ok(views::home_view(
-                &self.db,
-                &server.info.id,
-                &self.preferences,
-                &status,
-                tabs,
-                search,
-            )?),
+            Some(server) => {
+                let mut view = views::home_view(
+                    &self.db,
+                    &server.info.id,
+                    &self.preferences,
+                    &status,
+                    tabs,
+                    search,
+                )?;
+                self.fill_hero_play(&mut view);
+                Ok(view)
+            }
             None => Ok(HomeView::empty(tabs)),
         }
+    }
+
+    /// 剧集 hero 的播放入口：从缓存里按 [`views::series_play_target`] 算下一集。
+    ///
+    /// 结果按 `(剧集 id, 条目代次)` 缓存：搜索输入 / 切标签重建首页时命中缓存，
+    /// 不重复查季 / 集。缓存代次变了（刷新、切季、退出播放回拉）才重算一次。
+    /// 电影 / 单集的 `playable` 已经是 `true`，不碰。
+    fn fill_hero_play(&self, view: &mut HomeView) {
+        let Some(hero) = view.hero.as_mut() else {
+            return;
+        };
+        if hero.playable {
+            return;
+        }
+        let series_id = hero.item_id.clone();
+        let Some((target, label)) = self.hero_play_target(&series_id) else {
+            return;
+        };
+        hero.playable = true;
+        hero.play_target = Some(target);
+        hero.play_label = Some(label);
+    }
+
+    fn hero_play_target(&self, series_id: &str) -> Option<(String, String)> {
+        let generation = self.db.content_generation();
+        if let Ok(cached) = self.hero_play.lock()
+            && let Some((id, cached_generation, target)) = cached.as_ref()
+            && id == series_id
+            && *cached_generation == generation
+        {
+            return target.clone();
+        }
+        let target = match self.series_episodes(series_id) {
+            Ok(Some(series)) => views::series_play_target(
+                &series.episodes,
+                series.selected_index,
+                &self.preferences,
+            ),
+            Ok(None) => None,
+            Err(error) => {
+                tracing::warn!(%error, "读取首页 hero 的选集缓存失败");
+                None
+            }
+        };
+        if let Ok(mut cached) = self.hero_play.lock() {
+            *cached = Some((series_id.to_owned(), generation, target.clone()));
+        }
+        target
     }
 
     /// 用缓存构建媒体库页。
@@ -447,6 +509,21 @@ impl Local {
             nova_storage::unix_now(),
         )?;
         self.db.upsert_sources(&server.info.id, sources)?;
+        Ok(())
+    }
+
+    /// 退出播放后回拉服务端观看状态：只更新缓存里这条条目的观看状态。
+    ///
+    /// 续播点以服务端裁剪后的值为准（本地不自己写，见
+    /// `Database::update_item_watch_state`）；`updated_at` 不动，所以「最近添加」的
+    /// 排序不会被一次播放打乱。条目不在缓存里时是空操作（详情接口的 `ParentId` 是
+    /// 物理父项，不能靠它新建条目 / 改库归属）。
+    pub fn refresh_item_watch_state(&self, item: &MediaItem) -> Result<(), AppError> {
+        let Some(server) = self.server() else {
+            return Ok(());
+        };
+        let item = keep_library_membership(&self.db, &server.info.id, item);
+        self.db.update_item_watch_state(&server.info.id, &item)?;
         Ok(())
     }
 

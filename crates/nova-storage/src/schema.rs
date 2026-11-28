@@ -168,11 +168,11 @@ ON CONFLICT(server_id, id) DO UPDATE SET
     updated_at   = excluded.updated_at
 ";
 
-/// 只更新观看状态（`played` / `resume_ms`），**不动** `updated_at`。
+/// 只更新观看状态（`played` / `resume_ms` / `payload`），**不动** `updated_at`。
 ///
-/// 退出播放时把刚看到的续播点写回本地缓存（与服务端上报同一个位置）。`updated_at`
-/// 是「最近添加」的排序键，看一部片不该让它在首页跳到最前。
-pub(crate) const SQL_UPDATE_RESUME: &str = "
+/// 退出播放后把服务端回拉的观看状态写回本地（续播点以服务端裁剪结果为准）。
+/// `updated_at` 是「最近添加」的排序键，看一部片不该让它在首页跳到最前。
+pub(crate) const SQL_UPDATE_WATCH_STATE: &str = "
 UPDATE items SET played = ?3, resume_ms = ?4, payload = ?5
 WHERE server_id = ?1 AND id = ?2
 ";

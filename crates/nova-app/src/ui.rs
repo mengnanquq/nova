@@ -127,6 +127,9 @@ enum UiMessage {
     AddServer(Box<Result<ConnectedServer, AddServerError>>),
     /// 连接状态变了（例如一次真实 401 刚把会话标成过期）。
     Status(Status),
+    /// 退出播放后的收尾：`Exit` 进度已确认送达（或确认失败），服务端回拉的观看状态
+    /// 已写回缓存。处理时按当前路由从缓存重建首页 / 详情（保留选集里选中的季）。
+    PlaybackSettled,
 }
 
 /// 挂起的一次窗口自截。
@@ -249,6 +252,12 @@ pub(crate) struct Shell {
     /// 切季没有取消机制：连续点季 1、季 2 时季 1 的响应可能后到，用它比对丢弃，
     /// 否则 `selected` 会被改回季 1，面板上高亮的季与集列表对不上。
     season_request: RefCell<Option<(String, String)>>,
+    /// 测试：替换退出播放后回拉观看状态用的 provider（生产走 `Local` 的 provider）。
+    ///
+    /// 回拉要求“`Exit` 已确认送达”，顺序与失败分支都要能用假 provider 断言，
+    /// 而 `Local` 里放的是具体 `Provider`（不可注入）。
+    #[cfg(test)]
+    refetch_provider: RefCell<Option<Arc<dyn MediaProvider>>>,
 }
 
 /// 跨线程消息通道：队列 + 唤醒事件循环用的弱窗口句柄。
@@ -377,6 +386,8 @@ pub fn run_window(
         detail_generation: RefCell::new(0),
         fetch_warn: Arc::new(WarnThrottle::default()),
         season_request: RefCell::new(None),
+        #[cfg(test)]
+        refetch_provider: RefCell::new(None),
     });
     SHELL.with(|slot| {
         *slot.borrow_mut() = Some(Rc::clone(&shell));
@@ -880,46 +891,135 @@ impl Shell {
     /// [`Shell::player_live`] 会被刷成 `false`：`has_player()` / `live_player_view()`
     /// 不再把 `session 已收尾` 的播放器当成一个正在播的会话（复审 🟡1）。
     fn exit_player(&self, position: std::time::Duration) {
-        self.with_player(move |player| player.exit(position));
+        // 正在播的条目（栈顶 `Player{item}`）：`Exit` 确认送达后回拉的是它。
+        let played = match self.app.current_route() {
+            Some(Route::Player { item_id }) | Some(Route::Detail { item_id }) => Some(item_id),
+            _ => None,
+        };
+        // 退出时**等这一次 `Exit`（进度 + stop）真正处理完**（`Player::exit` 的
+        // 返回值来自上报 worker 的 oneshot，不是 sleep）。
+        let reported = Rc::new(Cell::new(false));
+        let flag = Rc::clone(&reported);
+        self.with_player(move |player| flag.set(player.exit(position)));
         self.timer.stop();
         // 播放页退场：停止往窗口画 mpv，否则回到首页会是最后一帧视频。
         self.host.borrow_mut().set_player_active(false);
-        // 返回详情页前刷新：退出时 `Player::end_session` 已把续播点写回本地缓存，
-        // 这里从缓存重建详情（集行进度 + hero 文案），不必等下一次联网刷新。
-        self.refresh_detail_after_playback();
+        let reported = reported.get();
+        if !reported {
+            // 离线 / 超时 / 进度进了补发队列：**不回拉**——服务端还没存下新续播点，
+            // 读回来只会是旧值。本地也不再自己写续播点（续播点以服务端裁剪后的值为准），
+            // 所以离线播放的进度要等下次联网刷新才显示；上报队列照样会补发。
+            tracing::info!(
+                item = played.as_deref().unwrap_or("-"),
+                "退出播放的进度未确认送达，跳过服务端回拉（按缓存重建）"
+            );
+            self.finish_playback_refresh();
+            return;
+        }
+        let Some(played) = played else {
+            self.finish_playback_refresh();
+            return;
+        };
+        #[cfg(test)]
+        let injected = self.refetch_provider.borrow().clone();
+        #[cfg(not(test))]
+        let injected: Option<Arc<dyn MediaProvider>> = None;
+        let Some(provider) =
+            injected.or_else(|| online_provider(&self.local.status(), self.local.provider_dyn()))
+        else {
+            // 上报刚确认送达却拿不到 provider（状态刚好变了）：退回缓存重建。
+            self.finish_playback_refresh();
+            return;
+        };
+        // 代次 +1：起播时那次 `spawn_detail` 的旧快照不能盖掉回拉结果。
+        let _ = self.next_detail_generation();
+        let local = Arc::clone(&self.local);
+        let channel = Arc::clone(&self.channel);
+        self.runtime.spawn(async move {
+            let id = ItemId::new(played.clone());
+            match provider.item(&id).await {
+                Ok(item) => {
+                    let build_local = Arc::clone(&local);
+                    let fetch = tokio::task::spawn_blocking(move || {
+                        build_local.refresh_item_watch_state(&item)
+                    })
+                    .await;
+                    match fetch {
+                        Ok(Ok(())) => tracing::debug!(
+                            item = played.as_str(),
+                            "退出播放：已按服务端回拉的观看状态更新缓存"
+                        ),
+                        Ok(Err(error)) => tracing::warn!(
+                            %error,
+                            item = played.as_str(),
+                            "退出播放：写回服务端观看状态失败，沿用缓存"
+                        ),
+                        Err(error) => tracing::warn!(
+                            %error,
+                            item = played.as_str(),
+                            "退出播放：写回任务失败，沿用缓存"
+                        ),
+                    }
+                }
+                Err(error) => tracing::warn!(
+                    item = played.as_str(),
+                    %error,
+                    "退出播放：回拉服务端观看状态失败，沿用缓存"
+                ),
+            }
+            channel.post(UiMessage::PlaybackSettled);
+        });
     }
 
-    /// 退出播放后重建当前条目的详情页。
+    /// 退出播放后的收尾（主线程）：按当前路由从缓存重建首页 / 详情。
     ///
-    /// 为什么不走 `open_detail`：那会再发一次联网详情刷新，服务端此刻可能还没收到
-    /// 刚提交的 `Exit` 进度（上报在 worker 线程上），晚到的旧快照反而会把刚写回的
-    /// 续播点盖掉。这里只读缓存；代次 +1 让起播时那次 `spawn_detail` 的旧结果作废。
-    fn refresh_detail_after_playback(&self) {
-        // 栈顶是 `Player{正在播的条目}`，下面那一层才是返回后要看到的详情页：
-        // 剧集播放时栈顶是**集**、下面一层是**剧集**，要刷新的是后者（集自身的
-        // 详情页单集起播时从来不会出现）。
-        let item_id = {
-            let nav = self.app.navigator();
-            let stack = nav.stack();
-            match stack
-                .len()
-                .checked_sub(2)
-                .and_then(|index| stack.get(index))
-            {
-                Some(Route::Detail { item_id }) => Some(item_id.clone()),
-                _ => None,
-            }
+    /// `#[cfg(test)]` 的回拉分支靠这条消息回到主线程；生产路径同样走它（不联网，
+    /// 回拉的观看状态已经写进缓存）。
+    fn apply_playback_settled(&self) {
+        // 详情：当前在详情页，或还在播放页（`go_back` 还没跑）时重建下面那一层。
+        let detail_id = match self.app.current_route() {
+            Some(Route::Detail { item_id }) => Some(item_id),
+            Some(Route::Player { .. }) => below_detail_id(&self.app),
+            _ => None,
         };
-        // 兜底：已经在详情页（例如调试通道直接收尾会话）时刷新当前条目。
-        let item_id = match item_id {
-            Some(item_id) => item_id,
-            None => match self.app.current_route() {
-                Some(Route::Detail { item_id }) => item_id,
-                _ => return,
-            },
-        };
+        if let Some(item_id) = detail_id {
+            // 多季剧集：重建时必须保留用户选中的季，否则播完第 3 季会跳回第 1 季。
+            let selected = {
+                let state = self.state.borrow();
+                state
+                    .detail
+                    .as_ref()
+                    .filter(|detail| detail.item_id == item_id)
+                    .and_then(|_| state.series.as_ref())
+                    .and_then(|series| series.selected.clone())
+            };
+            self.show_cached_detail(&item_id, selected.as_deref());
+        }
+        // 首页：hero 的「继续观看 / 下一集」也要跟着刷新（栈是 `[Home, Player]`）。
+        let returning_home = matches!(self.app.current_route(), Some(Route::Home) | None)
+            || (matches!(self.app.current_route(), Some(Route::Player { .. }))
+                && below_is_home(&self.app));
+        if returning_home {
+            self.rebuild_home_from_cache();
+        }
+    }
+
+    /// 没有回拉时也要做一次收尾：作废旧详情结果并按缓存重建当前页。
+    fn finish_playback_refresh(&self) {
         let _ = self.next_detail_generation();
-        self.show_cached_detail(&item_id);
+        self.apply_playback_settled();
+    }
+
+    /// 从本地缓存重建首页（hero / 继续观看 / 最近添加），不联网。
+    fn rebuild_home_from_cache(&self) {
+        match self.local.home(None) {
+            Ok(home) => {
+                self.app.set_home(&home);
+                self.prefetch_images(home.image_keys());
+                self.state.borrow_mut().home = home;
+            }
+            Err(error) => tracing::warn!(%error, "退出播放后重建首页失败"),
+        }
     }
 
     /// 退出播放页 / 关窗时的收尾。
@@ -1531,6 +1631,8 @@ impl Shell {
             detail_generation: RefCell::new(0),
             fetch_warn: Arc::new(WarnThrottle::default()),
             season_request: RefCell::new(None),
+            #[cfg(test)]
+            refetch_provider: RefCell::new(None),
         }
     }
 
@@ -2368,22 +2470,29 @@ impl Shell {
             return;
         }
         let generation = self.next_detail_generation();
-        self.show_cached_detail(item_id);
+        self.show_cached_detail(item_id, None);
         self.spawn_detail(item_id.to_owned(), generation);
     }
 
     /// 用本地缓存装配详情页（含选集与 hero 播放按钮），不联网。
     ///
-    /// 入口：`open_detail`（随后再联网刷新）、以及从播放页返回时的
-    /// [`Shell::refresh_detail_after_playback`]（播放器退出时已把续播点写回本地）。
-    fn show_cached_detail(&self, item_id: &str) {
+    /// 入口：`open_detail`（随后再联网刷新），以及退出播放时的
+    /// [`Shell::apply_playback_settled`]（回拉的观看状态已写进缓存，或离线时保持原样）。
+    fn show_cached_detail(&self, item_id: &str, selected_season: Option<&str>) {
         // 季 / 集同样先从缓存取：离线时详情页只能靠这一份（联网后 `spawn_detail`
-        // 会拉季 + 默认季的集再重建）。
-        let series = match self.local.series_episodes(item_id) {
-            Ok(series) => series,
-            Err(error) => {
-                tracing::warn!(%error, "读取选集缓存失败");
-                None
+        // 会拉季 + 默认季的集再重建）。`selected_season` 非空时保留用户选中的季
+        // （退出播放返回 / 重建详情，不能把第 3 季重置成默认季）。
+        let series = {
+            let read = match selected_season {
+                Some(season) => self.local.series_episodes_selected(item_id, Some(season)),
+                None => self.local.series_episodes(item_id),
+            };
+            match read {
+                Ok(series) => series,
+                Err(error) => {
+                    tracing::warn!(%error, "读取选集缓存失败");
+                    None
+                }
             }
         };
         match self.local.detail(item_id) {
@@ -3172,6 +3281,7 @@ fn apply_message(message: UiMessage) {
         UiMessage::Playback(message) => shell.apply_playback(message),
         UiMessage::AddServer(outcome) => shell.apply_add_server(*outcome),
         UiMessage::Status(status) => shell.apply_status(status),
+        UiMessage::PlaybackSettled => shell.apply_playback_settled(),
     }
 }
 
@@ -3317,6 +3427,30 @@ pub(crate) fn accept_season(
     season_id: &str,
 ) -> bool {
     latest.is_some_and(|(series, season)| series == item_id && season == season_id)
+}
+
+/// 导航栈顶下面的路由（播放页返回后要刷新的详情 / 首页就是它）。
+fn route_below_top(app: &App) -> Option<Route> {
+    let nav = app.navigator();
+    let stack = nav.stack();
+    stack
+        .len()
+        .checked_sub(2)
+        .and_then(|index| stack.get(index))
+        .cloned()
+}
+
+/// 栈顶下面的详情页条目 id（剧集播放时栈顶是集、下面一层是剧集）。
+fn below_detail_id(app: &App) -> Option<String> {
+    match route_below_top(app) {
+        Some(Route::Detail { item_id }) => Some(item_id),
+        _ => None,
+    }
+}
+
+/// 栈顶下面是不是首页（`[Home, Player]`：首页 hero 起播后返回）。
+fn below_is_home(app: &App) -> bool {
+    matches!(route_below_top(app), Some(Route::Home) | None)
 }
 
 /// 这次请求要不要真的联网：只有已连接（令牌可用）时才用 provider。
@@ -4630,12 +4764,25 @@ mod tests {
             episode2.kind = MediaKind::Episode;
             episode2.index_number = Some(2);
             episode2.runtime = Some(std::time::Duration::from_secs(2700));
+            let mut previous_season = item("s1-2-1", "上一季第 1 集", "s1-2");
+            previous_season.kind = MediaKind::Episode;
+            previous_season.index_number = Some(1);
+            previous_season.runtime = Some(std::time::Duration::from_secs(2700));
             let mut special = item("s1-0-1", "特别篇 1", "s1-0");
             special.kind = MediaKind::Episode;
             special.index_number = Some(1);
             db.upsert_items(
                 &server_id,
-                &[series, specials, first, second, episode, episode2, special],
+                &[
+                    series,
+                    specials,
+                    first,
+                    second,
+                    episode,
+                    episode2,
+                    previous_season,
+                    special,
+                ],
                 1,
             )
             .expect("写条目");
@@ -4651,6 +4798,8 @@ mod tests {
     struct DetailProvider {
         item: MediaItem,
         sources_calls: Mutex<Vec<String>>,
+        /// 顺序断言用：`item()` 被调用时记一笔。
+        log: Option<Arc<Mutex<Vec<&'static str>>>>,
     }
 
     impl DetailProvider {
@@ -4658,6 +4807,15 @@ mod tests {
             Self {
                 item,
                 sources_calls: Mutex::new(Vec::new()),
+                log: None,
+            }
+        }
+
+        /// 回拉顺序测试用：`item()` 记一笔到共享日志。
+        fn logging(item: MediaItem, log: Arc<Mutex<Vec<&'static str>>>) -> Self {
+            Self {
+                log: Some(log),
+                ..Self::new(item)
             }
         }
 
@@ -4715,6 +4873,12 @@ mod tests {
         }
 
         async fn item(&self, _id: &ItemId) -> Result<MediaItem, nova_provider::ProviderError> {
+            if let Some(log) = &self.log {
+                match log.lock() {
+                    Ok(mut entries) => entries.push("item"),
+                    Err(poisoned) => poisoned.into_inner().push("item"),
+                }
+            }
             Ok(self.item.clone())
         }
 
@@ -4983,33 +5147,309 @@ mod tests {
         ));
     }
 
-    /// S4：退出播放时上报了续播点，返回详情后集行进度与 hero 文案都要刷新。
-    ///
-    /// 真机链路的顺序：`nova-ui` 的 `player_exit` 先回调 `Shell::exit_player`
-    /// （`Player::end_session` 提交进度并把续播点写回本地，`Shell` 再从缓存重建
-    /// 详情），然后才 `go_back()` 回详情页。这里走同一条路径。
-    #[test]
-    fn exit_playback_refreshes_episode_progress_and_hero_label() {
-        use slint::Model as _;
+    /// `ProgressSink` 顺序记录器：`report` → `"progress"`，`stop` → `"stop"`。
+    struct OrderedSink {
+        log: Arc<Mutex<Vec<&'static str>>>,
+        stop_error: Option<nova_playback::ReportError>,
+    }
 
-        init_test_backend();
-        let dir = tempfile::tempdir().expect("临时目录");
-        let local = local_with_cached_series(&dir, "http://127.0.0.1:1");
-        let app = Rc::new(App::new_with(AppWindow::new().expect("窗口")));
-        // 多线程 runtime（与生产 `build_runtime` 一致）：退出播放会 `flush()` 有界地
-        // 等上报 worker 收尾，current_thread 上等不到另一条任务。
-        let runtime = tokio::runtime::Builder::new_multi_thread()
+    fn push_log(log: &Arc<Mutex<Vec<&'static str>>>, entry: &'static str) {
+        match log.lock() {
+            Ok(mut entries) => entries.push(entry),
+            Err(poisoned) => poisoned.into_inner().push(entry),
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl nova_playback::ProgressSink for OrderedSink {
+        async fn report(
+            &self,
+            _progress: &nova_core::PlaybackProgress,
+        ) -> Result<(), nova_playback::ReportError> {
+            push_log(&self.log, "progress");
+            Ok(())
+        }
+
+        async fn stop(
+            &self,
+            _progress: &nova_core::PlaybackProgress,
+        ) -> Result<(), nova_playback::ReportError> {
+            push_log(&self.log, "stop");
+            match self.stop_error {
+                Some(error) => Err(error),
+                None => Ok(()),
+            }
+        }
+    }
+
+    fn multi_thread_runtime() -> tokio::runtime::Runtime {
+        // 与生产 `build_runtime` 一致：退出播放会 `block_on` 有界地等上报 worker
+        // 处理完 `Exit`，current_thread 上等不到另一条任务。
+        tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
             .build()
-            .expect("tokio runtime");
+            .expect("tokio runtime")
+    }
+
+    /// 把本地缓存里的续播点改成 `secs`（模拟旧缓存 / 离线时留下的值）。
+    fn seed_local_resume(local: &crate::local::Local, id: &str, secs: u64) {
+        let server = ServerId::new("srv-series");
+        let mut item = local
+            .db
+            .item(&server, &ItemId::new(id))
+            .expect("读条目")
+            .expect("条目存在");
+        item.user_data.resume_position = std::time::Duration::from_secs(secs);
+        item.user_data.played = false;
+        local.db.upsert_items(&server, &[item], 1).expect("写条目");
+    }
+
+    fn local_resume(local: &crate::local::Local, id: &str) -> std::time::Duration {
+        local
+            .db
+            .item(&ServerId::new("srv-series"), &ItemId::new(id))
+            .expect("读条目")
+            .expect("条目存在")
+            .user_data
+            .resume_position
+    }
+
+    fn log_entries(log: &Arc<Mutex<Vec<&'static str>>>) -> Vec<&'static str> {
+        match log.lock() {
+            Ok(entries) => entries.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    /// 测试里等后台任务真的跑完（不是生产路径的完成信号；生产用 oneshot）。
+    fn wait_for_queue(shell: &super::Shell) {
+        for _ in 0..300 {
+            let queued = super::lock(&shell.channel.queue).is_empty();
+            if !queued {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("等待退出播放的收尾消息超时");
+    }
+
+    /// 搭好「详情页 → 播放某一集 → 播放器会话」的现场（与 `open_detail` /
+    /// `invoke_play_episode` 的落地路径同构）。
+    fn shell_playing_episode(
+        app: &Rc<App>,
+        shell: &Rc<super::Shell>,
+        detail_id: &str,
+        episode_id: &str,
+    ) {
+        app.open_detail(detail_id);
+        let detail = shell
+            .local
+            .detail(detail_id)
+            .expect("读详情")
+            .expect("有详情");
+        let series = shell
+            .local
+            .series_episodes(detail_id)
+            .expect("读选集")
+            .expect("是剧集");
+        shell.apply_detail(0, detail, Some(series));
+        app.ui().invoke_play_episode(episode_id.into());
+        assert!(
+            matches!(
+                app.current_route(),
+                Some(Route::Player { item_id }) if item_id == episode_id
+            ),
+            "前提：起播的是点到的这一集"
+        );
+        shell.install_player_for_test();
+        let episode = episode_id.to_owned();
+        shell.with_player(move |player| {
+            player.start_session_at_for_test(
+                &episode,
+                std::time::Duration::from_secs(600),
+                std::time::Duration::from_secs(2700),
+            );
+        });
+    }
+
+    fn replace_player_sink(
+        shell: &Rc<super::Shell>,
+        log: &Arc<Mutex<Vec<&'static str>>>,
+        stop_error: Option<nova_playback::ReportError>,
+    ) {
+        let sink = Arc::new(OrderedSink {
+            log: Arc::clone(log),
+            stop_error,
+        });
+        let mut slot = shell.player.borrow_mut();
+        slot.as_mut().expect("播放器已安装").use_progress_for_test(
+            &shell.local,
+            &shell.runtime,
+            sink,
+        );
+    }
+
+    /// 退出播放后：等 `Exit`（report + stop）真正处理完 → 回拉服务端 `item()` →
+    /// 写回缓存 → 重建详情。服务端把续播点裁成 0（4 秒试播低于默认 5%）时，
+    /// 本地也必须是 0，而不是界面读到的位置。
+    #[test]
+    fn exit_playback_refetches_the_server_trimmed_progress() {
+        init_test_backend();
+        let dir = tempfile::tempdir().expect("临时目录");
+        let local = local_with_cached_series(&dir, "http://127.0.0.1:1");
+        seed_local_resume(&local, "s1-1-1", 600);
+        let app = Rc::new(App::new_with(AppWindow::new().expect("窗口")));
+        let runtime = multi_thread_runtime();
+        let shell = Rc::new(super::Shell::for_test(
+            Rc::clone(&app),
+            Arc::clone(&local),
+            runtime.handle().clone(),
+        ));
+        super::SHELL.with(|slot| *slot.borrow_mut() = Some(Rc::clone(&shell)));
+
+        shell_playing_episode(&app, &shell, "s1", "s1-1-1");
+        assert_eq!(
+            app.ui().get_detail().play_label.as_str(),
+            "继续 第1季第1集",
+            "前提：旧缓存里有一个续播点"
+        );
+
+        let log = Arc::new(Mutex::new(Vec::new()));
+        replace_player_sink(&shell, &log, None);
+        // 服务端裁剪后的条目：4 秒试播低于 5%，续播点是 0。
+        let server_item = {
+            let mut item = local
+                .db
+                .item(&ServerId::new("srv-series"), &ItemId::new("s1-1-1"))
+                .expect("读条目")
+                .expect("条目存在");
+            item.user_data.resume_position = std::time::Duration::ZERO;
+            item.user_data.played = false;
+            item
+        };
+        let provider = Arc::new(DetailProvider::logging(server_item, Arc::clone(&log)));
+        shell.refetch_provider.replace(Some(provider));
+
+        shell.exit_player(std::time::Duration::from_secs(600));
+        wait_for_queue(&shell);
+        super::drain(&shell.channel.queue);
+
+        assert_eq!(
+            log_entries(&log),
+            ["progress", "stop", "item"],
+            "回拉必须排在 Exit 的 report / stop 之后"
+        );
+        assert_eq!(
+            local_resume(&local, "s1-1-1"),
+            std::time::Duration::ZERO,
+            "本地以服务端裁剪后的续播点为准"
+        );
+        assert_eq!(
+            shell
+                .state
+                .borrow()
+                .detail
+                .as_ref()
+                .expect("详情")
+                .play_label,
+            "播放 第1季第1集",
+            "详情按回拉结果重建"
+        );
+        assert!(app.go_back());
+        assert_eq!(app.ui().get_detail().play_label.as_str(), "播放 第1季第1集");
+    }
+
+    /// `Exit` 上报失败（`stop` 被拒 / 超时）时不回拉：服务端没存新值，读回来是旧的。
+    #[test]
+    fn failed_exit_report_does_not_refetch_progress() {
+        init_test_backend();
+        let dir = tempfile::tempdir().expect("临时目录");
+        let local = local_with_cached_series(&dir, "http://127.0.0.1:1");
+        seed_local_resume(&local, "s1-1-1", 600);
+        let app = Rc::new(App::new_with(AppWindow::new().expect("窗口")));
+        let runtime = multi_thread_runtime();
+        let shell = Rc::new(super::Shell::for_test(
+            Rc::clone(&app),
+            Arc::clone(&local),
+            runtime.handle().clone(),
+        ));
+        super::SHELL.with(|slot| *slot.borrow_mut() = Some(Rc::clone(&shell)));
+
+        shell_playing_episode(&app, &shell, "s1", "s1-1-1");
+        let log = Arc::new(Mutex::new(Vec::new()));
+        replace_player_sink(&shell, &log, Some(nova_playback::ReportError::Rejected));
+        let provider = Arc::new(DetailProvider::logging(
+            {
+                let mut item = local
+                    .db
+                    .item(&ServerId::new("srv-series"), &ItemId::new("s1-1-1"))
+                    .expect("读条目")
+                    .expect("条目存在");
+                item.user_data.resume_position = std::time::Duration::ZERO;
+                item
+            },
+            Arc::clone(&log),
+        ));
+        shell.refetch_provider.replace(Some(provider));
+
+        shell.exit_player(std::time::Duration::from_secs(600));
+
+        assert_eq!(log_entries(&log), ["progress", "stop"], "上报失败时不回拉");
+        assert_eq!(
+            local_resume(&local, "s1-1-1"),
+            std::time::Duration::from_secs(600),
+            "本地保持原样"
+        );
+    }
+
+    /// 离线退出：没有上报通道，本地不写续播点、也不回拉（本地保持原样）。
+    #[test]
+    fn offline_exit_leaves_local_progress_untouched() {
+        init_test_backend();
+        let dir = tempfile::tempdir().expect("临时目录");
+        let local = local_with_cached_series(&dir, "http://127.0.0.1:1");
+        seed_local_resume(&local, "s1-1-1", 600);
+        let app = Rc::new(App::new_with(AppWindow::new().expect("窗口")));
+        let runtime = multi_thread_runtime();
         let shell = Rc::new(super::Shell::for_test(
             Rc::clone(&app),
             Arc::clone(&local),
             runtime.handle().clone(),
         ));
 
-        // 与 `open_detail` 的落地路径同构：路由 + 缓存详情 / 选集。
+        shell_playing_episode(&app, &shell, "s1", "s1-1-1");
+        // 不替换 sink：本地是 MissingToken，`Exit` 上报会得到 `NoToken` → 未确认送达。
+        shell.exit_player(std::time::Duration::from_secs(600));
+
+        assert_eq!(
+            local_resume(&local, "s1-1-1"),
+            std::time::Duration::from_secs(600),
+            "离线时本地续播点保持原样（等下次联网刷新）"
+        );
+        assert!(
+            shell.refetch_provider.borrow().is_none(),
+            "离线时一条回拉请求都不发"
+        );
+    }
+
+    /// 多季剧集：在第 2 季（非默认季）播放后退出，返回时仍停在第 2 季，
+    /// hero 文案也对应第 2 季——重建不能把选中季重置成默认季。
+    #[test]
+    fn exiting_playback_keeps_the_selected_season() {
+        use slint::Model as _;
+
+        init_test_backend();
+        let dir = tempfile::tempdir().expect("临时目录");
+        let local = local_with_cached_series(&dir, "http://127.0.0.1:1");
+        let app = Rc::new(App::new_with(AppWindow::new().expect("窗口")));
+        let runtime = multi_thread_runtime();
+        let shell = Rc::new(super::Shell::for_test(
+            Rc::clone(&app),
+            Arc::clone(&local),
+            runtime.handle().clone(),
+        ));
+
         app.open_detail("s1");
         let detail = local.detail("s1").expect("读详情").expect("有详情");
         let series = local
@@ -5017,23 +5457,89 @@ mod tests {
             .expect("读选集")
             .expect("是剧集");
         shell.apply_detail(0, detail, Some(series));
+
+        // 切到第 2 季（缓存路径 + 落地，与季选择器同一条链路）。
+        shell.load_season("s1", "s1-2");
+        let previous = local
+            .series_episodes_selected("s1", Some("s1-2"))
+            .expect("读选集")
+            .expect("是剧集");
+        shell.apply_series(0, "s1".to_owned(), "s1-2".to_owned(), Some(previous));
         assert_eq!(
-            app.ui().get_detail().play_label.as_str(),
-            "播放 第1季第1集",
-            "前提：还没看过时 hero 是「播放 第 1 集」"
+            shell
+                .state
+                .borrow()
+                .detail
+                .as_ref()
+                .expect("详情")
+                .selected_season,
+            1,
+            "前提：选中第 2 季"
         );
 
-        // 起播第 1 集（选集起播路径；路由压的是 `Player{集 id}`）。
+        app.ui().invoke_play_episode("s1-2-1".into());
+        shell.install_player_for_test();
+        shell.with_player(move |player| {
+            player.start_session_at_for_test(
+                "s1-2-1",
+                std::time::Duration::from_secs(600),
+                std::time::Duration::from_secs(2700),
+            );
+        });
+        shell.exit_player(std::time::Duration::from_secs(600));
+
+        let detail = shell.state.borrow().detail.clone().expect("详情");
+        assert_eq!(
+            detail.selected_season, 1,
+            "退出播放后仍停在第 2 季（不能重置成默认季）"
+        );
+        assert_eq!(
+            detail
+                .episodes
+                .iter()
+                .map(|episode| episode.item_id.as_str())
+                .collect::<Vec<_>>(),
+            ["s1-2-1"],
+            "集列表仍是第 2 季"
+        );
+        assert_eq!(detail.play_label, "播放 第2季第1集");
+        assert!(app.go_back());
+        assert_eq!(app.ui().get_detail().play_label.as_str(), "播放 第2季第1集");
+        assert_eq!(app.ui().get_detail().episodes.row_count(), 1);
+    }
+
+    /// `[Home, Player]`：首页 hero 起播后返回，首页 hero / 「继续观看」也要重建。
+    #[test]
+    fn exiting_playback_rebuilds_the_home_hero() {
+        use slint::Model as _;
+
+        init_test_backend();
+        let dir = tempfile::tempdir().expect("临时目录");
+        let local = local_with_cached_series(&dir, "http://127.0.0.1:1");
+        let app = Rc::new(App::new_with(AppWindow::new().expect("窗口")));
+        let runtime = multi_thread_runtime();
+        let shell = Rc::new(super::Shell::for_test(
+            Rc::clone(&app),
+            Arc::clone(&local),
+            runtime.handle().clone(),
+        ));
+        super::SHELL.with(|slot| *slot.borrow_mut() = Some(Rc::clone(&shell)));
+
+        let home = local.home(None).expect("首页");
+        assert_eq!(
+            home.hero.as_ref().and_then(|hero| hero.play_target.clone()),
+            Some("s1-1-1".to_owned()),
+            "前提：剧集 hero 的播放入口指向第 1 集"
+        );
+        app.set_home(&home);
+        shell.state.borrow_mut().home = home;
+        app.show_home();
         app.ui().invoke_play_episode("s1-1-1".into());
-        assert!(
-            matches!(
-                app.current_route(),
-                Some(Route::Player { item_id }) if item_id == "s1-1-1"
-            ),
-            "前提：起播的是点到的这一集"
-        );
+        assert!(matches!(
+            app.current_route(),
+            Some(Route::Player { item_id }) if item_id == "s1-1-1"
+        ));
 
-        // 播放器会话：看到 10:00（这一集 45 分钟），退出。
         shell.install_player_for_test();
         shell.with_player(move |player| {
             player.start_session_at_for_test(
@@ -5042,36 +5548,38 @@ mod tests {
                 std::time::Duration::from_secs(2700),
             );
         });
+        let log = Arc::new(Mutex::new(Vec::new()));
+        replace_player_sink(&shell, &log, None);
+        // 服务端回拉说这一集看到 10:00（继续观看里应当出现它）。
+        let server_item = {
+            let mut item = local
+                .db
+                .item(&ServerId::new("srv-series"), &ItemId::new("s1-1-1"))
+                .expect("读条目")
+                .expect("条目存在");
+            item.user_data.resume_position = std::time::Duration::from_secs(600);
+            item.user_data.played = false;
+            item
+        };
+        shell
+            .refetch_provider
+            .replace(Some(Arc::new(DetailProvider::logging(
+                server_item,
+                Arc::clone(&log),
+            ))));
+
         shell.exit_player(std::time::Duration::from_secs(600));
+        wait_for_queue(&shell);
+        super::drain(&shell.channel.queue);
 
-        // 本地 `items` 表已写回续播点（离线也成立）。
-        let stored = local
-            .db
-            .item(&ServerId::new("srv-series"), &ItemId::new("s1-1-1"))
-            .expect("读条目")
-            .expect("条目存在");
         assert_eq!(
-            stored.user_data.resume_position,
-            std::time::Duration::from_secs(600),
-            "退出播放要把续播点写回本地"
+            shell.state.borrow().home.continue_watching.len(),
+            1,
+            "返回首页时「继续观看」要按服务端回拉结果重建"
         );
-
-        // 返回详情页：不重新打开、不联网，hero 文案与集行进度已经更新。
         assert!(app.go_back());
-        assert_eq!(app.page(), Page::Detail);
-        let view = app.ui().get_detail();
-        assert_eq!(
-            view.play_label.as_str(),
-            "继续 第1季第1集",
-            "返回后 hero 文案要跟着续播点刷新"
-        );
-        assert_eq!(view.episodes.row_count(), 2);
-        let first = view.episodes.row_data(0).expect("第 1 集");
-        assert!(
-            (first.progress - 600.0 / 2700.0).abs() < 1e-6,
-            "集行进度要跟着续播点刷新：{}",
-            first.progress
-        );
+        assert_eq!(app.page(), Page::Home);
+        assert_eq!(app.ui().get_home().continue_watching.row_count(), 1);
     }
 
     /// S2：切季落地后详情视图换成新一季的集；焦点**停在季选择器上**（不跟数据
