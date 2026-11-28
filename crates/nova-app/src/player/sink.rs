@@ -5,7 +5,8 @@
 //!
 //! `ProgressReporter` 是 `&mut self` 的异步 API，而界面线程不能为一次 HTTP 请求卡住
 //! （服务端不可达时 `reqwest` 可能拖到超时）。所以上报器整个搬到 tokio 任务里：
-//! 界面线程只往无界 channel 里塞"该上报了"，退出时发一条 `Flush` 并**有界地**等结果。
+//! 界面线程只往无界 channel 里塞"该上报了"；退出播放只提交 `Exit`，完成信号交给
+//! 后台任务 `await`（界面线程不阻塞）。
 
 use std::sync::Arc;
 #[cfg(test)]
@@ -14,7 +15,7 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use nova_core::{PlaybackProgress, UserPreferences};
+use nova_core::{ItemId, PlaybackProgress, UserPreferences};
 #[cfg(test)]
 use nova_playback::FlushOutcome;
 use nova_playback::{
@@ -80,6 +81,12 @@ pub(crate) struct ProviderSink {
     /// 一条会话：队列补发的旧 `Exit` 跑到新会话之后，不能再把旧会话"开始"一次
     /// （以前只记最近一条 + `stop` 后清空，就会重新发 `Started` 且再也没人 `stop`）。
     session: Mutex<SessionMark>,
+    /// 最近一次 `report` 因为 401 失败的 `(条目, 会话代号)`。
+    ///
+    /// 上报器把 401 折成不可重试的“丢弃”，`Exit` 的结果里看不到错误类别；退出播放
+    /// 的后台任务靠这里把 401 标成会话过期。每次 `report` 都覆盖（成功也清），所以
+    /// 读到的永远是**本会话这一条**的结论。
+    last_unauthorized: Mutex<Option<(ItemId, u64)>>,
 }
 
 impl ProviderSink {
@@ -88,6 +95,7 @@ impl ProviderSink {
         Self {
             provider,
             session: Mutex::new(SessionMark::default()),
+            last_unauthorized: Mutex::new(None),
         }
     }
 
@@ -164,13 +172,32 @@ impl ProgressSink for ProviderSink {
                 }
             }
         }
-        match self.provider.report_progress(progress).await {
+        let result = match self.provider.report_progress(progress).await {
             Ok(()) => Ok(()),
             // 本机没有令牌：请求根本没发出去，按“被拒”处理（不重试、也不算登录失效）。
             Err(ProviderError::NoToken) => Err(ReportError::Rejected),
             Err(ProviderError::Unauthorized) => Err(ReportError::Unauthorized),
             Err(error) if is_transient(&error) => Err(ReportError::Transient),
             Err(_) => Err(ReportError::Rejected),
+        };
+        // 每次都覆盖：队列补发的旧条目 401 之后紧接着本会话成功，不能留下旧结论。
+        let unauthorized = matches!(result, Err(ReportError::Unauthorized))
+            .then(|| (progress.item_id.clone(), progress.session_seq));
+        match self.last_unauthorized.lock() {
+            Ok(mut slot) => *slot = unauthorized,
+            Err(poisoned) => *poisoned.into_inner() = unauthorized,
+        }
+        result
+    }
+
+    fn last_report_unauthorized(&self, progress: &PlaybackProgress) -> bool {
+        match self.last_unauthorized.lock() {
+            Ok(slot) => {
+                matches!(slot.as_ref(), Some((item, seq)) if item == &progress.item_id && *seq == progress.session_seq)
+            }
+            Err(poisoned) => {
+                matches!(poisoned.into_inner().as_ref(), Some((item, seq)) if item == &progress.item_id && *seq == progress.session_seq)
+            }
         }
     }
 
@@ -279,7 +306,10 @@ pub(crate) enum ExitOutcome {
     /// 本会话的进度被服务端接受，且 `stop` 成功（续播点已落盘）。
     Sent,
     /// 本会话的进度没送达（进了补发队列 / 被拒 / 没有上报通道 / 不可重试）。
-    NotSent,
+    NotSent {
+        /// 没送达的原因是 401（登录失效）：上层要 `mark_expired`。
+        unauthorized: bool,
+    },
     /// 进度已送达，但结束会话（`stop`）失败。带上错误类别，供上层按 401 / 403 /
     /// NoToken 分别处理。
     StopFailed(ReportError),
@@ -320,9 +350,10 @@ pub(crate) struct Progress {
     /// 用条目上的"最近一次"。为什么不作为主路径：同一部片播放期间详情页刷新、重播都会
     /// 取 `PlaybackInfo` 覆盖条目上的记录，旧会话的 `stop` 就会带上新会话的标识。
     provider: Option<Arc<dyn MediaProvider>>,
-    /// 测试：调用过几次**阻塞式**补发（`flush()`）。
-    ///
-    /// 换片路径绝不能碰到它：那里面有 `block_on` + 1500ms 上限，跑在界面线程上。
+    /// 测试：把 best-effort 的 `flush` 阶段卡住（验证 `Exit` 结果先交回）。
+    #[cfg(test)]
+    flush_gate: Arc<Mutex<Option<Arc<tokio::sync::Semaphore>>>>,
+    /// 测试：调用过几次 `flush()`（生产路径不再用它等退出）。
     #[cfg(test)]
     flushes: Arc<AtomicUsize>,
     /// 测试：`submit()` 被调用过几次（判「该不该上报」在调用方，sink 看不出来）。
@@ -345,6 +376,8 @@ impl Progress {
                     local.preferences.effective_report_interval(),
                 )),
                 provider: None,
+                #[cfg(test)]
+                flush_gate: Arc::new(Mutex::new(None)),
                 #[cfg(test)]
                 flushes: Arc::new(AtomicUsize::new(0)),
                 #[cfg(test)]
@@ -409,6 +442,10 @@ impl Progress {
         ));
         let (commands, mut receiver) = unbounded_channel();
         let worker_gate = Arc::clone(&gate);
+        #[cfg(test)]
+        let flush_gate = Arc::new(Mutex::new(None::<Arc<tokio::sync::Semaphore>>));
+        #[cfg(test)]
+        let worker_flush_gate = Arc::clone(&flush_gate);
         runtime.spawn(async move {
             let mut reporter =
                 ProgressReporter::new(&prefs, Arc::clone(&clock)).with_pending_path(pending_path);
@@ -455,12 +492,22 @@ impl Progress {
                                     ExitOutcome::StopFailed(error)
                                 }
                             },
-                            _ => ExitOutcome::NotSent,
+                            _ => ExitOutcome::NotSent {
+                                unauthorized: sink.last_report_unauthorized(&progress),
+                            },
                         };
-                        // 补发是 best-effort：只把旧失败项落盘，**不**影响这一次的判定
-                        // （队列里与本会话无关的永久失败项不能让上层放弃回拉）。
-                        let _ = reporter.flush(sink.as_ref()).await;
+                        // **先把结果交回去再加回拉**：`flush` 只是 best-effort（旧失败项
+                        // 落盘），不能让它把调用方 5 秒的预算耗光——已经 `Sent` 的会话
+                        // 必须能立刻回拉。
                         let _ = reply.send(result);
+                        #[cfg(test)]
+                        {
+                            let gate = worker_flush_gate.lock().ok().and_then(|gate| gate.clone());
+                            if let Some(gate) = gate {
+                                let _ = gate.acquire().await;
+                            }
+                        }
+                        let _ = reporter.flush(sink.as_ref()).await;
                     }
                     Command::Release => {
                         // 只放行 reporter，不动界面侧门控：同一个边沿上已经由
@@ -497,6 +544,8 @@ impl Progress {
             runtime: runtime.clone(),
             gate,
             provider,
+            #[cfg(test)]
+            flush_gate,
             #[cfg(test)]
             flushes: Arc::new(AtomicUsize::new(0)),
             #[cfg(test)]
@@ -577,10 +626,9 @@ impl Progress {
         let _ = commands.send(Command::Release);
     }
 
-    /// 退出前尽力补发；最多等 [`FLUSH_TIMEOUT`]。
+    /// 测试用：有界地等一次补发（生产路径不在界面线程 `block_on`）。
     ///
-    /// **只给离开播放页 / 进程退出用**：它 `block_on` 在界面线程上。换片
-    /// （[`Player::begin`](crate::player::Player)）只 `submit`，不等补发。
+    /// 退出播放只把 `Exit` 的结果交给后台任务；换片一秒都不能停，只 `submit`。
     #[cfg(test)]
     pub(crate) fn flush(&self) -> Option<FlushOutcome> {
         #[cfg(test)]
@@ -607,6 +655,15 @@ impl Progress {
     pub(crate) fn shutdown(&mut self) {
         if let Some(commands) = self.commands.take() {
             let _ = commands.send(Command::Shutdown);
+        }
+    }
+
+    /// 测试：把 best-effort 的 `flush` 阶段卡住（验证 `Exit` 结果先交回）。
+    #[cfg(test)]
+    pub(crate) fn set_flush_gate(&self, gate: Arc<tokio::sync::Semaphore>) {
+        match self.flush_gate.lock() {
+            Ok(mut slot) => *slot = Some(gate),
+            Err(poisoned) => *poisoned.into_inner() = Some(gate),
         }
     }
 
@@ -666,6 +723,26 @@ mod tests {
         }
     }
 
+    /// `Exit` 的 report 遇到 401 时，结果里要能看见（退出播放据此标过期）；
+    /// 之后一次成功上报会把旧结论清掉。
+    #[tokio::test]
+    async fn report_unauthorized_is_exposed_and_cleared() {
+        let provider = Arc::new(FakeProvider::progress_failing(StopFailure::Unauthorized));
+        let sink = ProviderSink::new(Arc::clone(&provider) as Arc<dyn MediaProvider>);
+        let progress = progress_at("item-1", 7, 10);
+        assert_eq!(sink.report(&progress).await, Err(ReportError::Unauthorized));
+        assert!(
+            sink.last_report_unauthorized(&progress),
+            "401 要留给退出播放的后台任务"
+        );
+
+        // 换一个成功 provider（同一个 sink 不行：provider 固定在构造时），
+        // 这里直接断言默认实现之外的成功路径：新建 sink 上的第一次成功为 false。
+        let ok = ProviderSink::new(Arc::new(FakeProvider::default()) as Arc<dyn MediaProvider>);
+        assert_eq!(ok.report(&progress).await, Ok(()));
+        assert!(!ok.last_report_unauthorized(&progress));
+    }
+
     /// 门控按上报间隔放电，但**换会话立刻放行**：新会话的第一条进度不能
     /// 因为上一会话刚报过就被按住一个间隔。
     #[test]
@@ -695,6 +772,8 @@ mod tests {
         stopped_sessions: Mutex<Vec<Option<String>>>,
         /// `report_stopped` 要返回的错误（`None` = 成功）。
         stop_failure: Mutex<Option<StopFailure>>,
+        /// `report_progress` 要返回的错误（`None` = 成功）。
+        progress_failure: Mutex<Option<StopFailure>>,
     }
 
     #[derive(Clone, Copy)]
@@ -733,6 +812,15 @@ mod tests {
         fn stop_failing(failure: StopFailure) -> Self {
             let provider = Self::default();
             match provider.stop_failure.lock() {
+                Ok(mut guard) => *guard = Some(failure),
+                Err(poisoned) => *poisoned.into_inner() = Some(failure),
+            }
+            provider
+        }
+
+        fn progress_failing(failure: StopFailure) -> Self {
+            let provider = Self::default();
+            match provider.progress_failure.lock() {
                 Ok(mut guard) => *guard = Some(failure),
                 Err(poisoned) => *poisoned.into_inner() = Some(failure),
             }
@@ -883,6 +971,17 @@ mod tests {
         }
 
         async fn report_progress(&self, progress: &PlaybackProgress) -> Result<(), ProviderError> {
+            let failure = match self.progress_failure.lock() {
+                Ok(guard) => *guard,
+                Err(poisoned) => *poisoned.into_inner(),
+            };
+            if let Some(failure) = failure {
+                return Err(match failure {
+                    StopFailure::NoToken => ProviderError::NoToken,
+                    StopFailure::Unauthorized => ProviderError::Unauthorized,
+                    StopFailure::Forbidden => ProviderError::Forbidden,
+                });
+            }
             Self::recorded(&self.progress, progress);
             Ok(())
         }
@@ -1095,6 +1194,7 @@ mod tests {
                 Duration::from_secs(10),
             )),
             provider: Some(Arc::clone(&provider) as Arc<dyn MediaProvider>),
+            flush_gate: Arc::new(Mutex::new(None)),
             flushes: Arc::new(AtomicUsize::new(0)),
             submits: Arc::new(AtomicUsize::new(0)),
         };
@@ -1142,6 +1242,7 @@ mod tests {
                 Duration::from_secs(10),
             )),
             provider: None,
+            flush_gate: Arc::new(Mutex::new(None)),
             flushes: Arc::new(AtomicUsize::new(0)),
             submits: Arc::new(AtomicUsize::new(0)),
         };

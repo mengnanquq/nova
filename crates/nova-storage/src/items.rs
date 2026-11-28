@@ -70,21 +70,38 @@ impl Database {
     /// 再 `item()` 回拉一次，用这个函数写回。
     ///
     /// **只回填观看状态**（`played` / 续播点 / `played_percentage`）：单条详情响应
-    /// 里缺的字段（`images` / `runtime` / `child_count` / 简介…）不能整行覆盖掉缓存。
-    /// 只更新已存在的行；`updated_at` 不动（它是「最近添加」的排序键，看一部片不该
-    /// 让它排到最前）。
+    /// 里缺的字段（`images` / `runtime` / `child_count` / 简介…）不能整行覆盖掉缓存；
+    /// `played_percentage` 为 `None` 时保留旧值。只更新已存在的行；`updated_at` 不动
+    /// （它是「最近添加」的排序键，看一部片不该让它排到最前）。
+    ///
+    /// 读与写在**同一个事务**里（与 [`Database::upsert_items`] 同一写法）：同进程的
+    /// 单连接由 `Mutex<Connection>` 串行化，但事务保证 SELECT → 改 payload → UPDATE
+    /// 这一组对外是原子的（并发写者 / 另一个连接看不到中间状态）。
     pub fn update_item_watch_state(&self, server_id: &ServerId, item: &MediaItem) -> Result<bool> {
-        let Some(mut cached) = self.item(server_id, &item.id)? else {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction()?;
+        let payload: Option<String> = tx
+            .query_row(
+                schema::SQL_SELECT_ITEM,
+                params![server_id.as_str(), item.id.as_str()],
+                |row| row.get(2),
+            )
+            .optional()?;
+        let Some(payload) = payload else {
             return Ok(false);
         };
+        let mut cached: MediaItem = codec::decode(
+            "items",
+            codec::item_key(server_id.as_str(), item.id.as_str()),
+            &payload,
+        )?;
         cached.user_data.played = item.user_data.played;
         cached.user_data.resume_position = item.user_data.resume_position;
         if item.user_data.played_percentage.is_some() {
             cached.user_data.played_percentage = item.user_data.played_percentage;
         }
         let payload = codec::encode(&cached)?;
-        let conn = self.conn()?;
-        let updated = conn.execute(
+        let updated = tx.execute(
             schema::SQL_UPDATE_WATCH_STATE,
             params![
                 server_id.as_str(),
@@ -98,6 +115,7 @@ impl Database {
                 payload,
             ],
         )?;
+        tx.commit()?;
         if updated > 0 {
             self.bump_content_generation();
         }

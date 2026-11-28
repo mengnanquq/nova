@@ -98,6 +98,16 @@ pub trait ProgressSink: Send + Sync {
     /// 结束，续播点停在上一次定时上报的位置，所以这里**故意不给默认实现**，
     /// 逼每个 sink 显式表态。
     async fn stop(&self, progress: &PlaybackProgress) -> Result<(), ReportError>;
+
+    /// 最近一次 [`report`](Self::report) 是否因为 **401**（登录失效）失败。
+    ///
+    /// 上报器会把 401 折成不可重试的“丢弃”，`Exit` 的完成结果里拿不到错误类别；
+    /// 生产 sink 在这里把类别留下来，供退出播放的后台任务统一按鉴权约定处理
+    /// （401 → `local.mark_expired()`）。默认实现返回 `false`（测试 sink /
+    /// 不区分鉴权的实现）。
+    fn last_report_unauthorized(&self, _progress: &PlaybackProgress) -> bool {
+        false
+    }
 }
 
 /// 一次上报的结果。

@@ -2013,6 +2013,12 @@ impl Player {
         self.progress = sink::Progress::for_test(local, runtime, sink);
     }
 
+    /// 测试：把 best-effort 的 `flush` 阶段卡住。
+    #[cfg(test)]
+    pub(crate) fn set_flush_gate_for_test(&mut self, gate: Arc<tokio::sync::Semaphore>) {
+        self.progress.set_flush_gate(gate);
+    }
+
     /// 测试：往上报队列里塞一条与本会话无关的失败项。
     #[cfg(test)]
     pub(crate) fn queue_progress_for_test(&mut self, progress: nova_core::PlaybackProgress) {

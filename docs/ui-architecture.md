@@ -534,20 +534,25 @@ hero 按钮行只剩「更多信息」；`pages::app` 的 `hero_slots` 随之变
   上限 5 秒（`EXIT_REPORT_TIMEOUT`）。
 - **送达判据只看本会话**：`ReportOutcome::Sent` 且 `stop` 成功（`ExitOutcome::Sent`）。
   `flush` 是 best-effort：补发队列里与本会话无关的旧失败项**不影响**这次判定；
-  失败项照常落盘。
+  失败项照常落盘。worker **先把结果交回**再跑 `flush`，慢补发不会耗掉后台任务
+  5 秒的预算。`report` 的 401 会作为 `ExitOutcome::NotSent { unauthorized }` 带回，
+  由后台任务统一 `mark_expired`。
 - **确认送达** → 后台任务 `provider.item(正在播的条目)` 回拉一次，用
   `Local::refresh_item_watch_state` / `Database::update_item_watch_state` **只回填观看
-  状态**（`played` / 续播点 / `played_percentage`；不整行替换 `payload`，服务端单条
-  响应缺的 `images` / `runtime` / `child_count` 不会削掉缓存；也不动 `updated_at`），
-  最后 `channel.post(UiMessage::PlaybackSettled)` 回到主线程再重建一次详情 / 首页。
+  状态**（`played` / 续播点 / `played_percentage`，后者缺省时**保留缓存旧值**；不整行
+  替换 `payload`，服务端单条响应缺的 `images` / `runtime` / `child_count` 不会削掉
+  缓存；也不动 `updated_at`），最后 `channel.post(UiMessage::PlaybackSettled)` 回到
+  主线程再重建一次详情 / 首页。
 - **鉴权约定**（与详情 / 刷新路径一致）：回拉或 `stop` 遇到 401 → `local.mark_expired()`；
   `NoToken` → debug 日志后跳过（请求没发出去，不是登录过期）；403（`Forbidden`）按普通
   失败处理，**不**标过期。
 - **代次守卫**：回拉期间用户可能已经开始播下一条（`Shell::playback_epoch` +1）；
-  写缓存前比对，变了就丢弃这次结果并记 debug，不打扰新会话。
+  写缓存前与**发送 `PlaybackSettled` 前**各比对一次，变了就丢弃结果 / 不重建界面并记
+  debug，不打扰新会话。
 - **离线 / 超时 / 未送达 / 没有 provider** → **不回拉**（服务端还没存下新值，读回来
-  只会是旧续播点），只按本地缓存重建，并记一条 info。离线播放的进度要等下次联网刷新
-  才显示；上报队列照样会补发。
+  只会是旧续播点），记一条 info。退出时已经用缓存重建过一次，这些分支**不再**发
+  `PlaybackSettled`（没有新数据，不重复重建）。离线播放的进度要等下次联网刷新才显示；
+  上报队列照样会补发。
 - 重建详情按**导航栈顶下面那一层**的 `Detail{item_id}`（剧集播放时是剧集、电影是
   电影）；多季剧集保留 `state.series.selected`（`series_episodes_selected`），播完
   第 3 季不会跳回第 1 季。栈是 `[Home, Player]`（首页 hero 起播）时同时重建首页

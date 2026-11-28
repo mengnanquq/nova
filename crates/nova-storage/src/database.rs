@@ -188,6 +188,98 @@ mod tests {
     use super::*;
     use crate::codec;
 
+    /// 读旧 payload 与写新 payload 在同一个事务里：解码失败时 UPDATE 不会执行，
+    /// 行保持原样（不会出现“状态字段已改、payload 还是坏的”中间态）。
+    ///
+    /// `Database` 内部是单连接 + `Mutex`，进程内构造不出真正的交错写；这里用坏
+    /// payload 让事务在 SELECT 之后、UPDATE 之前失败，验证没有部分写入。
+    #[test]
+    fn watch_state_update_is_atomic_on_decode_failure() {
+        use nova_core::{AuthState, Language, ServerId, ServerInfo, ServerKind};
+
+        let db = Database::open_in_memory().expect("内存库");
+        let server = ServerInfo {
+            id: ServerId::new("srv-atomic"),
+            kind: ServerKind::Jellyfin,
+            name: "测试".to_owned(),
+            base_url: "http://127.0.0.1:8096".to_owned(),
+            version: None,
+            user_id: None,
+            auth: AuthState::Unauthorized,
+            metadata_language: Language::undetermined(),
+        };
+        db.upsert_server(&server, 1).expect("写服务器");
+        let item = MediaItem {
+            id: ItemId::new("m-atomic"),
+            kind: MediaKind::Movie,
+            title: "条目".to_owned(),
+            sort_title: "条目".to_owned(),
+            original_title: None,
+            year: None,
+            overview: None,
+            genres: Vec::new(),
+            runtime: None,
+            parent_id: None,
+            index_number: None,
+            index_number_end: None,
+            child_count: None,
+            images: ImageSet::default(),
+            user_data: UserData {
+                resume_position: std::time::Duration::from_secs(600),
+                ..UserData::default()
+            },
+        };
+        db.upsert_items(&server.id, &[item], 1).expect("写条目");
+        // 直接破坏 payload：下一次回拉解码失败。
+        db.conn()
+            .expect("连接")
+            .execute(
+                "UPDATE items SET payload = ?3 WHERE server_id = ?1 AND id = ?2",
+                params!["srv-atomic", "m-atomic", "not-json"],
+            )
+            .expect("破坏 payload");
+
+        let mut fresh = MediaItem {
+            id: ItemId::new("m-atomic"),
+            kind: MediaKind::Movie,
+            title: "条目".to_owned(),
+            sort_title: "条目".to_owned(),
+            original_title: None,
+            year: None,
+            overview: None,
+            genres: Vec::new(),
+            runtime: None,
+            parent_id: None,
+            index_number: None,
+            index_number_end: None,
+            child_count: None,
+            images: ImageSet::default(),
+            user_data: UserData {
+                played: true,
+                resume_position: std::time::Duration::ZERO,
+                ..UserData::default()
+            },
+        };
+        fresh.user_data.played_percentage = None;
+
+        assert!(
+            db.update_item_watch_state(&server.id, &fresh).is_err(),
+            "坏 payload 应当让事务失败"
+        );
+        let (played, resume, payload): (i64, i64, String) = db
+            .conn()
+            .expect("连接")
+            .query_row(
+                "SELECT played, resume_ms, payload FROM items WHERE server_id = ?1 AND id = ?2",
+                params!["srv-atomic", "m-atomic"],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .expect("读行");
+        assert_eq!(played, 0, "失败的事务不能改 played");
+        assert_eq!(resume, 600_000, "失败的事务不能改续播点");
+        assert_eq!(payload, "not-json", "payload 也不该被部分写回");
+    }
+
     /// 退出播放回拉只回填观看状态：服务端单条响应里缺的字段（images / runtime /
     /// child_count…）不能把缓存里的值削掉，`updated_at` 也不能被刷新。
     #[test]
