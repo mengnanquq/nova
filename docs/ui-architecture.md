@@ -722,11 +722,20 @@ hero 按钮行只剩「更多信息」；`pages::app` 的 `hero_slots` 随之变
   （自己限 2.5 秒）：取到了就用新标识正常发 `Stopped`，结果同样是 `Sent`；取不到就
   什么都不发（`NotReported`，不猜标识）。`NotReported` **不回拉**——服务端那边是旧值，
   拉回来只会把本地续播点盖掉。player 在交结果之前已经把**本次位置**写进本地缓存
-  （`cache_unsynced_position` → `Database::update_item_watch_state`，只回填
-  `resume_position`，`played` / `played_percentage` 保留、`updated_at` 不动），并记一条
-  `warn`「本次观看进度未同步到服务端」。局限：下一次与服务端同步（详情刷新 / 下次
-  退出回拉）时这个值会被服务端的旧值覆盖（Emby 会丢弃不带 `PlaySessionId` 的上报，
-  见 `docs/roadmap.md`）。
+  （`cache_unsynced_position` → `Database::update_item_watch_state`，`updated_at` 不动），
+  并记一条 `warn`「本次观看进度未同步到服务端」。写入口径：
+  - 没看完：只回填 `resume_position`，`played` / `played_percentage` 保留；
+  - **本次看到片尾**（`progress.played`，判据与上报同源）：与服务端标记看完一致，
+    `played = true`、`played_percentage = 100`、续播点清零——否则这一集会在
+    「继续观看」里一直挂着，详情也一直写「继续」。
+
+  写完缓存后**照常投递 `PlaybackSettled`**（同样的代次守卫）：退出时那次
+  `finish_playback_refresh` 跑在写缓存之前，不再重建一次的话详情 / 首页看不到本次
+  续播点。`sink` 的兜底命令 `ExitWithoutReport`（本会话没有标识、直接 `submit_exit`
+  的调用方）同样回报 `NotReported`（不是 `Sent`）：走 UI 的同一条“不回拉 + 重建”
+  分支（这条兜底没有 player 侧的缓存写入，重建读的就是现有缓存）。
+  局限：下一次与服务端同步（详情刷新 / 下次退出回拉）时这个值会被服务端的旧值覆盖
+  （Emby 会丢弃不带 `PlaySessionId` 的上报，见 `docs/roadmap.md`）。
 - **确认送达** → 后台任务 `provider.item(正在播的条目)` 回拉一次，用
   `Local::refresh_item_watch_state` / `Database::update_item_watch_state` **只回填观看
   状态**（`played` / 续播点 / `played_percentage`，后者缺省时**保留缓存旧值**；不整行
@@ -742,7 +751,8 @@ hero 按钮行只剩「更多信息」；`pages::app` 的 `hero_slots` 随之变
 - **离线 / 超时 / 未送达 / 没有 provider** → **不回拉**（服务端还没存下新值，读回来
   只会是旧续播点），记一条 info。退出时已经用缓存重建过一次，这些分支**不再**发
   `PlaybackSettled`（没有新数据，不重复重建）。离线播放的进度要等下次联网刷新才显示；
-  上报队列照样会补发。
+  上报队列照样会补发。唯一例外是 `NotReported`：它写入了**新的本地续播点**，所以
+  要再发一次 `PlaybackSettled`（见上一条）。
 - **详情结果不能写播放页**：`accept_detail` 对 `Route::Player` 一律返回 `false`。
   以前 `Shell::play` 末尾会 `spawn_detail(正在播的条目)`，剧集播单集时这条晚到的单集
   详情会把 `state.detail/series` 换成单集（没有季），退出后季选择回默认季、焦点归 0
@@ -1217,18 +1227,25 @@ hero 上那种深色圆钮（`rgba(22,22,22,.7)` + 描边）**不用于播放器
   条路：两种情形都置 `Player::awaiting_session_id`，player 永远不会把
   `play_session_id = None` 交给 provider 的上报路径。
   随后在后台按退避重试取新标识（`Player::spawn_session_id_refresh` /
-  `Player::service_session_id_refresh`）：**5s → 15s → 45s → 之后每 60s 一次**，每次失败
-  记一条 debug，直到拿到标识或会话结束（`Exit` / 换片把 `id_refresh` 与
+  `Player::service_session_id_refresh`）：**5s → 15s → 45s → 之后每 5 分钟一次**
+  （常量 `SESSION_ID_RETRY_STEPS` / `SESSION_ID_RETRY_INTERVAL`），每次失败记一条
+  debug，直到拿到标识或会话结束（`Exit` / 换片把 `id_refresh` 与
   `awaiting_session_id` 清掉，晚到的结果没人接收；结束之后不再发请求）。
+  请求量级：起播后 65 秒内 3 次，之后每小时 12 次——一场 2 小时的片子约 26 次
+  `PlaybackInfo`（以前每 60 秒一次约 121 次，量级降到 1/5 左右）。
+  **暂停期间不发补取请求**（用户没在看、位置也不会变）：暂停超过
+  `SESSION_ID_RETRY_PAUSE_LIMIT`（10 分钟）就丢掉排期（停止补取），恢复播放时从
+  第一步（`steps[0]` = 5s）重新开始退避，不立刻打服务端。
   在标识到达之前（`awaiting_session_id`）实时进度一条都不发（没有标识的上报服务端会当
   成“无媒体信息的会话”丢掉，Jellyfin 实测）。最终有三种结果：
   1. **播放中补到标识**：正常上报（首报带新标识），退出时正常发 `Stopped`，回拉照常；
   2. **退出时才补到**（退出后台流程最后再取一次 `PlaybackInfo`，见上一节）：只发
      `Stopped`（带本次位置），不回补别的实时进度，结果 `Sent`，回拉照常；
   3. **一直没补到**：不上报任何东西（`ExitOutcome::NotReported`），也**不回拉**；
-     本次位置写进本地缓存（只回填续播点），本次运行里的续播点是对的。已知限制：
-     下一次与服务端同步时会被服务端的值覆盖（Emby 会丢弃不带 `PlaySessionId` 的上报，
-     见 `docs/roadmap.md`）。
+     本次位置写进本地缓存（没看完只回填续播点；看到片尾则同时 `played` /
+     `played_percentage = 100`、续播点清零），本次运行里的续播点是对的，界面照常
+     重建（`PlaybackSettled`）。已知限制：下一次与服务端同步时会被服务端的值覆盖
+     （Emby 会丢弃不带 `PlaySessionId` 的上报，见 `docs/roadmap.md`）。
   代价：第 3 种情形下服务端续播点不更新。取直链（`stream_target`）只按已有资源
   拼地址、不取 `PlaybackInfo`，所以补取是拿标识的唯一机会。
   这条降级路径有单测（`player::tests::startup_refresh_timeout_*` 证明走的是 400ms
@@ -1237,7 +1254,12 @@ hero 上那种深色圆钮（`rgba(22,22,22,.7)` + 描边）**不用于播放器
   `playback_info_without_a_session_id_never_reports_a_none_progress` 证明服务端不给
   标识时也不会上报；`session_id_result_arriving_after_exit_is_dropped` 证明退出后才
   回来的标识不会落到已结束的会话；`exit_fetches_one_more_*` /
-  `exit_without_a_session_id_keeps_this_watch_in_the_local_cache` 证明退出时的两种结果）。
+  `exit_without_a_session_id_keeps_this_watch_in_the_local_cache` /
+  `exit_without_a_session_id_marks_a_finished_watch_as_played` 证明退出时的两种结果；
+  `paused_playback_stops_refetching_and_resuming_restarts_the_backoff` 锁住“暂停期间
+  零请求、超过上限停掉排期、恢复后重新开始退避”；
+  `submit_exit_without_a_session_id_returns_not_reported` 锁住兜底路径的结果是
+  `NotReported`）。
 - **起播前刷新成功时把 `item` + `sources` 写回缓存**（`Player::cache_refreshed` →
   `Local::cache_item_and_sources`）：**只写缓存，不碰界面模型**（`state.detail/series`、
   焦点都不动）。从首页 hero、继续观看、搜索、`--play` 直接起播的条目因此也能把播放源

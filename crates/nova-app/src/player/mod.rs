@@ -73,6 +73,26 @@ const SNAPSHOT_INTERVAL: Duration = Duration::from_millis(16);
 /// 留给 `report` + `stop`：补取再快，超了 5 秒同样拿不到 `Sent`。
 const EXIT_SESSION_FETCH_TIMEOUT: Duration = Duration::from_millis(2500);
 
+/// 补取会话标识的退避等待：5s → 15s → 45s，之后每 [`SESSION_ID_RETRY_INTERVAL`] 一次。
+const SESSION_ID_RETRY_STEPS: [Duration; 3] = [
+    Duration::from_secs(5),
+    Duration::from_secs(15),
+    Duration::from_secs(45),
+];
+
+/// 退避用完之后的长间隔：每 5 分钟补取一次（以前是 60 秒）。
+///
+/// 请求量级：起播后 65 秒内 3 次，之后每小时 12 次——一场 2 小时的片子约 26 次
+/// `PlaybackInfo`（以前每 60 秒一次约 121 次，量级降到 1/5 左右）。标识一直拿不到
+/// 时这些请求大概率也拿不到，没必要打得更密。
+const SESSION_ID_RETRY_INTERVAL: Duration = Duration::from_secs(5 * 60);
+
+/// 暂停超过这个时长就停止补取（丢掉排期），恢复播放时重新开始退避。
+///
+/// 暂停时用户没在看、位置也不会变，补到的标识这一刻也用不上；一直每 5 分钟重试
+/// 只是白打服务端。10 分钟之后停掉排期，恢复播放再从第一步（5s）重来。
+const SESSION_ID_RETRY_PAUSE_LIMIT: Duration = Duration::from_secs(10 * 60);
+
 /// 当位置贴在时长这么近以内时，就当作“已经停在片尾”。
 ///
 /// 拖动 / 跳到 100% 时 `Session::seek` 只把位置 clamp 到时长，状态还是 `Paused`
@@ -859,30 +879,36 @@ struct StartPoint {
 ///
 /// 起播前刷新没拿到标识时本会话不能上报（[`Player::awaiting_session_id`]），但也不能
 /// 一直干等：服务端一次失败 / 第一次 `PlaybackInfo` 没给标识，隔一会儿再取通常就有。
-/// 默认 5s → 15s → 45s，之后每 60s 一次，直到拿到标识或会话结束。
+/// 默认 5s → 15s → 45s，之后每 5 分钟一次，直到拿到标识、会话结束，或**暂停超过
+/// [`SESSION_ID_RETRY_PAUSE_LIMIT`]**（暂停期间不发请求；恢复播放时重新开始退避）。
 #[derive(Clone, Debug)]
 struct SessionIdRetry {
     /// 依次的等待（用完后一律按 `interval`）。
     steps: Vec<Duration>,
     /// 退避用完之后的长间隔。
     interval: Duration,
+    /// 连续暂停超过这个时长就丢掉排期（恢复播放时重新开始退避）。
+    pause_limit: Duration,
     /// 已经失败过几次（决定下一次等多久）。
     failures: u32,
     /// 下一次补取的时刻；`None` 表示现在没有排期（没有请求在飞，也不等）。
     at: Option<Instant>,
+    /// 本次暂停的起点；`None` = 现在没暂停。
+    paused_since: Option<Instant>,
+    /// 这次暂停已经超过上限、排期被丢掉：恢复播放时要重新排第一次补取。
+    restart_after_pause: bool,
 }
 
 impl Default for SessionIdRetry {
     fn default() -> Self {
         Self {
-            steps: vec![
-                Duration::from_secs(5),
-                Duration::from_secs(15),
-                Duration::from_secs(45),
-            ],
-            interval: Duration::from_secs(60),
+            steps: SESSION_ID_RETRY_STEPS.to_vec(),
+            interval: SESSION_ID_RETRY_INTERVAL,
+            pause_limit: SESSION_ID_RETRY_PAUSE_LIMIT,
             failures: 0,
             at: None,
+            paused_since: None,
+            restart_after_pause: false,
         }
     }
 }
@@ -909,10 +935,37 @@ impl SessionIdRetry {
         self.at.is_some_and(|at| now >= at)
     }
 
-    /// 会话结束 / 拿到标识：清空排期。
+    /// 会话进入暂停：暂停期间不发补取请求。
+    ///
+    /// 暂停超过 `pause_limit` 就丢掉排期并清零失败计数——停止补取，[`Self::resume`]
+    /// 会告诉调用方恢复播放时重新从第一步开始退避。
+    fn pause(&mut self, now: Instant) {
+        let since = *self.paused_since.get_or_insert(now);
+        if !self.restart_after_pause && now.duration_since(since) >= self.pause_limit {
+            self.at = None;
+            self.failures = 0;
+            self.restart_after_pause = true;
+            tracing::debug!(
+                paused_ms =
+                    u64::try_from(now.duration_since(since).as_millis()).unwrap_or(u64::MAX),
+                "暂停超过上限：停止补取会话标识，恢复播放时重新开始退避"
+            );
+        }
+    }
+
+    /// 离开暂停。返回 `true` 表示这次暂停超过了上限（排期已被丢掉，调用方要重新排
+    /// 第一次补取）；`false` 表示排期还在，到点就照常补取。
+    fn resume(&mut self) -> bool {
+        self.paused_since = None;
+        std::mem::take(&mut self.restart_after_pause)
+    }
+
+    /// 会话结束 / 拿到标识：清空排期（暂停跟踪一并清掉）。
     fn clear(&mut self) {
         self.failures = 0;
         self.at = None;
+        self.paused_since = None;
+        self.restart_after_pause = false;
     }
 }
 
@@ -2076,8 +2129,9 @@ impl Player {
             self.id_retry.clear();
             return;
         }
+        let state = self.session.state();
         if !matches!(
-            self.session.state(),
+            state,
             SessionState::Opening
                 | SessionState::Playing
                 | SessionState::Paused
@@ -2085,7 +2139,23 @@ impl Player {
         ) {
             return;
         }
-        if !self.id_retry.due(Instant::now()) {
+        let now = Instant::now();
+        if state == SessionState::Paused {
+            // 暂停期间不发请求：用户没在看、位置也不会变，补到的标识这一刻也用不上。
+            self.id_retry.pause(now);
+            return;
+        }
+        if self.id_retry.resume() {
+            // 暂停超过上限：排期已经在 `pause` 里丢掉，这里从第一步重新开始退避
+            // （恢复后不立刻发请求）。
+            self.id_retry.schedule(now);
+            tracing::debug!(
+                item = self.target.as_ref().map(|target| target.item_id.as_str()),
+                "恢复播放：重新开始补取会话标识的退避"
+            );
+            return;
+        }
+        if !self.id_retry.due(now) {
             return;
         }
         let Some(provider) = self.provider() else {
@@ -2401,6 +2471,16 @@ impl Player {
         self.session.handle(EngineEvent::FirstFrame);
     }
 
+    /// 测试：把本会话摆成“一直没拿到服务端会话标识”（退出时走最后一次补取 →
+    /// [`ExitOutcome::NotReported`]）。
+    #[cfg(test)]
+    pub(crate) fn mark_awaiting_session_id_for_test(&mut self) {
+        self.play_session_id = None;
+        self.id_refresh = None;
+        self.id_retry.clear();
+        self.awaiting_session_id = true;
+    }
+
     /// 当前播放状态的一份**即时**视图（不走 `pending_view` 的节流）。
     ///
     /// 调试通道读状态必须用它：`UiState.player` 只有在 `set_player` 被调用时才更新，
@@ -2544,9 +2624,15 @@ fn pick_source(
 
 /// 本次进度没能同步到服务端（一直没拿到 `PlaySessionId`）：把**本次位置**写进本地缓存。
 ///
-/// 只回填 `user_data.resume_position`（走 `Database::update_item_watch_state`，`played` /
-/// `played_percentage` 原样保留，`updated_at` 不动，所以「最近添加」的排序不会被一次
-/// 播放打乱），让本次运行里的续播点是对的。
+/// 回填 `user_data`（走 `Database::update_item_watch_state`，`updated_at` 不动，所以「最近
+/// 添加」的排序不会被一次播放打乱），让本次运行里的续播点是对的：
+///
+/// - 没看完：只回填 `resume_position`，`played` / `played_percentage` 原样保留；
+/// - **本次已经看到片尾**（`progress.played`，判据与上报同源：剩余时长 ≤
+///   `finished_threshold`）：与服务端标记看完同一口径——`played = true`、
+///   `played_percentage = 100`、续播点清零。否则服务端那边没收到这次上报，本地却还留着
+///   一个接近片尾的续播点，这一集就会永远挂在「继续观看」里（`played` 为真时详情文案
+///   也才能落到「播放」而不是「继续」）。
 ///
 /// **已知限制**：下一次与服务端同步时，这个值会被服务端的旧值覆盖——Emby 会丢弃不带
 /// `PlaySessionId` 的 `PlaybackStopped`（见 `docs/roadmap.md`）。
@@ -2554,11 +2640,18 @@ fn cache_unsynced_position(local: &Local, progress: &PlaybackProgress) {
     if let Some(server) = local.server_id() {
         match local.db.item(&server, &progress.item_id) {
             Ok(Some(mut item)) => {
-                item.user_data.resume_position = progress.position;
+                if progress.played {
+                    item.user_data.played = true;
+                    item.user_data.played_percentage = Some(100.0);
+                    item.user_data.resume_position = Duration::ZERO;
+                } else {
+                    item.user_data.resume_position = progress.position;
+                }
                 match local.db.update_item_watch_state(&server, &item) {
                     Ok(written) => tracing::debug!(
                         item = progress.item_id.as_str(),
                         written,
+                        played = progress.played,
                         resume_ms =
                             u64::try_from(progress.position.as_millis()).unwrap_or(u64::MAX),
                         "本次进度没能同步到服务端，已把续播点写进本地缓存"
@@ -4582,6 +4675,72 @@ mod tests {
         );
     }
 
+    /// R4：暂停期间一条补取请求都不发；暂停超过上限后丢掉排期（停止补取），
+    /// 恢复播放时从第一步（`steps[0]`）重新开始退避——不立刻打服务端。
+    ///
+    /// 修复前每 60 秒无限重试，不管用户是暂停、锁屏还是去睡觉。
+    #[test]
+    fn paused_playback_stops_refetching_and_resuming_restarts_the_backoff() {
+        let provider = Arc::new(
+            SessionProvider::new(&["sess-late"])
+                .stalling()
+                .fail_sources(1),
+        );
+        let (_dir, _local, mut player, _runtime, recorder) =
+            awaiting_session_fixture(Arc::clone(&provider), vec![Duration::from_millis(20)]);
+        // 用例不能真等 10 分钟：把暂停上限缩到 60ms。
+        player.id_retry.pause_limit = Duration::from_millis(60);
+        assert!(player.awaiting_session_id, "前提：本会话在等标识");
+        // 起播超时时已经有一次补取在飞：先让它失败、落下排期，再暂停。
+        assert!(
+            wait_until(|| {
+                player.service_session_id_refresh();
+                player.id_refresh.is_none() && player.id_retry.at.is_some()
+            }),
+            "第一次补取失败后要排下一次"
+        );
+        assert_eq!(provider.sources_calls(), 1, "前提：已经取过一次并失败");
+        assert!(player.session.pause(), "前提：进入暂停");
+
+        // 暂停期间：排期早就到点了，但一拍请求都不能发。
+        let paused = Instant::now();
+        while paused.elapsed() < Duration::from_millis(120) {
+            player.service_session_id_refresh();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(provider.sources_calls(), 1, "暂停期间一条补取请求都不发");
+        assert!(
+            player.id_retry.at.is_none(),
+            "暂停超过上限要丢掉排期（停止补取）"
+        );
+        assert!(player.awaiting_session_id, "标识仍不知道：本会话继续不上报");
+        player.report(ProgressTrigger::Seek);
+        assert!(
+            recorder.reports().is_empty(),
+            "暂停期间也不发没有标识的进度: {:?}",
+            recorder.report_sessions()
+        );
+
+        // 恢复播放：重新从第一步开始退避，恢复那一刻不能立刻发请求。
+        assert!(player.session.play(), "前提：恢复播放");
+        player.service_session_id_refresh();
+        assert!(player.id_retry.at.is_some(), "恢复播放要重新排第一次补取");
+        assert_eq!(
+            provider.sources_calls(),
+            1,
+            "重新开始退避：恢复后不立刻补取"
+        );
+        assert!(
+            wait_until(|| {
+                player.service_session_id_refresh();
+                provider.sources_calls() >= 2
+            }),
+            "恢复播放后到点要重新补取"
+        );
+        assert_eq!(player.play_session_id.as_deref(), Some("sess-late"));
+        assert!(!player.awaiting_session_id, "拿到标识就恢复上报");
+    }
+
     /// 审查：退出之后才回来的补取结果不能落到已经结束的会话上（代次 / 清字段守卫）。
     #[test]
     fn session_id_result_arriving_after_exit_is_dropped() {
@@ -4719,6 +4878,90 @@ mod tests {
             "本次位置必须写进本地缓存（本次运行里的续播点）"
         );
         assert!(!item.user_data.played, "只回填续播点，不把这次观看标成已看");
+    }
+
+    /// R2：本次已经看到片尾（剩余时长 ≤ `finished_threshold`）、又没同步到服务端时，
+    /// 本地也要标成已看：`played = true`、`played_percentage = 100`、续播点清零
+    /// （与服务端「看完」同口径）。
+    ///
+    /// 修复前只写了续播点，`played` 原样保留：这一集于是永远挂在「继续观看」里，
+    /// 详情也一直写「继续」——而服务端根本没收到这次上报。
+    #[test]
+    fn exit_without_a_session_id_marks_a_finished_watch_as_played() {
+        let provider = Arc::new(SessionProvider::new(&[]).stalling().fail_sources(1));
+        let (_dir, local, mut player, runtime, recorder) =
+            awaiting_session_fixture(Arc::clone(&provider), vec![Duration::from_secs(60)]);
+        // fixture 已经把位置推到 600s / 5400s；再推到最后，让 `played` 为真
+        // （剩余 0s ≤ finished_threshold）。
+        player.session.advance_position(Duration::from_secs(4800));
+        let progress = player.build_progress().expect("出画后可以上报");
+        assert!(progress.played, "前提：本次已经看到片尾");
+
+        let exit = player
+            .exit(Duration::ZERO)
+            .expect("退出后台流程要交回完成信号");
+        let outcome = runtime.block_on(exit).expect("Exit 结果");
+        assert!(
+            matches!(outcome, ExitOutcome::NotReported),
+            "补不到标识只能不报: {outcome:?}"
+        );
+        assert!(
+            recorder.reports().is_empty() && recorder.stops().is_empty(),
+            "不带标识的进度一条都不能发"
+        );
+
+        let server = local.server_id().expect("服务器");
+        let item = local
+            .db
+            .item(&server, &ItemId::new("a"))
+            .expect("读条目")
+            .expect("条目在缓存里");
+        assert!(item.user_data.played, "看到片尾就必须标成已看");
+        assert_eq!(
+            item.user_data.played_percentage,
+            Some(100.0),
+            "看完的百分比是 100"
+        );
+        assert_eq!(
+            item.user_data.resume_position,
+            Duration::ZERO,
+            "看完要清掉续播点（与服务端一致，下次从头播）"
+        );
+    }
+
+    /// R3：`submit_exit` 的兜底路径（本会话没有服务端会话标识 → `ExitWithoutReport`）
+    /// 必须回报 `NotReported`。修复前回报 `Sent`，上层据此回拉服务端旧值，把本地
+    /// 续播点（或者根本不存在的进度）盖成旧值。
+    #[test]
+    fn submit_exit_without_a_session_id_returns_not_reported() {
+        let (_dir, local, mut player, runtime) = switch_fixture();
+        let recorder = Arc::new(RecordingSink::default());
+        player.progress = sink::Progress::for_test(
+            &local,
+            runtime.handle(),
+            Arc::clone(&recorder) as Arc<dyn ProgressSink>,
+        );
+        let progress = PlaybackProgress {
+            session_seq: 1,
+            play_session_id: None,
+            item_id: ItemId::new("a"),
+            source_id: nova_core::SourceId::new("src-a"),
+            position: Duration::from_secs(600),
+            duration: Some(Duration::from_secs(5400)),
+            played: false,
+            paused: false,
+            method: PlayMethod::DirectPlay,
+        };
+        let wait = player.progress.submit_exit(progress).expect("有上报通道");
+        let outcome = runtime.block_on(wait).expect("Exit 结果");
+        assert!(
+            matches!(outcome, ExitOutcome::NotReported),
+            "没有标识的兜底退出什么都没发，结果必须是 NotReported: {outcome:?}"
+        );
+        assert!(
+            recorder.reports().is_empty() && recorder.stops().is_empty(),
+            "兜底路径不猜标识：一条都不发"
+        );
     }
 
     /// 起播前刷新的**立即失败**分支（`item()` 直接返回 `Err`）：同样退回缓存，

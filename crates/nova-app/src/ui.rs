@@ -4690,11 +4690,26 @@ fn spawn_resume_followup(runtime: tokio::runtime::Handle, followup: ResumeFollow
             }
             player::ExitOutcome::NotReported => {
                 // 退出时也没补到会话标识：本次什么都没发出去（不猜标识）。player 已经把
-                // 本次位置写进本地缓存，回拉只会拿服务端的旧值盖掉它，所以**不回拉**。
+                // 本次位置写进本地缓存，所以**不回拉**（回拉只会拿服务端的旧值盖掉它）。
+                // 但必须照常投递 `PlaybackSettled`：退出时那次重建（`finish_playback_refresh`）
+                // 跑在写缓存**之前**，不再重建一次的话详情 / 首页就一直看不到本次续播点。
                 tracing::info!(
                     item = played.as_str(),
                     "退出播放：本次进度未同步到服务端，沿用本地续播点（不回拉）"
                 );
+                // 代次守卫与 `Sent` 分支一致：回拉 / 写缓存期间用户可能已经开始播下一条。
+                if epoch_shared.load(Ordering::SeqCst) != epoch {
+                    tracing::debug!(
+                        item = played.as_str(),
+                        "本地续播点落地时已开始新的播放会话，跳过界面重建"
+                    );
+                    return;
+                }
+                tracing::debug!(
+                    item = played.as_str(),
+                    "退出播放：投递 PlaybackSettled（本地续播点）"
+                );
+                channel.post(UiMessage::PlaybackSettled);
                 return;
             }
             player::ExitOutcome::StopFailed(error) => {
@@ -7784,6 +7799,79 @@ mod tests {
             std::time::Duration::from_secs(600),
             "本地保持原样"
         );
+    }
+
+    /// R1：`NotReported`（一直没拿到会话标识）退出后，player 已经把本次位置写进本地缓存，
+    /// 后台任务必须照样投递 `PlaybackSettled`，让详情按缓存重建出续播点。
+    ///
+    /// 修复前这条分支直接 `return`：退出时那次重建（`finish_playback_refresh`）跑在
+    /// 写缓存之前，详情就一直停在「播放」，看不到本次续播点。
+    #[test]
+    fn not_reported_exit_rebuilds_the_detail_from_the_local_resume_point() {
+        init_test_backend();
+        let dir = tempfile::tempdir().expect("临时目录");
+        let local = local_with_cached_series(&dir, "http://127.0.0.1:1");
+        // 缓存里没有进度：本次 600s 只能来自 player 写的本地续播点。
+        seed_local_resume(&local, "s1-1-1", 0);
+        let app = Rc::new(App::new_with(AppWindow::new().expect("窗口")));
+        let runtime = multi_thread_runtime();
+        let shell = Rc::new(super::Shell::for_test(
+            Rc::clone(&app),
+            Arc::clone(&local),
+            runtime.handle().clone(),
+        ));
+        super::SHELL.with(|slot| *slot.borrow_mut() = Some(Rc::clone(&shell)));
+
+        shell_playing_episode(&app, &shell, "s1", "s1-1-1");
+        assert_eq!(
+            app.ui().get_detail().play_label.as_str(),
+            "播放 第1季第1集",
+            "前提：缓存里没有续播点"
+        );
+        // 本会话一直没拿到服务端会话标识：退出时最后补取一次也拿不到（本地令牌不可用）
+        // → player 写本地缓存 → `NotReported`。
+        shell.with_player(crate::player::Player::mark_awaiting_session_id_for_test);
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let server_item = local
+            .db
+            .item(&ServerId::new("srv-series"), &ItemId::new("s1-1-1"))
+            .expect("读条目")
+            .expect("条目存在");
+        shell
+            .refetch_provider
+            .replace(Some(Arc::new(DetailProvider::logging(
+                server_item,
+                Arc::clone(&log),
+            ))));
+
+        shell.exit_player(std::time::Duration::from_secs(600));
+        wait_for_playback_settled(&shell);
+        super::drain(&shell.channel.queue);
+
+        assert!(
+            !log_entries(&log).contains(&"item"),
+            "NotReported 不回拉：服务端那边是旧值: {:?}",
+            log_entries(&log)
+        );
+        assert_eq!(
+            local_resume(&local, "s1-1-1"),
+            std::time::Duration::from_secs(600),
+            "本次位置要留在本地缓存里"
+        );
+        assert_eq!(
+            shell
+                .state
+                .borrow()
+                .detail
+                .as_ref()
+                .expect("详情")
+                .play_label,
+            "继续 第1季第1集",
+            "PlaybackSettled 后详情要按本地续播点重建"
+        );
+        // 返回详情页后仍然是同一个结论（不是只在播放页重建了一次）。
+        assert!(app.go_back());
+        assert_eq!(app.ui().get_detail().play_label.as_str(), "继续 第1季第1集");
     }
 
     /// 离线退出：没有上报通道，本地不写续播点、也不回拉（本地保持原样）。

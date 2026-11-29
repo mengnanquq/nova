@@ -313,7 +313,8 @@ pub(crate) enum ExitOutcome {
         unauthorized: bool,
     },
     /// 退出时一直没拿到服务端会话标识：**没上报任何东西**（不猜标识），本次位置只有
-    /// 本地缓存里有。上层**不回拉**（服务端那边还是旧值，拉回来只会盖掉本地续播点）。
+    /// 本地缓存里有。上层**不回拉**（服务端那边还是旧值，拉回来只会盖掉本地续播点），
+    /// 但**照常重建界面**（`PlaybackSettled`），否则本地续播点显不出来。
     NotReported,
     /// 进度已送达，但结束会话（`stop`）失败。带上错误类别，供上层按 401 / 403 /
     /// NoToken 分别处理。
@@ -331,7 +332,7 @@ enum Command {
     /// 有没有被服务端接受；回拉服务端续播点必须等这两个请求都有结果。
     ExitAndWait(PlaybackProgress, oneshot::Sender<ExitOutcome>),
     /// 退出播放，但本会话**没有**服务端会话标识：什么都不上报（不猜标识），只尽力补发
-    /// 旧队列，然后把结果交回去。
+    /// 旧队列，然后把结果交回去（[`ExitOutcome::NotReported`]，不是 `Sent`）。
     ///
     /// 正常退出路径不再走这里：player 在 `awaiting_session_id` 时会先做最后一次补取，
     /// 取不到就是 [`ExitOutcome::NotReported`]。这条命令留着当兜底（会话代号 `0` 的
@@ -497,13 +498,14 @@ impl Progress {
                     }
                     Command::ExitWithoutReport(reply) => {
                         // 本会话没有服务端会话标识：不猜、不上报，只把旧队列刷一遍。
-                        // 回拉照常：服务端没收到这次的进度，它的续播点就是旧值（事实）。
+                        // 结果是 `NotReported`（**不是 `Sent`**）：这次什么都没送到服务端，
+                        // 上层据此**不回拉**旧值，并照常重建界面（本地缓存的续播点才会显出来）。
                         let outcome = reporter.flush(sink.as_ref()).await;
                         tracing::debug!(
                             ?outcome,
                             "退出播放：本会话没有服务端会话标识，不上报，只补发旧队列"
                         );
-                        let _ = reply.send(ExitOutcome::Sent);
+                        let _ = reply.send(ExitOutcome::NotReported);
                     }
                     Command::ExitAndWait(progress, reply) => {
                         let started = Instant::now();
