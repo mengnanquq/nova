@@ -36,6 +36,9 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace --all-targets
+      # 打包脚本只走失败路径：复用了一个不含当前 key 的二进制时必须在打包前退出
+      # （不设 NOVA_TMDB_KEY、不编译、不碰 target/release 与 dist/）。
+      - run: packaging/appimage/tests/skip_build_rejects_a_binary_without_the_key.sh
 
   # TMDB 真机连通性（≤3 次请求）：只在 master 的 push 上跑，PR 拿不到 secret 也不跑。
   # key 只经环境变量传给 `#[ignore]` 测试，测试自身会脱敏输出；secret 缺失时测试直接

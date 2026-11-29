@@ -314,6 +314,10 @@ const KNOWN_DEAD: &[(&str, &str, &str)] = &[
 - `build.sh` 只测失败路径：`env -u NOVA_TMDB_KEY packaging/appimage/build.sh` 在检查处
   退出，`.dev/` 与 `dist/` 没有新文件、也没有触发编译。**不要跑成功的打包**（会写
   `target/release`）。
+- 复用二进制的 key 核对：`packaging/appimage/tests/skip_build_rejects_a_binary_without_the_key.sh`
+  （CI 的 `check` job 也跑）用 `NOVA_SKIP_BUILD=1 NOVA_BIN=<临时目录里的假二进制>` 走
+  「不含 key / 只含别的 key」两条失败路径：脚本在打包前 `die`、提示「先重新编译」、
+  不回显 key、`.dev/` 与 `dist/` 一个文件都不多。`NOVA_BIN` 只为这个测试存在。
 
 ## 并行开发：一个任务一个分支
 

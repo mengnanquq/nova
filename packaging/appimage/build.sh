@@ -8,6 +8,7 @@
 #   packaging/appimage/build.sh              # 编译 + 打包
 #   NOVA_SKIP_BUILD=1 packaging/appimage/build.sh   # 复用已有 target/release/nova-desktop
 #   NOVA_OUT_NAME=Foo-x86_64.AppImage ...           # 覆盖产物名（默认 Nova-x86_64.AppImage）
+#   NOVA_BIN=/path/to/nova-desktop ...              # 只给 tests/ 用：覆盖复用的二进制路径
 #
 # 环境变量 NOVA_TMDB_KEY 是**必需的**：发布包内置 TMDB key，未设置（或只有空白）
 # 时脚本在任何文件操作 / 编译之前就报错退出。开发构建不需要它。
@@ -28,7 +29,9 @@ WORK_DIR="$ROOT/.dev/appimage"
 APPDIR="$WORK_DIR/AppDir"
 CACHE_DIR="$ROOT/.dev/cache"
 DIST_DIR="$ROOT/dist"
-BIN="$ROOT/target/release/$BIN_NAME"
+# `NOVA_BIN` 只给 `packaging/appimage/tests/` 里的回归测试用（指向一个假二进制，
+# 验证「复用的二进制不含 key」会 die）；正常打包不要设它。
+BIN="${NOVA_BIN:-$ROOT/target/release/$BIN_NAME}"
 APPIMAGETOOL_APPIMAGE="$CACHE_DIR/appimagetool-$ARCH.AppImage"
 APPIMAGETOOL_DIR="$CACHE_DIR/appimagetool-$ARCH"
 APPIMAGETOOL="$APPIMAGETOOL_DIR/squashfs-root/AppRun"
@@ -47,6 +50,7 @@ die() { printf 'xx  %s\n' "$*" >&2; exit 1; }
 # 只去**首尾**空白，和 Rust 的 `str::trim()` 同口径（`build.rs` 的 `is_valid`、
 # `tmdb_key::builtin_tmdb_key` 都会 trim）。中间的空格必须留着：带内部空白的值会被
 # `build.rs` 判成形状不合法而编译失败，不能在这里被擦干净骗过「非空」检查。
+# `TMDB_KEY_TRIMMED` 后面还要用（第 1 步之后核对复用的二进制里有没有它）。
 TMDB_KEY_TRIMMED="${NOVA_TMDB_KEY:-}"
 TMDB_KEY_TRIMMED="${TMDB_KEY_TRIMMED#"${TMDB_KEY_TRIMMED%%[![:space:]]*}"}"
 TMDB_KEY_TRIMMED="${TMDB_KEY_TRIMMED%"${TMDB_KEY_TRIMMED##*[![:space:]]}"}"
@@ -56,7 +60,6 @@ if [[ -z "$TMDB_KEY_TRIMMED" ]]; then
   packaging/appimage/build.sh
 没有 key 就留在开发构建里（设置页会显示 key 输入框）；发布包不接受空值。"
 fi
-unset TMDB_KEY_TRIMMED
 
 # ---------------------------------------------------------------------------
 # “必须由宿主提供”的库：显卡驱动 / 显示服务器 / 字体栈 / 音频服务 / libc ABI。
@@ -118,10 +121,19 @@ if [[ "${NOVA_SKIP_BUILD:-0}" == "1" ]]; then
   log "跳过编译（NOVA_SKIP_BUILD=1）"
 else
   log "编译 release 二进制：cargo build --release --locked -p nova-app"
-  # 显式把 key 交给这次编译（`build.rs` 校验形状、`option_env!` 读取）；不留痕到文件。
-  (cd "$ROOT" && NOVA_TMDB_KEY="$NOVA_TMDB_KEY" cargo build --release --locked -p nova-app)
+  # 显式把（已去首尾空白的）key 交给这次编译：`build.rs` 校验形状、`option_env!` 读取。
+  # 不留痕到文件；传给 cargo 的值与下面核对二进制用的值必须一模一样。
+  (cd "$ROOT" && NOVA_TMDB_KEY="$TMDB_KEY_TRIMMED" cargo build --release --locked -p nova-app)
 fi
 [[ -x "$BIN" ]] || die "找不到可执行文件 $BIN（先跑 cargo build --release -p nova-app）"
+
+# 复用的二进制里必须真的含**当前这个** key。`NOVA_SKIP_BUILD=1` 最容易踩到：target/release
+# 里躺着的还是上一次（或没设 key 时）编出来的产物，包打出来看着成功、装到用户机器上却没 key。
+# key 只经进程替换交给 `grep -f`（文件描述符），**不进 argv**，也不回显。
+if ! grep -qF -f <(printf '%s' "$TMDB_KEY_TRIMMED") "$BIN"; then
+  die "复用的二进制里没有当前的 NOVA_TMDB_KEY：先重新编译（unset NOVA_SKIP_BUILD 再跑一次，或带同样的环境变量自己跑 cargo build --release -p nova-app）。这里不会显示 key。"
+fi
+unset TMDB_KEY_TRIMMED
 
 # ---------------------------------------------------------------------------
 # 2) 清空并组装 AppDir（幂等：每次都从零开始）

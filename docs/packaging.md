@@ -19,12 +19,19 @@ NOVA_SKIP_BUILD=1 packaging/appimage/build.sh   # 复用 target/release/nova-des
   直接 `die` 退出（提示怎么设置，**不回显 key**），不会留下半成品 AppDir，也不会触发
   一次注定重来的 release 编译；空白只按首尾算（与 Rust `str::trim()` 同口径），中间带
   空白的值照样交给 `build.rs`，由它判形状不合法；
+- `NOVA_SKIP_BUILD=1` 时脚本还会核对**复用的二进制里确实含当前这个 key**（否则
+  `target/release/nova-desktop` 可能还是上一次、或没设 key 时编出来的产物，包打出来看着
+  成功、装到用户机器上却没有 key）：用 `grep -qF -f <(printf %s "$TMDB_KEY")` 把 key
+  从文件描述符喂给 grep（**不进 argv**），不含就 `die`「先重新编译」，同样不回显 key、
+  不建 AppDir。回归测试：`packaging/appimage/tests/skip_build_rejects_a_binary_without_the_key.sh`
+  用 `NOVA_BIN=<临时目录里的假二进制>` 只走这条失败路径（正常打包不要设 `NOVA_BIN`）；
 - key 通过环境变量传给 `cargo build --release`；`nova-app/build.rs` 输出
   `cargo:rerun-if-env-changed=NOVA_TMDB_KEY` 并校验形状（32 位十六进制或 `eyJ`
   开头的 JWT，与 `nova_scrape::TmdbKey::parse` 同口径）；不合法则**编译失败**，
   错误信息里没有 key；
 - 二进制里能提取出内置 key 是已知且接受的（见 `docs/architecture.md`）；key 不进
-  仓库、不落进 `.dev/` 或 `dist/` 之外的任何文件；
+  仓库，也不会写进 `.dev/` / `dist/` 之外的新文件——但**编译产物里一定有明文**：详见
+  「内置 key 与 target/」一节；
 - 开发构建（`cargo build -p nova-app` / `cargo test`）不需要这个变量：没有内置 key
   时设置页保留 key 输入框，CI 也照常构建（CI 里没有 `NOVA_TMDB_KEY`）。
 
@@ -37,11 +44,27 @@ NOVA_SKIP_BUILD=1 packaging/appimage/build.sh   # 复用 target/release/nova-des
 仓库只提交 `packaging/appimage/{build.sh,nova.desktop,nova.svg,nova.png}`；
 `dist/`、`/squashfs-root/` 也已忽略。
 
+## 内置 key 与 `target/`
+
+`NOVA_TMDB_KEY` 不只进二进制，它会以**明文**写进 `target/` 里的构建记录：
+
+- `target/release/nova-desktop`：`option_env!` 把值变成字符串字面量，`strings` 直接能
+  提取出来；**发出去的发布包本身也一样**（已知且接受，见 `docs/architecture.md`）；
+- `target/<profile>/build/nova-app/<hash>/fingerprint/dep-lib-nova_app` 与
+  `.../out/*.d`（dep-info）：Cargo 记录 `env-dep:NOVA_TMDB_KEY=<明文>`（`option_env!` /
+  `env!` 的环境变量依赖），用于「变量变了就重编」；
+- `target/<profile>/incremental/` 下的 `.o` / `query-cache.bin` 等增量产物。
+
+所以 `target/` **不能外发、不能备份**到共享位置，也不能当构建缓存打包给别人；同样不要
+把 `NOVA_TMDB_KEY` 写进 `.cargo/config.toml` 或 shell 启动脚本。仓库（git）、`.dev/`
+与 `dist/` 里只有内嵌了 key 的二进制，没有单独的 key 文件。
+
 ## 目录结构
 
 ```
 packaging/appimage/
 ├── build.sh      # 打包脚本
+├── tests/skip_build_rejects_a_binary_without_the_key.sh  # 复用二进制的 key 核对（失败路径）
 ├── nova.desktop  # Name=Nova / Exec=nova-desktop / Categories=AudioVideo;Video;Player; / StartupWMClass=Nova
 ├── nova.svg      # 品牌图标：深色圆角方块 + 琥珀色 "N"，纯 path/rect，不依赖字体
 └── nova.png      # nova.svg 导出的 256×256 PNG（rsvg-convert 生成）
