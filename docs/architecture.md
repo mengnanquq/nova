@@ -111,7 +111,7 @@ TLS：`reqwest` 使用 `rustls-tls-native-roots`，默认校验证书与主机�
 |---|---|---|---|
 | 持久化认证状态 | `nova_core::AuthState`（`ServerInfo::auth`，`crates/nova-core/src/server.rs`） | `Unauthorized` / `Authorized { user_name, credential_key }` / `Expired { user_name }` | 是（SQLite `servers`） |
 | 请求错误 | `nova_provider::ProviderError`（`crates/nova-provider/src/error.rs`） | `NoToken` / `Unauthorized` / `Forbidden` / `NotFound` / `Http { status }` / `Network` / `Decode` / … | 否 |
-| 界面状态 | `nova_app::status::Status`（`crates/nova-app/src/status.rs`） | `Connected { server, base_url }` / `NoServer` / `AmbiguousServer { count }` / `MissingToken { url, note }` / `Expired { url }` / `RefreshFailed { message }` | 否（内存） |
+| 界面状态 | `nova_app::status::Status`（`crates/nova-app/src/status.rs`） | `Connected { server, base_url }` / `NoServer` / `MissingToken { url, note }` / `Expired { url }` / `RefreshFailed { message }` | 否（内存） |
 
 三个容易混的 `ProviderError` 变体（`Unauthorized` 只是 401，不等于"所有认证失败"）：
 
@@ -124,12 +124,33 @@ TLS：`reqwest` 使用 `rustls-tls-native-roots`，默认校验证书与主机�
 - `Forbidden`：HTTP 403，权限不足，**不是**会话过期——重新登录也不会变好。不动 `AuthState`、
   不 `mark_expired`，按普通失败处理（横幅仍可重试）。
 
+### 启动时选哪台服务器
+
+应用内只有「添加服务器」（Ctrl+N），没有在多台已保存的服务器之间切换的界面，
+所以启动必须自己定一台，**没有“多台就选不出来”的状态**。规则
+（`crates/nova-app/src/local.rs` 的 `select_server`）：
+
+1. 本机没有服务器 → `Status::NoServer`；
+2. 只有一台 → 用它；
+3. 多台 → 用 `prefs.active_server_id` 记的那台（偏好 JSON 里的字段，本机
+   `ServerId` 的字符串形式；旧版本写的 prefs 没有这个键，读成 `None`）；
+   它指向已删除的服务器或记录为空时，回退到 `last_seen_at` 最新的那台
+   （并列时 `created_at` 新的优先，再并列取 id 小的，只为让同一个库每次结果一致）。
+
+`prefs.active_server_id` 在**添加 / 登录成功**（`Local::adopt_server`）与**启动选定**
+之后写入，所以“上次使用”就是用户最后一次真正用上的那台；回退只在记录失效后的
+第一次启动发生，选定后立刻写回。运行期切换用 `Local::switch_server(&ServerId)`
+（重建 provider、重读媒体库、写这条记录），调试通道的 `servers` / `server` 命令
+就用它；`Local::saved_servers()` 列本机全部服务器，`Local::active_server_id()`
+是当前真的在用的那台。
+
 转换关系：
 
 - **启动**：`Local::open` 只要凭证存储里能取到非空令牌就**乐观**置为 `Status::Connected`
   （库里存着 `AuthState::Expired` 也一样），交给后台刷新去验证；取不到令牌时，库里是
   `AuthState::Expired` 就给 `Status::Expired`，否则 `Status::MissingToken`；
-  `build_provider` 失败则 `Status::RefreshFailed`。
+  `build_provider` 失败则 `Status::RefreshFailed`（启动与 `Local::switch_server`
+  共用 `build_session`，两处的判定完全一致）。
 - **刷新成功**：刷新（`refresh::refresh` → 模块内的 `run`）调 `Local::persist_info(provider)` 把 `AuthState::Authorized`
   写回本地库（凭令牌恢复的会话 `user_name` 是空串，不会覆盖登录时存下的名字），
   并把 `Local::status()` 与界面一起置为 `Status::Connected`。

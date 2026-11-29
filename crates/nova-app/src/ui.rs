@@ -3143,13 +3143,14 @@ impl Shell {
             Err(error) => tracing::warn!(%error, "读取播放页缓存失败"),
         }
         let post = self.post_handle();
-        let source = choose_source(
-            self.selected_source.borrow().clone(),
+        // 播放时用哪个版本：只认详情页里用户选中的版本（且只在详情 / 播放页上有效）。
+        // 离开详情页后那个选择属于上一条内容，带去播下一条是错的。
+        let source = self.selected_source.borrow().clone().filter(|_| {
             matches!(
                 self.app.current_route(),
                 Some(Route::Detail { .. }) | Some(Route::Player { .. })
-            ),
-        );
+            )
+        });
         tracing::debug!(?item_id, ?source, "开始播放条目");
         self.play_item(item_id, source, prefs, &post);
     }
@@ -5078,14 +5079,6 @@ async fn fetch_detail_data(
 /// 恢复在线后又去重试那些真的是坏图（404）的键。
 pub(crate) fn recovered_session(previous: &Status, next: &Status) -> bool {
     !previous.is_connected() && next.is_connected()
-}
-
-/// 播放时用哪个版本：只认详情页里用户选中的版本（且只在详情 / 播放页上有效）。
-///
-/// `selected` 只在用户**停留在详情/播放页**时才算数：用户离开详情页后，
-/// 那个选择属于上一条内容，带去播下一条是错的（`on_route` 就是这个判断）。
-pub(crate) fn choose_source(selected: Option<String>, on_route: bool) -> Option<String> {
-    selected.filter(|_| on_route)
 }
 
 /// 防抖醒来 / 请求返回时，代次是否仍然是最新的。
@@ -9246,7 +9239,6 @@ mod tests {
         let provider = dummy_provider();
         for status in [
             Status::NoServer,
-            Status::AmbiguousServer { count: 2 },
             Status::MissingToken {
                 url: "http://127.0.0.1:8096".to_owned(),
                 note: None,

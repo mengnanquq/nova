@@ -65,6 +65,15 @@ pub struct UserPreferences {
     /// `false`（保持默认关闭的承诺）。TMDB key 不放在这里——它进系统密钥环。
     #[serde(default)]
     pub scrape_enabled: bool,
+    /// 上次使用的服务器（`ServerId` 的字符串形式）。
+    ///
+    /// 应用内没有切换服务器的入口，多台服务器并存时只能靠这条记录决定启动用哪一台：
+    /// 唯一一台直接用；多台时用这里记的那台；它被删掉或记录为空时回退到
+    /// `last_seen_at` 最新的那台（见 `nova_app::local` 的选服务器规则）。
+    ///
+    /// 旧版本写的 prefs JSON 没有这个键，`#[serde(default)]` 读成 `None`。
+    #[serde(default)]
+    pub active_server_id: Option<String>,
 }
 
 impl Default for UserPreferences {
@@ -81,6 +90,7 @@ impl Default for UserPreferences {
             finished_threshold: Duration::from_secs(90),
             progress_report_interval: Duration::from_secs(10),
             scrape_enabled: false,
+            active_server_id: None,
         }
     }
 }
@@ -103,6 +113,18 @@ mod tests {
         assert_eq!(prefs.effective_report_interval(), Duration::from_secs(10));
         assert!(prefs.finished_threshold >= Duration::from_secs(60));
         assert!(!prefs.scrape_enabled, "刮削默认关：不开就不发请求");
+        assert_eq!(prefs.active_server_id, None, "没连过服务器时没有当前服务器");
+    }
+
+    /// 旧版本写的 prefs JSON（没有 `active_server_id`）也要能读，且读出来是 `None`
+    /// ——启动路径靠它在多台服务器之间回退，不是靠这个键一定存在。
+    #[test]
+    fn old_preferences_without_active_server_deserialize_to_none() {
+        let mut old = serde_json::to_value(UserPreferences::default()).unwrap();
+        old.as_object_mut().unwrap().remove("active_server_id");
+        let back: UserPreferences = serde_json::from_value(old).unwrap();
+        assert_eq!(back.active_server_id, None);
+        assert_eq!(back, UserPreferences::default());
     }
 
     #[test]

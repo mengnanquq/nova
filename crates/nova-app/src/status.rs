@@ -27,11 +27,6 @@ pub enum Status {
     },
     /// 本机还没有保存任何服务器。
     NoServer,
-    /// 本机有多台服务器：只有唯一一台时才会自动选上，多台时不猜。
-    AmbiguousServer {
-        /// 已保存的服务器数量。
-        count: usize,
-    },
     /// 令牌不在凭证存储里（密钥环不可用、被清掉，或换了机器）。
     MissingToken {
         /// 服务器地址。
@@ -67,7 +62,6 @@ impl Status {
         match self {
             Self::Connected { server, .. } => format!("已连接 {server}"),
             Self::NoServer => "未连接服务器".to_owned(),
-            Self::AmbiguousServer { count } => format!("本机有 {count} 台服务器"),
             Self::MissingToken { .. } => "未登录".to_owned(),
             Self::Expired { .. } => "登录已过期".to_owned(),
             Self::RefreshFailed { .. } => "无法刷新服务器数据".to_owned(),
@@ -80,11 +74,6 @@ impl Status {
             Self::Connected { base_url, .. } => base_url.clone(),
             Self::NoServer => {
                 "在应用内连接服务器（Ctrl+N，或首页「连接服务器」）；本地缓存仍可浏览".to_owned()
-            }
-            Self::AmbiguousServer { count } => {
-                format!(
-                    "应用内没有切换服务器的入口，{count} 台里无法自动选定一台；本地缓存仍可浏览"
-                )
             }
             Self::MissingToken { url, note } => {
                 let base = format!("访问令牌不在凭证存储里：用「重新登录」输入密码（{url}）");
@@ -112,9 +101,7 @@ impl Status {
         let text = format!("{}：{}", self.headline(), self.hint());
         match self {
             Self::Connected { .. } => None,
-            Self::NoServer | Self::AmbiguousServer { .. } => {
-                Some(BannerData::new(text, BannerLevel::Info))
-            }
+            Self::NoServer => Some(BannerData::new(text, BannerLevel::Info)),
             Self::MissingToken { .. } | Self::Expired { .. } => {
                 Some(BannerData::new(text, BannerLevel::Warning).with_action("重新登录"))
             }
@@ -156,7 +143,6 @@ mod tests {
     fn banner_copy_never_sends_the_user_to_the_terminal() {
         for status in [
             Status::NoServer,
-            Status::AmbiguousServer { count: 2 },
             Status::MissingToken {
                 url: "http://host:8096".to_owned(),
                 note: None,

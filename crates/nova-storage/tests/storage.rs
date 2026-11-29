@@ -452,6 +452,8 @@ fn preferences_default_then_roundtrip_with_durations() {
         finished_threshold: Duration::new(120, 999_999_999),
         progress_report_interval: Duration::new(7, 1),
         scrape_enabled: true,
+        // 「上次使用的服务器」也走同一条 prefs JSON，必须完整往返。
+        active_server_id: Some("srv-1".to_owned()),
     };
     db.set_preferences(&prefs).expect("写入");
     assert_eq!(db.preferences().expect("读取"), prefs);

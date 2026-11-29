@@ -5,8 +5,9 @@
 //!
 //! 这一层是应用的核心：**服务器选择、provider 构造、会话恢复**：
 //!
-//! - 服务器来自 `nova.db.servers()`；只有一台时直接用它，多台时不猜、降级为
-//!   离线状态（界面仍可浏览缓存）；
+//! - 服务器来自 `nova.db.servers()` + `prefs.active_server_id`：只有一台直接用它；
+//!   多台时用上次使用的那台，记录指向已删除的服务器时回退到 `last_seen_at`
+//!   最新的那台（应用内没有切换服务器的界面，所以启动**不会**停在“选不出来”）；
 //! - provider 用 `ProviderConfig::with_user_id(ServerInfo.user_id)` 构造，
 //!   令牌交给 `nova-secrets`，桌面端自己从不保存明文；
 //! - 令牌缺失/过期只改变 [`Status`]，不阻止启动，也不清空缓存。
@@ -170,46 +171,26 @@ impl Local {
         };
         let resolved_key = crate::tmdb_key::KeySource::resolve(builtin_key, user_key);
         let servers = db.servers()?;
-        let (server, mut status) = select_server(servers);
+        let (server, mut status) = select_server(servers, preferences.active_server_id.as_deref());
+
+        // 这次选中的一台就是「当前 / 上次使用」的服务器：落盘后下次启动直接用它，
+        // 回退选出来的那台也因此被固化成“上次使用”（不是每次启动都重新猜）。
+        if let Some(stored) = &server {
+            if preferences.active_server_id.as_deref() != Some(stored.info.id.as_str()) {
+                if let Err(error) =
+                    crate::settings::set_active_server(&db, Some(stored.info.id.as_str()))
+                {
+                    tracing::warn!(%error, "记录当前服务器失败（下次启动会重新选）");
+                }
+            }
+        }
 
         let mut provider = None;
         if let Some(stored) = &server {
-            match build_provider(stored, &credentials.store) {
-                Ok(built) => {
-                    let token_present = credentials
-                        .store
-                        .get(built.credential_key())
-                        .ok()
-                        .flatten()
-                        .is_some_and(|token| !token.is_empty());
-                    status = if token_present {
-                        // 只要凭证存储里有令牌就按已连接启动，交给后台刷新去验证：
-                        // 库里的 `Expired` 可能是上次真的 401，也可能是“本地曾经
-                        // 没有令牌”被误写下的。刷新成功会写回 `Authorized`，真 401
-                        // 再写回 `Expired`。
-                        Status::Connected {
-                            server: stored.info.name.clone(),
-                            base_url: stored.info.base_url.clone(),
-                        }
-                    } else if matches!(stored.info.auth, AuthState::Expired { .. }) {
-                        Status::Expired {
-                            url: stored.info.base_url.clone(),
-                        }
-                    } else {
-                        Status::MissingToken {
-                            url: stored.info.base_url.clone(),
-                            note: credentials.note.clone(),
-                        }
-                    };
-                    provider = Some(Arc::new(built));
-                }
-                Err(error) => {
-                    tracing::warn!(%error, "无法构造 provider，退化为离线浏览");
-                    status = Status::RefreshFailed {
-                        message: format!("无法构造服务端会话：{error}"),
-                    };
-                }
-            }
+            let (built, session_status) =
+                build_session(stored, &credentials.store, credentials.note.as_deref());
+            provider = built.map(Arc::new);
+            status = session_status;
         }
 
         let cache_dir = env.data_dir.join("images");
@@ -239,16 +220,7 @@ impl Local {
         // 媒体库列表是持久化的（schema v3）：离线启动时标签仍是真实库名，
         // 而不是靠"缓存里有条目就合成一个「全部」"。旧库里还没写过列表时
         // `tabs()` 会继续用那个兜底。
-        let libraries = match &server {
-            Some(stored) => match db.libraries(&stored.info.id) {
-                Ok(libraries) => libraries.into_iter().map(library_from_stored).collect(),
-                Err(error) => {
-                    tracing::warn!(%error, "读取媒体库列表失败，离线标签退化为「全部」");
-                    Vec::new()
-                }
-            },
-            None => Vec::new(),
-        };
+        let libraries = libraries_for(&db, server.as_ref());
 
         Ok(Self {
             data_dir: env.data_dir.clone(),
@@ -1328,10 +1300,62 @@ impl Local {
         });
         *lock(&self.provider) = Some(Arc::new(provider));
         self.set_libraries(Vec::new());
+        // 添加 / 登录成功的那台就是「当前服务器」：不记下来的话，下次启动在多台
+        // 服务器之间还得回退去猜（用户在界面里刚选的就是它）。
+        if let Err(error) = crate::settings::set_active_server(&self.db, Some(info.id.as_str())) {
+            tracing::warn!(%error, "记录当前服务器失败（下次启动会重新选）");
+        }
         self.set_status(Status::Connected {
             server: info.name.clone(),
             base_url: info.base_url.clone(),
         });
+        Ok(())
+    }
+
+    /// 记下「上次使用的服务器」（写 `prefs.active_server_id`），**不切当前会话**。
+    ///
+    /// 只改启动时看的那条记录；运行期要真的换服务器用 [`Local::switch_server`]
+    /// （它内部也会调这个语义的写库）。`id` 不要求已保存在本机——记录指向不存在的
+    /// 服务器时，下次启动按 [`select_server`] 的回退规则重新选一台。
+    pub fn set_active_server(&self, id: &ServerId) -> Result<(), AppError> {
+        crate::settings::set_active_server(&self.db, Some(id.as_str()))?;
+        Ok(())
+    }
+
+    /// 当前服务器是从本机 **servers 表里选出来的那台**（没有选出来时 `None`）。
+    ///
+    /// 与 `prefs.active_server_id` 不完全等价：偏好里可以有记录而本机没有这台
+    /// 服务器（选都不选得出来），这里只报真的在用的那台。
+    pub fn active_server_id(&self) -> Option<ServerId> {
+        self.server_id()
+    }
+
+    /// 本机保存的全部服务器（调试通道的 `servers` 命令用）。
+    pub fn saved_servers(&self) -> Result<Vec<StoredServer>, AppError> {
+        Ok(self.db.servers()?)
+    }
+
+    /// 切到本机已保存的另一台服务器（调试通道的 `server` 命令用）。
+    ///
+    /// 用库里存的服务器信息重建 provider；令牌在凭证存储里就用，不在就退化为
+    /// [`Status::MissingToken`]（与启动路径同一套判定，见 [`build_session`]）。
+    /// 不动 servers 表、不写凭证；选中的这台同时被记为「上次使用」。
+    /// 本机没有这个 id 时返回 [`AppError::Config`]（不改任何状态）。
+    pub fn switch_server(&self, id: &ServerId) -> Result<(), AppError> {
+        let stored = self
+            .db
+            .server(id)?
+            .ok_or_else(|| AppError::Config(format!("本机没有保存服务器 {}", id.as_str())))?;
+        let (provider, status) =
+            build_session(&stored, &self.credentials, self.credential_note.as_deref());
+        *lock(&self.libraries) = libraries_for(&self.db, Some(&stored));
+        *lock(&self.server) = Some(stored);
+        *lock(&self.provider) = provider.map(Arc::new);
+        if let Err(error) = crate::settings::set_active_server(&self.db, Some(id.as_str())) {
+            tracing::warn!(%error, "记录当前服务器失败（下次启动会重新选）");
+        }
+        self.set_status(status);
+        tracing::info!(server = id.as_str(), "切换了当前服务器");
         Ok(())
     }
 
@@ -1417,16 +1441,102 @@ fn keep_library_membership(db: &Database, server: &ServerId, item: &MediaItem) -
     item
 }
 
-/// 选服务器：只有唯一一台时自动用它，多台时报告歧义（不猜）。
+/// 选服务器：唯一一台用它；多台时用「上次使用」的那台（`prefs.active_server_id`）。
 ///
-/// 没有"启动时指定一台"的入口：应用内只提供「添加服务器」（Ctrl+N），没有在多台
-/// 已保存的服务器之间切换的界面，所以多台时停在 [`Status::AmbiguousServer`]，
-/// 缓存照常可浏览。
-fn select_server(servers: Vec<StoredServer>) -> (Option<StoredServer>, Status) {
-    match servers.len() {
-        0 => (None, Status::NoServer),
-        1 => (servers.into_iter().next(), Status::NoServer),
-        count => (None, Status::AmbiguousServer { count }),
+/// 应用内只提供「添加服务器」（Ctrl+N），没有在多台已保存的服务器之间切换的界面，
+/// 所以启动必须自己挑一台、不能停在“选不出来”：
+///
+/// 1. 没有服务器 → [`Status::NoServer`]；
+/// 2. 只有一台 → 用它；
+/// 3. 多台 → `active` 指向其中一台就用它；记录为空 / 指向已删掉的服务器 → 回退到
+///    `last_seen_at` 最新的那台（并列时 `created_at` 新的优先，再并列取 id 小的，
+///    只为了保证同一个库每次启动结果一致）。
+///
+/// 回退选出来的那台由调用方写回 `active_server_id`，所以只有**记录失效后**的第一
+/// 次启动会走回退。
+fn select_server(
+    servers: Vec<StoredServer>,
+    active: Option<&str>,
+) -> (Option<StoredServer>, Status) {
+    if servers.is_empty() {
+        return (None, Status::NoServer);
+    }
+    if let Some(active) = active {
+        if let Some(found) = servers
+            .iter()
+            .find(|server| server.info.id.as_str() == active)
+        {
+            return (Some(found.clone()), Status::NoServer);
+        }
+    }
+    let chosen = servers.into_iter().max_by(|a, b| {
+        (a.last_seen_at, a.created_at)
+            .cmp(&(b.last_seen_at, b.created_at))
+            .then_with(|| b.info.id.as_str().cmp(a.info.id.as_str()))
+    });
+    (chosen, Status::NoServer)
+}
+
+/// 从一条服务器记录构造会话：provider + 启动时的 [`Status`]。
+///
+/// 启动（[`Local::open_with`]）与运行期切换（[`Local::switch_server`]）共用，
+/// 保证两条路径的判定一致。构造失败不算启动失败，只退化为离线浏览。
+fn build_session(
+    stored: &StoredServer,
+    credentials: &Arc<dyn CredentialStore>,
+    credential_note: Option<&str>,
+) -> (Option<Provider>, Status) {
+    match build_provider(stored, credentials) {
+        Ok(built) => {
+            let token_present = credentials
+                .get(built.credential_key())
+                .ok()
+                .flatten()
+                .is_some_and(|token| !token.is_empty());
+            let status = if token_present {
+                // 只要凭证存储里有令牌就按已连接启动，交给后台刷新去验证：
+                // 库里的 `Expired` 可能是上次真的 401，也可能是“本地曾经
+                // 没有令牌”被误写下的。刷新成功会写回 `Authorized`，真 401
+                // 再写回 `Expired`。
+                Status::Connected {
+                    server: stored.info.name.clone(),
+                    base_url: stored.info.base_url.clone(),
+                }
+            } else if matches!(stored.info.auth, AuthState::Expired { .. }) {
+                Status::Expired {
+                    url: stored.info.base_url.clone(),
+                }
+            } else {
+                Status::MissingToken {
+                    url: stored.info.base_url.clone(),
+                    note: credential_note.map(str::to_owned),
+                }
+            };
+            (Some(built), status)
+        }
+        Err(error) => {
+            tracing::warn!(%error, "无法构造 provider，退化为离线浏览");
+            (
+                None,
+                Status::RefreshFailed {
+                    message: format!("无法构造服务端会话：{error}"),
+                },
+            )
+        }
+    }
+}
+
+/// 启动 / 切换时从库读回媒体库列表（离线时标签仍是真实库名）。
+fn libraries_for(db: &Database, server: Option<&StoredServer>) -> Vec<Library> {
+    let Some(stored) = server else {
+        return Vec::new();
+    };
+    match db.libraries(&stored.info.id) {
+        Ok(libraries) => libraries.into_iter().map(library_from_stored).collect(),
+        Err(error) => {
+            tracing::warn!(%error, "读取媒体库列表失败，离线标签退化为「全部」");
+            Vec::new()
+        }
     }
 }
 
@@ -1534,18 +1644,192 @@ mod tests {
         }
     }
 
+    /// 选服务器：唯一一台直接用；多台用「上次使用」；记录失效时回退到最近连过的那台。
     #[test]
-    fn server_selection_only_picks_a_unique_server() {
+    fn server_selection_uses_the_last_used_one_instead_of_giving_up() {
         assert!(matches!(
-            select_server(Vec::new()),
+            select_server(Vec::new(), None),
             (None, Status::NoServer)
         ));
-        let (server, _) = select_server(vec![stored("a")]);
+        let (server, _) = select_server(vec![stored("a")], None);
         assert_eq!(server.as_ref().map(|s| s.info.id.as_str()), Some("a"));
-        // 多台时不猜：没有"启动时指定一台"的入口，只能报告歧义。
-        let (server, status) = select_server(vec![stored("a"), stored("b")]);
-        assert!(server.is_none());
-        assert!(matches!(status, Status::AmbiguousServer { count: 2 }));
+
+        // 两台的 `last_seen_at` 都是 1：没有记录时按 created_at、再按 id 定，绝不返回 None。
+        let two = vec![stored("a"), stored("b")];
+        let (server, status) = select_server(two.clone(), None);
+        assert_eq!(server.as_ref().map(|s| s.info.id.as_str()), Some("a"));
+        assert!(matches!(status, Status::NoServer), "不再是“多台选不出来”");
+
+        // 有记录就用记录里的那台（即使它不是最近连过的）。
+        let mut older = stored("b");
+        older.last_seen_at = 9;
+        let two = vec![stored("a"), older];
+        let (server, _) = select_server(two.clone(), Some("a"));
+        assert_eq!(server.as_ref().map(|s| s.info.id.as_str()), Some("a"));
+
+        // 记录指向已删掉的服务器：回退到 last_seen_at 最新的那台。
+        let (server, _) = select_server(two, Some("gone"));
+        assert_eq!(server.as_ref().map(|s| s.info.id.as_str()), Some("b"));
+    }
+
+    /// 两台服务器 + 上次使用记录 → 启动选中记录里的那台（回归：以前报
+    /// `AmbiguousServer`，用户在多台之间既不能切换也不能删）。
+    #[test]
+    fn boot_picks_the_last_used_server_among_several() {
+        let dir = tempfile::tempdir().expect("临时目录");
+        let env = Env {
+            data_dir: dir.path().to_path_buf(),
+            credentials: CredentialMode::Memory,
+        };
+        {
+            let db = Database::open(dir.path().join("nova.db")).expect("建库");
+            let mut a = info("srv-a");
+            a.name = "客厅".to_owned();
+            let mut b = info("srv-b");
+            b.name = "书房".to_owned();
+            db.upsert_server(&a, 1).expect("写服务器 a");
+            db.upsert_server(&b, 2).expect("写服务器 b");
+            crate::settings::set_active_server(&db, Some("srv-a")).expect("写当前服务器");
+        }
+        let local = Local::open_with(&env, None).expect("打开状态目录");
+        assert_eq!(
+            local.active_server_id().map(|id| id.as_str().to_owned()),
+            Some("srv-a".to_owned()),
+            "应当用上次使用的那台（b 的 last_seen_at 更新也不行）"
+        );
+        assert!(local.server().is_some(), "选中了服务器就不能是“选不出来”");
+    }
+
+    /// 记录指向已删除的服务器 → 回退到最近连过的那台，并把回退结果写回记录
+    /// （下次启动不再重新猜）。
+    #[test]
+    fn boot_falls_back_when_the_recorded_server_is_gone() {
+        let dir = tempfile::tempdir().expect("临时目录");
+        let env = Env {
+            data_dir: dir.path().to_path_buf(),
+            credentials: CredentialMode::Memory,
+        };
+        {
+            let db = Database::open(dir.path().join("nova.db")).expect("建库");
+            db.upsert_server(&info("srv-a"), 5).expect("写服务器 a");
+            db.upsert_server(&info("srv-b"), 7).expect("写服务器 b");
+            crate::settings::set_active_server(&db, Some("srv-deleted")).expect("写当前服务器");
+        }
+        let local = Local::open_with(&env, None).expect("打开状态目录");
+        assert_eq!(
+            local.active_server_id().map(|id| id.as_str().to_owned()),
+            Some("srv-b".to_owned()),
+            "记录失效时回退到 last_seen_at 最新的那台"
+        );
+        drop(local);
+
+        // 回退结果已经落盘：把 b 的 last_seen 改成更旧（前面已经比 a 新，这里只验证
+        // 记录确实写进了 prefs，而不是每次启动都重新算）。
+        let db = Database::open(dir.path().join("nova.db")).expect("重开建库");
+        let prefs = db.preferences().expect("读偏好");
+        assert_eq!(prefs.active_server_id.as_deref(), Some("srv-b"));
+    }
+
+    /// GUI 里加第二台服务器（Ctrl+N → `adopt_server`）：当场切到新的那台，
+    /// 并且重启后仍然是它（回归：以前下次启动就变成 Ambiguous 死胡同）。
+    #[test]
+    fn adding_a_second_server_wins_now_and_after_restart() {
+        let dir = tempfile::tempdir().expect("临时目录");
+        let env = Env {
+            data_dir: dir.path().to_path_buf(),
+            credentials: CredentialMode::Memory,
+        };
+        {
+            let db = Database::open(dir.path().join("nova.db")).expect("建库");
+            let mut first = info("srv-first");
+            first.name = "客厅".to_owned();
+            db.upsert_server(&first, 1).expect("写服务器");
+            crate::settings::set_active_server(&db, Some("srv-first")).expect("写当前服务器");
+        }
+        let local = Local::open_with(&env, None).expect("打开状态目录");
+        assert_eq!(
+            local.active_server_id().as_ref().map(|id| id.as_str()),
+            Some("srv-first")
+        );
+
+        // 用户在应用内添加第二台（登录成功走的就是 `adopt_server`）。
+        let mut second = info("srv-second");
+        second.name = "书房".to_owned();
+        second.base_url = "http://127.0.0.1:8097".to_owned();
+        let store: Arc<dyn CredentialStore> =
+            crate::env::open_credentials(CredentialMode::Memory).store;
+        let provider = Provider::new(
+            Flavor::Jellyfin,
+            ProviderConfig::new(second.id.clone(), second.base_url.clone()),
+            store,
+        )
+        .expect("构造 provider");
+        local.adopt_server(provider, &second).expect("接管新服务器");
+        assert_eq!(
+            local.active_server_id().as_ref().map(|id| id.as_str()),
+            Some("srv-second"),
+            "添加成功就当场切到新的那台"
+        );
+        drop(local);
+
+        let local = Local::open_with(&env, None).expect("重启");
+        assert_eq!(
+            local.active_server_id().as_ref().map(|id| id.as_str()),
+            Some("srv-second"),
+            "重启后用的是刚添加的第二台，不是 Ambiguous"
+        );
+        assert!(
+            local.status().banner_data().is_some(),
+            "没有令牌 → 未登录横幅"
+        );
+    }
+
+    /// 调试通道的切换接口：切到本机另一台 → 立即生效并记为「上次使用」；
+    /// 不存在的 id 报错且不改任何状态。
+    #[test]
+    fn switch_server_moves_the_session_and_records_it() {
+        let dir = tempfile::tempdir().expect("临时目录");
+        let env = Env {
+            data_dir: dir.path().to_path_buf(),
+            credentials: CredentialMode::Memory,
+        };
+        {
+            let db = Database::open(dir.path().join("nova.db")).expect("建库");
+            db.upsert_server(&info("srv-a"), 5).expect("写服务器 a");
+            db.upsert_server(&info("srv-b"), 7).expect("写服务器 b");
+        }
+        let local = Local::open_with(&env, None).expect("打开状态目录");
+        assert_eq!(
+            local.active_server_id().as_ref().map(|id| id.as_str()),
+            Some("srv-b"),
+            "没有记录时回退到最近连过的那台"
+        );
+        local
+            .switch_server(&ServerId::new("srv-a"))
+            .expect("切到 a");
+        assert_eq!(
+            local.active_server_id().as_ref().map(|id| id.as_str()),
+            Some("srv-a")
+        );
+        assert_eq!(
+            local.db.preferences().expect("读偏好").active_server_id,
+            Some("srv-a".to_owned())
+        );
+        assert_eq!(
+            local.saved_servers().expect("列服务器").len(),
+            2,
+            "切换不动 servers 表"
+        );
+
+        let error = local
+            .switch_server(&ServerId::new("srv-missing"))
+            .expect_err("不存在的服务器要报错");
+        assert!(matches!(error, AppError::Config(_)), "实际：{error:?}");
+        assert_eq!(
+            local.active_server_id().as_ref().map(|id| id.as_str()),
+            Some("srv-a"),
+            "失败不改当前服务器"
+        );
     }
 
     #[test]

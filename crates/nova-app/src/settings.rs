@@ -176,6 +176,24 @@ pub fn set_scrape_enabled(
     Ok(preferences)
 }
 
+/// 写「上次使用的服务器」（`prefs.active_server_id`），返回落库后的完整偏好。
+///
+/// 与 [`set_scrape_enabled`] 同口径：读-改-写整条 prefs JSON。两次写并发时
+/// （设置页的刮削开关在后台线程、登录在 UI 线程）可能丢掉后到的那次改动；
+/// 丢的若是这条记录，启动路径还有 `last_seen_at` 最新的回退（见
+/// [`crate::local`] 的选服务器规则），不会回到“多台就没法启动”。
+pub fn set_active_server(
+    db: &Database,
+    id: Option<&str>,
+) -> Result<UserPreferences, crate::error::AppError> {
+    let mut preferences = db.preferences()?;
+    if preferences.active_server_id.as_deref() != id {
+        preferences.active_server_id = id.map(str::to_owned);
+        db.set_preferences(&preferences)?;
+    }
+    Ok(preferences)
+}
+
 /// key 区的状态行。
 ///
 /// `NOVA_CREDENTIALS=memory` / 密钥环不可用时必须写明「本次运行内有效」（缓冲区里

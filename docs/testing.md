@@ -67,7 +67,7 @@ CI 的 `tmdb-live` job 只在 master 的 push 上运行，从 GitHub environment
 
 **设不设 `NOVA_TMDB_KEY`，测试都必须全绿。** `build.rs` 对「未设置 / 只有空白」按
 未内置处理；测试不读这个编译期变量：需要内置 key 的用例走
-`Local::open_with(env, requested_server, builtin)` 显式传假 key，其余用例传 `None`，
+`Local::open_with(env, builtin)` 显式传假 key，其余用例传 `None`，
 所以同一份源码在「设了假 key 的构建」里跑出来的结果与没设时一致。
 `nova-app/tests/*.rs` 里的集成用例同样只用 `open_with(…, None)` 或假 key。
 
@@ -491,7 +491,7 @@ Jellyfin 的 `UpdatePlayState` 对**片长不足 300 秒**的条目直接标记"
 
 `NOVA_TMDB_KEY` 不是测试用的：它只在**发布构建**里把 TMDB key 内置进二进制
 （`build.sh` 强制要求），CI 不设它（`build.rs` 按未内置处理）。本地要不要设都可以：
-测试一律通过 `Local::open_with(env, requested_server, builtin)` 显式传 `None` / 假 key，
+测试一律通过 `Local::open_with(env, builtin)` 显式传 `None` / 假 key，
 不读这个编译期变量，所以**设与不设都应当全绿**。TMDB 的 live 测试用另一个变量
 `NOVA_TMDB_LIVE_KEY`。
 
