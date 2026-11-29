@@ -161,15 +161,19 @@ const TOUCH_AREAS: &[Case] = &[
         pages: &["home", "library"],
         coverage: Coverage::AnyPrefix(&["home.nav.search", "library.nav.search"]),
     },
-    // 「设置」入口：纯文字按钮，顶栏右侧（首页 / 媒体库有，搜索页与设置页藏起来）。
+    // 「设置」入口：纯文字按钮，顶栏右侧（首页 / 媒体库 / 搜索页有，设置页藏起来）。
     Case {
         file: "navbar.slint",
         component: "Navbar",
         entry: "settings-area",
-        // 搜索页也实例化这个 `TouchArea`，但 `show-settings: false` 时它隐藏、不登记
-        // 目标（那个页面不该多出一个按 Enter 没反应的槽），所以只在这两个场景断言。
-        pages: &["home", "library"],
-        coverage: Coverage::AnyPrefix(&["home.nav.settings", "library.nav.settings"]),
+        // 搜索页保留「设置」入口（Netflix 惯例：搜索时 header 仍有账户入口）；
+        // 设置页给自己再挂一个入口没有意义，所以那边不登记。
+        pages: &["home", "library", "search"],
+        coverage: Coverage::AnyPrefix(&[
+            "home.nav.settings",
+            "library.nav.settings",
+            "search.nav.settings",
+        ]),
     },
     // ---- 媒体库 ----
     Case {

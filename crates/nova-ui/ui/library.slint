@@ -239,6 +239,9 @@ export component LibraryPage inherits Rectangle {
     out property <length> probe-focus-tab-right: nav.probe-focus-tab-right;
     out property <length> probe-tabs-viewport-w: nav.probe-tabs-viewport-w;
     out property <length> probe-tabs-scroll-x: nav.probe-tabs-scroll-x;
+    out property <length> probe-tabs-viewport-right: nav.probe-tabs-viewport-right;
+    out property <length> probe-right-group-left: nav.probe-right-group-left;
+    out property <int> probe-current-index: nav.probe-current-index;
 
     if (root.data.empty) :
         EmptyState {

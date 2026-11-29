@@ -280,6 +280,11 @@ export component SettingsPage inherits Rectangle {
         }
     }
 
+    // 顶栏几何探针（测试用）：与首页 / 媒体库同一套断言（见 `tests/navbar_anchoring.rs`）。
+    out property <length> probe-tabs-viewport-right: nav.probe-tabs-viewport-right;
+    out property <length> probe-right-group-left: nav.probe-right-group-left;
+    out property <int> probe-current-index: nav.probe-current-index;
+
     // 顶栏最后绘制：与首页 / 媒体库同一份组件，但藏起搜索框与「设置」入口
     // （本页不给自已再挂一个入口）。
     nav := Navbar {
@@ -288,7 +293,8 @@ export component SettingsPage inherits Rectangle {
         width: parent.width;
         height: Theme.navbar-height;
         tabs: root.tabs;
-        current-index: 0;
+        // 设置页不属于任何库：`-1` 不高亮任何标签（与搜索页同一口径）。
+        current-index: -1;
         target-prefix: "settings.";
         targets-visible: root.visible;
         focus-index: root.nav-focus;

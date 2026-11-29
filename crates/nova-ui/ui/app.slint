@@ -996,6 +996,20 @@ export component AppWindow inherits Window {
         : root.page == 4 ? search-page.probe-tabs-viewport-w : home-page.probe-tabs-viewport-w;
     out property <length> nav-tabs-scroll-x: root.page == 1 ? lib-page.probe-tabs-scroll-x
         : root.page == 4 ? search-page.probe-tabs-scroll-x : home-page.probe-tabs-scroll-x;
+    // 顶栏布局不变量：标签区视口右沿 / 右侧入口容器左沿 / 当前高亮下标。
+    // 设置页的顶栏没有搜索 / 设置入口，所以单独补一条（页面 5）。
+    out property <length> nav-tabs-viewport-right: root.page == 1 ? lib-page.probe-tabs-viewport-right
+        : root.page == 4 ? search-page.probe-tabs-viewport-right
+        : root.page == 5 ? settings-page.probe-tabs-viewport-right
+        : home-page.probe-tabs-viewport-right;
+    out property <length> nav-right-group-left: root.page == 1 ? lib-page.probe-right-group-left
+        : root.page == 4 ? search-page.probe-right-group-left
+        : root.page == 5 ? settings-page.probe-right-group-left
+        : home-page.probe-right-group-left;
+    out property <int> nav-current-index: root.page == 1 ? lib-page.probe-current-index
+        : root.page == 4 ? search-page.probe-current-index
+        : root.page == 5 ? settings-page.probe-current-index
+        : home-page.probe-current-index;
 
     // “添加服务器”对话框：绝对定位覆盖层（不进布局器，关闭后零残留）。
     add-server := AddServerDialog {

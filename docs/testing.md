@@ -99,6 +99,17 @@ CI 的 `tmdb-live` job 只在 master 的 push 上运行，从 GitHub environment
 `Shell::slowfill_visible` 与 `purge_expired_tmdb_scrape`；打开调试开关后同一个入口必须
 真的打到 mock，证明「空」不是因为地址没接上。
 
+## 设置页与顶栏锚定（S4a 复审）
+
+| 用例 | 钉住什么 |
+|---|---|
+| `nova-ui` `tests/navbar_anchoring.rs::right_entrances_are_anchored_and_tabs_never_underlap` | 首页 / 库页 / 搜索页 / 设置页 × 800×600、960×600、1280×800：右侧入口完整落在窗口右缘留白内；标签视口右沿 ≤ 右侧容器左沿；设置页标签区一直延伸到 gutter（无死区） |
+| `nova-ui` `tests/navbar_anchoring.rs::search_and_settings_pages_highlight_no_tab` | 首页高亮 0、库页透传 `current_tab`、搜索页 / 设置页 `current-index = -1` |
+| `nova-ui` `tests/settings_page.rs::leaving_settings_by_tab_replaces_the_settings_route` | 设置页点「华语电影」后栈顶是目标库（不是 `[Home, Settings, Library]`），`settings_return` / `restore-chrome-focus` 不残留，`Esc` 回首页 |
+| `nova-ui` `tests/ctrl_f_matrix.rs::ctrl_f_from_settings_replaces_the_settings_route` | 设置页 `Ctrl+F` 同样替换栈顶并清现场 |
+| `nova-ui` `tests/settings_page.rs::returning_from_settings_restores_the_navbar_focus` | 返回设置前的顶栏槽位 + `nav-active` 与 `focus-layer` 门控（焦点环真的画得出来） |
+| `nova-ui` `pages::app::tests::home_tab_no_op_requires_the_home_route` | `home.nav.tab.0` 的空操作豁免只认 `Route::Home`（栈为空 / 停在别的页时不豁免） |
+
 ## 详情页刮削纠错与署名（S3b 复审）
 
 | 用例 | 钉住什么 |

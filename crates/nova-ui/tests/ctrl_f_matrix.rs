@@ -191,6 +191,43 @@ fn ctrl_f_from_detail_opens_search_page_and_types() {
     assert_search_landed(&app);
 }
 
+/// 设置页 Ctrl+F 不是 `go_back`：栈顶的设置页要被搜索页**替换**，返回现场清空。
+///
+/// 修复前 `open_empty_search` 走 `push`：栈变成 `[Home, Settings, Search]`，
+/// 搜索页返回会先落回设置页，`settings_return` 也还残留着。
+#[test]
+fn ctrl_f_from_settings_replaces_the_settings_route() {
+    let app = app_on(Page::Settings);
+    assert_eq!(
+        app.current_route(),
+        Some(Route::Settings),
+        "前提：停在设置页"
+    );
+    assert!(
+        app.settings_return_route().is_some(),
+        "前提：进入设置页时记了返回现场"
+    );
+
+    ctrl(&app, "f");
+
+    assert_eq!(app.page(), Page::Search, "Ctrl+F 打开搜索页");
+    assert_eq!(
+        app.current_route(),
+        Some(Route::Search {
+            term: String::new()
+        }),
+        "设置页要被搜索页替换，不能留在栈里"
+    );
+    assert!(
+        app.settings_return_route().is_none(),
+        "离开设置页后 `settings_return` 不能残留"
+    );
+    assert!(
+        !app.ui().get_restore_chrome_focus(),
+        "离开设置页后 `restore-chrome-focus` 不能残留"
+    );
+}
+
 /// R5-3：播放页 Ctrl+F 不能变全屏。先走正常出口退出会话（提交进度）再进搜索；
 /// 裸 `f` 仍然是全屏。
 #[test]

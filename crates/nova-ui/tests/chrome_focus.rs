@@ -571,8 +571,8 @@ fn narrow_navbar_scrolls_the_focused_tab_into_view() {
     );
 }
 
-/// §9-15：顶栏右侧「设置」是键盘可达的槽位（下标 = 标签数 + 1），`Enter` 打开设置页；
-/// 搜索页的顶栏没有这个槽（`show-settings: false`，不能多出一个按 Enter 没反应的格子）。
+/// §9-15：顶栏右侧「设置」是键盘可达的槽位（首页 / 媒体库下标 = 标签数 + 1），
+/// `Enter` 打开设置页；搜索页收起搜索框但**保留**「设置」入口，槽位是 `标签数`。
 #[test]
 fn navbar_settings_slot_opens_the_settings_page() {
     let app = setup_home();
@@ -603,7 +603,7 @@ fn navbar_settings_slot_opens_the_settings_page() {
     assert_eq!(app.page(), Page::Settings);
     assert_eq!(app.current_route(), Some(Route::Settings));
 
-    // 搜索页的顶栏只有标签：往右走到头也停在最后一个标签上。
+    // 搜索页收起搜索框，但顶栏右侧仍有「设置」入口：槽位 = 标签数。
     let search = setup(1280.0, 800.0);
     search.set_home(&home_with_hero_overview());
     search.show_home();
@@ -620,7 +620,11 @@ fn navbar_settings_slot_opens_the_settings_page() {
     }
     assert_eq!(
         search.nav_focus(),
-        tabs - 1,
-        "搜索页的顶栏没有搜索 / 设置槽，焦点停在最后一个标签"
+        tabs,
+        "搜索页没有搜索槽，检查点之后就是「设置」槽（标签数）"
     );
+    press(&search, Key::Return);
+    settle(&search);
+    assert_eq!(search.page(), Page::Settings, "搜索页 Enter 打开设置页");
+    assert_eq!(search.current_route(), Some(Route::Settings));
 }

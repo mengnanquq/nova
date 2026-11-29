@@ -508,6 +508,9 @@ export component SearchPage inherits Rectangle {
     out property <length> probe-focus-tab-right: nav.probe-focus-tab-right;
     out property <length> probe-tabs-viewport-w: nav.probe-tabs-viewport-w;
     out property <length> probe-tabs-scroll-x: nav.probe-tabs-scroll-x;
+    out property <length> probe-tabs-viewport-right: nav.probe-tabs-viewport-right;
+    out property <length> probe-right-group-left: nav.probe-right-group-left;
+    out property <int> probe-current-index: nav.probe-current-index;
 
     // ---- Empty：没有命中 ----
     if (root.data.state == 3) :
@@ -551,8 +554,9 @@ export component SearchPage inherits Rectangle {
         // 结果区滚动超过 40px 后顶栏变实底（与 `library.slint` 同一阈值）。
         scrolled: results.content-y < -40px;
         show-search: false;
-        // 搜索页也不给「设置」占一个焦点槽（那个槽在首页 / 媒体库的顶栏上）。
-        show-settings: false;
+        // 搜索时顶栏右侧仍保留「设置」入口（Netflix 惯例：搜索页的 header 仍有
+        // 账户入口）。搜索槽不存在，设置槽就是 `标签数`，见 `navbar.slint` 的焦点环。
+        show-settings: true;
         target-prefix: "search.";
         targets-visible: root.visible;
         focus-index: root.nav-focus;

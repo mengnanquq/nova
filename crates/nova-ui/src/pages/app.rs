@@ -709,6 +709,14 @@ fn password_fingerprint(password: &str) -> String {
     format!("len={}", password.chars().count())
 }
 
+/// `home.nav.tab.0` 是否只是重建当前首页（预期空操作）。
+///
+/// **只认 `Route::Home`**：路由栈为空（`show_page(Page::Home)` 之类的直接切页）时
+/// 页面虽然画着首页，但没有“当前路由”可对照，点标签的实际效果无法确认，不能豁免。
+fn is_home_tab_no_op(state: &State, id: &str) -> bool {
+    id == "home.nav.tab.0" && matches!(state.nav.current(), Some(Route::Home))
+}
+
 /// 界面应用：拥有一个 `AppWindow`、导航栈、焦点与图片表。
 pub struct App {
     ui: AppWindow,
@@ -1169,9 +1177,7 @@ impl App {
     fn is_current_library_tab(&self, target: &TargetInfo) -> bool {
         // 首页的「首页」标签：`nav_current_tab(Home)` 写死 0、页面 `current-index` 也是 0，
         // 所以当前路由是首页时条目 0 就是当前项。点它只重建同一份首页，是预期空操作。
-        if target.id == "home.nav.tab.0"
-            && matches!(self.state.borrow().nav.current(), Some(Route::Home) | None)
-        {
+        if is_home_tab_no_op(&self.state.borrow(), &target.id) {
             return true;
         }
         if !target.id.starts_with("library.nav.tab.") {
@@ -1782,7 +1788,14 @@ impl App {
     /// 回到首页并把导航栈重置为根。
     pub fn show_home(&self) {
         leave_player_before_navigating(&self.ui, &self.state);
-        self.state.borrow_mut().nav.reset(Route::Home);
+        {
+            let mut state = self.state.borrow_mut();
+            state.nav.reset(Route::Home);
+            // 从设置页点「首页」不是 `go_back`：返回现场不能残留，否则下次进设置页
+            // 还会带着旧路由 / 旧焦点层。
+            state.settings_return = None;
+        }
+        self.ui.set_restore_chrome_focus(false);
         set_page(&self.ui, &self.state, Page::Home);
     }
 
@@ -1791,26 +1804,38 @@ impl App {
         leave_player_before_navigating(&self.ui, &self.state);
         self.set_library(view);
         let mut state = self.state.borrow_mut();
-        match state.nav.current() {
-            // 同一个库重建（后台刷新 / 详情返回）或重复点同一个标签：栈不动。
-            Some(Route::Library { id, title }) if *id == view.id && *title == view.title => {}
-            // 换库：**替换**栈顶，不是留着旧的那个（体检 R8-A2）。以前只在
-            // “栈顶不是 Library”时压栈，于是切库后 `current_route()` 永远是第一个
-            // 进的库：调试通道 `view.route` 报旧 id，`restore_route` 之类的
-            // “当前路由 == 某库”判断也会对着旧 id 做。返回仍然只回一层
-            // （与 `open_search` 换查询词同一做法）。
-            Some(Route::Library { .. }) => {
-                state.nav.replace_top(Route::Library {
-                    id: view.id.clone(),
-                    title: view.title.clone(),
-                });
-            }
-            _ => state.nav.push(Route::Library {
+        let leaving_settings = replace_settings_route(
+            &mut state,
+            Route::Library {
                 id: view.id.clone(),
                 title: view.title.clone(),
-            }),
+            },
+        );
+        if !leaving_settings {
+            match state.nav.current() {
+                // 同一个库重建（后台刷新 / 详情返回）或重复点同一个标签：栈不动。
+                Some(Route::Library { id, title }) if *id == view.id && *title == view.title => {}
+                // 换库：**替换**栈顶，不是留着旧的那个（体检 R8-A2）。以前只在
+                // “栈顶不是 Library”时压栈，于是切库后 `current_route()` 永远是第一个
+                // 进的库：调试通道 `view.route` 报旧 id，`restore_route` 之类的
+                // “当前路由 == 某库”判断也会对着旧 id 做。返回仍然只回一层
+                // （与 `open_search` 换查询词同一做法）。
+                Some(Route::Library { .. }) => {
+                    state.nav.replace_top(Route::Library {
+                        id: view.id.clone(),
+                        title: view.title.clone(),
+                    });
+                }
+                _ => state.nav.push(Route::Library {
+                    id: view.id.clone(),
+                    title: view.title.clone(),
+                }),
+            }
         }
         drop(state);
+        if leaving_settings {
+            self.ui.set_restore_chrome_focus(false);
+        }
         set_page(&self.ui, &self.state, Page::Library);
         true
     }
@@ -1820,19 +1845,30 @@ impl App {
         leave_player_before_navigating(&self.ui, &self.state);
         self.set_search(view);
         let mut state = self.state.borrow_mut();
-        match state.nav.current() {
-            Some(Route::Search { term }) if *term == view.term => {}
-            Some(Route::Search { .. }) => {
-                // 查询词变了：替换栈顶，不重复压栈（返回仍然只回一层）。
-                state.nav.replace_top(Route::Search {
-                    term: view.term.clone(),
-                });
-            }
-            _ => state.nav.push(Route::Search {
+        let leaving_settings = replace_settings_route(
+            &mut state,
+            Route::Search {
                 term: view.term.clone(),
-            }),
+            },
+        );
+        if !leaving_settings {
+            match state.nav.current() {
+                Some(Route::Search { term }) if *term == view.term => {}
+                Some(Route::Search { .. }) => {
+                    // 查询词变了：替换栈顶，不重复压栈（返回仍然只回一层）。
+                    state.nav.replace_top(Route::Search {
+                        term: view.term.clone(),
+                    });
+                }
+                _ => state.nav.push(Route::Search {
+                    term: view.term.clone(),
+                }),
+            }
         }
         drop(state);
+        if leaving_settings {
+            self.ui.set_restore_chrome_focus(false);
+        }
         set_page(&self.ui, &self.state, Page::Search);
         true
     }
@@ -3124,10 +3160,17 @@ fn nav_tabs(state: &State, page: Page) -> &[crate::viewmodel::LibraryTab] {
 /// 这两页只有标签可聚焦——否则会多出一个“按 Enter 没反应”的空槽。
 fn nav_slots(state: &State, page: Page) -> usize {
     let tabs = nav_tabs(state, page).len();
-    match page {
-        Page::Search | Page::Settings => tabs,
-        _ => tabs + 2,
-    }
+    tabs + usize::from(nav_has_search(page)) + usize::from(nav_has_settings(page))
+}
+
+/// 顶栏是否有搜索槽：搜索页把胶囊搜索框藏起来（页内已有大输入框），设置页也藏。
+fn nav_has_search(page: Page) -> bool {
+    !matches!(page, Page::Search | Page::Settings)
+}
+
+/// 顶栏是否有「设置」槽：设置页不给自己再挂一个入口；搜索页保留（Netflix 惯例）。
+fn nav_has_settings(page: Page) -> bool {
+    !matches!(page, Page::Settings)
 }
 
 /// 首页的**行几何**是否变了：hero 有无、「继续观看」/「最近添加」的卡片数、
@@ -3407,6 +3450,12 @@ fn activate_navbar(ui: &AppWindow, state: &Rc<RefCell<State>>, page: Page) -> bo
             nav_tabs(&state, page).len(),
         )
     };
+    // 槽位顺序固定为：标签 `0..N-1` → 搜索槽（有的话）→ 设置槽（有的话）。
+    // 搜索页收起搜索框但保留「设置」，所以设置槽是 `标签数`，不能写死 `标签数+1`；
+    // 设置页只有标签，`slots == tab_count`，不会走到这里。
+    let has_search = nav_has_search(page);
+    let search_slot = has_search.then_some(tab_count);
+    let settings_slot = tab_count + usize::from(has_search);
     // 选完就回内容层：顶栏是一层“选完就走”的 chrome（鼠标点标签时焦点环从来不亮）。
     //
     // 「设置」入口例外：**先**开设置页（它要记下离开前的焦点层 / 槽位，返回时放
@@ -3417,13 +3466,13 @@ fn activate_navbar(ui: &AppWindow, state: &Rc<RefCell<State>>, page: Page) -> bo
             ui.invoke_tab_activated(tab.id.as_str().into());
             true
         }
-        // 下标 == 标签数 = 搜索槽；再往后一格是「设置」入口。
-        None if index == tab_count => {
+        None if Some(index) == search_slot => {
             leave_chrome_layer(ui, state);
             focus_search(ui, state);
             true
         }
-        None => open_settings(ui, state),
+        None if index == settings_slot => open_settings(ui, state),
+        None => false,
     }
 }
 
@@ -3526,6 +3575,21 @@ fn activate_settings(ui: &AppWindow, state: &Rc<RefCell<State>>) -> bool {
         crate::viewmodel::SLOT_BACK => go_back(ui, state),
         _ => false,
     }
+}
+
+/// 从设置页离开、但走的是**非返回**路径（点标签、Ctrl+F、首页标签等）时，
+/// 用目标路由替换栈顶的设置页。
+///
+/// 直接 `push` 会得到 `[Home, Settings, Library]`：`Esc` 先退回设置页，而且
+/// `settings_return` 残留着上一次进设置页的现场。替换栈顶后返回语义与“没进过
+/// 设置页”一致；调用方负责在放掉 `State` 借用后清 `restore-chrome-focus`。
+fn replace_settings_route(state: &mut State, route: Route) -> bool {
+    if !matches!(state.nav.current(), Some(Route::Settings)) {
+        return false;
+    }
+    state.nav.replace_top(route);
+    state.settings_return = None;
+    true
 }
 
 fn open_settings(ui: &AppWindow, state: &Rc<RefCell<State>>) -> bool {
@@ -3922,8 +3986,10 @@ fn go_back(ui: &AppWindow, state: &Rc<RefCell<State>>) -> bool {
         if layer == FocusLayer::Navbar {
             let slots = nav_slots(&state.borrow(), page);
             if slots > 0 {
-                // `changed page` 的处理器会清 `nav-active`；先置旗标让它保留键盘导航态，
-                // 否则焦点环画不出来（下一帧内处理器会把它复位）。
+                // `set_page` 刚写过 `page`，`changed page` 是**延迟**执行的：它会把
+                // `nav-active` 复写成 `restore-chrome-focus` 的值。所以这里在
+                // `set_page` 之后、那个处理器跑之前置旗标，让它保留键盘导航态；
+                // 否则焦点环画不出来（处理器随后会把旗标清掉）。
                 ui.set_restore_chrome_focus(true);
                 set_nav_focus_index(ui, state, nav_focus.min(slots - 1));
                 set_focus_layer(ui, state, layer);
@@ -4049,13 +4115,21 @@ fn open_empty_search(ui: &AppWindow, state: &Rc<RefCell<State>>) {
     let view = SearchView::default();
     // 搜索页顶栏无高亮（`-1`），与 `set_search` 同一口径（真机 R6-4）。
     search::apply(ui, &view, &tabs, -1, &images.borrow());
-    {
+    let leaving_settings = {
         let mut state = state.borrow_mut();
         state.search = view;
         state.focus.search = 0;
-        state.nav.push(Route::Search {
+        let route = Route::Search {
             term: String::new(),
-        });
+        };
+        let leaving_settings = replace_settings_route(&mut state, route.clone());
+        if !leaving_settings {
+            state.nav.push(route);
+        }
+        leaving_settings
+    };
+    if leaving_settings {
+        ui.set_restore_chrome_focus(false);
     }
     ui.set_search_focus(0);
     ui.set_search_text("".into());
@@ -4509,11 +4583,11 @@ fn handle_player_key(ui: &AppWindow, state: &Rc<RefCell<State>>, key: PlayerKey)
 #[cfg(test)]
 mod tests {
     use super::{
-        SweepEntry, arrow_row_key, arrow_scroll_clicked, is_row_scroll_target,
+        SweepEntry, arrow_row_key, arrow_scroll_clicked, is_home_tab_no_op, is_row_scroll_target,
         restore_failure_reason, sweep_never_click,
     };
     use crate::Page;
-    use crate::viewmodel::Route;
+    use crate::viewmodel::{Navigator, Route};
     use std::collections::BTreeMap;
 
     /// 「不点击清单」：精确 id 与播放页菜单行的前缀两段都认。
@@ -4593,6 +4667,38 @@ mod tests {
             );
             assert!(!sweep_never_click(id), "{id} 不在不点击清单里");
         }
+    }
+
+    /// 「首页」标签的空操作豁免只认 `Route::Home`：栈为空时页面同样画着首页，
+    /// 但点标签的实际效果无从对照，不能豁免（否则真死按钮会被藏起来）。
+    #[test]
+    fn home_tab_no_op_requires_the_home_route() {
+        use super::State;
+
+        let mut state = State::default();
+        assert!(
+            is_home_tab_no_op(&state, "home.nav.tab.0"),
+            "停在首页路由时点「首页」是预期空操作"
+        );
+
+        state.nav = Navigator::empty();
+        assert!(
+            !is_home_tab_no_op(&state, "home.nav.tab.0"),
+            "路由栈为空时不能豁免"
+        );
+
+        state.nav = Navigator::new(Route::Library {
+            id: "movies".to_owned(),
+            title: "电影".to_owned(),
+        });
+        assert!(
+            !is_home_tab_no_op(&state, "home.nav.tab.0"),
+            "停在媒体库时点「首页」会真的切页，不是空操作"
+        );
+        assert!(
+            !is_home_tab_no_op(&state, "home.nav.tab.1"),
+            "只豁免 `home.nav.tab.0` 本身"
+        );
     }
 
     /// `SweepEntry::is_dead` 与 `SweepReport::dead` / `dead` 命令同口径：
