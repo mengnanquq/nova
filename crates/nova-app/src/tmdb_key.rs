@@ -27,8 +27,12 @@ pub const BUILTIN_ENV: &str = "NOVA_TMDB_KEY";
 /// 由 `build.rs` 在编译时校验形状：不合法直接编译失败（错误信息不回显 key）。
 /// 空 / 只有空白按「未内置」处理，首尾空白在这里去掉（与
 /// `nova_scrape::TmdbKey::parse` 同口径）。
+///
+/// `pub(crate)`：只给 [`crate::local::Local::open`] 用。集成测试（`tests/`）要内置 key
+/// 走 [`crate::local::Local::open_with`] 的参数，不要把这个函数放出去——它把构建环境
+/// 泄进库的公开 API，谁都能拿到发布包里的 key。
 #[must_use]
-pub fn builtin_tmdb_key() -> Option<&'static str> {
+pub(crate) fn builtin_tmdb_key() -> Option<&'static str> {
     option_env!("NOVA_TMDB_KEY")
         .map(str::trim)
         .filter(|key| !key.is_empty())

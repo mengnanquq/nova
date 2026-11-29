@@ -131,6 +131,9 @@ CI 的 `tmdb-live` job 只在 master 的 push 上运行，从 GitHub environment
 | `nova-app` `settings::tests::key_status_quotes_the_credential_note_and_speaks_in_settings_terms` | 退化时状态行 = 设置页语义（「重启后需要重新填写」）+ note 原文；不出现「重新登录」 |
 | `nova-app` `settings::tests::settings_copy_never_contains_markdown_backticks` | 设置页的全部可见文案（`.slint` 字符串字面量 + 常量 + 运行期拼出来的错误）里没有反引号 / 代码块 |
 | `nova-app` `ui::tests::key_task_join_failure_keeps_the_previous_key` | `spawn_blocking` 的 join 失败时保留原来的 key（`key_saved == false`，错误里没有明文） |
+| `nova-app` `tests/builtin_key_shape.rs::ambiguous_shapes_are_resolved_the_same_way_on_both_sides` | 两条最易漂移的形状与 `nova_scrape::TmdbKey::parse` 同判：总长 32 的 `eyJ` + 29 位十六进制算 v4 令牌；32 位、含 `-` / `_`、不以 `eyJ` 开头的一律拒绝 |
+| `nova-app` `tests/builtin_key_shape.rs::build_script_shape_matches_nova_scrape` | `build.rs` 的形状校验（`build_support/tmdb_key_shape.rs`）与 `nova_scrape::validate_tmdb_key` 对同一组输入逐条一致（含上面两条、首尾空白、31/33 位、非十六进制、`eyJ` 边界） |
+| `nova-app` `ui::tests::builtin_key_build_rejects_save_and_delete` | 内置 key 构建：保存 / 删除 key 的回调直接拒绝（写序号不动、key 仍是内置值、`tmdb_rows` 不变） |
 | `nova-app` `ui::tests::settings_focus_target_names_the_license_links` | `view.settings.focus.target` 对许可链接槽给 `settings.credit.N`（越界 / 没有链接时给 `null`） |
 | `nova-app` `settings::tests::debug_json_never_prints_the_key` | 调试快照里永远没有 key 明文（只有 `tmdb_key_set` / `tmdb_key_source` / `tmdb_rows` / 凭证后端口径 / 许可链接） |
 | `nova-app` `settings::tests::debug_json_reports_the_builtin_key_source_without_the_key` | 内置 key 构建：快照只有 `tmdb_key_source=builtin` 与「已内置于本构建」状态行，**没有** key 本身 |
@@ -138,6 +141,8 @@ CI 的 `tmdb-live` job 只在 master 的 push 上运行，从 GitHub environment
 | `nova-app` `settings::tests::builtin_key_does_not_purge_existing_tmdb_rows` | 内置 key 变化不 purge（已有的 TMDB 行照常统计） |
 | `nova-app` `tmdb_key::tests::resolve_prefers_builtin_and_never_falls_back_to_the_user_key` | `KeySource::resolve` 的四种组合（有无内置 × 有无用户 key）；内置优先，内置为空白时算未内置 |
 | `nova-app` `tmdb_key::tests::debug_never_prints_the_key` | `ResolvedKey` 的 `Debug` 不含明文 |
+| `nova-app` `local::settings_toggle_tests::apply_key_result_is_rejected_for_a_builtin_key` | 内置 key 构建：`apply_key_result` 对 `Some(用户 key)` / `None` 都返回 `false`，内置 key 不变；没有内置 key 的对照仍会落地 |
+| `nova-app` `local::settings_toggle_tests::open_with_takes_the_builtin_key_from_the_argument_not_the_environment` | `Local::open_with` 的内置 key 只从参数进（`None` / 假 key / 空白），不读编译期环境变量 |
 | `nova-app` `tests/builtin_key_shape.rs` | `build.rs` 的形状校验与 `nova_scrape::validate_tmdb_key` 逐条同口径（同一份源码被两边 `#[path]` 包含） |
 | `nova-app` `scrape::tests::builtin_key_is_the_one_sent_to_tmdb` | 内置 + 用户 key 同时存在时，wiremock 看到 TMDB 请求带的是**内置** key，用户 key 一个字节都不发 |
 | `nova-app` `settings::tests::external_urls_are_limited_to_https_on_allowlisted_hosts` | 白名单：`http`、带 userinfo、`evil-themoviedb.org`、`themoviedb.org.evil.com` 全部拒绝；白名单域与其子域放行 |

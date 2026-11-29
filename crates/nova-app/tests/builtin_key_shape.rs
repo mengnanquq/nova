@@ -29,6 +29,11 @@ const CASES: &[&str] = &[
     "eyJ",
     "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJub3ZhIn0.c2ln+",
     "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJub3ZhIn0.c2ln/",
+    // 总长正好 32 的 v4 令牌："eyJ" + 29 位十六进制。不能因为「32 位」就被当成 v3
+    // 的 api_key（两条分支都必须先看 eyJ 前缀）。
+    "eyJ0123456789abcdef0123456789abc",
+    // 32 位、含 `-` / `_`、但不以 eyJ 开头：既不是十六进制、也不是 JWT，两边都得拒。
+    "0123456789abcdef0123456789abcd-_",
     // 其它形状。
     "",
     "   ",
@@ -46,6 +51,33 @@ fn build_script_shape_matches_nova_scrape() {
             "形状校验与 nova_scrape 不一致：输入 {case:?}（build.rs={ours}, nova-scrape={theirs}）"
         );
     }
+}
+
+/// 两条「长得像另一种形状」的输入：总长 32 的 `eyJ…`（29 位十六进制）必须走 JWT 分支；
+/// 32 位、含 `-` / `_`、不以 `eyJ` 开头的必须被拒（不是十六进制，也不是 JWT）。
+///
+/// 修复前 `CASES` 只有「明显的」两种形状，这两种最容易让两份实现漂移：一份按长度
+/// 先判十六进制、另一份按前缀先判 JWT，就会给出不同答案。
+#[test]
+fn ambiguous_shapes_are_resolved_the_same_way_on_both_sides() {
+    let jwt_like_32 = "eyJ0123456789abcdef0123456789abc";
+    assert_eq!(jwt_like_32.len(), 32);
+    assert!(tmdb_key_shape::is_valid(jwt_like_32), "{jwt_like_32:?}");
+    assert!(
+        nova_scrape::validate_tmdb_key(jwt_like_32).is_ok(),
+        "{jwt_like_32:?} 应被当成 v4 令牌"
+    );
+
+    let base64url_like_32 = "0123456789abcdef0123456789abcd-_";
+    assert_eq!(base64url_like_32.len(), 32);
+    assert!(
+        !tmdb_key_shape::is_valid(base64url_like_32),
+        "{base64url_like_32:?}"
+    );
+    assert!(
+        nova_scrape::validate_tmdb_key(base64url_like_32).is_err(),
+        "{base64url_like_32:?} 既不是 v3 api_key 也不是 v4 令牌"
+    );
 }
 
 /// 空 / 只有空白 = 未内置，与 `TmdbKey::parse` 的拒绝一致（这几种输入不会被当成 key）。

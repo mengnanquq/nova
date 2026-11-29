@@ -401,7 +401,8 @@ TMDB logo（`Theme.attribution-logo-width` / `-height`，原样嵌入 `ui/assets
    乐观值 / 新真值（`Local::apply_scrape_result`）。
 
 **内置 key 的构建**（用户定稿，见 `scrape-plan.md`）：编译期 `NOVA_TMDB_KEY` 有效时，
-生效 key = 内置 key（`nova_app::tmdb_key::builtin_tmdb_key`），**不读、不用、也不删**
+生效 key = 内置 key（`nova_app::tmdb_key::builtin_tmdb_key`，`pub(crate)`，只给
+`Local::open` 用），**不读、不用、也不删**
 密钥环里的用户 key；设置页没有 key 区（槽 `1..=3` 不存在），状态行只说「已内置于本构建」。
 没有内置 key 时界面与原来的开发构建完全一致。内置 key 变化不 purge；用户删 / 换自己的
 key 照旧 purge（上面第 3 条）。内置构建里「保存 / 删除 key」的两个回调**照样注册着**
