@@ -1,0 +1,414 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Nova contributors
+
+//! 独立的 HTTP 客户端：每来源限流、超时、幂等 GET 重试、429 退避。
+//!
+//! 为什么不用 provider 的客户端：
+//!
+//! - provider 的客户端带着媒体服务器的鉴权头（令牌），第三方站点**绝不能**看到；
+//! - 两边的重试语义不同：provider 失败会影响界面状态（登录过期），这里只是"补一张图"。
+//!
+//! 所以这里自建 `reqwest::Client`（rustls + 平台根证书，不提供跳过校验的开关），
+//! 每个请求只带固定 UA。地址与查询串不进错误（TMDB 的 key 在查询串里）。
+
+use std::time::{Duration, SystemTime};
+
+use reqwest::header::RETRY_AFTER;
+use serde_json::Value;
+use tokio::sync::{Semaphore, SemaphorePermit};
+use url::Url;
+
+use crate::config::RateLimits;
+use crate::error::{ScrapeError, Source};
+use crate::rate::RateLimiter;
+
+/// 单次请求超时。
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// 幂等 GET 的最大重试次数（不含首次）。
+const MAX_RETRIES: u32 = 2;
+
+/// 传输层失败后的指数退避起始值。
+const BACKOFF_BASE: Duration = Duration::from_millis(200);
+
+/// 退避上限。
+const BACKOFF_CAP: Duration = Duration::from_secs(2);
+
+/// 固定 User-Agent：Wikimedia 要求客户端能被联系到。
+pub const USER_AGENT: &str = concat!(
+    "Nova/",
+    env!("CARGO_PKG_VERSION"),
+    " (https://github.com/mengnanquq/nova)"
+);
+
+/// 构造带固定 UA 与超时的客户端。
+fn build_client() -> Result<reqwest::Client, ScrapeError> {
+    reqwest::Client::builder()
+        .user_agent(USER_AGENT)
+        .timeout(REQUEST_TIMEOUT)
+        // 默认策略跟随最多 10 次跳转：TVmaze 的 `/lookup/shows` 会 301/302 到 `/shows/{id}`。
+        .build()
+        .map_err(|error| {
+            ScrapeError::network(Source::Tvmaze, format!("创建 HTTP 客户端失败：{error}"))
+        })
+}
+
+/// 一个来源的节流装置。
+struct Paced {
+    limiter: RateLimiter,
+    /// Wikimedia 要求串行：同一时刻只有一个请求在飞。
+    serial: Option<Semaphore>,
+}
+
+impl Paced {
+    fn new(per_second: u32, serial: bool) -> Self {
+        Self {
+            limiter: RateLimiter::per_second(per_second),
+            serial: serial.then(|| Semaphore::new(1)),
+        }
+    }
+}
+
+/// crate 内部用的 HTTP 客户端。
+pub(crate) struct HttpClient {
+    client: reqwest::Client,
+    tvmaze: Paced,
+    wikimedia: Paced,
+    tmdb: Paced,
+    retry_after_cap: Duration,
+}
+
+impl HttpClient {
+    /// 按配置构造（限流器与来源一一对应）。
+    pub(crate) fn new(limits: RateLimits, retry_after_cap: Duration) -> Result<Self, ScrapeError> {
+        Ok(Self {
+            client: build_client()?,
+            tvmaze: Paced::new(limits.tvmaze_per_second, false),
+            wikimedia: Paced::new(limits.wikimedia_per_second, true),
+            tmdb: Paced::new(limits.tmdb_per_second, false),
+            retry_after_cap,
+        })
+    }
+
+    fn paced(&self, source: Source) -> &Paced {
+        match source {
+            Source::Tvmaze => &self.tvmaze,
+            Source::Wikidata | Source::Wikipedia => &self.wikimedia,
+            Source::Tmdb => &self.tmdb,
+        }
+    }
+
+    /// GET 一个 JSON 响应。
+    ///
+    /// 只用于幂等 GET：传输错误与 5xx 最多重试 [`MAX_RETRIES`] 次；429 优先按
+    /// `Retry-After` 等待（有上限），等待后仍失败则报 [`ScrapeError::RateLimited`]。
+    pub(crate) async fn get_json(&self, source: Source, url: Url) -> Result<Value, ScrapeError> {
+        let paced = self.paced(source);
+        let _serial: Option<SemaphorePermit<'_>> = match &paced.serial {
+            Some(semaphore) => Some(
+                semaphore
+                    .acquire()
+                    .await
+                    .map_err(|_| ScrapeError::network(source, "并发闸门已关闭"))?,
+            ),
+            None => None,
+        };
+
+        let mut attempt: u32 = 0;
+        loop {
+            paced.limiter.acquire().await;
+
+            let response = match self.client.get(url.clone()).send().await {
+                Ok(response) => response,
+                Err(error) => {
+                    if is_retryable_transport(&error) && attempt < MAX_RETRIES {
+                        attempt += 1;
+                        sleep(backoff(attempt)).await;
+                        continue;
+                    }
+                    return Err(ScrapeError::network(source, describe_transport(&error)));
+                }
+            };
+
+            let status = response.status();
+
+            if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                let retry_after = response
+                    .headers()
+                    .get(RETRY_AFTER)
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|value| parse_retry_after(value, SystemTime::now()));
+
+                if attempt < MAX_RETRIES {
+                    attempt += 1;
+                    let wait = retry_after
+                        .unwrap_or_else(|| backoff(attempt))
+                        .min(self.retry_after_cap.max(Duration::from_millis(1)));
+                    tracing::debug!(
+                        source = source.as_str(),
+                        wait_ms = wait.as_millis(),
+                        "被限流，按 Retry-After 退避"
+                    );
+                    sleep(wait).await;
+                    continue;
+                }
+                return Err(ScrapeError::RateLimited {
+                    origin: source,
+                    retry_after,
+                });
+            }
+
+            if !status.is_success() {
+                // 错误体只用来识别 TMDB 的 status_code，不保留、不进错误文案。
+                let body = response.text().await.unwrap_or_default();
+
+                if source == Source::Tmdb {
+                    if let Some(code) = tmdb_body_status(&body) {
+                        if let Some(error) = crate::tmdb::status_error(source, code) {
+                            return Err(error);
+                        }
+                    }
+                }
+
+                if status == reqwest::StatusCode::NOT_FOUND {
+                    return Err(ScrapeError::NotFound { origin: source });
+                }
+                if status == reqwest::StatusCode::UNAUTHORIZED
+                    || status == reqwest::StatusCode::FORBIDDEN
+                {
+                    return Err(ScrapeError::KeyInvalid { origin: source });
+                }
+                if status.is_server_error() && attempt < MAX_RETRIES {
+                    attempt += 1;
+                    sleep(backoff(attempt)).await;
+                    continue;
+                }
+                return Err(ScrapeError::network(source, format!("HTTP {status}")));
+            }
+
+            let body = response
+                .text()
+                .await
+                .map_err(|error| ScrapeError::network(source, describe_transport(&error)))?;
+            return serde_json::from_str(&body)
+                .map_err(|error| ScrapeError::decode(source, format!("JSON 解析失败：{error}")));
+        }
+    }
+}
+
+fn is_retryable_transport(error: &reqwest::Error) -> bool {
+    error.is_timeout() || error.is_connect() || error.is_request() || error.is_body()
+}
+
+/// 不含地址的失败描述：`reqwest::Error` 的 Display 会带 URL，这里只留类别。
+fn describe_transport(error: &reqwest::Error) -> String {
+    if error.is_timeout() {
+        "请求超时".to_string()
+    } else if error.is_connect() {
+        "无法建立连接".to_string()
+    } else if error.is_body() || error.is_decode() {
+        "响应体读取失败".to_string()
+    } else {
+        "请求失败".to_string()
+    }
+}
+
+fn backoff(attempt: u32) -> Duration {
+    BACKOFF_BASE
+        .saturating_mul(1u32 << attempt.min(6))
+        .min(BACKOFF_CAP)
+}
+
+async fn sleep(duration: Duration) {
+    tokio::time::sleep(duration).await;
+}
+
+/// 解析 `Retry-After`（RFC 9110 §10.2.3）：秒数或 IMF-fixdate。
+///
+/// 写在这里而不是复用 provider 的实现：那是 `pub(crate)`，改可见性会把一个本 crate
+/// 不需要的 API 暴露出去。认不出的格式返回 `None`，调用方退回指数退避。
+pub(crate) fn parse_retry_after(value: &str, now: SystemTime) -> Option<Duration> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(seconds) = trimmed.parse::<u64>() {
+        return Some(Duration::from_secs(seconds));
+    }
+    let at = parse_http_date(trimmed)?;
+    Some(at.duration_since(now).unwrap_or(Duration::ZERO))
+}
+
+/// 解析 IMF-fixdate：`Sun, 06 Nov 1994 08:49:37 GMT`。
+fn parse_http_date(value: &str) -> Option<SystemTime> {
+    let mut parts = value.split_whitespace();
+    let weekday = parts.next()?;
+    let weekday_ok = weekday.len() == 4
+        && weekday.ends_with(',')
+        && weekday.as_bytes()[..3].iter().all(u8::is_ascii_alphabetic);
+    if !weekday_ok {
+        return None;
+    }
+    let day: u32 = parts.next()?.parse().ok()?;
+    let month = month_from_name(parts.next()?)?;
+    let year: i64 = parts.next()?.parse().ok()?;
+
+    let mut clock = parts.next()?.split(':');
+    let hour: u32 = clock.next()?.parse().ok()?;
+    let minute: u32 = clock.next()?.parse().ok()?;
+    let second: u32 = clock.next()?.parse().ok()?;
+    if clock.next().is_some() || parts.next()? != "GMT" {
+        return None;
+    }
+    if !(1..=31).contains(&day) || hour >= 24 || minute >= 60 || second >= 60 {
+        return None;
+    }
+
+    let days = days_from_civil(year, month, day);
+    let seconds = days
+        .checked_mul(86_400)?
+        .checked_add(i64::from(hour) * 3_600 + i64::from(minute) * 60 + i64::from(second))?;
+    Some(SystemTime::UNIX_EPOCH + Duration::from_secs(u64::try_from(seconds).ok()?))
+}
+
+fn month_from_name(name: &str) -> Option<u32> {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let index = MONTHS.iter().position(|m| name.eq_ignore_ascii_case(m))?;
+    Some(u32::try_from(index).ok()? + 1)
+}
+
+/// 公历年月日 → 距 1970-01-01 的天数（Howard Hinnant 的 `days_from_civil`）。
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let year_of_era = year - era * 400;
+    let month_from_march = i64::from((month + 9) % 12);
+    let day_of_year = (153 * month_from_march + 2) / 5 + i64::from(day) - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
+}
+
+/// 从 TMDB 的错误体里取 `status_code`（业务码，不是 HTTP 状态）。
+fn tmdb_body_status(body: &str) -> Option<i64> {
+    serde_json::from_str::<Value>(body)
+        .ok()?
+        .get("status_code")?
+        .as_i64()
+}
+
+/// 拼 `base + path`（base 末尾的 `/` 与 path 开头的 `/` 都容忍）。
+pub(crate) fn endpoint(source: Source, base: &str, path: &str) -> Result<Url, ScrapeError> {
+    let joined = format!(
+        "{}{}",
+        base.trim_end_matches('/'),
+        if path.starts_with('/') {
+            path.to_string()
+        } else {
+            format!("/{path}")
+        }
+    );
+    Url::parse(&joined)
+        .map_err(|error| ScrapeError::decode(source, format!("地址拼接失败：{error}")))
+}
+
+/// 追加查询参数（自动百分号编码）。
+pub(crate) fn with_query(url: &mut Url, params: &[(&str, &str)]) {
+    let mut query = url.query_pairs_mut();
+    for (key, value) in params {
+        query.append_pair(key, value);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn epoch() -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_secs(784_111_777) // 1994-11-06T08:49:37Z
+    }
+
+    #[test]
+    fn retry_after_seconds() {
+        assert_eq!(
+            parse_retry_after("120", epoch()),
+            Some(Duration::from_secs(120))
+        );
+        assert_eq!(parse_retry_after(" 0 ", epoch()), Some(Duration::ZERO));
+    }
+
+    #[test]
+    fn retry_after_http_date() {
+        assert_eq!(
+            parse_retry_after("Sun, 06 Nov 1994 08:50:37 GMT", epoch()),
+            Some(Duration::from_secs(60))
+        );
+        // 过去的日期 = 现在就可以重试。
+        assert_eq!(
+            parse_retry_after("Sun, 06 Nov 1994 08:00:00 GMT", epoch()),
+            Some(Duration::ZERO)
+        );
+    }
+
+    #[test]
+    fn retry_after_invalid_shapes_are_ignored() {
+        assert_eq!(parse_retry_after("", epoch()), None);
+        assert_eq!(parse_retry_after("soon", epoch()), None);
+        assert_eq!(parse_retry_after("-1", epoch()), None);
+        assert_eq!(
+            parse_retry_after("Sunday, 06-Nov-94 08:49:37 GMT", epoch()),
+            None
+        );
+        assert_eq!(
+            parse_retry_after("Sun, 06 Nov 1994 08:49:37 UTC", epoch()),
+            None
+        );
+    }
+
+    #[test]
+    fn backoff_grows_then_caps() {
+        assert_eq!(backoff(0), Duration::from_millis(200));
+        assert_eq!(backoff(1), Duration::from_millis(400));
+        assert_eq!(backoff(10), BACKOFF_CAP);
+    }
+
+    #[test]
+    fn endpoint_joins_without_double_slashes() {
+        let url = endpoint(
+            Source::Tvmaze,
+            "https://api.tvmaze.com/",
+            "/shows/1/episodes",
+        )
+        .expect("地址应能拼接");
+        assert_eq!(url.as_str(), "https://api.tvmaze.com/shows/1/episodes");
+
+        let url = endpoint(Source::Wikipedia, "https://zh.wikipedia.org", "w/api.php")
+            .expect("地址应能拼接");
+        assert_eq!(url.as_str(), "https://zh.wikipedia.org/w/api.php");
+    }
+
+    #[test]
+    fn query_params_are_percent_encoded() {
+        let mut url = endpoint(Source::Wikipedia, "https://zh.wikipedia.org", "/w/api.php")
+            .expect("地址应能拼接");
+        with_query(
+            &mut url,
+            &[("titles", "邪恶力量 (电视剧)"), ("format", "json")],
+        );
+        assert!(url.as_str().contains("format=json"));
+        assert!(url.as_str().contains("%E9%82%AA%E6%81%B6"));
+        assert!(!url.as_str().contains(' '));
+    }
+
+    #[test]
+    fn tmdb_error_body_status_codes() {
+        assert_eq!(
+            tmdb_body_status(r#"{"status_code":7,"status_message":"x"}"#),
+            Some(7)
+        );
+        assert_eq!(tmdb_body_status(r#"{"status_code":34}"#), Some(34));
+        assert_eq!(tmdb_body_status("not json"), None);
+        assert_eq!(tmdb_body_status("{}"), None);
+    }
+}

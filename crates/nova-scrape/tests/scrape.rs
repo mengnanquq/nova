@@ -1,0 +1,877 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Nova contributors
+
+//! wiremock 离线集成测试：不访问任何真实站点。
+//!
+//! 每个用例把 `BaseUrls::all(server.uri())` 注入进去，来源之间靠路径前缀区分
+//! （Wikipedia 与 Wikidata 都是 `/w/api.php`）。限流调到很高，避免用例互相等几秒；
+//! 唯一的例外是 429 退避用例，它故意用一个很小的 `retry_after_cap`。
+
+use std::time::{Duration, Instant};
+
+use nova_core::{MediaKind, ProviderIds};
+use nova_scrape::{
+    BaseUrls, RateLimits, ScrapeConfig, ScrapeError, ScrapeSource, ScrapeTarget, Scraper,
+    USER_AGENT,
+};
+use serde_json::json;
+use wiremock::matchers::{method, path, query_param};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+fn ids(imdb: Option<&str>, tvdb: Option<&str>, tmdb: Option<&str>) -> ProviderIds {
+    ProviderIds {
+        imdb: imdb.map(str::to_string),
+        tvdb: tvdb.map(str::to_string),
+        tmdb: tmdb.map(str::to_string),
+    }
+}
+
+fn config(server: &MockServer) -> ScrapeConfig {
+    ScrapeConfig {
+        bases: BaseUrls::all(&server.uri()),
+        rate_limits: RateLimits::new(1_000, 1_000, 1_000),
+        retry_after_cap: Duration::from_millis(300),
+        ..ScrapeConfig::default()
+    }
+}
+
+fn scraper(server: &MockServer) -> Scraper {
+    Scraper::new(config(server)).expect("HTTP 客户端应能构造")
+}
+
+fn show_json() -> serde_json::Value {
+    json!({
+        "id": 18,
+        "name": "Supernatural",
+        "url": "https://www.tvmaze.com/shows/18/supernatural",
+        "summary": "<p>Supernatural is an <b>American</b> dark fantasy drama.</p>",
+        "image": {
+            "medium": "https://static.tvmaze.com/medium.jpg",
+            "original": "https://static.tvmaze.com/original.jpg"
+        }
+    })
+}
+
+fn episodes_json() -> serde_json::Value {
+    json!([
+        {
+            "season": 1,
+            "number": 1,
+            "summary": "<p>Pilot &amp; the beginning</p>",
+            "image": {
+                "medium": "https://static.tvmaze.com/ep-medium.jpg",
+                "original": "https://static.tvmaze.com/ep-original.jpg"
+            }
+        },
+        {"season": 2, "number": 3, "summary": null, "image": null},
+        {"season": null, "number": 5, "summary": "<p>no season</p>", "image": null}
+    ])
+}
+
+/// 中文维基站：简介、自由图片、图片元数据。
+async fn mount_zh_wikipedia(server: &MockServer, extract: &str, pageimage: bool, artist: bool) {
+    Mock::given(method("GET"))
+        .and(path("/zh/w/api.php"))
+        .and(query_param("prop", "extracts"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "query": {"pages": {"1": {"pageid": 1, "title": "某电影", "extract": extract}}}
+        })))
+        .mount(server)
+        .await;
+
+    let pageimages = if pageimage {
+        json!({
+            "query": {"pages": {"1": {
+                "pageid": 1,
+                "title": "某电影",
+                "pageimage": "Poster.jpg",
+                "original": {
+                    "source": "https://upload.wikimedia.org/poster.jpg",
+                    "width": 1000,
+                    "height": 1500
+                }
+            }}}
+        })
+    } else {
+        json!({
+            "query": {"pages": {"1": {"pageid": 1, "title": "某电影"}}}
+        })
+    };
+    Mock::given(method("GET"))
+        .and(path("/zh/w/api.php"))
+        .and(query_param("prop", "pageimages"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(pageimages))
+        .mount(server)
+        .await;
+
+    let metadata = if artist {
+        json!({
+            "Artist": {"value": "<a href=\"//commons.wikimedia.org/wiki/User:Jane\">Jane&nbsp;Doe</a>"},
+            "LicenseShortName": {"value": "CC BY-SA 4.0"},
+            "LicenseUrl": {"value": "https://creativecommons.org/licenses/by-sa/4.0"}
+        })
+    } else {
+        json!({"LicenseShortName": {"value": "CC BY-SA 4.0"}})
+    };
+    Mock::given(method("GET"))
+        .and(path("/zh/w/api.php"))
+        .and(query_param("prop", "imageinfo"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "query": {"pages": {"2": {
+                "title": "File:Poster.jpg",
+                "imageinfo": [{
+                    "descriptionurl": "https://commons.wikimedia.org/wiki/File:Poster.jpg",
+                    "extmetadata": metadata
+                }]
+            }}}
+        })))
+        .mount(server)
+        .await;
+}
+
+/// Wikidata：按 imdb 搜到实体并给出 zhwiki / enwiki 标题。
+async fn mount_wikidata(server: &MockServer, zh: bool, en: bool) {
+    Mock::given(method("GET"))
+        .and(path("/wikidata/w/api.php"))
+        .and(query_param("list", "search"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "query": {"search": [{"title": "Q100"}]}
+        })))
+        .mount(server)
+        .await;
+
+    let mut sitelinks = serde_json::Map::new();
+    if zh {
+        sitelinks.insert("zhwiki".into(), json!({"title": "某电影"}));
+    }
+    if en {
+        sitelinks.insert("enwiki".into(), json!({"title": "Some Movie"}));
+    }
+    Mock::given(method("GET"))
+        .and(path("/wikidata/w/api.php"))
+        .and(query_param("action", "wbgetentities"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "entities": {"Q100": {"sitelinks": sitelinks}}
+        })))
+        .mount(server)
+        .await;
+}
+
+async fn received(server: &MockServer) -> Vec<wiremock::Request> {
+    server
+        .received_requests()
+        .await
+        .expect("wiremock 应记录请求")
+}
+
+// ---------------------------------------------------------------------------
+// TVmaze
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn tvmaze_series_follows_lookup_redirect_and_maps_episodes() {
+    let server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/tvmaze/lookup/shows"))
+        .and(query_param("imdb", "tt0460681"))
+        .respond_with(
+            ResponseTemplate::new(302)
+                .insert_header("Location", format!("{}/tvmaze/shows/18", server.uri())),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/tvmaze/shows/18"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(show_json()))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/tvmaze/shows/18/episodes"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(episodes_json()))
+        .mount(&server)
+        .await;
+
+    let result = scraper(&server)
+        .scrape(&ScrapeTarget::series(ids(Some("tt0460681"), None, None)))
+        .await
+        .expect("应匹配到 TVmaze");
+
+    assert_eq!(result.source, ScrapeSource::Tvmaze);
+    assert_eq!(result.external_id, "18");
+    assert_eq!(
+        result.poster.as_ref().map(|image| image.url.as_str()),
+        Some("https://static.tvmaze.com/original.jpg")
+    );
+    assert_eq!(
+        result.page_url.as_deref(),
+        Some("https://www.tvmaze.com/shows/18/supernatural")
+    );
+
+    // HTML summary 被剥成纯文本。
+    let (overview, language) = result.overview.expect("应有简介");
+    assert_eq!(overview, "Supernatural is an American dark fantasy drama.");
+    assert_eq!(language.as_str(), "en");
+
+    // 单集按 (季, 集) 对齐：缺季号的集被跳过。
+    let keys: Vec<(u32, u32)> = result.episodes.keys().copied().collect();
+    assert_eq!(keys, vec![(1, 1), (2, 3)]);
+    let pilot = result.episodes.get(&(1, 1)).expect("第 1 季第 1 集");
+    assert_eq!(pilot.overview.as_deref(), Some("Pilot & the beginning"));
+    assert_eq!(
+        pilot.still.as_ref().map(|image| image.url.as_str()),
+        Some("https://static.tvmaze.com/ep-original.jpg")
+    );
+    assert!(result.episodes[&(2, 3)].still.is_none());
+
+    // 固定 UA（Wikimedia 要求可联系；三处共用一个客户端）。
+    for request in received(&server).await {
+        assert_eq!(
+            request
+                .headers
+                .get("user-agent")
+                .and_then(|value| value.to_str().ok()),
+            Some(USER_AGENT)
+        );
+    }
+}
+
+#[tokio::test]
+async fn tvmaze_lookup_falls_back_to_tvdb_id() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/tvmaze/lookup/shows"))
+        .and(query_param("thetvdb", "6670"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(show_json()))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/tvmaze/shows/18/episodes"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(episodes_json()))
+        .mount(&server)
+        .await;
+
+    let result = scraper(&server)
+        .scrape(&ScrapeTarget::series(ids(None, Some("6670"), None)))
+        .await
+        .expect("应匹配到 TVmaze");
+    assert_eq!(result.source, ScrapeSource::Tvmaze);
+    assert_eq!(result.episodes.len(), 2);
+}
+
+#[tokio::test]
+async fn tvmaze_episodes_api_only_returns_episode_map() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/tvmaze/shows/18/episodes"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(episodes_json()))
+        .mount(&server)
+        .await;
+
+    let episodes = scraper(&server)
+        .episodes(&ScrapeTarget::show(18))
+        .await
+        .expect("应拿到单集");
+    assert_eq!(episodes.len(), 2);
+    assert_eq!(episodes[&(2, 3)].overview, None);
+}
+
+#[tokio::test]
+async fn tvmaze_backdrop_uses_background_image() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/tvmaze/shows/18/images"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {
+                "type": "poster",
+                "main": true,
+                "resolutions": {"original": {"url": "https://static.tvmaze.com/poster.jpg"}}
+            },
+            {
+                "type": "background",
+                "main": false,
+                "resolutions": {
+                    "original": {"url": "https://static.tvmaze.com/background-original.jpg"},
+                    "medium": {"url": "https://static.tvmaze.com/background-medium.jpg"}
+                }
+            }
+        ])))
+        .mount(&server)
+        .await;
+
+    let backdrop = scraper(&server)
+        .series_backdrop(18)
+        .await
+        .expect("应能取背景图")
+        .expect("应找到 background");
+    assert_eq!(
+        backdrop.url,
+        "https://static.tvmaze.com/background-original.jpg"
+    );
+}
+
+#[tokio::test]
+async fn tvmaze_episode_target_without_show_id_returns_no_match_without_requests() {
+    let server = MockServer::start().await;
+    let target = ScrapeTarget::new(MediaKind::Episode, ids(None, None, Some("123")));
+
+    let error = scraper(&server)
+        .scrape(&target)
+        .await
+        .expect_err("没有 show id 时不该匹配");
+    assert!(matches!(error, ScrapeError::NoMatch));
+    assert!(received(&server).await.is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// Wikidata → Wikipedia
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn wikipedia_returns_zh_overview_and_free_image_with_credit() {
+    let server = MockServer::start().await;
+    mount_wikidata(&server, true, true).await;
+    mount_zh_wikipedia(&server, "一部关于电影的中文简介。", true, true).await;
+
+    let result = scraper(&server)
+        .scrape(&ScrapeTarget::movie(ids(Some("tt2271315"), None, None)))
+        .await
+        .expect("应匹配到维基百科");
+
+    assert_eq!(result.source, ScrapeSource::Wikipedia);
+    assert_eq!(result.external_id, "Q100");
+    let (overview, language) = result.overview.expect("应有中文简介");
+    assert_eq!(overview, "一部关于电影的中文简介。");
+    assert_eq!(language.as_str(), "zh");
+    assert!(
+        result
+            .page_url
+            .as_deref()
+            .is_some_and(|url| url.starts_with(&format!("{}/zh/wiki/", server.uri())))
+    );
+
+    let poster = result.poster.expect("应有自由图片");
+    assert_eq!(poster.url, "https://upload.wikimedia.org/poster.jpg");
+    let credit = poster.credit.expect("自由图片必须带署名");
+    assert_eq!(credit.author, "Jane Doe");
+    assert_eq!(credit.license, "CC BY-SA 4.0");
+    assert_eq!(
+        credit.license_url.as_deref(),
+        Some("https://creativecommons.org/licenses/by-sa/4.0")
+    );
+    assert_eq!(
+        credit.page_url.as_deref(),
+        Some("https://commons.wikimedia.org/wiki/File:Poster.jpg")
+    );
+    assert!(
+        result.episodes.is_empty(),
+        "电影不应带单集（那是 TVmaze 的活）"
+    );
+}
+
+#[tokio::test]
+async fn wikipedia_falls_back_to_english_overview() {
+    let server = MockServer::start().await;
+    mount_wikidata(&server, true, true).await;
+    // 中文页面存在，但简介为空。
+    mount_zh_wikipedia(&server, "", true, true).await;
+    Mock::given(method("GET"))
+        .and(path("/en/w/api.php"))
+        .and(query_param("prop", "extracts"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "query": {"pages": {"3": {
+                "pageid": 3,
+                "title": "Some Movie",
+                "extract": "An English overview."
+            }}}
+        })))
+        .mount(&server)
+        .await;
+
+    let result = scraper(&server)
+        .scrape(&ScrapeTarget::movie(ids(Some("tt2271315"), None, None)))
+        .await
+        .expect("应回退英文简介");
+
+    let (overview, language) = result.overview.expect("应有英文简介");
+    assert_eq!(overview, "An English overview.");
+    assert_eq!(language.as_str(), "en");
+    // 文本署名跟着实际使用的文章走。
+    assert!(
+        result
+            .page_url
+            .as_deref()
+            .is_some_and(|url| url.starts_with(&format!("{}/en/wiki/Some_Movie", server.uri())))
+    );
+}
+
+#[tokio::test]
+async fn wikipedia_drops_non_free_page_image() {
+    let server = MockServer::start().await;
+    mount_wikidata(&server, true, false).await;
+    // 没有 pageimage：`pilicense=free` 下常见于合理使用的海报。
+    mount_zh_wikipedia(&server, "有简介，但没有自由图片。", false, true).await;
+
+    let result = scraper(&server)
+        .scrape(&ScrapeTarget::movie(ids(Some("tt2271315"), None, None)))
+        .await
+        .expect("简介应该还在");
+    assert!(result.poster.is_none());
+    assert!(result.overview.is_some());
+}
+
+#[tokio::test]
+async fn wikipedia_drops_image_without_author() {
+    let server = MockServer::start().await;
+    mount_wikidata(&server, true, false).await;
+    mount_zh_wikipedia(&server, "有简介。", true, false).await;
+
+    let result = scraper(&server)
+        .scrape(&ScrapeTarget::movie(ids(Some("tt2271315"), None, None)))
+        .await
+        .expect("简介应该还在");
+    assert!(
+        result.poster.is_none(),
+        "缺作者的图片一律不用，哪怕它有自由许可"
+    );
+}
+
+#[tokio::test]
+async fn wikimedia_maxlag_error_is_retried_before_giving_up() {
+    let server = MockServer::start().await;
+    // 第一次搜索回 maxlag（HTTP 200 + error.code），按 lag 等待后重试成功。
+    Mock::given(method("GET"))
+        .and(path("/wikidata/w/api.php"))
+        .and(query_param("list", "search"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "error": {"code": "maxlag", "lag": 0.05, "info": "Waiting for wdqs"}
+        })))
+        .with_priority(1)
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/wikidata/w/api.php"))
+        .and(query_param("list", "search"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "query": {"search": [{"title": "Q100"}]}
+        })))
+        .with_priority(2)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/wikidata/w/api.php"))
+        .and(query_param("action", "wbgetentities"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "entities": {"Q100": {"sitelinks": {"zhwiki": {"title": "某电影"}}}}
+        })))
+        .mount(&server)
+        .await;
+    mount_zh_wikipedia(&server, "简介", false, true).await;
+
+    let result = scraper(&server)
+        .scrape(&ScrapeTarget::movie(ids(Some("tt2271315"), None, None)))
+        .await
+        .expect("maxlag 重试后应成功");
+    assert_eq!(result.external_id, "Q100");
+    assert_eq!(received(&server).await.len(), 5, "搜索多一次重试");
+}
+
+#[tokio::test]
+async fn wikimedia_persistent_maxlag_is_reported_as_rate_limited() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/wikidata/w/api.php"))
+        .and(query_param("list", "search"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "error": {"code": "maxlag", "lag": 0.01}
+        })))
+        .mount(&server)
+        .await;
+
+    let error = scraper(&server)
+        .scrape(&ScrapeTarget::movie(ids(Some("tt2271315"), None, None)))
+        .await
+        .expect_err("持续 maxlag 应报限流");
+    assert!(matches!(error, ScrapeError::RateLimited { .. }));
+    assert_eq!(received(&server).await.len(), 3, "首次 + 2 次重试");
+}
+
+#[tokio::test]
+async fn wikidata_uses_tmdb_property_for_movies_without_imdb() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/wikidata/w/api.php"))
+        .and(query_param("list", "search"))
+        .and(query_param("srsearch", "haswbstatement:P4947=603"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "query": {"search": [{"title": "Q603"}]}
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/wikidata/w/api.php"))
+        .and(query_param("action", "wbgetentities"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "entities": {"Q603": {"sitelinks": {"enwiki": {"title": "The Matrix"}}}}
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/en/w/api.php"))
+        .and(query_param("prop", "extracts"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "query": {"pages": {"1": {"pageid": 1, "title": "The Matrix", "extract": "A hacker learns the truth."}}}
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/en/w/api.php"))
+        .and(query_param("prop", "pageimages"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "query": {"pages": {"1": {"pageid": 1, "title": "The Matrix"}}}
+        })))
+        .mount(&server)
+        .await;
+
+    let result = scraper(&server)
+        .scrape(&ScrapeTarget::movie(ids(None, None, Some("603"))))
+        .await
+        .expect("应通过 TMDB 属性定位到实体");
+    assert_eq!(result.external_id, "Q603");
+    assert_eq!(
+        result.overview.expect("应有简介").0,
+        "A hacker learns the truth."
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 429 / Retry-After
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn retry_after_is_honoured_and_capped() {
+    let server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/tvmaze/shows/18"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(show_json()))
+        .with_priority(2)
+        .mount(&server)
+        .await;
+    // 优先级更高、只生效一次：第一次 429，重试落到上面的 200。
+    Mock::given(method("GET"))
+        .and(path("/tvmaze/shows/18"))
+        .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "30"))
+        .with_priority(1)
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/tvmaze/shows/18/episodes"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(episodes_json()))
+        .mount(&server)
+        .await;
+
+    let started = Instant::now();
+    let result = scraper(&server)
+        .scrape(&ScrapeTarget::show(18))
+        .await
+        .expect("重试后应成功");
+    let elapsed = started.elapsed();
+
+    assert_eq!(result.source, ScrapeSource::Tvmaze);
+    // Retry-After: 30 被 `retry_after_cap` 压到 300ms；没压住就会等 30 秒。
+    assert!(
+        elapsed >= Duration::from_millis(250),
+        "elapsed = {elapsed:?}"
+    );
+    assert!(elapsed < Duration::from_secs(5), "elapsed = {elapsed:?}");
+    assert_eq!(received(&server).await.len(), 3);
+}
+
+#[tokio::test]
+async fn repeated_rate_limit_is_reported() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/tvmaze/shows/18"))
+        .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "0"))
+        .mount(&server)
+        .await;
+
+    let error = scraper(&server)
+        .scrape(&ScrapeTarget::show(18))
+        .await
+        .expect_err("持续 429 应报错");
+    assert!(matches!(error, ScrapeError::RateLimited { .. }));
+    assert_eq!(received(&server).await.len(), 3, "首次 + 2 次重试");
+}
+
+// ---------------------------------------------------------------------------
+// TMDB
+// ---------------------------------------------------------------------------
+
+async fn mount_tmdb_configuration(server: &MockServer) {
+    Mock::given(method("GET"))
+        .and(path("/tmdb/configuration"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "images": {
+                "secure_base_url": "https://image.tmdb.org/t/p/",
+                "poster_sizes": ["w92", "w342", "w500", "original"],
+                "backdrop_sizes": ["w780", "w1280", "original"]
+            }
+        })))
+        .mount(server)
+        .await;
+}
+
+fn tmdb_config(server: &MockServer) -> ScrapeConfig {
+    ScrapeConfig {
+        tmdb_api_key: Some("test-key".to_string()),
+        ..config(server)
+    }
+}
+
+#[tokio::test]
+async fn tmdb_movie_uses_zh_overview_and_image_sizes() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/tmdb/movie/603"))
+        .and(query_param("api_key", "test-key"))
+        .and(query_param("language", "zh-CN"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": 603,
+            "overview": "中文简介",
+            "poster_path": "/poster.jpg",
+            "backdrop_path": "/backdrop.jpg"
+        })))
+        .mount(&server)
+        .await;
+    mount_tmdb_configuration(&server).await;
+
+    let result = Scraper::new(tmdb_config(&server))
+        .expect("应能构造")
+        .scrape(&ScrapeTarget::movie(ids(None, None, Some("603"))))
+        .await
+        .expect("应匹配到 TMDB");
+
+    assert_eq!(result.source, ScrapeSource::Tmdb);
+    assert_eq!(result.external_id, "603");
+    assert_eq!(result.overview.expect("中文简介").0, "中文简介");
+    assert_eq!(
+        result.poster.as_ref().map(|image| image.url.as_str()),
+        Some("https://image.tmdb.org/t/p/w500/poster.jpg")
+    );
+    assert_eq!(
+        result.backdrop.as_ref().map(|image| image.url.as_str()),
+        Some("https://image.tmdb.org/t/p/w1280/backdrop.jpg")
+    );
+    assert_eq!(
+        result.page_url,
+        Some(format!("{}/web/movie/603", server.uri()))
+    );
+}
+
+#[tokio::test]
+async fn tmdb_empty_zh_overview_falls_back_to_english() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/tmdb/movie/603"))
+        .and(query_param("language", "zh-CN"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": 603,
+            "overview": "  ",
+            "poster_path": null,
+            "backdrop_path": null
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/tmdb/movie/603"))
+        .and(query_param("language", "en-US"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": 603,
+            "overview": "English overview",
+            "poster_path": null,
+            "backdrop_path": null
+        })))
+        .mount(&server)
+        .await;
+    mount_tmdb_configuration(&server).await;
+
+    let result = Scraper::new(tmdb_config(&server))
+        .expect("应能构造")
+        .scrape(&ScrapeTarget::movie(ids(None, None, Some("603"))))
+        .await
+        .expect("应回退英文简介");
+
+    let (overview, language) = result.overview.expect("应有英文简介");
+    assert_eq!(overview, "English overview");
+    assert_eq!(language.as_str(), "en");
+}
+
+#[tokio::test]
+async fn tmdb_find_by_imdb_id_works_without_tmdb_id() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/tmdb/find/tt0133093"))
+        .and(query_param("external_source", "imdb_id"))
+        .and(query_param("language", "zh-CN"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "movie_results": [{
+                "id": 603,
+                "overview": "",
+                "poster_path": "/poster.jpg",
+                "backdrop_path": null
+            }],
+            "tv_results": []
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/tmdb/movie/603"))
+        .and(query_param("language", "en-US"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": 603,
+            "overview": "English overview",
+            "poster_path": null,
+            "backdrop_path": null
+        })))
+        .mount(&server)
+        .await;
+    mount_tmdb_configuration(&server).await;
+
+    let result = Scraper::new(tmdb_config(&server))
+        .expect("应能构造")
+        .scrape(&ScrapeTarget::movie(ids(Some("tt0133093"), None, None)))
+        .await
+        .expect("应通过 /find 匹配");
+    assert_eq!(result.source, ScrapeSource::Tmdb);
+    assert_eq!(result.external_id, "603");
+}
+
+#[tokio::test]
+async fn tmdb_invalid_key_maps_to_key_invalid() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/tmdb/movie/603"))
+        .respond_with(ResponseTemplate::new(401).set_body_json(json!({
+            "status_code": 7,
+            "status_message": "Invalid API key"
+        })))
+        .mount(&server)
+        .await;
+
+    let error = Scraper::new(tmdb_config(&server))
+        .expect("应能构造")
+        .scrape(&ScrapeTarget::movie(ids(None, None, Some("603"))))
+        .await
+        .expect_err("key 无效应报错");
+    match error {
+        ScrapeError::KeyInvalid { origin } => assert_eq!(origin.as_str(), "TMDB"),
+        other => panic!("期望 KeyInvalid，实际 {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn tmdb_status_code_34_falls_back_to_free_sources() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/tmdb/movie/603"))
+        .respond_with(ResponseTemplate::new(404).set_body_json(json!({
+            "status_code": 34,
+            "status_message": "The resource you requested could not be found."
+        })))
+        .mount(&server)
+        .await;
+    // 免 key 来源也没找到 → 最终还是 NotFound，但 TMDB 的 34 被当成“没有”，不再报错。
+    Mock::given(method("GET"))
+        .and(path("/wikidata/w/api.php"))
+        .and(query_param("list", "search"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "query": {"search": []}
+        })))
+        .mount(&server)
+        .await;
+
+    let error = Scraper::new(tmdb_config(&server))
+        .expect("应能构造")
+        .scrape(&ScrapeTarget::movie(ids(None, None, Some("603"))))
+        .await
+        .expect_err("两边都没有就该 NotFound");
+    assert!(matches!(error, ScrapeError::NotFound { .. }));
+    // TMDB + Wikidata 搜索：确实回退到了免 key 来源。
+    assert_eq!(received(&server).await.len(), 2);
+}
+
+#[tokio::test]
+async fn tmdb_configuration_is_fetched_once_per_process() {
+    let server = MockServer::start().await;
+    for id in [603u32, 604] {
+        Mock::given(method("GET"))
+            .and(path(format!("/tmdb/movie/{id}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": id,
+                "overview": "简介",
+                "poster_path": "/poster.jpg",
+                "backdrop_path": null
+            })))
+            .mount(&server)
+            .await;
+    }
+    mount_tmdb_configuration(&server).await;
+
+    let scraper = Scraper::new(tmdb_config(&server)).expect("应能构造");
+    for id in ["603", "604"] {
+        scraper
+            .scrape(&ScrapeTarget::movie(ids(None, None, Some(id))))
+            .await
+            .expect("应匹配到 TMDB");
+    }
+
+    let config_requests = received(&server)
+        .await
+        .into_iter()
+        .filter(|request| request.url.path() == "/tmdb/configuration")
+        .count();
+    assert_eq!(config_requests, 1, "configuration 应在进程内缓存");
+}
+
+// ---------------------------------------------------------------------------
+// 无可用 id
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn empty_provider_ids_mean_no_match_and_no_requests() {
+    let server = MockServer::start().await;
+
+    for target in [
+        ScrapeTarget::movie(ProviderIds::default()),
+        ScrapeTarget::series(ProviderIds::default()),
+        ScrapeTarget::new(MediaKind::Episode, ProviderIds::default()),
+    ] {
+        let error = scraper(&server)
+            .scrape(&target)
+            .await
+            .expect_err("没有 id 不该匹配");
+        assert!(matches!(error, ScrapeError::NoMatch));
+    }
+
+    assert!(
+        received(&server).await.is_empty(),
+        "没有可用 id 时一个请求都不发"
+    );
+}
+
+#[tokio::test]
+async fn malformed_ids_are_not_used_in_urls() {
+    let server = MockServer::start().await;
+    // 形状不对的 id 被当成“没给”，所以仍然是 NoMatch。
+    let target = ScrapeTarget::movie(ids(Some("../../etc/passwd"), None, Some("1/../2")));
+    let error = scraper(&server)
+        .scrape(&target)
+        .await
+        .expect_err("非法 id 不该匹配");
+    assert!(matches!(error, ScrapeError::NoMatch));
+    assert!(received(&server).await.is_empty());
+}

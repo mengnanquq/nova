@@ -43,6 +43,7 @@ nova-app ──┬─> nova-ui
 | `nova-playback-mpv` | libmpv 引擎实现（ADR-0001 结论，OpenGL 零拷贝） | 已建立 |
 | `nova-ui` | Slint 界面（18 个 `.slint`）与纯 Rust 视图模型；不碰网络/DB | 已建立 |
 | `nova-images` | 图片获取、解码、磁盘缓存（sha256(url+tag)、LRU、并发去重） | 已建立 |
+| `nova-scrape` | 元数据补全：TVmaze / Wikidata→Wikipedia / TMDB，只按外部 id 匹配，每来源独立限流 | 已建立 |
 | `nova-app` | 装配：DB 缓存 → 视图模型 → Slint；tokio 后台刷新；`--snapshot` 无头出图 | 已建立 |
 
 `nova-provider` 是一个 crate、两套适配：Emby 与 Jellyfin 的 HTTP API 是同一份代码的两个分支
@@ -62,6 +63,9 @@ nova-cli ─┬─> nova-provider ─┬─> nova-core
 
 `nova-provider` 不依赖 `nova-storage`：provider 只负责把服务端数据变成 `nova-core` 类型，
 落库由调用方决定。这样 provider 的集成测试不需要数据库，storage 的测试不需要网络。
+
+`nova-scrape` 只依赖 `nova-core`：它不知道数据库、界面与 `nova-app` 的存在，也不读密钥环
+（TMDB key 由调用方传入）。
 
 `spikes/` 下是一次性原型，可随时整体删除，不参与产品构建。
 
@@ -143,6 +147,44 @@ TLS：`reqwest` 使用 `rustls-tls-native-roots`，默认校验证书与主机�
 
 - 按**可见窗口**请求（只拉当前视口需要的图）。
 - `FetchError::Unavailable` / `FetchError::Transient` **不**进入失败名单（不把短暂/不可用记成永久失败）。
+
+## 元数据补全（nova-scrape）
+
+服务端已有的海报 / 简介 / 剧照优先，`nova-scrape` 只在缺的时候按外部 id 补，结果只用于显示
+（本 crate 不写库、不发请求给媒体服务器）。
+
+| 条目 | 来源 | 做什么 |
+|---|---|---|
+| 剧集 | TVmaze（免 key） | `/lookup/shows?imdb=` / `?thetvdb=`（跟随 301/302 到 `/shows/{id}`）取海报、简介与署名页；`/shows/{id}/episodes` 取整部剧的单集简介与剧照，按 `(季号, 集号)` 建索引 |
+| 电影 | Wikidata → Wikipedia（免 key） | IMDb `P345` / TMDB `P4947` 找实体 → zhwiki / enwiki 条目 → `extracts` 简介（中文优先，空则英文）与 `pageimages`（`pilicense=free`）自由图片 |
+| 剧集兜底 | Wikidata → Wikipedia | TVmaze 查不到时同上，TMDB 属性用 `P4983` |
+| 可选 | TMDB（调用方传 key） | `/movie/{id}` / `/tv/{id}` / `/find/{imdb}`，`language=zh-CN`，简介空回退 `en-US`；图片用 `/configuration` 的 `secure_base_url`，尺寸优先 w500 / w1280 |
+
+**只按外部 id 匹配，不按片名搜索。** 没有可用 id（或 id 形状不对，如非 `tt` + 数字）时返回
+`ScrapeError::NoMatch`，且**一个请求都不发**（wiremock 用例断言 `received_requests` 为空）。
+好处是不会误配，也不需要打分器。
+
+发给第三方的只有外部 id：TVmaze 的 `imdb` / `thetvdb` 查询参数、Wikimedia 的
+`haswbstatement:P345=…`、TMDB 的 `/find/{imdb}`。**不发片名、不发媒体服务器地址、不发任何令牌**；
+TMDB key 只在查询串里，错误类型不含地址，错误文案与日志也不会带出 key。
+
+图片署名：
+
+- 维基自由图片必须有作者（`extmetadata.Artist`，剥掉 HTML）与许可（`LicenseShortName`），
+  并带上 `LicenseUrl` 与文件描述页；缺任一项就不用这张图（合理使用的海报本来也过不了
+  `pilicense=free`）。
+- TVmaze / TMDB 的图片只要求链接回来源页（`ScrapeResult::page_url`）。
+
+限流与客户端：独立 `reqwest::Client`（rustls + 平台根证书，不共享 provider 的鉴权头），
+User-Agent 固定为 `Nova/<版本> (https://github.com/mengnanquq/nova)`。每来源一个限流器：
+TVmaze ≤2 次/秒、Wikimedia 串行 ≤1 次/秒、TMDB ≤4 次/秒，所有 Wikimedia 请求带 `maxlag=5`；
+429 读 `Retry-After`（上限 2 秒）后退避；超时 15 秒；只对幂等 GET 最多重试 2 次。
+错误分为 `Network` / `RateLimited` / `NotFound` / `KeyInvalid` / `Decode` 五类（TMDB 的
+`status_code 7` → `KeyInvalid`，`34` → `NotFound`）。
+
+来源 base URL 可注入（`BaseUrls`），所以全部网络用例用 wiremock 离线跑；真机抽查是
+`#[ignore]` 测试（`tests/live.rs`），TMDB 的真机测试从 `NOVA_TMDB_LIVE_KEY` 读 key，
+没设置就直接跳过。
 
 ## 本地数据
 

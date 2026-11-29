@@ -11,6 +11,7 @@ publish = false
 
 [workspace.dependencies]
 nova-core = { path = "crates/nova-core" }
+nova-scrape = { path = "crates/nova-scrape" }
 nova-secrets = { path = "crates/nova-secrets" }
 
 serde = { version = "1", features = ["derive"] }

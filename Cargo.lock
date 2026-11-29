@@ -3495,6 +3495,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "nova-scrape"
+version = "0.1.0"
+dependencies = [
+ "nova-core",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "url",
+ "wiremock",
+]
+
+[[package]]
 name = "nova-secrets"
 version = "0.1.0"
 dependencies = [
