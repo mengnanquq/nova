@@ -100,7 +100,7 @@ CI 的 `tmdb-live` job 只在 master 的 push 上运行，从 GitHub environment
 `Shell::slowfill_visible` 与 `purge_expired_tmdb_scrape`；打开调试开关后同一个入口必须
 真的打到 mock，证明「空」不是因为地址没接上。
 
-## 设置页与顶栏锚定（S4a 复审）
+## 设置页与顶栏锚定
 
 | 用例 | 钉住什么 |
 |---|---|
