@@ -299,8 +299,11 @@ const KNOWN_DEAD: &[(&str, &str, &str)] = &[
   截一张 960 宽的设置页图。退出后用 `strings` 确认假 key 真的在二进制里（证明注入成功，
   **不是**证明 key 正确），然后删掉这个构建目录。假的构建绝不能放进
   `target/release` 或 `dist/`。
-- 形状非法值（例如 `NOVA_TMDB_KEY=badkey`）跑一次 `cargo check`：编译失败，输出里
-  **不能出现** `badkey`。
+- 形状非法值（例如 `NOVA_TMDB_KEY=badkey`）跑一次 `cargo check`：编译失败，输出是
+  一条普通的 `error:`（`build.rs` 打 `cargo::error=` 后正常返回），**不能出现**
+  `badkey`，也不能出现 `panicked`（build.rs 零 panic）。
+  `nova-app/tests/builtin_key_shape.rs::build_script_reports_bad_shape_as_a_cargo_error`
+  静态钉住这一点（源码里必须是 `cargo::error=`，且没有任何 `panic!` / `unwrap(` 等）。
 - `build.sh` 只测失败路径：`env -u NOVA_TMDB_KEY packaging/appimage/build.sh` 在检查处
   退出，`.dev/` 与 `dist/` 没有新文件、也没有触发编译。**不要跑成功的打包**（会写
   `target/release`）。

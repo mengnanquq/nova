@@ -59,3 +59,22 @@ fn blank_inputs_are_not_builtin() {
         " 0123456789abcdef0123456789abcdef "
     ));
 }
+
+/// `build.rs` 也要零 panic：形状不合法时打 `cargo::error=` 并正常 `return`。
+///
+/// 修复前这里是 `panic!`，用户只会看到 `thread 'main' panicked at build.rs:…`
+/// 加一段 backtrace；`cargo::error=` 给出的是一条普通的编译错误。
+#[test]
+fn build_script_reports_bad_shape_as_a_cargo_error() {
+    let source = include_str!("../build.rs");
+    assert!(
+        source.contains("cargo::error="),
+        "build.rs 必须用 cargo::error 报错"
+    );
+    for forbidden in ["panic!", "unreachable!", "todo!", "expect(", "unwrap("] {
+        assert!(
+            !source.contains(forbidden),
+            "build.rs 不得出现 {forbidden}（要么用 cargo::error，要么正常返回）"
+        );
+    }
+}

@@ -29,11 +29,12 @@ fn main() {
         return;
     }
     if !tmdb_key_shape::is_valid(&raw) {
-        // panic! 而不是 process::exit：Cargo 会把这段文字当成编译错误显示。
-        // 文案里不能出现 key 本身（连片段 / 长度也不给）。
-        panic!(
-            "NOVA_TMDB_KEY 的形状不合法：需要 32 位十六进制的 v3 api_key，或 eyJ 开头的 v4 读取令牌。\
-             这个值不会被打印出来；请检查环境变量（首尾空白会被忽略）。"
+        // `cargo::error=` 让 Cargo 以一条编译错误显示这段文案并让本次编译失败；
+        // 这里**不 panic**（build.rs 也要零 panic：崩溃只会给用户一串 backtrace，
+        // 而不是一条能读的错误）。文案里不能出现 key 本身（连片段 / 长度也不给）。
+        println!(
+            "cargo::error=NOVA_TMDB_KEY 的形状不合法：需要 32 位十六进制的 v3 api_key，或 eyJ 开头的 v4 读取令牌。这个值不会被打出来；请检查环境变量（首尾空白会被忽略）。"
         );
+        return;
     }
 }
