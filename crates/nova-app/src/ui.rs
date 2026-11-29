@@ -2493,10 +2493,13 @@ impl Shell {
     ///
     /// 两条动作都**必须在界面上看得见**：
     /// - 解除：`dismiss` 已删缓存行并写标记 → 重贴后刮削内容消失、按钮变「恢复匹配」；
-    ///   同时解除图片服务的「已请求」标记（否则恢复匹配后那几张图永远不会重新装载，
-    ///   同一个键在 `RequestState` 里还是“已请求”）；
     /// - 重匹配 / 恢复：`clear_scrape` 已清行 → 重贴（回到纯服务端数据）后按
     ///   `spawn_scrape` 重新刮（关闭刮削时这个入口自己返回，零请求）。
+    ///
+    /// **三种动作都要在重贴之前**解除图片服务的「已请求」标记
+    /// （`scraped_image_keys`）：重贴后的图可能是同一个键（同一来源重新刮到同一张海报、
+    /// 解除后要回到服务端图），留着“已请求”会让这几张图永远不会重新装载。
+    /// 以前只有解除匹配时忘，重新匹配 / 恢复匹配落地后旧图（同一个键）再也请求不到。
     fn apply_scrape_action(&self, generation: u64, item_id: String, action: ScrapeAction) {
         if !accept_detail(
             *self.detail_generation.borrow(),
@@ -2507,9 +2510,8 @@ impl Shell {
             tracing::debug!(item = item_id, "丢弃过期 / 与当前路由不一致的刮削动作结果");
             return;
         }
-        if action == ScrapeAction::Unmatched {
-            self.images.forget(&self.scraped_image_keys());
-        }
+        // 键要从**重贴之前**的详情读：重贴会把刮削图换成服务端图。
+        self.images.forget(&self.scraped_image_keys());
         let season = self
             .state
             .borrow()
@@ -4791,7 +4793,7 @@ mod tests {
         PlayerAudio, accept_search_result, debounce_still_current, refresh_library_target,
         sweep_preserving_audio,
     };
-    use super::{accept_detail, sweep_with_audio_guard};
+    use super::{ImageScope, accept_detail, sweep_with_audio_guard};
     use std::cell::RefCell;
     use std::rc::Rc;
     use std::sync::atomic::AtomicU64;
@@ -5178,6 +5180,58 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(20));
         };
         assert!(requests > 0, "恢复匹配后必须重新发请求");
+    }
+
+    /// S3b 复审：重新匹配 / 恢复匹配落地时**也要**忘掉当前的刮削图片键。
+    ///
+    /// 修复前只有 `ScrapeAction::Unmatched` 分支调 `ImageService::forget`：重新匹配
+    /// 清完行后同一个键在 `RequestState` 里还是“已请求”，重贴后（再次刮到同一张图 /
+    /// 回到服务端图）这张图再也不会装载。
+    #[test]
+    fn rematch_forgets_the_scraped_image_keys_before_repasting() {
+        init_test_backend();
+        let dir = tempfile::tempdir().expect("临时目录");
+        let runtime = multi_thread_runtime();
+        // 用 wiremock 接住重新刮削的请求（不碰真实第三方接口）。
+        let mock = runtime.block_on(wiremock::MockServer::start());
+        let local = local_with_scrapable_series(&dir, Some(&mock.uri()));
+        write_tvmaze_row(&local);
+
+        let app = Rc::new(App::new_with(AppWindow::new().expect("窗口")));
+        let shell = Rc::new(super::Shell::for_test(
+            Rc::clone(&app),
+            Arc::clone(&local),
+            runtime.handle().clone(),
+        ));
+        super::SHELL.with(|slot| *slot.borrow_mut() = Some(Rc::clone(&shell)));
+        super::install_callbacks(&shell);
+
+        app.open_detail("scrape-s1");
+        let keys = shell.scraped_image_keys();
+        assert!(!keys.is_empty(), "前提：有刮削内容时详情页有刮削图片键");
+        // 模拟界面已经为这几张刮削图上报过可见窗口（`started` 置位）。
+        // 先忘一次：打开详情时 `open_detail` 已经为它们报过窗口了。
+        shell.images.forget(&keys);
+        let fresh = shell
+            .images
+            .begin_window_for_test(ImageScope::Detail, &keys);
+        assert_eq!(fresh.len(), keys.len(), "前提：这些键还没请求过");
+
+        app.ui().invoke_detail_scrape_rematch();
+        // 清行落地 → 重贴（回到纯服务端数据）→ 两个纠错按钮都不存在。
+        drain_until(&shell, || !app.ui().get_detail().show_rematch);
+
+        for key in &keys {
+            assert!(
+                !shell.images.was_requested(key),
+                "重新匹配落地后 {key:?} 的「已请求」必须清掉，否则这张图再也不会装载"
+            );
+        }
+        // 再上报一次同一批键：忘掉之后它们要能重新装载（重新变成 fresh）。
+        let fresh = shell
+            .images
+            .begin_window_for_test(ImageScope::Detail, &keys);
+        assert_eq!(fresh.len(), keys.len(), "忘掉之后这些键要能重新装载");
     }
 
     /// S3b：刮削开关关闭时两个按钮都不出现，即使有人直接派发这两个回调也

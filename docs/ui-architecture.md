@@ -703,8 +703,10 @@ hero 按钮行只剩「更多信息」；`pages::app` 的 `hero_slots` 随之变
   `App::on_detail_scrape_unmatch` / `on_detail_scrape_rematch` → `nova-app` 的
   `Shell::unmatch_scrape` / `rematch_scrape`。**写库在后台线程**（`spawn_blocking`），
   完成后经 `UiMessage::ScrapeAction` 回 UI 线程重贴详情（持有 `State` 借用时不写库、
-  不写 slint 属性，见上文「`State` 借用约定」）；「解除匹配」落地时还会
-  `ImageService::forget` 那些刮削图片键，否则恢复匹配后同一张图永远不会重新装载。
+  不写 slint 属性，见上文「`State` 借用约定」）；**三种动作**（解除 / 重新匹配 /
+  恢复匹配）落地时都先 `ImageService::forget` 当前详情的刮削图片键（`scraped_image_keys`，
+  在**重贴之前**取）：重贴后这些图可能是同一个键（重新刮到同一张海报、解除后回到
+  服务端图），留着「已请求」标记它们永远不会重新装载。
 
 ## 视觉规范
 

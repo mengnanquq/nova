@@ -784,6 +784,20 @@ impl ImageService {
             state.forget(key);
         }
     }
+
+    /// 测试用：上报一次可见窗口，**不 spawn 下载任务**，返回这次需要新发的键。
+    ///
+    /// 真正的 `request_window` 会去下载，键一旦失败就进 `failed`（`forget` 只清
+    /// `started`），断言“能重新装载”时会被失败态干扰。这里只走同一份
+    /// [`RequestState::begin_window`]，用它模拟“界面已经为这些图发过请求”。
+    #[cfg(test)]
+    pub(crate) fn begin_window_for_test(
+        &self,
+        scope: ImageScope,
+        keys: &[ImageKey],
+    ) -> Vec<ImageKey> {
+        self.state().begin_window(scope, keys)
+    }
 }
 
 impl std::fmt::Debug for ImageService {
