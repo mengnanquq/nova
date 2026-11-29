@@ -5329,7 +5329,7 @@ mod tests {
             data_dir: dir.path().to_path_buf(),
             credentials: CredentialMode::Memory,
         };
-        let mut local = Local::open(&env, None).expect("打开状态目录");
+        let mut local = Local::open_with(&env, None, None).expect("打开状态目录");
         local.set_scrape_bases(nova_scrape::BaseUrls::all(&mock.uri()));
         let local = Arc::new(local);
         assert!(!local.scrape_enabled(), "默认关闭");
@@ -5417,7 +5417,7 @@ mod tests {
             data_dir: dir.path().to_path_buf(),
             credentials: CredentialMode::Memory,
         };
-        let mut local = crate::local::Local::open(&env, None).expect("打开本地状态");
+        let mut local = crate::local::Local::open_with(&env, None, None).expect("打开本地状态");
         if let Some(uri) = mock_uri {
             local.set_scrape_bases(nova_scrape::BaseUrls::all(uri));
         }
@@ -5843,7 +5843,8 @@ mod tests {
             data_dir: dir.path().to_path_buf(),
             credentials: crate::env::CredentialMode::Memory,
         };
-        let local = Arc::new(crate::local::Local::open(&env, None).expect("打开本地状态"));
+        let local =
+            Arc::new(crate::local::Local::open_with(&env, None, None).expect("打开本地状态"));
         let app = Rc::new(App::new_with(AppWindow::new().expect("窗口")));
         app.ui()
             .window()
@@ -5903,7 +5904,8 @@ mod tests {
             data_dir: dir.path().to_path_buf(),
             credentials: crate::env::CredentialMode::Memory,
         };
-        let local = Arc::new(crate::local::Local::open(&env, None).expect("打开本地状态"));
+        let local =
+            Arc::new(crate::local::Local::open_with(&env, None, None).expect("打开本地状态"));
         let app = Rc::new(App::new_with(AppWindow::new().expect("窗口")));
         app.ui()
             .window()
@@ -5971,7 +5973,8 @@ mod tests {
             )
             .expect("写条目");
         }
-        let local = Arc::new(crate::local::Local::open(&env, None).expect("打开本地状态"));
+        let local =
+            Arc::new(crate::local::Local::open_with(&env, None, None).expect("打开本地状态"));
         local.set_libraries(vec![library("lib-movies", "电影")]);
         let app = Rc::new(App::new_with(AppWindow::new().expect("窗口")));
         app.ui()
@@ -6042,7 +6045,8 @@ mod tests {
             )
             .expect("写条目");
         }
-        let local = Arc::new(crate::local::Local::open(&env, None).expect("打开本地状态"));
+        let local =
+            Arc::new(crate::local::Local::open_with(&env, None, None).expect("打开本地状态"));
         local.set_libraries(vec![library("lib-movies", "电影")]);
         let app = Rc::new(App::new_with(AppWindow::new().expect("窗口")));
         app.ui()
@@ -6106,7 +6110,8 @@ mod tests {
             data_dir: dir.path().to_path_buf(),
             credentials: crate::env::CredentialMode::Memory,
         };
-        let local = Arc::new(crate::local::Local::open(&env, None).expect("打开本地状态"));
+        let local =
+            Arc::new(crate::local::Local::open_with(&env, None, None).expect("打开本地状态"));
         // 两个库标签：离线也能走 `activate_tab` → `Local::library` 这条真实路径。
         local.set_libraries(vec![
             library("lib-a", "动画电影"),
@@ -6255,7 +6260,8 @@ mod tests {
             data_dir: dir.path().to_path_buf(),
             credentials: crate::env::CredentialMode::Memory,
         };
-        let local = Arc::new(crate::local::Local::open(&env, None).expect("打开本地状态"));
+        let local =
+            Arc::new(crate::local::Local::open_with(&env, None, None).expect("打开本地状态"));
         let app = Rc::new(App::new_with(AppWindow::new().expect("窗口")));
         app.ui()
             .window()
@@ -6612,7 +6618,7 @@ mod tests {
             data_dir: dir.path().to_path_buf(),
             credentials: CredentialMode::Memory,
         };
-        let local = Local::open(&env, None).expect("打开状态目录");
+        let local = Local::open_with(&env, None, None).expect("打开状态目录");
         assert!(
             matches!(local.status(), Status::MissingToken { .. }),
             "没有令牌应当是 MissingToken：{:?}",
@@ -6724,7 +6730,7 @@ mod tests {
             data_dir: dir.path().to_path_buf(),
             credentials: CredentialMode::Memory,
         };
-        Arc::new(crate::local::Local::open(&env, None).expect("打开状态目录"))
+        Arc::new(crate::local::Local::open_with(&env, None, None).expect("打开状态目录"))
     }
 
     /// 计数 provider：只实现详情刷新用到的几个方法，`sources()` 每次都记一笔。
@@ -9010,7 +9016,7 @@ mod tests {
             )
             .expect("写条目");
         }
-        let local = crate::local::Local::open(&env, None).expect("打开状态目录");
+        let local = crate::local::Local::open_with(&env, None, None).expect("打开状态目录");
         local.set_libraries(vec![
             library("lib-anime", "动画电影"),
             library("lib-movie", "电影"),

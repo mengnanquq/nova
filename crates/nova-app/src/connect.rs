@@ -268,7 +268,7 @@ mod tests {
             data_dir: dir.path().to_path_buf(),
             credentials: crate::env::CredentialMode::Memory,
         };
-        let local = Arc::new(Local::open(&env, None).expect("打开状态目录"));
+        let local = Arc::new(Local::open_with(&env, None, None).expect("打开状态目录"));
 
         let error = connect(
             Arc::clone(&local),
@@ -329,7 +329,7 @@ mod tests {
             data_dir: dir.path().to_path_buf(),
             credentials: crate::env::CredentialMode::Memory,
         };
-        let local = std::sync::Arc::new(Local::open(&env, None).expect("打开状态目录"));
+        let local = std::sync::Arc::new(Local::open_with(&env, None, None).expect("打开状态目录"));
         let outcome = connect(
             Arc::clone(&local),
             &url,

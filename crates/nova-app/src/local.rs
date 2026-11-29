@@ -133,7 +133,24 @@ impl Local {
     ///
     /// 任何"没有服务器 / 没有令牌 / 令牌过期"的情况都只表现为 [`Status`] 的差异，
     /// 不返回错误——离线浏览是设计目标。
+    ///
+    /// 内置 key 用编译期注入的那份（[`crate::tmdb_key::builtin_tmdb_key`]）；
+    /// 测试要走 [`Local::open_with`] 并显式传 `None` / 假 key。
     pub fn open(env: &Env, requested_server: Option<&str>) -> Result<Self, AppError> {
+        Self::open_with(env, requested_server, crate::tmdb_key::builtin_tmdb_key())
+    }
+
+    /// 同 [`Local::open`]，但内置 key 由调用方给出（`None` = 这个构建没内置）。
+    ///
+    /// `NOVA_TMDB_KEY` 是**编译期**变量：让测试结果依赖它，等于「设了 key 的构建」
+    /// 里另一套行为（内置 key 时 key 区整块不存在、不读密钥环）。所以测试全部走这里
+    /// 并显式传 `None` 或假 key，与外部环境无关（见 `docs/testing.md`）。
+    /// 空 / 只有空白与 [`crate::tmdb_key::KeySource::resolve`] 同口径：按未内置处理。
+    pub fn open_with(
+        env: &Env,
+        requested_server: Option<&str>,
+        builtin: Option<&str>,
+    ) -> Result<Self, AppError> {
         std::fs::create_dir_all(&env.data_dir)?;
         let db_path = env.data_dir.join("nova.db");
         let db = Arc::new(Database::open(&db_path)?);
@@ -150,7 +167,7 @@ impl Local {
         //
         // 内置 key（发布包）优先：有内置 key 时**不读密钥环**——用户的旧 key 不参与、
         // 也不删除（用户之后可能换回没有内置 key 的开发构建）。
-        let builtin_key = crate::tmdb_key::builtin_tmdb_key();
+        let builtin_key = builtin.map(str::trim).filter(|key| !key.is_empty());
         let user_key = if builtin_key.is_some() {
             None
         } else {
@@ -976,16 +993,6 @@ impl Local {
         self.tmdb_key_source
     }
 
-    /// 测试专用：模拟「这个构建内置了 key」（生产路径由 `builtin_tmdb_key()` 决定，
-    /// 测试不读编译期环境变量）。
-    #[cfg(test)]
-    pub fn with_builtin_key_for_test(mut self, key: &'static str) -> Self {
-        let resolved = crate::tmdb_key::KeySource::resolve(Some(key), None);
-        *lock(&self.tmdb_key) = resolved.key;
-        self.tmdb_key_source = resolved.source;
-        self
-    }
-
     /// 换内存里的 TMDB key（`None` = 没有）。返回是否真的变了。
     ///
     /// 只改缓存，**不写密钥环**：写操作在后台（`crate::settings::save_key` /
@@ -1536,7 +1543,7 @@ mod tests {
             data_dir: dir.path().to_path_buf(),
             credentials: CredentialMode::Memory,
         };
-        let local = Local::open(&env, None).expect("空目录应能启动");
+        let local = Local::open_with(&env, None, None).expect("空目录应能启动");
         assert!(matches!(local.status(), Status::NoServer));
         assert!(local.server().is_none());
         // 即使没有任何库/缓存，「首页」标签也必须存在——否则用户无法回到首页。
@@ -1569,7 +1576,7 @@ mod tests {
             };
             db.upsert_server(&server, 1).expect("写服务器");
         }
-        let local = Local::open(&env, None).expect("打开状态目录");
+        let local = Local::open_with(&env, None, None).expect("打开状态目录");
         let seen: Arc<Mutex<Vec<Status>>> = Arc::new(Mutex::new(Vec::new()));
         let recorder = Arc::clone(&seen);
         local.set_status_listener(Arc::new(move |status: &Status| {
@@ -1626,7 +1633,7 @@ mod tests {
         }
 
         // 没有令牌：保持原来的语义（过期就是过期）。
-        let local = Local::open(&env, None).expect("打开状态目录");
+        let local = Local::open_with(&env, None, None).expect("打开状态目录");
         assert!(matches!(local.status(), Status::Expired { .. }));
         drop(local);
 
@@ -1638,7 +1645,7 @@ mod tests {
                 &nova_secrets::SecretString::new("token-selfheal"),
             )
             .expect("写令牌");
-        let local = Local::open(&env, None).expect("重新打开状态目录");
+        let local = Local::open_with(&env, None, None).expect("重新打开状态目录");
         assert!(
             local.status().is_connected(),
             "有令牌就该按 Connected 启动（交给刷新验证），实际：{:?}",
@@ -1659,7 +1666,7 @@ mod tests {
             db.upsert_items(&ServerId::new("srv-a"), &[movie("m1", "缓存电影")], 1)
                 .expect("写条目");
         }
-        let local = Local::open(&env, None).expect("打开状态目录");
+        let local = Local::open_with(&env, None, None).expect("打开状态目录");
         assert!(matches!(local.status(), Status::MissingToken { .. }));
         // 「首页」+「全部」
         assert_eq!(local.tabs().len(), 2, "离线时应是 首页 + 全部 两个标签");
@@ -1687,7 +1694,7 @@ mod tests {
             db.upsert_items(&ServerId::new("srv-a"), &[item], 1)
                 .expect("写条目");
         }
-        Local::open(&env, None).expect("打开状态目录")
+        Local::open_with(&env, None, None).expect("打开状态目录")
     }
 
     /// 体检 R4-3：详情刷新回来的 `ParentId` 是物理父项（Emby 里可能是合集 / 子
@@ -1800,7 +1807,7 @@ mod tests {
         // 顺序故意不是显示名序（“儿童节目”在“动画电影”前），锁住 R6-8：
         // 读回必须保持服务端顺序，而不是重新按 name 排序。
         {
-            let local = Local::open(&env, None).expect("打开状态目录");
+            let local = Local::open_with(&env, None, None).expect("打开状态目录");
             local.set_libraries(vec![
                 library("lib-anime", "动画电影", MediaKind::Movie),
                 library("lib-kids", "儿童节目", MediaKind::Movie),
@@ -1817,7 +1824,7 @@ mod tests {
         }
 
         // 第二次启动（离线）：标签仍是真实库名 + 服务端顺序，库页也能按库列出条目。
-        let local = Local::open(&env, None).expect("重新打开状态目录");
+        let local = Local::open_with(&env, None, None).expect("重新打开状态目录");
         let titles: Vec<String> = local.tabs().into_iter().map(|tab| tab.title).collect();
         assert_eq!(
             titles,
@@ -1871,7 +1878,7 @@ mod tests {
             db.upsert_items(&ServerId::new("srv-a"), &[episode], 1)
                 .expect("写条目");
         }
-        let local = Local::open(&env, None).expect("打开状态目录");
+        let local = Local::open_with(&env, None, None).expect("打开状态目录");
 
         let mut fresh = movie("e1", "第 1 集");
         fresh.kind = MediaKind::Episode;
@@ -1915,7 +1922,7 @@ mod tests {
             db.upsert_items(&ServerId::new("srv-a"), &items, 1)
                 .expect("写条目");
         }
-        Local::open(&env, None).expect("打开状态目录")
+        Local::open_with(&env, None, None).expect("打开状态目录")
     }
 
     /// 领一个 NextUp 序号并落地结果（真实路径是 `fetch_next_up` + `apply_next_up`）。
@@ -2405,12 +2412,42 @@ mod settings_toggle_tests {
         }
     }
 
+    /// 内置 key 只从参数进，**不读编译期环境变量**：`None` = 未内置（哪怕这个构建
+    /// 注入了 `NOVA_TMDB_KEY`），`Some(假 key)` 才是内置，空白按未内置。
+    ///
+    /// 修复前 `Local::open` 直接读 `builtin_tmdb_key()`：设了 `NOVA_TMDB_KEY` 的构建里
+    /// 这条用例的第二段（`None` 应该没有 key）会失败；`scrape_toggle_persists_to_prefs_and_updates_local`
+    /// 的 `!tmdb_key_set` 与 `settings::tests::memory_credentials_mode_reports_not_persistent`
+    /// 的状态行断言同样翻车。
+    #[test]
+    fn open_with_takes_the_builtin_key_from_the_argument_not_the_environment() {
+        const FAKE: &str = "0123456789abcdef0123456789abcdef";
+        let dir = tempfile::tempdir().expect("临时目录");
+
+        let plain = Local::open_with(&env(dir.path()), None, None).expect("打开状态目录");
+        assert_eq!(plain.tmdb_key_source(), crate::tmdb_key::KeySource::None);
+        assert!(!plain.tmdb_key_set(), "没传内置 key 就不该有 key");
+        assert!(plain.scrape_settings().tmdb_key.is_none());
+
+        let builtin = Local::open_with(&env(dir.path()), None, Some(FAKE)).expect("打开状态目录");
+        assert_eq!(
+            builtin.tmdb_key_source(),
+            crate::tmdb_key::KeySource::Builtin
+        );
+        assert_eq!(builtin.tmdb_key().as_deref(), Some(FAKE));
+
+        // 空白与 `KeySource::resolve` 同口径：按未内置处理（不去读密钥环）。
+        let blank = Local::open_with(&env(dir.path()), None, Some("  \t")).expect("打开状态目录");
+        assert_eq!(blank.tmdb_key_source(), crate::tmdb_key::KeySource::None);
+        assert!(!blank.tmdb_key_set());
+    }
+
     /// §9-6：开关写进偏好、运行时值立刻生效、重启后仍为开。
     #[test]
     fn scrape_toggle_persists_to_prefs_and_updates_local() {
         let dir = tempfile::tempdir().expect("临时目录");
         {
-            let local = Local::open(&env(dir.path()), None).expect("打开状态目录");
+            let local = Local::open_with(&env(dir.path()), None, None).expect("打开状态目录");
             assert!(!local.scrape_enabled(), "默认关");
             assert!(!local.pref_scrape_enabled());
             assert!(
@@ -2428,7 +2465,7 @@ mod settings_toggle_tests {
             );
         }
         // 重启：从库里读回来。
-        let reopened = Local::open(&env(dir.path()), None).expect("重开");
+        let reopened = Local::open_with(&env(dir.path()), None, None).expect("重开");
         assert!(reopened.pref_scrape_enabled(), "重启后开关仍是开");
         assert!(reopened.scrape_enabled());
     }
@@ -2440,7 +2477,7 @@ mod settings_toggle_tests {
     #[test]
     fn stale_scrape_write_result_is_dropped() {
         let dir = tempfile::tempdir().expect("临时目录");
-        let local = Local::open(&env(dir.path()), None).expect("打开状态目录");
+        let local = Local::open_with(&env(dir.path()), None, None).expect("打开状态目录");
 
         // 第一次点：开（乐观值）。第二次点：关（新的乐观值）。
         let first = local.begin_scrape_write();
@@ -2466,7 +2503,7 @@ mod settings_toggle_tests {
     /// 测试辅助：装好 mock + Local（bases 指向 wiremock），返回 `（Local, 条目 id）`。
     async fn local_with_mock(dir: &Path, mock: &MockServer, enabled: bool) -> (Arc<Local>, ItemId) {
         seeded_dir(dir);
-        let mut local = Local::open(&env(dir), None).expect("打开状态目录");
+        let mut local = Local::open_with(&env(dir), None, None).expect("打开状态目录");
         local.set_scrape_bases(BaseUrls::all(&mock.uri()));
         local.set_scrape_pref(enabled);
         (Arc::new(local), ItemId::new("s1"))

@@ -526,7 +526,7 @@ mod tests {
             data_dir: dir.path().to_path_buf(),
             credentials: CredentialMode::Memory,
         };
-        let local = Arc::new(Local::open(&env, None).expect("打开状态目录"));
+        let local = Arc::new(Local::open_with(&env, None, None).expect("打开状态目录"));
         let report = refresh(Arc::clone(&local), Status::NoServer).await;
         assert!(matches!(report.status, Status::NoServer));
         assert_eq!(report.item_count, 0);
@@ -565,7 +565,7 @@ mod tests {
             db.upsert_items(&ServerId::new("srv-a"), &[item], 1)
                 .expect("写条目");
         }
-        let local = Arc::new(Local::open(&env, None).expect("打开状态目录"));
+        let local = Arc::new(Local::open_with(&env, None, None).expect("打开状态目录"));
         let report = refresh(
             Arc::clone(&local),
             Status::Expired {
@@ -692,7 +692,7 @@ mod paging_tests {
                 data_dir: dir.path().to_path_buf(),
                 credentials: CredentialMode::Memory,
             };
-            let mut local = Local::open(&env, None).expect("打开状态目录");
+            let mut local = Local::open_with(&env, None, None).expect("打开状态目录");
             // provider 与 `Local` 共用同一份凭证存储：`Provider::new` 构造时从这里读出令牌，
             // 不用真的走一次登录接口。
             let store: Arc<dyn CredentialStore> = {
@@ -1269,7 +1269,7 @@ mod paging_tests {
             data_dir: dir.path().to_path_buf(),
             credentials: CredentialMode::Memory,
         };
-        let local = Local::open(&env, None).expect("打开状态目录");
+        let local = Local::open_with(&env, None, None).expect("打开状态目录");
         (Arc::new(local), dir)
     }
 }

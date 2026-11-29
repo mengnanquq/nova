@@ -1452,7 +1452,7 @@ mod tests {
                 data_dir: dir.path().to_path_buf(),
                 credentials: crate::env::CredentialMode::Memory,
             };
-            let local = Arc::new(Local::open(&env, None).expect("打开状态目录"));
+            let local = Arc::new(Local::open_with(&env, None, None).expect("打开状态目录"));
             assert!(
                 matches!(local.status(), crate::status::Status::MissingToken { .. }),
                 "没有令牌应当是 MissingToken：{:?}",
@@ -1520,7 +1520,7 @@ mod tests {
                 data_dir: dir.path().to_path_buf(),
                 credentials: crate::env::CredentialMode::Memory,
             };
-            let local = Arc::new(Local::open(&env, None).expect("打开状态目录"));
+            let local = Arc::new(Local::open_with(&env, None, None).expect("打开状态目录"));
             let key = ImageKey::poster("m1");
             let spec = local.image_spec(&key).expect("条目有海报");
             let service = ImageService::new(
@@ -1979,7 +1979,7 @@ mod tests {
             data_dir: dir.to_path_buf(),
             credentials: crate::env::CredentialMode::Memory,
         };
-        Arc::new(Local::open(&env, None).expect("打开状态目录"))
+        Arc::new(Local::open_with(&env, None, None).expect("打开状态目录"))
     }
 
     /// 阻塞式假下载器：`p` 开头的条目（预取键）会一直等 `gate` 放行，可见键立即返回。

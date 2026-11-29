@@ -52,8 +52,13 @@ GL 上下文用 `libEGL` 的 surfaceless 平台建，音轨固定 `ao=null`（**
 CI 的 `tmdb-live` job 只在 master 的 push 上运行，从 GitHub environment `TMDB key`
 的 secret `TMDB_KEY` 取 key 填进 `NOVA_TMDB_LIVE_KEY`；PR 不跑。key 不进仓库，
 测试输出先脱敏。发布包的**内置** key 走另一条通道（`NOVA_TMDB_KEY`），与 live 测试
-互不相干：CI 没有 `NOVA_TMDB_KEY`，`nova-app` 的 `build.rs` 对「未设置 / 只有空白」
-按未内置处理，构建与全量测试照常通过。
+互不相干。
+
+**设不设 `NOVA_TMDB_KEY`，测试都必须全绿。** `build.rs` 对「未设置 / 只有空白」按
+未内置处理；测试不读这个编译期变量：需要内置 key 的用例走
+`Local::open_with(env, requested_server, builtin)` 显式传假 key，其余用例传 `None`，
+所以同一份源码在「设了假 key 的构建」里跑出来的结果与没设时一致。
+`nova-app/tests/*.rs` 里的集成用例同样只用 `open_with(…, None)` 或假 key。
 
 ## 客户端刮削的应用侧接入（S3a）
 
@@ -292,6 +297,8 @@ const KNOWN_DEAD: &[(&str, &str, &str)] = &[
 **内置 key 的发布构建怎么验（不碰真实 key / 不碰 `target/release`）**：
 
 - 全量测试不设 `NOVA_TMDB_KEY`（CI 同款）：`build.rs` 按未内置处理，所有已有用例照常；
+- 设假 key 再跑一遍全量测试（独立构建目录，避开没设 key 的那份缓存）：结果必须同样是
+  全绿——测试不读 `NOVA_TMDB_KEY`，内置 key 只经 `Local::open_with` 的参数进；
 - 用**假 key** 单独构建到独立目录：`NOVA_TMDB_KEY=0123456789abcdef0123456789abcdef
   CARGO_TARGET_DIR=target/w-bk-fake cargo build -p nova-app`。用真实数据目录 + 默认
   凭证 + `flock` 启动（只打开设置页，不点开关、不发 TMDB 请求），`view` 里应看到
@@ -373,8 +380,10 @@ Jellyfin 的 `UpdatePlayState` 对**片长不足 300 秒**的条目直接标记"
 ## 环境变量
 
 `NOVA_TMDB_KEY` 不是测试用的：它只在**发布构建**里把 TMDB key 内置进二进制
-（`build.sh` 强制要求），CI 与本地全量测试都不设它（`build.rs` 按未内置处理）。
-TMDB 的 live 测试用另一个变量 `NOVA_TMDB_LIVE_KEY`。
+（`build.sh` 强制要求），CI 不设它（`build.rs` 按未内置处理）。本地要不要设都可以：
+测试一律通过 `Local::open_with(env, requested_server, builtin)` 显式传 `None` / 假 key，
+不读这个编译期变量，所以**设与不设都应当全绿**。TMDB 的 live 测试用另一个变量
+`NOVA_TMDB_LIVE_KEY`。
 
 真实集成测试通过环境变量找服务端（没有设置就跳过，不失败）：
 

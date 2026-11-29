@@ -74,7 +74,7 @@ async fn refresh_persists_items_and_images() {
         data_dir: dir.path().to_path_buf(),
         credentials: CredentialMode::Memory,
     };
-    let local = Local::open(&environment, None).expect("打开状态目录");
+    let local = Local::open_with(&environment, None, None).expect("打开状态目录");
     let provider = local.provider().expect("即便没令牌也应构造出 provider");
     provider
         .authenticate(&live.user, &SecretString::new(live.password))

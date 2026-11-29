@@ -2026,7 +2026,7 @@ mod tests {
             data_dir: dir.path().to_path_buf(),
             credentials: CredentialMode::Memory,
         };
-        let local = crate::local::Local::open(&env, None).expect("打开状态目录");
+        let local = crate::local::Local::open_with(&env, None, None).expect("打开状态目录");
 
         // 还没有缓存任何一季的集：保持不显示按钮。
         let home = local.home(None).expect("构建首页");

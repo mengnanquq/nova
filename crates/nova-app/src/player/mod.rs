@@ -2245,7 +2245,7 @@ mod tests {
             data_dir: dir.path().to_path_buf(),
             credentials: crate::env::CredentialMode::Memory,
         };
-        let local = Arc::new(Local::open(&env, None).expect("打开本地状态"));
+        let local = Arc::new(Local::open_with(&env, None, None).expect("打开本地状态"));
         let app = Rc::new(App::new_with(AppWindow::new().expect("窗口")));
         // 多线程 runtime：这个 `Local` 有服务器（也就有 provider），换片时
         // `end_session()` 会 `block_on` 等上报 worker 补发；current_thread runtime
@@ -2384,7 +2384,7 @@ mod tests {
             data_dir: dir.path().to_path_buf(),
             credentials: crate::env::CredentialMode::Memory,
         };
-        let local = Arc::new(Local::open(&env, None).expect("打开本地状态"));
+        let local = Arc::new(Local::open_with(&env, None, None).expect("打开本地状态"));
         assert!(
             local.provider_dyn().is_some(),
             "有服务器就该有 provider（令牌只影响直链，不该影响续播位置）"
@@ -2677,7 +2677,7 @@ mod tests {
         };
         // 不建服务器：这条用例只验证 `exit()` 的会话收尾，不需要 provider
         // （有 provider 时 `Progress::flush()` 会走阻塞补发，那是生产路径，不是这里要测的）。
-        let local = Arc::new(Local::open(&env, None).expect("打开本地状态"));
+        let local = Arc::new(Local::open_with(&env, None, None).expect("打开本地状态"));
         let app = Rc::new(App::new_with(AppWindow::new().expect("窗口")));
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -2784,7 +2784,7 @@ mod tests {
             data_dir: dir.path().to_path_buf(),
             credentials: crate::env::CredentialMode::Memory,
         };
-        let local = Arc::new(Local::open(&env, None).expect("打开本地状态"));
+        let local = Arc::new(Local::open_with(&env, None, None).expect("打开本地状态"));
         let app = Rc::new(App::new_with(AppWindow::new().expect("窗口")));
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -3233,7 +3233,7 @@ mod tests {
             data_dir: dir.path().to_path_buf(),
             credentials: crate::env::CredentialMode::Memory,
         };
-        let local = Arc::new(Local::open(&env, None).expect("打开本地状态"));
+        let local = Arc::new(Local::open_with(&env, None, None).expect("打开本地状态"));
         let app = Rc::new(App::new_with(AppWindow::new().expect("窗口")));
         // 多线程 runtime：`end_session()` 要 `block_on` 等上报 worker 补发完，
         // current_thread runtime 上那个 worker 永远轮不到（同 `resume_fixture`）。
@@ -4667,7 +4667,7 @@ mod tests {
             data_dir: dir.path().to_path_buf(),
             credentials: crate::env::CredentialMode::Memory,
         };
-        let local = Arc::new(Local::open(&env, None).expect("打开本地状态"));
+        let local = Arc::new(Local::open_with(&env, None, None).expect("打开本地状态"));
         let app = Rc::new(App::new_with(AppWindow::new().expect("窗口")));
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()

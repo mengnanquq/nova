@@ -541,7 +541,7 @@ mod tests {
             data_dir: dir.path().to_path_buf(),
             credentials: crate::env::CredentialMode::Memory,
         };
-        let local = Local::open(&env, None).expect("打开状态目录");
+        let local = Local::open_with(&env, None, None).expect("打开状态目录");
         assert!(!local.credentials_persistent);
         let note = local
             .settings_view()
@@ -689,7 +689,7 @@ mod tests {
             data_dir: dir.path().to_path_buf(),
             credentials: crate::env::CredentialMode::Memory,
         };
-        let local = Local::open(&env, None).expect("打开状态目录");
+        let local = Local::open_with(&env, None, None).expect("打开状态目录");
         local.set_tmdb_key(Some(SecretString::new(FAKE_KEY)));
         let json = debug_json(&local).to_string();
         assert!(!json.contains(FAKE_KEY), "明文不能出现在调试快照里：{json}");
@@ -708,9 +708,7 @@ mod tests {
             data_dir: dir.path().to_path_buf(),
             credentials: crate::env::CredentialMode::Memory,
         };
-        let local = Local::open(&env, None)
-            .expect("打开状态目录")
-            .with_builtin_key_for_test(OTHER_KEY);
+        let local = Local::open_with(&env, None, Some(OTHER_KEY)).expect("打开状态目录");
         let json = debug_json(&local).to_string();
         assert!(!json.contains(OTHER_KEY), "内置 key 不能进调试快照：{json}");
         assert!(json.contains("\"tmdb_key_source\":\"builtin\""), "{json}");
@@ -726,7 +724,9 @@ mod tests {
             data_dir: dir.path().to_path_buf(),
             credentials: crate::env::CredentialMode::Memory,
         };
-        let mut local = Local::open(&env, None).expect("打开状态目录");
+        // 内置 key 走参数注入：不读编译期环境变量，密钥环里的用户条目只在
+        // 断言里核验（内置 key 时连读都不读）。
+        let mut local = Local::open_with(&env, None, Some(FAKE_KEY)).expect("打开状态目录");
         // 用独立的 `MemoryStore`：`NOVA_CREDENTIALS=memory` 的 store 是整个测试进程
         // 共享的，往里面种 key 会污染别的用例。
         local.credentials = Arc::new(MemoryStore::new());
@@ -734,7 +734,6 @@ mod tests {
             .credentials
             .set(TMDB_KEY_ENTRY, &SecretString::new(USER_KEY))
             .expect("种一个用户 key");
-        let local = local.with_builtin_key_for_test(FAKE_KEY);
 
         assert_eq!(
             local.tmdb_key().as_deref(),
@@ -773,9 +772,7 @@ mod tests {
             data_dir: dir.path().to_path_buf(),
             credentials: crate::env::CredentialMode::Memory,
         };
-        let local = Local::open(&env, None)
-            .expect("打开状态目录")
-            .with_builtin_key_for_test(FAKE_KEY);
+        let local = Local::open_with(&env, None, Some(FAKE_KEY)).expect("打开状态目录");
         assert_eq!(
             local.settings_view().tmdb_rows,
             1,
