@@ -404,8 +404,12 @@ TMDB logo（`Theme.attribution-logo-width` / `-height`，原样嵌入 `ui/assets
 生效 key = 内置 key（`nova_app::tmdb_key::builtin_tmdb_key`），**不读、不用、也不删**
 密钥环里的用户 key；设置页没有 key 区（槽 `1..=3` 不存在），状态行只说「已内置于本构建」。
 没有内置 key 时界面与原来的开发构建完全一致。内置 key 变化不 purge；用户删 / 换自己的
-key 照旧 purge（上面第 3 条）。二进制里可以提取出内置 key，是**已知且接受**的
-（见 `docs/architecture.md`）。
+key 照旧 purge（上面第 3 条）。内置构建里「保存 / 删除 key」的两个回调**照样注册着**
+（Slint 那边没有控件，但回调是 Rust 侧注册的），所以它们在入口处直接拒绝：不改 key、
+不写密钥环、不 purge、连写序号都不取；`Local::apply_key_result` 是最后一道闸，内置构建
+里丢弃任何后台结果。测试：`ui::tests::builtin_key_build_rejects_save_and_delete`、
+`local::settings_toggle_tests::apply_key_result_is_rejected_for_a_builtin_key`。
+二进制里可以提取出内置 key，是**已知且接受**的（见 `docs/architecture.md`）。
 
 ## 外部链接（署名 / 许可）
 

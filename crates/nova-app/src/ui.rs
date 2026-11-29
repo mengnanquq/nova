@@ -3343,6 +3343,11 @@ impl Shell {
         self.app.set_settings(&view);
     }
 
+    /// 这个构建是否内置了 TMDB key（发布包）：内置时 key 区整块不存在。
+    fn tmdb_key_is_builtin(&self) -> bool {
+        self.local.tmdb_key_source() == crate::tmdb_key::KeySource::Builtin
+    }
+
     /// 保存 TMDB key：形状校验在 UI 线程先做，写密钥环与清缓存都在后台。
     ///
     /// 顺序是硬要求：
@@ -3352,6 +3357,12 @@ impl Shell {
     /// 3. 结果经 [`UiMessage::SettingsKey`] 回主线程，按序号落地（见
     ///    [`Local::apply_key_result`]）。
     fn save_tmdb_key(&self, raw: &str) {
+        // 内置 key 的构建：设置页连输入框都没实例化（`ui/settings.slint` 的 `if`），
+        // 这个回调只是还注册着。直接拒绝——不改 key、不写密钥环、不 purge、不取写序号。
+        if self.tmdb_key_is_builtin() {
+            tracing::info!("内置 key 的构建：忽略保存 TMDB key 的请求");
+            return;
+        }
         *self.settings_key_error.borrow_mut() = None;
         if let Err(error) = crate::settings::validate_tmdb_key(raw) {
             tracing::info!("TMDB key 形状不合法，未写入密钥环");
@@ -3396,6 +3407,11 @@ impl Shell {
 
     /// 删除 TMDB key：后台删密钥环 + 清 TMDB 缓存，结果同样按序号落地。
     fn delete_tmdb_key(&self) {
+        // 同 `save_tmdb_key`：内置 key 不能被删，也就不该 purge 掉 TMDB 缓存。
+        if self.tmdb_key_is_builtin() {
+            tracing::info!("内置 key 的构建：忽略删除 TMDB key 的请求");
+            return;
+        }
         *self.settings_key_error.borrow_mut() = None;
         let write_seq = self.local.begin_key_write();
         let local = Arc::clone(&self.local);
@@ -9259,6 +9275,99 @@ mod tests {
         let outcome = key_task_failed(None, "删除", "task panicked");
         assert!(outcome.key.is_none());
         assert!(!outcome.key_saved);
+    }
+
+    /// 内置 key 的构建：保存 / 删除 key 的入口直接拒绝——key 不变、不 purge、不起后台任务。
+    ///
+    /// 设置页本来就不实例化 key 区（`ui/settings.slint` 的 `if`），但回调仍注册着。
+    /// 修复前这两个入口照旧取写序号、起后台任务：保存会把内置 key 换成用户的 key，
+    /// 删除会把内置 key 抹掉，两条路都会 purge 掉 TMDB 缓存行。
+    #[tokio::test]
+    async fn builtin_key_build_rejects_save_and_delete() {
+        use crate::env::{CredentialMode, Env};
+        use nova_storage::{Database, ScrapeRow, ScrapeSource, ScrapeStatus};
+
+        const BUILTIN: &str = "0123456789abcdef0123456789abcdef";
+        const OTHER: &str = "fedcba9876543210fedcba9876543210";
+        init_test_backend();
+
+        let dir = tempfile::tempdir().expect("临时目录");
+        let server_id = ServerId::new("srv-builtin-ui");
+        {
+            let db = Database::open(dir.path().join("nova.db")).expect("建库");
+            let mut server = server_info();
+            server.id = server_id.clone();
+            db.upsert_server(&server, 1).expect("写服务器");
+            db.upsert_items(&server_id, &[item("m1", "片子", "lib-movies")], 1)
+                .expect("写条目");
+            let row = ScrapeRow {
+                source: ScrapeSource::Tmdb,
+                external_id: Some("42".to_owned()),
+                status: ScrapeStatus::Ok,
+                overview: Some("TMDB 简介".to_owned()),
+                overview_lang: Some("zh".to_owned()),
+                poster_url: Some("https://img/tmdb.jpg".to_owned()),
+                poster_credit: None,
+                backdrop_url: None,
+                backdrop_credit: None,
+                page_url: None,
+                episodes: None,
+                fetched_at: nova_storage::unix_now(),
+                fail_count: 0,
+                next_retry_at: None,
+            };
+            assert!(
+                db.upsert_scrape_row(&server_id, &ItemId::new("m1"), &row)
+                    .expect("写刮削行"),
+                "前提：TMDB 行要真的写进去"
+            );
+        }
+        let env = Env {
+            data_dir: dir.path().to_path_buf(),
+            credentials: CredentialMode::Memory,
+        };
+        let local = Arc::new(
+            crate::local::Local::open_with(&env, None, Some(BUILTIN)).expect("打开状态目录"),
+        );
+        assert_eq!(
+            local.settings_view().tmdb_rows,
+            1,
+            "前提：有一条 TMDB 行可被 purge"
+        );
+        let app = Rc::new(App::new_with(AppWindow::new().expect("窗口")));
+        let shell = Rc::new(super::Shell::for_test(
+            Rc::clone(&app),
+            Arc::clone(&local),
+            tokio::runtime::Handle::current(),
+        ));
+
+        let seq = local.key_write_seq();
+        shell.save_tmdb_key(OTHER);
+        assert_eq!(
+            local.key_write_seq(),
+            seq,
+            "拒绝保存时连写序号都不该动（动了 = 起了后台任务）"
+        );
+        assert_eq!(
+            local.tmdb_key().as_deref(),
+            Some(BUILTIN),
+            "内置 key 不能被保存覆盖"
+        );
+        assert_eq!(local.tmdb_key_source().as_str(), "builtin");
+        assert_eq!(local.settings_view().tmdb_rows, 1, "被拒绝的保存不该 purge");
+        assert!(
+            shell.settings_key_error.borrow().is_none(),
+            "拒绝不是错误：key 区本来就不可达"
+        );
+
+        shell.delete_tmdb_key();
+        assert_eq!(local.key_write_seq(), seq, "拒绝删除时连写序号都不该动");
+        assert_eq!(
+            local.tmdb_key().as_deref(),
+            Some(BUILTIN),
+            "内置 key 不能被删除"
+        );
+        assert_eq!(local.settings_view().tmdb_rows, 1, "被拒绝的删除不该 purge");
     }
 
     /// `view.settings.focus.target` 也要给许可链接槽的 id（`settings.credit.N`）：

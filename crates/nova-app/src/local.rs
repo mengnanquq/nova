@@ -1028,6 +1028,12 @@ impl Local {
         if seq != self.key_write_seq() {
             return false;
         }
+        // 内置 key 的构建里 key 是编译期固定的：后台结果（哪怕序号最新）也不能覆盖。
+        // 这里连 `set_tmdb_key` 都不调——key 不变，也就不会连带 purge 掉 TMDB 行。
+        if self.tmdb_key_source == crate::tmdb_key::KeySource::Builtin {
+            tracing::debug!("内置 key 的构建：丢弃写 TMDB key 的后台结果");
+            return false;
+        }
         self.set_tmdb_key(key);
         true
     }
@@ -2440,6 +2446,35 @@ mod settings_toggle_tests {
         let blank = Local::open_with(&env(dir.path()), None, Some("  \t")).expect("打开状态目录");
         assert_eq!(blank.tmdb_key_source(), crate::tmdb_key::KeySource::None);
         assert!(!blank.tmdb_key_set());
+    }
+
+    /// 内置 key 的构建：`apply_key_result` 直接拒绝——key 不变、也没有 purge 的机会。
+    ///
+    /// 修复前这里只比序号：内置构建里后台结果照旧落地，把内置 key 换成用户的 key
+    /// （或删成 `None`）。`Shell` 的两个入口现在也会拦，这是最后一道闸。
+    #[test]
+    fn apply_key_result_is_rejected_for_a_builtin_key() {
+        const BUILTIN: &str = "0123456789abcdef0123456789abcdef";
+        const USER: &str = "fedcba9876543210fedcba9876543210";
+        let dir = tempfile::tempdir().expect("临时目录");
+        let local = Local::open_with(&env(dir.path()), None, Some(BUILTIN)).expect("打开状态目录");
+        let seq = local.begin_key_write();
+
+        assert!(
+            !local.apply_key_result(seq, Some(SecretString::new(USER))),
+            "内置构建里换 key 的请求必须被丢弃"
+        );
+        assert_eq!(local.tmdb_key().as_deref(), Some(BUILTIN));
+        assert_eq!(local.tmdb_key_source(), crate::tmdb_key::KeySource::Builtin);
+        // 删除同样被拒：key 不能被抹掉。
+        assert!(!local.apply_key_result(seq, None));
+        assert_eq!(local.tmdb_key().as_deref(), Some(BUILTIN));
+
+        // 对照：没有内置 key 的构建照旧落地（否则闸门开太大，正常流程也会坏）。
+        let plain = Local::open_with(&env(dir.path()), None, None).expect("打开状态目录");
+        let seq = plain.begin_key_write();
+        assert!(plain.apply_key_result(seq, Some(SecretString::new(USER))));
+        assert_eq!(plain.tmdb_key().as_deref(), Some(USER));
     }
 
     /// §9-6：开关写进偏好、运行时值立刻生效、重启后仍为开。
