@@ -17,6 +17,8 @@
 //! - 每个来源一个限流器（TVmaze ≤2/s、Wikimedia 串行 ≤1/s、TMDB ≤4/s），429 读
 //!   `Retry-After`：不超过上限的等一下就重试，超过上限的立刻返回 `RateLimited`
 //!   交给上层退避；超时 15 秒；只对幂等 GET 最多重试 2 次。
+//! - [`Scraper::scrape_with_attempts`] 返回每个站点的尝试结果，上层据此按来源记退避
+//!   （TVmaze 没匹配上不该被 Wikipedia 的成功覆盖）。
 //!
 //! ## 用法
 //!
@@ -33,6 +35,7 @@
 //! if let Ok(result) = scraper.scrape(&target).await {
 //!     println!("{:?}", result.overview);
 //! }
+//! // 需要按来源记退避时用 `scrape_with_attempts`，拿到每个站点的结果。
 //! # Ok(())
 //! # }
 //! ```
@@ -65,6 +68,59 @@ pub use crate::http::USER_AGENT;
 pub use crate::model::{Credit, ScrapeSource};
 pub use crate::rate::RateLimiter;
 pub use nova_core::Language as Lang;
+
+/// 一次刮削里对某个站点的尝试结果。
+#[derive(Clone, Debug)]
+pub struct ScrapeAttempt {
+    /// 这次真正访问的站点（失败时用它记退避，比最终错误的 origin 更准）。
+    pub source: Source,
+    /// 成功时是结果，失败时是分类后的错误。
+    pub outcome: Result<ScrapeResult, ScrapeError>,
+}
+
+/// 一次刮削的全过程：每个真正访问过的站点一条。
+///
+/// 调用方（`nova-app`）要按**来源**记账：TVmaze 没匹配上、Wikipedia 成功时，
+/// 两条都要落库——以前只拿到最终结果，TVmaze 的失败被 Wikipedia 盖掉，于是它
+/// 永远不退避、每次都要重新请求。
+#[derive(Clone, Debug, Default)]
+pub struct ScrapeReport {
+    /// 按尝试顺序排列。
+    pub attempts: Vec<ScrapeAttempt>,
+}
+
+impl ScrapeReport {
+    fn push(&mut self, source: Source, outcome: Result<ScrapeResult, ScrapeError>) {
+        self.attempts.push(ScrapeAttempt { source, outcome });
+    }
+
+    /// 第一个成功的结果（分发是短路式，最多一个）。
+    pub fn success(&self) -> Option<&ScrapeResult> {
+        self.attempts
+            .iter()
+            .find_map(|attempt| attempt.outcome.as_ref().ok())
+    }
+
+    /// 最后一个错误（全失败时给 `scrape` 的返回值用）。
+    pub fn last_error(&self) -> Option<&ScrapeError> {
+        self.attempts
+            .iter()
+            .rev()
+            .find_map(|attempt| attempt.outcome.as_ref().err())
+    }
+
+    /// 取出成功结果；没有成功时为 `None`。
+    pub fn into_success(self) -> Option<ScrapeResult> {
+        self.attempts
+            .into_iter()
+            .find_map(|attempt| attempt.outcome.ok())
+    }
+
+    /// 是否一个站点都没试（没有可用外部 id / 配置拒绝）。
+    pub fn is_empty(&self) -> bool {
+        self.attempts.is_empty()
+    }
+}
 
 /// 补全客户端。
 pub struct Scraper {
@@ -108,14 +164,31 @@ impl Scraper {
     /// - 季 / 集：只能靠所在剧集的 TVmaze id（`tvmaze_show_id`），不走 TMDB / 维基；
     /// - 没有可用外部 id：返回 [`ScrapeError::NoMatch`]，不发任何请求。
     pub async fn scrape(&self, target: &ScrapeTarget) -> Result<ScrapeResult, ScrapeError> {
+        let report = self.scrape_with_attempts(target).await;
+        if let Some(error) = report.last_error() {
+            let error = error.clone();
+            return Err(error);
+        }
+        report.into_success().ok_or(ScrapeError::NoMatch)
+    }
+
+    /// 与 [`Scraper::scrape`] 相同，但返回**每个站点的尝试结果**。
+    ///
+    /// 上层要按来源记退避（TVmaze 没匹配上不应该被 Wikipedia 的成功覆盖），
+    /// 所以不能只拿最终结果。分发顺序与 [`Scraper::scrape`] 完全一致。
+    pub async fn scrape_with_attempts(&self, target: &ScrapeTarget) -> ScrapeReport {
+        let mut report = ScrapeReport::default();
         if !target.has_external_id() {
-            return Err(ScrapeError::NoMatch);
+            return report;
         }
         match target.kind {
-            MediaKind::Movie => self.scrape_movie(target).await,
-            MediaKind::Series => self.scrape_series(target).await,
-            MediaKind::Season | MediaKind::Episode => self.scrape_episode_scope(target).await,
+            MediaKind::Movie => self.scrape_movie(target, &mut report).await,
+            MediaKind::Series => self.scrape_series(target, &mut report).await,
+            MediaKind::Season | MediaKind::Episode => {
+                self.scrape_episode_scope(target, &mut report).await
+            }
         }
+        report
     }
 
     /// 只取整部剧的单集信息（按 `(季号, 集号)` 索引）。
@@ -149,49 +222,103 @@ impl Scraper {
         tvmaze::backdrop(&self.http, &self.bases.tvmaze, show_id).await
     }
 
-    async fn scrape_movie(&self, target: &ScrapeTarget) -> Result<ScrapeResult, ScrapeError> {
-        if let Some(result) = self.try_tmdb(target).await? {
-            return Ok(result);
+    async fn scrape_movie(&self, target: &ScrapeTarget, report: &mut ScrapeReport) {
+        if self.can_try_tmdb(target) {
+            match self.try_tmdb(target).await {
+                Ok(Some(result)) => {
+                    report.push(Source::Tmdb, Ok(result));
+                    return;
+                }
+                Ok(None) => report.push(
+                    Source::Tmdb,
+                    Err(ScrapeError::NotFound {
+                        origin: Source::Tmdb,
+                    }),
+                ),
+                Err(error) => {
+                    report.push(Source::Tmdb, Err(error));
+                    return;
+                }
+            }
         }
-        self.wikimedia_or_not_found(target).await
+        self.wikimedia_or_not_found(target, report).await;
     }
 
-    async fn scrape_series(&self, target: &ScrapeTarget) -> Result<ScrapeResult, ScrapeError> {
-        if let Some(show) = self.tvmaze_show(target).await? {
-            let id = show_id(show.id)?;
-            let episodes = tvmaze::episodes(&self.http, &self.bases.tvmaze, id).await?;
-            let backdrop = if self.fetch_series_backdrop {
-                tvmaze::backdrop(&self.http, &self.bases.tvmaze, id).await?
-            } else {
-                None
-            };
-            return Ok(tvmaze::build_result(&show, episodes, backdrop));
+    async fn scrape_series(&self, target: &ScrapeTarget, report: &mut ScrapeReport) {
+        match self.tvmaze_show(target).await {
+            Ok(Some(show)) => {
+                let result = async {
+                    let id = show_id(show.id)?;
+                    let episodes = tvmaze::episodes(&self.http, &self.bases.tvmaze, id).await?;
+                    let backdrop = if self.fetch_series_backdrop {
+                        tvmaze::backdrop(&self.http, &self.bases.tvmaze, id).await?
+                    } else {
+                        None
+                    };
+                    Ok::<_, ScrapeError>(tvmaze::build_result(&show, episodes, backdrop))
+                }
+                .await;
+                report.push(Source::Tvmaze, result);
+                return;
+            }
+            Ok(None) => report.push(
+                Source::Tvmaze,
+                Err(ScrapeError::NotFound {
+                    origin: Source::Tvmaze,
+                }),
+            ),
+            Err(error) => {
+                report.push(Source::Tvmaze, Err(error));
+                return;
+            }
         }
 
-        if let Some(result) = self.try_tmdb(target).await? {
-            return Ok(result);
+        if self.can_try_tmdb(target) {
+            match self.try_tmdb(target).await {
+                Ok(Some(result)) => {
+                    report.push(Source::Tmdb, Ok(result));
+                    return;
+                }
+                Ok(None) => report.push(
+                    Source::Tmdb,
+                    Err(ScrapeError::NotFound {
+                        origin: Source::Tmdb,
+                    }),
+                ),
+                Err(error) => {
+                    report.push(Source::Tmdb, Err(error));
+                    return;
+                }
+            }
         }
-        self.wikimedia_or_not_found(target).await
+        self.wikimedia_or_not_found(target, report).await;
     }
 
     /// 季 / 集：只能通过所在剧集的 TVmaze id 补全。
-    async fn scrape_episode_scope(
-        &self,
-        target: &ScrapeTarget,
-    ) -> Result<ScrapeResult, ScrapeError> {
-        let Some(show) = self.tvmaze_show(target).await? else {
-            return Err(ScrapeError::NotFound {
-                origin: Source::Tvmaze,
-            });
-        };
-        let id = show_id(show.id)?;
-        let episodes = tvmaze::episodes(&self.http, &self.bases.tvmaze, id).await?;
-        let backdrop = if self.fetch_series_backdrop {
-            tvmaze::backdrop(&self.http, &self.bases.tvmaze, id).await?
-        } else {
-            None
-        };
-        Ok(tvmaze::build_result(&show, episodes, backdrop))
+    async fn scrape_episode_scope(&self, target: &ScrapeTarget, report: &mut ScrapeReport) {
+        match self.tvmaze_show(target).await {
+            Ok(Some(show)) => {
+                let result = async {
+                    let id = show_id(show.id)?;
+                    let episodes = tvmaze::episodes(&self.http, &self.bases.tvmaze, id).await?;
+                    let backdrop = if self.fetch_series_backdrop {
+                        tvmaze::backdrop(&self.http, &self.bases.tvmaze, id).await?
+                    } else {
+                        None
+                    };
+                    Ok::<_, ScrapeError>(tvmaze::build_result(&show, episodes, backdrop))
+                }
+                .await;
+                report.push(Source::Tvmaze, result);
+            }
+            Ok(None) => report.push(
+                Source::Tvmaze,
+                Err(ScrapeError::NotFound {
+                    origin: Source::Tvmaze,
+                }),
+            ),
+            Err(error) => report.push(Source::Tvmaze, Err(error)),
+        }
     }
 
     /// TVmaze：给了 show id 就直接取，否则按 imdb / tvdb 查。
@@ -203,6 +330,11 @@ impl Scraper {
             Some(id) => tvmaze::show_by_id(&self.http, &self.bases.tvmaze, id).await,
             None => tvmaze::lookup(&self.http, &self.bases.tvmaze, target).await,
         }
+    }
+
+    /// TMDB 是否可能参与（有 key 且有 TMDB / IMDb id）。
+    fn can_try_tmdb(&self, target: &ScrapeTarget) -> bool {
+        self.tmdb_key.is_some() && (target.tmdb().is_some() || target.imdb().is_some())
     }
 
     /// TMDB：没有 key 或没有可用 id 时返回 `Ok(None)`；`NotFound` 也返回 `Ok(None)`，
@@ -229,16 +361,29 @@ impl Scraper {
         }
     }
 
-    async fn wikimedia_or_not_found(
-        &self,
-        target: &ScrapeTarget,
-    ) -> Result<ScrapeResult, ScrapeError> {
-        match wikimedia::lookup(&self.http, &self.bases, target).await? {
-            Some(result) => Ok(result),
-            None => Err(ScrapeError::NotFound {
-                origin: Source::Wikipedia,
-            }),
+    async fn wikimedia_or_not_found(&self, target: &ScrapeTarget, report: &mut ScrapeReport) {
+        match wikimedia::lookup(&self.http, &self.bases, target).await {
+            Ok(Some(result)) => report.push(source_of(result.source), Ok(result)),
+            Ok(None) => report.push(
+                Source::Wikipedia,
+                Err(ScrapeError::NotFound {
+                    origin: Source::Wikipedia,
+                }),
+            ),
+            Err(error) => {
+                let origin = error.origin().unwrap_or(Source::Wikipedia);
+                report.push(origin, Err(error));
+            }
         }
+    }
+}
+
+/// 结果来源 → 站点（报告里给成功项标注是哪个站点）。
+fn source_of(source: ScrapeSource) -> Source {
+    match source {
+        ScrapeSource::Tvmaze => Source::Tvmaze,
+        ScrapeSource::Wikipedia => Source::Wikipedia,
+        ScrapeSource::Tmdb => Source::Tmdb,
     }
 }
 

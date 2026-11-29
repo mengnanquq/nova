@@ -46,7 +46,7 @@ impl std::fmt::Display for Source {
 ///
 /// 只有 [`ScrapeError::NoMatch`] 表示"这条本来就不该刮"（没有可用外部 id），其余都表示
 /// 请求出了问题。调用方据此决定是否退避、是否提示用户、以及是否保留上一次的结果。
-#[derive(Debug, thiserror::Error)]
+#[derive(Clone, Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum ScrapeError {
     /// 传输层失败：连不上、超时、响应被截断、5xx 重试仍失败。

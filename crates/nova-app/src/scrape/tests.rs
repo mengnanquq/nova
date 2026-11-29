@@ -126,6 +126,56 @@ fn settings_enabled() -> ScrapeSettings {
     ScrapeSettings::default().with_enabled()
 }
 
+/// 打开开关、指向 wiremock，并把限流调高（否则一条用例要等好几秒）。
+fn settings_for(uri: &str) -> ScrapeSettings {
+    ScrapeSettings {
+        enabled: true,
+        bases: BaseUrls::all(uri),
+        rate_limits: RateLimits::new(1_000, 1_000, 1_000),
+        ..ScrapeSettings::default()
+    }
+}
+
+/// Wikidata → 英文维基的最小可用响应（只有简介，没有图片）。
+async fn mount_en_wikipedia(mock: &MockServer) {
+    Mock::given(method("GET"))
+        .and(path("/wikidata/w/api.php"))
+        .and(query_param("list", "search"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "query": {"search": [{"title": "Q100"}]}
+        })))
+        .mount(mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/wikidata/w/api.php"))
+        .and(query_param("action", "wbgetentities"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "entities": {"Q100": {"sitelinks": {"enwiki": {"title": "Some Series"}}}}
+        })))
+        .mount(mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/en/w/api.php"))
+        .and(query_param("prop", "extracts"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "query": {"pages": {"1": {
+                "pageid": 1,
+                "title": "Some Series",
+                "extract": "维基简介"
+            }}}
+        })))
+        .mount(mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/en/w/api.php"))
+        .and(query_param("prop", "pageimages"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "query": {"pages": {"1": {"pageid": 1, "title": "Some Series"}}}
+        })))
+        .mount(mock)
+        .await;
+}
+
 // ---------------------------------------------------------------------------
 // 1. 只补空缺
 // ---------------------------------------------------------------------------
@@ -543,6 +593,130 @@ async fn no_external_id_makes_zero_requests() {
             .unwrap_or_default()
             .is_empty(),
         "没有外部 id 时必须零请求"
+    );
+}
+
+/// TVmaze 没匹配上、Wikipedia 成功时，**两个来源都要落行**。
+///
+/// 回归背景：以前 `Scraper::scrape` 只回最终结果，TVmaze 的 404 被 Wikipedia 的
+/// 成功盖掉，TVmaze 永远没有退避行，每次打开都重新请求一遍。
+#[tokio::test]
+async fn tvmaze_failure_is_recorded_alongside_wikipedia_success() {
+    let mock = MockServer::start().await;
+    // TVmaze 没有匹配（wiremock 默认 404），维基正常返回。
+    mount_en_wikipedia(&mock).await;
+
+    let dir = tempfile::tempdir().expect("临时目录");
+    let series = scrape_series();
+    let db = database(dir.path(), std::slice::from_ref(&series));
+    let settings = settings_for(&mock.uri());
+    let now = 1_000_000;
+    let outcome = scrape_item(&db, &server_id(), &series, &settings, now, false).await;
+    assert!(outcome.is_some(), "Wikipedia 成功应当有结果");
+
+    let rows = db
+        .scrape_rows(&server_id(), &ItemId::new("67044"))
+        .expect("读行");
+    let sources: Vec<ScrapeSource> = rows.iter().map(|row| row.source).collect();
+    assert!(
+        sources.contains(&ScrapeSource::TvMaze),
+        "TVmaze 404 也要记行"
+    );
+    assert!(
+        sources.contains(&ScrapeSource::Wikipedia),
+        "Wikipedia 成功记行"
+    );
+    let tvmaze = rows
+        .iter()
+        .find(|row| row.source == ScrapeSource::TvMaze)
+        .expect("TVmaze 行");
+    assert_eq!(tvmaze.status, ScrapeStatus::NoMatch);
+    assert!(
+        tvmaze.next_retry_at.is_some_and(|deadline| deadline > now),
+        "TVmaze 要进入退避"
+    );
+
+    // 第二次 plan 不再排请求：wiremock 的请求数不能再涨。
+    let before = mock.received_requests().await.unwrap_or_default().len();
+    assert!(
+        plan(&db, &server_id(), &series, &settings, now + 1, false).is_none(),
+        "两个来源都有行且 Wikipedia 已成功，不该再排请求"
+    );
+    assert_eq!(
+        mock.received_requests().await.unwrap_or_default().len(),
+        before,
+        "plan 本身不发请求；也不该再请求 TVmaze"
+    );
+}
+
+/// 两个来源都失败时 TVmaze 进入退避：第二次 `scrape_item` 一个请求都不发。
+///
+/// 修复前只有 Wikipedia 一行，TVmaze 没有退避行 → `plan` 认为它到期 → 每次都重来。
+#[tokio::test]
+async fn tvmaze_backoff_stops_repeated_requests_after_total_failure() {
+    let mock = MockServer::start().await;
+    // 所有来源都 404（没有 mount 时 wiremock 就是 404）。
+    let dir = tempfile::tempdir().expect("临时目录");
+    let series = scrape_series();
+    let db = database(dir.path(), std::slice::from_ref(&series));
+    let settings = settings_for(&mock.uri());
+    let now = 1_000_000;
+    assert!(
+        scrape_item(&db, &server_id(), &series, &settings, now, false)
+            .await
+            .is_none()
+    );
+    let after_first = mock.received_requests().await.unwrap_or_default().len();
+    assert!(after_first > 0, "第一次应当真的发过请求");
+    let rows = db
+        .scrape_rows(&server_id(), &ItemId::new("67044"))
+        .expect("读行");
+    assert!(
+        rows.iter()
+            .any(|row| row.source == ScrapeSource::TvMaze && row.next_retry_at.is_some()),
+        "TVmaze 失败要有退避时间"
+    );
+
+    assert!(
+        scrape_item(&db, &server_id(), &series, &settings, now + 1, false)
+            .await
+            .is_none()
+    );
+    assert_eq!(
+        mock.received_requests().await.unwrap_or_default().len(),
+        after_first,
+        "退避期间不能再请求 TVmaze"
+    );
+}
+
+/// 429 带 `Retry-After` 时，`next_retry_at` 取 max(退避表, retry_after)。
+#[tokio::test]
+async fn rate_limited_retry_after_extends_the_backoff() {
+    let mock = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/wikidata/w/api.php"))
+        .and(query_param("list", "search"))
+        .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "100000"))
+        .mount(&mock)
+        .await;
+    let dir = tempfile::tempdir().expect("临时目录");
+    let series = scrape_series();
+    let db = database(dir.path(), std::slice::from_ref(&series));
+    let settings = settings_for(&mock.uri());
+    let now = 1_000_000;
+    let _ = scrape_item(&db, &server_id(), &series, &settings, now, false).await;
+
+    let rows = db
+        .scrape_rows(&server_id(), &ItemId::new("67044"))
+        .expect("读行");
+    let wikipedia = rows
+        .iter()
+        .find(|row| row.source == ScrapeSource::Wikipedia)
+        .expect("Wikipedia 错误行");
+    assert_eq!(
+        wikipedia.next_retry_at,
+        Some(now + 100_000),
+        "Retry-After 比退避表更长时要采用它"
     );
 }
 

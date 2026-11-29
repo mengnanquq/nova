@@ -257,9 +257,14 @@ TVmaze ≤2 次/秒、Wikimedia 串行 ≤1 次/秒、TMDB ≤4 次/秒；
   `scrape(Movie)`）。季 / 集不单独请求，一律上溯到所在剧集。
 - **后台慢补**：一次视图落地后 1 秒（去抖）取图片服务的**可见窗口并集**，挑服务端缺图的
   条目，每轮最多 4 条（`MAX_SLOWFILL_PER_PASS`）、并发 2（`SLOWFILL_CONCURRENCY`）。
+- **按来源记账**：`Scraper::scrape_with_attempts` 返回每个真正访问过的站点的
+  `ScrapeReport`（`Vec<ScrapeAttempt>`）。TVmaze 404、Wikipedia 成功时两行都写——
+  以前只拿最终结果，TVmaze 的失败被 Wikipedia 盖掉，它永远没有退避行、每次打开都重来。
 - **失败只写退避行，不推消息**：`NotFound` / `NoMatch` → `no_match`（30 天），其余
-  （含 `RateLimited`）→ `error`（1h → 6h → 24h → 7d）。成功写 `status = ok`、
-  `fetched_at = now`；已被解除匹配的写入被 SQL 层跳过，界面不重建。
+  （含 `RateLimited`）→ `error`（1h → 6h → 24h → 7d）。429 带 `Retry-After` 时
+  `next_retry_at = max(退避表, now + Retry-After)`（存储层
+  `record_scrape_failure_with_retry`）。成功写 `status = ok`、`fetched_at = now`；
+  已被解除匹配的写入被 SQL 层跳过，界面不重建。
 - 结果落地走 `UiMessage::Scrape` → `Shell::apply_scrape`：详情页重贴（保留选中季），列表页
   按当前路由重建；代次 / 路由不匹配的晚到结果丢弃并打一条 debug 日志。
 

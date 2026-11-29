@@ -42,8 +42,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use nova_core::{ItemId, MediaItem, MediaKind, ServerId};
 use nova_images::ImageCache;
 use nova_scrape::{
-    BaseUrls, Credit, EpisodeInfo, RateLimits, ScrapeConfig, ScrapeError, ScrapeResult,
-    ScrapeSource as ScrapeOrigin, ScrapeTarget, Scraper, Source as ScrapeSite,
+    BaseUrls, Credit, EpisodeInfo, RateLimits, ScrapeConfig, ScrapeError, ScrapeReport,
+    ScrapeResult, ScrapeSource as ScrapeOrigin, ScrapeTarget, Scraper, Source as ScrapeSite,
 };
 use nova_storage::{Database, ScrapeFailure, ScrapeRow, ScrapeSource, ScrapeStatus};
 use serde::{Deserialize, Serialize};
@@ -834,7 +834,7 @@ fn tvmaze_show_id(db: &Database, server: &ServerId, series_id: &ItemId) -> Optio
 pub async fn scrape_target(
     settings: &ScrapeSettings,
     target: &ScrapeTarget,
-) -> Result<ScrapeResult, ScrapeError> {
+) -> Result<ScrapeReport, ScrapeError> {
     if !settings.enabled || !target.has_external_id() {
         return Err(ScrapeError::NoMatch);
     }
@@ -847,7 +847,7 @@ pub async fn scrape_target(
         ..ScrapeConfig::default()
     };
     let scraper = Scraper::new(config)?;
-    scraper.scrape(target).await
+    Ok(scraper.scrape_with_attempts(target).await)
 }
 
 /// 一次成功落地的结果。
@@ -872,68 +872,101 @@ pub async fn scrape_item(
     needs_stills: bool,
 ) -> Option<ScrapeOutcome> {
     let plan = plan(db, server, item, settings, now, needs_stills)?;
-    let outcome = scrape_target(settings, &plan.target).await;
-    match outcome {
-        Ok(result) => {
-            let row = row_from_result(&result, now);
-            match db.upsert_scrape_row(server, &plan.item_id, &row) {
-                Ok(true) => {
-                    tracing::debug!(
-                        item = plan.item_id.as_str(),
-                        source = source_name(row.source),
-                        overview = row.overview.is_some(),
-                        poster = row.poster_url.is_some(),
-                        episodes = row.episodes.is_some(),
-                        "刮削结果已写入缓存"
-                    );
-                    Some(ScrapeOutcome {
-                        item_id: plan.item_id,
-                        result,
-                    })
-                }
-                Ok(false) => {
-                    // 期间被解除匹配：不重建界面、不重试。
-                    tracing::debug!(item = plan.item_id.as_str(), "刮削结果被跳过（已解除匹配）");
-                    None
-                }
-                Err(error) => {
-                    tracing::warn!(%error, "写刮削结果失败");
-                    None
+    let report = match scrape_target(settings, &plan.target).await {
+        Ok(report) => report,
+        Err(error) => {
+            // 连客户端都没建起来（例如 TMDB key 格式不对）：只记主来源的退避。
+            record_failure(db, server, &plan.item_id, plan.primary, &error, now);
+            return None;
+        }
+    };
+
+    // 每个真正访问过的站点都记一笔：TVmaze 404、Wikipedia 成功时两行都要落库，
+    // 否则 TVmaze 永远没有退避行、每次打开都重新请求。
+    let mut success = None;
+    for attempt in report.attempts {
+        match attempt.outcome {
+            Ok(result) => {
+                if success.is_none() {
+                    success = Some(result);
                 }
             }
+            Err(error) => record_failure(
+                db,
+                server,
+                &plan.item_id,
+                site_to_storage(attempt.source),
+                &error,
+                now,
+            ),
+        }
+    }
+    let result = success?;
+    let row = row_from_result(&result, now);
+    match db.upsert_scrape_row(server, &plan.item_id, &row) {
+        Ok(true) => {
+            tracing::debug!(
+                item = plan.item_id.as_str(),
+                source = source_name(row.source),
+                overview = row.overview.is_some(),
+                poster = row.poster_url.is_some(),
+                episodes = row.episodes.is_some(),
+                "刮削结果已写入缓存"
+            );
+            Some(ScrapeOutcome {
+                item_id: plan.item_id,
+                result,
+            })
+        }
+        Ok(false) => {
+            // 期间被解除匹配：不重建界面、不重试。
+            tracing::debug!(item = plan.item_id.as_str(), "刮削结果被跳过（已解除匹配）");
+            None
         }
         Err(error) => {
-            record_failure(db, server, &plan, &error, now);
+            tracing::warn!(%error, "写刮削结果失败");
             None
         }
     }
 }
 
 /// 失败记账：404 / 无匹配 → 30 天后重试，其余按 1h → 6h → 24h → 7d 退避。
+///
+/// `source` 由调用方按**实际尝试的站点**传入（不是最终错误的 origin）：
+/// TVmaze 404 之后 Wikipedia 才成功时，退避要记在 TVmaze 上。
 fn record_failure(
     db: &Database,
     server: &ServerId,
-    plan: &ScrapePlan,
+    item_id: &ItemId,
+    source: ScrapeSource,
     error: &ScrapeError,
     now: i64,
 ) {
     let (source, kind) = match error {
         ScrapeError::NotFound { .. } | ScrapeError::NoMatch => (
-            error.origin().map(site_to_storage).unwrap_or(plan.primary),
+            error.origin().map(site_to_storage).unwrap_or(source),
             ScrapeFailure::NoMatch,
         ),
         other => (
-            other.origin().map(site_to_storage).unwrap_or(plan.primary),
+            other.origin().map(site_to_storage).unwrap_or(source),
             ScrapeFailure::Error,
         ),
     };
+    // 429 的 `Retry-After` 比退避表更权威：取两者中更晚的那个。
+    let retry_after = match error {
+        ScrapeError::RateLimited { retry_after, .. } => retry_after.map(|wait| wait.as_secs()),
+        _ => None,
+    };
     tracing::debug!(
-        item = plan.item_id.as_str(),
+        item = item_id.as_str(),
         source = ?source,
+        retry_after = ?retry_after,
         error = %error,
         "刮削失败，记退避"
     );
-    if let Err(failure) = db.record_scrape_failure(server, &plan.item_id, source, kind, now) {
+    if let Err(failure) =
+        db.record_scrape_failure_with_retry(server, item_id, source, kind, now, retry_after)
+    {
         tracing::warn!(%failure, "写刮削失败退避时出错");
     }
 }

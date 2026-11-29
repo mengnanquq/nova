@@ -356,6 +356,23 @@ impl Database {
         kind: ScrapeFailure,
         now: i64,
     ) -> Result<Option<u32>> {
+        self.record_scrape_failure_with_retry(server_id, item_id, source, kind, now, None)
+    }
+
+    /// 与 [`Database::record_scrape_failure`] 相同，但允许来源给出最短等待时间。
+    ///
+    /// `retry_after_seconds` 来自 429 的 `Retry-After`：`next_retry_at` 取
+    /// `max(退避表, now + retry_after)`。服务端说「两小时后再来」时，退避表先排到
+    /// 一小时没有意义——那次请求注定还是 429。`None` 时与上面完全一致。
+    pub fn record_scrape_failure_with_retry(
+        &self,
+        server_id: &ServerId,
+        item_id: &ItemId,
+        source: ScrapeSource,
+        kind: ScrapeFailure,
+        now: i64,
+        retry_after_seconds: Option<u64>,
+    ) -> Result<Option<u32>> {
         let mut conn = self.conn()?;
         if self.is_dismissed_with(&conn, server_id, item_id)? {
             return Ok(None);
@@ -377,6 +394,10 @@ impl Database {
             .min(u64::from(u32::MAX));
         let fail_count = u32::try_from(fail_count).unwrap_or(u32::MAX);
         let delay = kind.retry_delay_seconds(fail_count);
+        let retry_after = retry_after_seconds
+            .map(|seconds| i64::try_from(seconds).unwrap_or(i64::MAX))
+            .unwrap_or(0);
+        let next_retry_at = now.saturating_add(delay.max(retry_after));
         let written = tx.execute(
             schema::SQL_UPSERT_SCRAPE_FAILURE,
             params![
@@ -385,7 +406,7 @@ impl Database {
                 codec::enum_to_text(&source)?,
                 codec::enum_to_text(&kind.status())?,
                 i64::from(fail_count),
-                now.saturating_add(delay),
+                next_retry_at,
             ],
         )?;
         tx.commit()?;
