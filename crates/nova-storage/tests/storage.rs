@@ -56,6 +56,7 @@ fn item(id: &str, kind: MediaKind, parent: Option<&str>, index: Option<u32>) -> 
         },
         user_data: Default::default(),
         provider_ids: ProviderIds::default(),
+        date_created: None,
     }
 }
 
@@ -272,31 +273,69 @@ fn continue_watching_matches_is_in_progress_semantics() {
     }
 }
 
+/// 「继续观看」按服务端的 `LastPlayedDate` 倒序，不按本地写库时间。
+///
+/// 修复前这一行的 SQL 是 `ORDER BY updated_at DESC, sort_title`：整库同步后所有
+/// 条目同一秒，顺序退化成标题序（这里的标题顺序与播放时间顺序**故意相反**）。
 #[test]
-fn continue_watching_is_ordered_by_recent_update() {
+fn continue_watching_is_ordered_by_last_played_date() {
     let db = Database::open_in_memory().expect("内存库");
     db.upsert_server(&server_info(), 1).expect("服务器");
 
-    // 分三次写入，updated_at 递增。
-    db.upsert_items(
-        &server_id(),
-        &[movie("old", Duration::from_secs(600), false)],
-        10,
-    )
-    .expect("写入");
-    db.upsert_items(
-        &server_id(),
-        &[movie("new", Duration::from_secs(600), false)],
-        20,
-    )
-    .expect("写入");
+    let mut aaa_old = movie("aaa", Duration::from_secs(600), false);
+    aaa_old.title = "AAA".into();
+    aaa_old.sort_title = "AAA".into();
+    aaa_old.user_data.last_played_date = Some(1_700_000_000);
+    let mut zzz_new = movie("zzz", Duration::from_secs(600), false);
+    zzz_new.title = "ZZZ".into();
+    zzz_new.sort_title = "ZZZ".into();
+    zzz_new.user_data.last_played_date = Some(1_700_000_900);
+    // 没有播放时间的：排在后面（`None` 不是最小值）。
+    let mut mmm_unknown = movie("mmm", Duration::from_secs(600), false);
+    mmm_unknown.title = "MMM".into();
+    mmm_unknown.sort_title = "MMM".into();
+    mmm_unknown.user_data.last_played_date = None;
+
+    // 分三次写入，写库时间与播放时间顺序**相反**：按 updated_at 排会得到 aaa, zzz。
+    db.upsert_items(&server_id(), &[aaa_old], 10).expect("写入");
+    db.upsert_items(&server_id(), &[zzz_new], 20).expect("写入");
+    db.upsert_items(&server_id(), &[mmm_unknown], 30)
+        .expect("写入");
     let ids: Vec<String> = db
         .continue_watching(&server_id(), 30)
         .expect("继续观看")
         .into_iter()
         .map(|entry| entry.id.into_inner())
         .collect();
-    assert_eq!(ids, vec!["new", "old"]);
+    assert_eq!(
+        ids,
+        vec!["zzz", "aaa", "mmm"],
+        "最近播放的在前，没有时间的在后"
+    );
+}
+
+/// 服务端不给 `LastPlayedDate` 时（真机：Emby 的列表接口就是不给），
+/// 「继续观看」保持 v6 之前的顺序，**不能**退化成字母序。
+#[test]
+fn continue_watching_without_played_dates_keeps_the_legacy_order() {
+    let db = Database::open_in_memory().expect("内存库");
+    db.upsert_server(&server_info(), 1).expect("服务器");
+    // 标题顺序（AAA, ZZZ）与写库顺序（aaa 先写、zzz 后写）相反。
+    let mut aaa = movie("aaa", Duration::from_secs(600), false);
+    aaa.title = "AAA".into();
+    aaa.sort_title = "AAA".into();
+    let mut zzz = movie("zzz", Duration::from_secs(600), false);
+    zzz.title = "ZZZ".into();
+    zzz.sort_title = "ZZZ".into();
+    db.upsert_items(&server_id(), &[aaa], 10).expect("写入");
+    db.upsert_items(&server_id(), &[zzz], 20).expect("写入");
+    let ids: Vec<String> = db
+        .continue_watching(&server_id(), 30)
+        .expect("继续观看")
+        .into_iter()
+        .map(|entry| entry.id.into_inner())
+        .collect();
+    assert_eq!(ids, vec!["zzz", "aaa"], "没有播放时间 → 保持原来的倒序");
 }
 
 // ---------------------------------------------------------------------------
@@ -485,7 +524,7 @@ fn migration_is_idempotent_across_opens() {
 
     for _ in 0..3 {
         let db = Database::open(&path).expect("打开");
-        assert_eq!(db.schema_version().expect("版本"), 5);
+        assert_eq!(db.schema_version().expect("版本"), 6);
         db.upsert_server(&server_info(), 1).expect("写入");
     }
 
@@ -494,7 +533,7 @@ fn migration_is_idempotent_across_opens() {
     let version: i64 = conn
         .pragma_query_one(None, "user_version")
         .expect("读取版本");
-    assert_eq!(version, 5);
+    assert_eq!(version, 6);
 
     // 文件库必须走 WAL。
     let journal: String = conn
@@ -520,7 +559,7 @@ fn schema_newer_than_supported_is_rejected() {
             error,
             StorageError::SchemaTooNew {
                 found: 99,
-                supported: 5
+                supported: 6
             }
         ),
         "错误的变体：{error:?}"
@@ -541,7 +580,7 @@ fn migration_failure_rolls_back() {
 
     let error = Database::open(&path).expect_err("迁移应失败");
     assert!(
-        matches!(error, StorageError::Migrate { from: 0, to: 5, .. }),
+        matches!(error, StorageError::Migrate { from: 0, to: 6, .. }),
         "错误的变体：{error:?}"
     );
 
@@ -911,19 +950,23 @@ fn chunked_deletes_keep_reads_responsive() {
     assert_eq!(db.item_count(&server_id()).expect("读条目数"), 0);
 }
 
-/// 「最近添加」：跨库按加入时间倒序，只含电影 / 剧集。
+/// 「最近添加」：跨库按**服务端入库时间**倒序，只含电影 / 剧集。
 #[test]
 fn browse_recent_spans_libraries_and_filters_kinds() {
     let db = Database::open_in_memory().expect("内存库");
     db.upsert_server(&server_info(), 1).expect("写服务器");
     let mut older = movie("older", Duration::ZERO, false);
     older.parent_id = Some(ItemId::new("lib-a"));
+    older.date_created = Some(1_600_000_000);
     let mut newer = movie("newer", Duration::ZERO, false);
     newer.parent_id = Some(ItemId::new("lib-b"));
+    newer.date_created = Some(1_700_000_000);
     let mut season = item("season", MediaKind::Season, Some("series"), Some(1));
     season.parent_id = Some(ItemId::new("series"));
-    db.upsert_items(&server_id(), &[older], 10).expect("写旧片");
-    db.upsert_items(&server_id(), &[newer], 20).expect("写新片");
+    season.date_created = Some(1_800_000_000);
+    // 写库时间与入库时间**相反**：按老口径（updated_at）排会得到 older 在前。
+    db.upsert_items(&server_id(), &[older], 20).expect("写旧片");
+    db.upsert_items(&server_id(), &[newer], 10).expect("写新片");
     db.upsert_items(&server_id(), &[season], 30).expect("写季");
 
     let kinds = [MediaKind::Movie, MediaKind::Series];
@@ -931,11 +974,127 @@ fn browse_recent_spans_libraries_and_filters_kinds() {
         .browse_recent(&server_id(), &kinds, 10)
         .expect("最近添加");
     let ids: Vec<&str> = recent.iter().map(|item| item.id.as_str()).collect();
-    assert_eq!(ids, ["newer", "older"], "按 updated_at 倒序，且不含季");
+    assert_eq!(ids, ["newer", "older"], "按 DateCreated 倒序，且不含季");
 
     let limited = db.browse_recent(&server_id(), &kinds, 1).expect("取一条");
     assert_eq!(limited.len(), 1);
     assert_eq!(limited[0].id.as_str(), "newer");
+}
+
+/// 「最近添加」按入库时间排，**不是**按标题排。
+///
+/// 修复前整库同步把所有条目写在同一秒（`updated_at = unix_now()`），
+/// `ORDER BY updated_at DESC, sort_title` 于是退化成 `sort_title` 序：标题
+/// `AAA`（最新入库）会排在 `ZZZ`（最旧入库）后面。这里让两个顺序完全相反。
+#[test]
+fn recent_order_follows_date_created_not_title() {
+    let db = Database::open_in_memory().expect("内存库");
+    db.upsert_server(&server_info(), 1).expect("写服务器");
+    // 标题顺序与入库时间顺序**完全相反**：按标题排会得到 aaa, mmm, zzz。
+    let mut aaa_oldest = movie("aaa", Duration::ZERO, false);
+    aaa_oldest.title = "AAA".into();
+    aaa_oldest.sort_title = "AAA".into();
+    aaa_oldest.date_created = Some(1_700_000_000);
+    let mut mmm_middle = movie("mmm", Duration::ZERO, false);
+    mmm_middle.title = "MMM".into();
+    mmm_middle.sort_title = "MMM".into();
+    mmm_middle.date_created = Some(1_700_001_000);
+    let mut zzz_newest = movie("zzz", Duration::ZERO, false);
+    zzz_newest.title = "ZZZ".into();
+    zzz_newest.sort_title = "ZZZ".into();
+    zzz_newest.date_created = Some(1_700_002_000);
+    // 整库同步：一次调用写完全部条目，`updated_at` 全是同一个值（旧实现在这里退化成标题序）。
+    db.upsert_items(
+        &server_id(),
+        &[aaa_oldest, zzz_newest, mmm_middle],
+        1_700_000_100,
+    )
+    .expect("整库同步");
+
+    let kinds = [MediaKind::Movie, MediaKind::Series];
+    let recent = db
+        .browse_recent(&server_id(), &kinds, 10)
+        .expect("最近添加");
+    let ids: Vec<&str> = recent.iter().map(|item| item.id.as_str()).collect();
+    assert_eq!(ids, ["zzz", "mmm", "aaa"], "入库时间新的在前，不是标题序");
+
+    // 库页的「最近添加」排序走同一条口径（`children_recent`）。
+    let children = db
+        .children_recent(&server_id(), None)
+        .expect("库页最近添加");
+    let ids: Vec<&str> = children.iter().map(|item| item.id.as_str()).collect();
+    assert_eq!(ids, ["zzz", "mmm", "aaa"]);
+}
+
+/// 旧 payload / 服务端没给 `DateCreated` 的条目照常读得出来，并且排在最后。
+#[test]
+fn items_without_date_created_read_back_and_sort_last() {
+    let db = Database::open_in_memory().expect("内存库");
+    db.upsert_server(&server_info(), 1).expect("写服务器");
+    let mut dated = movie("dated", Duration::ZERO, false);
+    dated.title = "ZZZ 有入库时间".into();
+    dated.sort_title = "ZZZ 有入库时间".into();
+    dated.date_created = Some(1_700_000_000);
+    let mut undated = movie("undated", Duration::ZERO, false);
+    undated.title = "AAA 没有入库时间".into();
+    undated.sort_title = "AAA 没有入库时间".into();
+    undated.date_created = None;
+    db.upsert_items(&server_id(), &[dated, undated], 10)
+        .expect("写入");
+
+    let kinds = [MediaKind::Movie, MediaKind::Series];
+    let recent = db
+        .browse_recent(&server_id(), &kinds, 10)
+        .expect("最近添加");
+    let ids: Vec<&str> = recent.iter().map(|item| item.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        ["dated", "undated"],
+        "没有入库时间的排最后（标题挡不住）"
+    );
+    // payload 里没有这个键时也能解码（`serde(default)`）。
+    let read_back = db
+        .item(&server_id(), &ItemId::new("undated"))
+        .expect("读条目")
+        .expect("存在");
+    assert_eq!(read_back.date_created, None);
+}
+
+/// 详情刷新 / 搜索命中再写一次同一条，不能把入库时间冲掉、也不能顶到最前。
+///
+/// 修复前 `cache_item_and_sources` 用 `unix_now()` 写 `updated_at`，
+/// 「最近添加」按它排序 → 点开过的片立刻跳到第一位。
+#[test]
+fn rewriting_an_item_keeps_its_recent_position() {
+    let db = Database::open_in_memory().expect("内存库");
+    db.upsert_server(&server_info(), 1).expect("写服务器");
+    let mut newest = movie("newest", Duration::ZERO, false);
+    newest.date_created = Some(1_700_002_000);
+    let mut oldest = movie("oldest", Duration::ZERO, false);
+    oldest.date_created = Some(1_700_000_000);
+    db.upsert_items(&server_id(), &[newest, oldest.clone()], 10)
+        .expect("写入");
+
+    // 详情响应不带 DateCreated（`Fields` 没请求时就是这样）：入库时间不能变。
+    let mut detail = oldest.clone();
+    detail.date_created = None;
+    detail.overview = Some("详情页刚拉到的简介".into());
+    db.upsert_items(&server_id(), &[detail], 9_999)
+        .expect("详情写回");
+
+    let kinds = [MediaKind::Movie, MediaKind::Series];
+    let recent = db
+        .browse_recent(&server_id(), &kinds, 10)
+        .expect("最近添加");
+    let ids: Vec<&str> = recent.iter().map(|item| item.id.as_str()).collect();
+    assert_eq!(ids, ["newest", "oldest"], "详情刷新不能改变顺序");
+    let back = db
+        .item(&server_id(), &ItemId::new("oldest"))
+        .expect("读条目")
+        .expect("存在");
+    assert_eq!(back.overview.as_deref(), Some("详情页刚拉到的简介"));
+    // 列层面“NULL 不能盖掉已有入库时间”由 `database::tests` 的单测钉住；
+    // payload 里保住值由 `nova-app` 的 `keep_library_membership` 负责（`local::tests`）。
 }
 
 /// 本地搜索：跨库按标题匹配（库归属已写好的数据），只回电影 / 剧集，`limit` 生效。

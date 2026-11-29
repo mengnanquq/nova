@@ -26,7 +26,9 @@ impl Database {
     /// 批量写入条目，全部在一个事务里。
     ///
     /// 幂等：以 `(server_id, id)` 为主键 upsert，重复写同一条不会产生第二行，
-    /// 只会刷新内容与 `updated_at`。空切片是合法的空操作。
+    /// 只会刷新内容与 `updated_at`（本地记账时间）。`updated_at` **不是**排序键：
+    /// 「最近添加」看 `date_created`（服务端的 `DateCreated`），所以写一次详情 / 搜索
+    /// 不会把那条排到最前。空切片是合法的空操作。
     pub fn upsert_items(
         &self,
         server_id: &ServerId,
@@ -55,6 +57,7 @@ impl Database {
                     codec::millis(Some(item.user_data.resume_position)),
                     codec::encode(item)?,
                     updated_at,
+                    item.date_created,
                 ])?;
             }
         }
@@ -184,7 +187,7 @@ impl Database {
     ///   字母的大小写折叠只在 Rust 侧做，SQL 侧看不到（如标题 `AMÉLIE` 与小写
     ///   查询 `é`），这类极端组合可能漏一条——为了把全表读进内存换这个边缘
     ///   场景不值得；
-    /// - 顺序是 `updated_at DESC`（最近加入的在前），与首页「最近添加」一致；
+    /// - 顺序是 `date_created DESC`（入库时间新的在前），与首页「最近添加」一致；
     /// - 类型过滤在 Rust 侧做（`MediaKind` 是 `nova-core` 的枚举），并且**先于**
     ///   `limit` 计数：一页里混着的季 / 集不会占掉电影 / 剧集的名额。
     pub fn search_items(
@@ -275,6 +278,14 @@ impl Database {
     ///
     /// 语义等同于 [`MediaItem::is_in_progress`]，但过滤在 SQL 里完成——
     /// 媒体库可能有几万条条目，不能全表拉出来再筛。
+    ///
+    /// 顺序按服务端的**最近播放时间**（`UserData.LastPlayedDate`，即
+    /// [`MediaItem::user_data`] 里的 `last_played_date`）倒序：在 SQL 里排不了，
+    /// 因为它是 payload 里的字段。"继续观看"一行最多几条到几十条，拉出来排没问题。
+    ///
+    /// 没有这个时间的条目（真机实测 Emby 的列表接口不给它，只有详情端点给）**保持
+    /// 基础顺序**（SQL 里的 `updated_at DESC, sort_title`，与 v6 之前一致）：`sort_by`
+    /// 是稳定排序，缺时间的行只会被挤到有时间的行后面，其余相对顺序不变。
     pub fn continue_watching(
         &self,
         server_id: &ServerId,
@@ -284,7 +295,20 @@ impl Database {
         let mut stmt = conn.prepare(schema::SQL_SELECT_IN_PROGRESS)?;
         let min_ms = codec::seconds(min_seconds).saturating_mul(1000);
         let mut rows = stmt.query(params![server_id.as_str(), min_ms])?;
-        read_items(&mut rows)
+        let mut items = read_items(&mut rows)?;
+        // `None` 排最后：直接比 `Option` 会把 `None` 当最小值，`->` 方向就错了。
+        items.sort_by(|left, right| {
+            match (
+                left.user_data.last_played_date,
+                right.user_data.last_played_date,
+            ) {
+                (Some(left), Some(right)) => right.cmp(&left),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => std::cmp::Ordering::Equal,
+            }
+        });
+        Ok(items)
     }
 
     /// 跨库的顶层条目，按**加入时间倒序**；只保留 `kinds` 里的类型，最多 `limit` 条。

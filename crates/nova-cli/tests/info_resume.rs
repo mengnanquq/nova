@@ -70,8 +70,10 @@ fn played_item_with_mid_resume_point() -> MediaItem {
             play_count: 1,
             favorite: false,
             played_percentage: None,
+            last_played_date: None,
         },
         provider_ids: ProviderIds::default(),
+        date_created: None,
     }
 }
 

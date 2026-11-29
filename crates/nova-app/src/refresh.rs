@@ -561,6 +561,7 @@ mod tests {
                 images: nova_core::ImageSet::default(),
                 user_data: UserData::default(),
                 provider_ids: ProviderIds::default(),
+                date_created: None,
             };
             db.upsert_items(&ServerId::new("srv-a"), &[item], 1)
                 .expect("写条目");
@@ -656,6 +657,7 @@ mod paging_tests {
             images: ImageSet::default(),
             user_data: UserData::default(),
             provider_ids: ProviderIds::default(),
+            date_created: None,
         }
     }
 

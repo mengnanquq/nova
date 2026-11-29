@@ -62,6 +62,7 @@ fn item(kind: MediaKind, id: &str) -> MediaItem {
         images: ImageSet::default(),
         user_data: Default::default(),
         provider_ids: ProviderIds::default(),
+        date_created: None,
     }
 }
 

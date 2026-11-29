@@ -218,13 +218,13 @@ overlay 立刻消失、**不清缓存**），再在后台把 `prefs.scrape_enabl
 `plan` 在关闭时直接返回 `None`。wiremock 用例 `disabled_scrape_makes_zero_requests`
 断言 `received_requests` 为空，并在同一组 mock 上打开开关证明“真的会发”。
 
-**合并层只补空缺。** `Overlay::apply` 只填服务端为空的简介，不动标题 / 排序 /
-`updated_at`（所以「最近添加」顺序与本地搜索都不受影响：本地搜索只匹配标题）。
+**合并层只补空缺。** `Overlay::apply` 只填服务端为空的简介，不动标题 / 排序键
+（所以「最近添加」顺序与本地搜索都不受影响：本地搜索只匹配标题）。
 海报 / 背景图同理：服务端有图就用服务端图片键，没有才用 `ImageKind::ScrapedPoster` /
 `ScrapedBackdrop`（`CardView.poster_kind` / `DetailView.backdrop_kind`）。
 简介在**详情页与列表页**口径一致：详情页走 `Overlay::apply`，首页 / 媒体库 / 搜索的
 `card_view` 也在服务端简介为空时取 overlay 的简介（只补 `overview`，不动标题 / 排序 /
-`updated_at`；首页 hero 就是第一张卡，因此同样生效）。
+入库时间；首页 hero 就是第一张卡，因此同样生效）。
 
 来源优先级固定成 `scrape::priority` 里的表（不是散落的 `if`）：
 
@@ -317,9 +317,9 @@ overlay 立刻消失、**不清缓存**），再在后台把 `prefs.scrape_enabl
 | 图片缓存 | 文件系统，按内容哈希命名 | 有容量上限与 LRU 淘汰 |
 | 凭证 | 系统凭证存储 | 不落 SQLite，不落日志 |
 
-### 本地 schema 版本（v5）
+### 本地 schema 版本（v6）
 
-`PRAGMA user_version` 当前是 **5**。旧库在 `Database::open` 时按 v1→v5 顺序补齐，
+`PRAGMA user_version` 当前是 **6**。旧库在 `Database::open` 时按 v1→v6 顺序补齐，
 整个迁移在一个事务里，失败回滚、重复打开幂等，无需手动迁移（DDL 见
 `crates/nova-storage/src/schema.rs`）。
 
@@ -342,6 +342,29 @@ v5 新增两张表，存客户端刮削（服务端缺海报 / 简介 / 剧照�
 好处是按时间清缓存时不会把只失败过的行当成旧内容，也不会因为一次失败把时间往后推、
 让旧内容躲过清理（S3 写行时不要用 `now` 填 `fetched_at`；失败路径根本不传这一列，
 就算传了存储层也会归一化成 0）。
+
+v6 给 `items` 加了 `date_created`（服务端的 `DateCreated`，unix 秒）与索引
+`idx_items_date_created(server_id, date_created)`，并删掉 `idx_items_updated_at`：
+
+- **`updated_at` 是纯本地记账**（这一行最后一次被写进来的时间），不再是任何用户可见
+  的排序键。整库同步在一次调用里写完全库，秒级时间戳全落在同一秒，
+  `ORDER BY updated_at DESC` 实际退化成标题序；详情刷新 / 搜索命中 / `NextUp` 补条目
+  又各自写 `unix_now()`，点开过详情的片会跳到「最近添加」最前。
+- 「最近添加」（首页那一行、库页的「最近添加」排序、本地搜索的顺序）改成
+  `ORDER BY date_created DESC, sort_title, id`。SQLite 的 `DESC` 把 NULL 排最后，
+  所以“服务端没给 / 解析失败”的条目自然落在有时间的条目之后，再用标题兜底保证稳定。
+- 「继续观看」以前也借 `updated_at` 排序，现在优先按服务端的
+  `UserData.LastPlayedDate`（`UserData::last_played_date`）倒序。过滤仍在 SQL
+  （行数不多，排序在 Rust 侧做）；**没有播放时间的条目保持基础顺序**
+  （`updated_at DESC, sort_title`，与 v6 之前一致）排在后面——真机实测 Emby 4.x 的
+  列表接口根本不返回 `LastPlayedDate`（只有单条详情端点给），全部换成新口径会让这一
+  行直接退化成字母序，那是把现在的顺序改坏。
+- 旧行的 `date_created` 是 NULL（旧 payload 里没有这个字段，没法回填），顺序暂时
+  退化为标题序——与升级前的实际表现一致，下一次整库同步就写入真实时间。
+- 为什么摊平成列而不是 `json_extract(payload, '$.date_created')`：真机库副本
+  （9978 行）实测一次排序 18–20ms，加了列之后（走索引）约 5ms，而且每次首页重建都
+  要跑一遍。索引只在 `(server_id, date_created)` 上，末尾的 `sort_title, id` 交给
+  SQLite 的临时排序。
 
 ### 刮削缓存的清除（TMDB 条款 / 删 key）
 
@@ -381,8 +404,8 @@ TMDB 条款要求缓存不得超过 6 个月、用户删掉 key 后要把缓存�
 
 | 端点 | `Fields` |
 |---|---|
-| `GET /Users/{id}/Items`（`items()`） | `MediaSources,ChildCount,ProductionYear,Overview,ProviderIds` |
-| `GET /Users/{id}/Items?ParentId=…`（`children()`） | `ChildCount,ProductionYear,Overview,ProviderIds` |
+| `GET /Users/{id}/Items`（`items()`） | `MediaSources,ChildCount,ProductionYear,Overview,ProviderIds,DateCreated` |
+| `GET /Users/{id}/Items?ParentId=…`（`children()`） | `ChildCount,ProductionYear,Overview,ProviderIds,DateCreated` |
 | `GET /Shows/NextUp` / 单条详情 | 详情与 NextUp 本身就是完整 DTO（详情不带 `Fields`），NextUp 只额外要 `Overview` |
 
 为什么要这些字段（`children()` 不要 `MediaSources`，其余相同）：
@@ -397,6 +420,13 @@ TMDB 条款要求缓存不得超过 6 个月、用户删掉 key 后要把缓存�
 - `ProviderIds`：TMDB / IMDb / TVDB 外部 id（`MediaItem::provider_ids`），同样只有
   显式请求才给；不请求时全库一条都没有。字典的键大小写不可信（Jellyfin 写 `Tmdb`，
   部分 Emby 库写 `TMDB`），所以映射层按大小写不敏感归一化（`RawProviderIds`）。
+- `DateCreated`：服务端的入库时间（`MediaItem::date_created`，unix 秒），「最近添加」
+  的排序键。列表接口不请求时是 `null`（与 `ProductionYear` 同理），整库缓存里就一条
+  入库时间都没有，那一行只能退化成标题序。值形如 `2023-05-01T12:34:56.0000000Z`，
+  由 `mapping::parse_server_date` 解析（小数位任意、带 `Z` 或时区偏移或都不带都认，
+  认不出就是 `None`）。详情（`/Users/{id}/Items/{id}`）与 `/Shows/NextUp` 的 DTO
+  本来就带这个字段，不用额外写进 `Fields`；详情响应万一没给，写缓存时保留列上的旧值
+  （`COALESCE`）与 payload 里的旧值（`keep_library_membership`）。
 
 两个坑：
 

@@ -9006,6 +9006,7 @@ mod tests {
             images: nova_core::ImageSet::default(),
             user_data: UserData::default(),
             provider_ids: ProviderIds::default(),
+            date_created: None,
         }
     }
 

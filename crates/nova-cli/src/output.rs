@@ -323,8 +323,10 @@ mod tests {
                 play_count: 2,
                 favorite: true,
                 played_percentage: None,
+                last_played_date: None,
             },
             provider_ids: ProviderIds::default(),
+            date_created: None,
         }
     }
 

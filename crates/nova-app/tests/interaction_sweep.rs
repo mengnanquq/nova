@@ -117,8 +117,10 @@ fn movie(id: &str, title: &str, year: u16, progress: u64) -> MediaItem {
             play_count: 0,
             favorite: false,
             played_percentage: None,
+            last_played_date: None,
         },
         provider_ids: ProviderIds::default(),
+        date_created: None,
     }
 }
 

@@ -193,6 +193,7 @@ mod tests {
             images: ImageSet::default(),
             user_data: user(false, resume_secs),
             provider_ids: ProviderIds::default(),
+            date_created: None,
         };
 
         assert_eq!(

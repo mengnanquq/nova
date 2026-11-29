@@ -721,7 +721,7 @@ hero 按钮行只剩「更多信息」；`pages::app` 的 `hero_slots` 随之变
   `Local::refresh_item_watch_state` / `Database::update_item_watch_state` **只回填观看
   状态**（`played` / 续播点 / `played_percentage`，后者缺省时**保留缓存旧值**；不整行
   替换 `payload`，服务端单条响应缺的 `images` / `runtime` / `child_count` 不会削掉
-  缓存；也不动 `updated_at`），最后 `channel.post(UiMessage::PlaybackSettled)` 回到
+  缓存；也不动排序用的 `date_created`），最后 `channel.post(UiMessage::PlaybackSettled)` 回到
   主线程再重建一次详情 / 首页。
 - **鉴权约定**（与详情 / 刷新路径一致）：回拉或 `stop` 遇到 401 → `local.mark_expired()`；
   `NoToken` → debug 日志后跳过（请求没发出去，不是登录过期）；403（`Forbidden`）按普通

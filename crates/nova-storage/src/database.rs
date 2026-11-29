@@ -172,6 +172,10 @@ fn migrate(conn: &mut Connection, path: Option<&Path>) -> Result<()> {
         tx.execute_batch(schema::MIGRATION_V5)
             .map_err(|source| StorageError::Migrate { from, to, source })?;
     }
+    if from < 6 {
+        tx.execute_batch(schema::MIGRATION_V6)
+            .map_err(|source| StorageError::Migrate { from, to, source })?;
+    }
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)
         .map_err(|source| StorageError::Migrate { from, to, source })?;
     tx.commit()
@@ -191,6 +195,39 @@ mod tests {
 
     use super::*;
     use crate::codec;
+
+    /// v5 及更早的 `items` 写入语句（13 个参数，没有 `date_created`）。
+    ///
+    /// 造旧库的用例必须在**加列之前**写数据，所以不能复用 [`schema::SQL_UPSERT_ITEM`]。
+    const LEGACY_UPSERT_ITEM: &str = "
+INSERT INTO items (
+    server_id, id, kind, title, sort_title, year, runtime_ms,
+    parent_id, index_number, played, resume_ms, payload, updated_at
+) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+";
+
+    /// 按旧参数把一条电影写进旧库（`server_id = srv-old`、`parent_id = lib-old`）。
+    fn insert_legacy_item(conn: &Connection, item: &MediaItem) {
+        conn.execute(
+            LEGACY_UPSERT_ITEM,
+            params![
+                "srv-old",
+                "m1",
+                codec::enum_to_text(&MediaKind::Movie).expect("枚举文本"),
+                item.title.as_str(),
+                item.sort_key(),
+                item.year.map(i64::from),
+                Option::<i64>::None,
+                "lib-old",
+                Option::<i64>::None,
+                0_i64,
+                0_i64,
+                codec::encode(item).expect("payload"),
+                10_i64,
+            ],
+        )
+        .expect("写条目");
+    }
 
     /// 读旧 payload 与写新 payload 在同一个事务里：解码失败时 UPDATE 不会执行，
     /// 行保持原样（不会出现“状态字段已改、payload 还是坏的”中间态）。
@@ -234,6 +271,7 @@ mod tests {
                 ..UserData::default()
             },
             provider_ids: ProviderIds::default(),
+            date_created: None,
         };
         db.upsert_items(&server.id, &[item], 1).expect("写条目");
         // 直接破坏 payload：下一次回拉解码失败。
@@ -267,6 +305,7 @@ mod tests {
                 ..UserData::default()
             },
             provider_ids: ProviderIds::default(),
+            date_created: None,
         };
         fresh.user_data.played_percentage = None;
 
@@ -289,7 +328,7 @@ mod tests {
     }
 
     /// 退出播放回拉只回填观看状态：服务端单条响应里缺的字段（images / runtime /
-    /// child_count…）不能把缓存里的值削掉，`updated_at` 也不能被刷新。
+    /// child_count…）不能把缓存里的值削掉，排序用的列也不能被刷新。
     #[test]
     fn watch_state_update_keeps_cached_fields_and_updated_at() {
         use nova_core::{AuthState, Language, ServerId, ServerInfo, ServerKind};
@@ -330,6 +369,7 @@ mod tests {
                 ..UserData::default()
             },
             provider_ids: ProviderIds::default(),
+            date_created: None,
         };
         db.upsert_items(&server.id, std::slice::from_ref(&cached), 7)
             .expect("写条目");
@@ -358,6 +398,7 @@ mod tests {
                 ..UserData::default()
             },
             provider_ids: ProviderIds::default(),
+            date_created: None,
         };
         fresh.user_data.played_percentage = Some(92.0);
 
@@ -390,7 +431,69 @@ mod tests {
                 |row| row.get(0),
             )
             .expect("读 updated_at");
-        assert_eq!(updated_at, 7, "回拉不能刷新「最近添加」的排序键");
+        assert_eq!(updated_at, 7, "回拉不能刷新本地记账时间");
+    }
+
+    /// 写条目时不带 `DateCreated`（详情 / 搜索响应可能不给）不能把列上的入库时间冲成 NULL。
+    ///
+    /// 修复前排序键是 `updated_at`：详情刷新会用 `unix_now()` 把它刷成“刚刚”，
+    /// 于是点开过的片跳到「最近添加」第一位。现在排序键是 `date_created`，
+    /// SQL 里用 `COALESCE(excluded.date_created, items.date_created)` 保住旧值。
+    #[test]
+    fn upsert_without_date_created_keeps_the_column() {
+        use nova_core::{AuthState, Language, ServerId, ServerInfo, ServerKind};
+
+        let db = Database::open_in_memory().expect("内存库");
+        let server = ServerInfo {
+            id: ServerId::new("srv-date"),
+            kind: ServerKind::Jellyfin,
+            name: "测试".to_owned(),
+            base_url: "http://127.0.0.1:8096".to_owned(),
+            version: None,
+            user_id: None,
+            auth: AuthState::Unauthorized,
+            metadata_language: Language::undetermined(),
+        };
+        db.upsert_server(&server, 1).expect("写服务器");
+        let mut item = MediaItem {
+            parent_index_number: None,
+            id: ItemId::new("m-date"),
+            kind: MediaKind::Movie,
+            title: "条目".to_owned(),
+            sort_title: "条目".to_owned(),
+            original_title: None,
+            year: None,
+            overview: None,
+            genres: Vec::new(),
+            runtime: None,
+            parent_id: None,
+            index_number: None,
+            index_number_end: None,
+            child_count: None,
+            images: ImageSet::default(),
+            user_data: UserData::default(),
+            provider_ids: ProviderIds::default(),
+            date_created: Some(1_700_000_000),
+        };
+        db.upsert_items(&server.id, std::slice::from_ref(&item), 10)
+            .expect("写条目");
+
+        // 详情刷新：响应没有 DateCreated，写库时间前进到 20。
+        item.date_created = None;
+        db.upsert_items(&server.id, std::slice::from_ref(&item), 20)
+            .expect("详情写回");
+
+        let (created, updated_at): (Option<i64>, i64) = db
+            .conn()
+            .expect("连接")
+            .query_row(
+                "SELECT date_created, updated_at FROM items WHERE server_id = ?1 AND id = ?2",
+                params!["srv-date", "m-date"],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("读行");
+        assert_eq!(created, Some(1_700_000_000), "入库时间不能被 NULL 盖掉");
+        assert_eq!(updated_at, 20, "updated_at 仍然照常前进（纯本地记账）");
     }
 
     /// 条目内容代次：每次写 / 删条目都要推进（上层用它做「缓存没变就不重算」的键）。
@@ -429,6 +532,7 @@ mod tests {
             images: ImageSet::default(),
             user_data: UserData::default(),
             provider_ids: ProviderIds::default(),
+            date_created: None,
         };
         db.upsert_items(&server.id, &[item], 1).expect("写条目");
         let after_upsert = db.content_generation();
@@ -464,6 +568,7 @@ mod tests {
             images: ImageSet::default(),
             user_data: UserData::default(),
             provider_ids: ProviderIds::default(),
+            date_created: None,
         };
         {
             // 手工做一个 v2 库（v1 + v2 的 DDL + user_version=2），写入要保住的旧数据。
@@ -487,25 +592,9 @@ mod tests {
                 ],
             )
             .expect("写服务器");
-            conn.execute(
-                schema::SQL_UPSERT_ITEM,
-                params![
-                    "srv-old",
-                    "m1",
-                    codec::enum_to_text(&MediaKind::Movie).expect("枚举文本"),
-                    item.title.as_str(),
-                    item.sort_key(),
-                    item.year.map(i64::from),
-                    Option::<i64>::None,
-                    "lib-old",
-                    Option::<i64>::None,
-                    0_i64,
-                    0_i64,
-                    codec::encode(&item).expect("payload"),
-                    10_i64,
-                ],
-            )
-            .expect("写条目");
+            // 旧库的 `items` 没有 v6 才加的 `date_created` 列：这里按旧参数手写
+            // （用 `schema::SQL_UPSERT_ITEM` 会写 14 个参数、直接报没有这一列）。
+            insert_legacy_item(&conn, &item);
             conn.execute(
                 "INSERT INTO mylist (server_id, item_id, added_at) VALUES (?1, ?2, ?3)",
                 params!["srv-old", "m1", 20_i64],
@@ -605,12 +694,141 @@ mod tests {
         assert_eq!(ids, vec!["lib-a", "lib-b"]);
     }
 
-    /// v4 旧库升到 v5：原数据一条不丢，两张刮削表建出来且为空、可写；重复打开幂等。
+    /// v5 旧库升到 v6：`date_created` 列建出来、旧行是 NULL 且排最后，索引就位。
+    ///
+    /// 迁移前（`SCHEMA_VERSION == 5`）：`items` 没有 `date_created` 列，下面的
+    /// `upsert_items`（写 14 个参数）会直接报 "table items has no column named
+    /// date_created"，`browse_recent` 也会因为 ORDER BY 引用了不存在的列而失败。
+    #[test]
+    fn v5_database_is_upgraded_to_v6_and_gets_date_created() {
+        let dir = tempfile::tempdir().expect("临时目录");
+        let path = dir.path().join("nova.db");
+        let legacy = MediaItem {
+            parent_index_number: None,
+            id: ItemId::new("m1"),
+            kind: MediaKind::Movie,
+            title: "AAA 旧库里的电影".to_owned(),
+            sort_title: "AAA 旧库里的电影".to_owned(),
+            original_title: None,
+            year: Some(2001),
+            overview: None,
+            genres: Vec::new(),
+            runtime: None,
+            parent_id: Some(ItemId::new("lib-old")),
+            index_number: None,
+            index_number_end: None,
+            child_count: None,
+            images: ImageSet::default(),
+            user_data: UserData::default(),
+            provider_ids: ProviderIds::default(),
+            date_created: None,
+        };
+        let mut fresh = legacy.clone();
+        fresh.id = ItemId::new("m2");
+        fresh.title = "ZZZ 新入库的电影".to_owned();
+        fresh.sort_title = "ZZZ 新入库的电影".to_owned();
+        fresh.date_created = Some(1_700_000_000);
+        {
+            let conn = Connection::open(&path).expect("建旧库");
+            for migration in [
+                schema::MIGRATION_V1,
+                schema::MIGRATION_V2,
+                schema::MIGRATION_V3,
+                schema::MIGRATION_V4,
+                schema::MIGRATION_V5,
+            ] {
+                conn.execute_batch(migration).expect("建 v5");
+            }
+            conn.pragma_update(None, "user_version", 5_i64)
+                .expect("标记 v5");
+            conn.execute(
+                schema::SQL_UPSERT_SERVER,
+                params![
+                    "srv-old",
+                    codec::enum_to_text(&nova_core::ServerKind::Jellyfin).expect("服务器类型文本"),
+                    "旧服务器",
+                    "http://127.0.0.1:8096",
+                    Option::<String>::None,
+                    Option::<String>::None,
+                    "{\"state\":\"unauthorized\"}",
+                    "zh-CN",
+                    1_i64,
+                ],
+            )
+            .expect("写服务器");
+            // v5 的 `items` 只有 13 个参数（没有 date_created）。
+            conn.execute(
+                "INSERT INTO items (
+                    server_id, id, kind, title, sort_title, year, runtime_ms,
+                    parent_id, index_number, played, resume_ms, payload, updated_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                params![
+                    "srv-old",
+                    "m1",
+                    codec::enum_to_text(&MediaKind::Movie).expect("枚举文本"),
+                    legacy.title.as_str(),
+                    legacy.sort_key(),
+                    legacy.year.map(i64::from),
+                    Option::<i64>::None,
+                    "lib-old",
+                    Option::<i64>::None,
+                    0_i64,
+                    0_i64,
+                    codec::encode(&legacy).expect("payload"),
+                    10_i64,
+                ],
+            )
+            .expect("写条目");
+        }
+
+        let server_id = ServerId::new("srv-old");
+        let db = Database::open(&path).expect("打开旧库并升级");
+        assert_eq!(db.schema_version().expect("读版本"), 6);
+        // 旧行照常读出来，入库时间是 NULL（旧 payload 里没有这个字段）。
+        let old = db
+            .item(&server_id, &ItemId::new("m1"))
+            .expect("读条目")
+            .expect("条目还在");
+        assert_eq!(old.date_created, None);
+        // 新列可写，`browse_recent` 的 `ORDER BY date_created` 能跑：没有入库时间
+        // 的旧行排在有时间的条目之后。
+        db.upsert_items(&server_id, &[fresh], 20).expect("写新条目");
+        let ids: Vec<String> = db
+            .browse_recent(&server_id, &[MediaKind::Movie, MediaKind::Series], 10)
+            .expect("最近添加")
+            .into_iter()
+            .map(|item| item.id.into_inner())
+            .collect();
+        assert_eq!(ids, ["m2", "m1"], "旧行（NULL）排在后面");
+        // 索引就位（新库不再建 `idx_items_updated_at`，旧库升级时删掉）。
+        let indexes: Vec<String> = {
+            let conn = db.conn().expect("连接");
+            let mut stmt = conn
+                .prepare(
+                    "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'items'",
+                )
+                .expect("查索引");
+            stmt.query_map([], |row| row.get::<_, String>(0))
+                .expect("读索引")
+                .collect::<rusqlite::Result<Vec<String>>>()
+                .expect("收集索引")
+        };
+        assert!(indexes.iter().any(|name| name == "idx_items_date_created"));
+        assert!(!indexes.iter().any(|name| name == "idx_items_updated_at"));
+        // 再次打开幂等。
+        drop(db);
+        let db = Database::open(&path).expect("再次打开");
+        assert_eq!(db.schema_version().expect("读版本"), 6);
+        assert_eq!(db.item_count(&server_id).expect("条目数"), 2);
+    }
+
+    /// v4 旧库升到最新（v5 的刮削表 + v6 的 `date_created`）：原数据一条不丢，
+    /// 两张刮削表建出来且为空、可写；重复打开幂等。
     ///
     /// 迁移前（`SCHEMA_VERSION == 4`）：`scrape_cache` / `scrape_dismissed` 不存在，
     /// 下面的读 / 写都会直接报错。
     #[test]
-    fn v4_database_is_upgraded_to_v5_and_gets_scrape_tables() {
+    fn v4_database_is_upgraded_to_latest_and_gets_scrape_tables() {
         use crate::{ScrapeRow, ScrapeSource, ScrapeStatus};
 
         let dir = tempfile::tempdir().expect("临时目录");
@@ -633,6 +851,7 @@ mod tests {
             images: ImageSet::default(),
             user_data: UserData::default(),
             provider_ids: ProviderIds::default(),
+            date_created: None,
         };
         {
             let conn = Connection::open(&path).expect("建旧库");
@@ -661,25 +880,9 @@ mod tests {
                 ],
             )
             .expect("写服务器");
-            conn.execute(
-                schema::SQL_UPSERT_ITEM,
-                params![
-                    "srv-old",
-                    "m1",
-                    codec::enum_to_text(&MediaKind::Movie).expect("枚举文本"),
-                    item.title.as_str(),
-                    item.sort_key(),
-                    item.year.map(i64::from),
-                    Option::<i64>::None,
-                    "lib-old",
-                    Option::<i64>::None,
-                    0_i64,
-                    0_i64,
-                    codec::encode(&item).expect("payload"),
-                    10_i64,
-                ],
-            )
-            .expect("写条目");
+            // 旧库的 `items` 没有 v6 才加的 `date_created` 列：这里按旧参数手写
+            // （用 `schema::SQL_UPSERT_ITEM` 会写 14 个参数、直接报没有这一列）。
+            insert_legacy_item(&conn, &item);
             conn.execute(
                 schema::SQL_INSERT_LIBRARY,
                 params![
@@ -692,7 +895,7 @@ mod tests {
         let server_id = ServerId::new("srv-old");
         let item_id = ItemId::new("m1");
         let db = Database::open(&path).expect("打开旧库并升级");
-        assert_eq!(db.schema_version().expect("读版本"), 5);
+        assert_eq!(db.schema_version().expect("读版本"), 6);
         // 旧数据都在。
         assert_eq!(db.item_count(&server_id).expect("条目数"), 1);
         assert_eq!(db.libraries(&server_id).expect("读媒体库").len(), 1);
@@ -742,7 +945,7 @@ mod tests {
         // 再次打开幂等：版本不回退、数据不变。
         drop(db);
         let db = Database::open(&path).expect("再次打开");
-        assert_eq!(db.schema_version().expect("读版本"), 5);
+        assert_eq!(db.schema_version().expect("读版本"), 6);
         assert_eq!(db.item_count(&server_id).expect("条目数"), 1);
         assert_eq!(
             db.scrape_rows(&server_id, &item_id)

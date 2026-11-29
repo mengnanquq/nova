@@ -93,9 +93,11 @@ async fn jellyfin_flow_from_login_to_progress() {
         // 列表接口必须**显式**请求 `Overview` / `ProviderIds`：不请求时服务端
         // （实测 Emby 4.x）返回的简介与外部 id 都是 null，本地几千条只有点开过
         // 详情的几条有简介（见 `client.rs` 里 `Fields` 的注释）。
+        // `DateCreated` 同 `ProductionYear`：列表接口不请求就是 null，
+        // 「最近添加」只能退化成标题序（见 `client.rs` 里 `Fields` 的注释）。
         .and(query_param(
             "Fields",
-            "MediaSources,ChildCount,ProductionYear,Overview,ProviderIds",
+            "MediaSources,ChildCount,ProductionYear,Overview,ProviderIds,DateCreated",
         ))
         .and(common::auth_header("authorization", Some(JELLYFIN_TOKEN)))
         .respond_with(ResponseTemplate::new(200).set_body_json(json_fixture("items_movies")))
@@ -335,7 +337,7 @@ async fn sub_items_and_played_progress_stop_the_session() {
         // 选集面板的集简介：不请求 `Overview` 时 `children()` 回来的集简介恒为 null。
         .and(query_param(
             "Fields",
-            "ChildCount,ProductionYear,Overview,ProviderIds",
+            "ChildCount,ProductionYear,Overview,ProviderIds,DateCreated",
         ))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "Items": [json_fixture("item_episode")],
@@ -362,6 +364,12 @@ async fn sub_items_and_played_progress_stop_the_session() {
         children[0].provider_ids.tvdb.as_deref(),
         Some("7661779"),
         "`Fields` 加上 ProviderIds 之后集的外部 id 要进模型"
+    );
+    // `DateCreated` 必须进模型（「最近添加」的排序键）：`2026-01-11T09:15:00.0000000Z`。
+    assert_eq!(
+        children[0].date_created,
+        Some(1_768_122_900),
+        "`Fields` 加上 DateCreated 之后入库时间要进模型"
     );
     assert_eq!(
         children[0].parent_id.as_ref().map(ItemId::as_str),
@@ -811,7 +819,7 @@ async fn children_drop_virtual_items_and_keep_played_percentage() {
         .and(query_param("Recursive", "false"))
         .and(query_param(
             "Fields",
-            "ChildCount,ProductionYear,Overview,ProviderIds",
+            "ChildCount,ProductionYear,Overview,ProviderIds,DateCreated",
         ))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "Items": [

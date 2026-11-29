@@ -10,7 +10,7 @@
 //! - 本模块的语句都是静态字面量，不存在运行期拼装。
 
 /// 当前 schema 版本，写入 `PRAGMA user_version`。
-pub(crate) const SCHEMA_VERSION: i64 = 5;
+pub(crate) const SCHEMA_VERSION: i64 = 6;
 
 /// `preferences` 表里 [`nova_core::UserPreferences`] 的键名。
 pub(crate) const PREFERENCES_KEY: &str = "user_preferences";
@@ -23,6 +23,9 @@ pub(crate) const PREFERENCES_KEY: &str = "user_preferences";
 /// - 读取永远以 `payload` 为准，所以 `nova-core` 以后给 `MediaItem` / `MediaSource`
 ///   加字段时，**不需要**写数据库迁移——旧记录缺的字段由 serde 默认值兜底；
 /// - 反过来，归一化列只服务于 SQL，不参与重建实体，因此不必和 payload 逐字段同步。
+///
+/// `updated_at` 是**本地记账**时间（这一行最后一次被写进来的时间），不参与任何
+/// 用户可见的排序；「最近添加」看服务端的 `DateCreated`（v6 的 `date_created` 列）。
 ///
 /// 外键：`items` / `sync_state` 挂 `servers`，`sources` 挂 `items`，全部
 /// `ON DELETE CASCADE`。级联删除交给 SQLite 而不是手写多表事务，
@@ -95,8 +98,6 @@ CREATE TABLE image_cache (
 CREATE INDEX idx_items_parent ON items(server_id, parent_id, index_number);
 -- 按标题排序浏览。
 CREATE INDEX idx_items_sort_title ON items(server_id, sort_title);
--- 继续观看时按最近更新倒序。
-CREATE INDEX idx_items_updated_at ON items(server_id, updated_at);
 -- 图片缓存的 LRU 淘汰。
 CREATE INDEX idx_image_cache_last_used ON image_cache(last_used);
 ";
@@ -149,12 +150,20 @@ pub(crate) const SQL_DELETE_SERVER: &str = "DELETE FROM servers WHERE id = ?1";
 // items
 // ---------------------------------------------------------------------------
 
-/// 写入条目；重复写同一条只更新内容与 `updated_at`，不产生新行。
+/// 写入条目；重复写同一条只更新内容，`updated_at` 与 `date_created` 另算。
+///
+/// `updated_at` 是**本地记账**（这条缓存最后一次被写进来的时间），不参与任何
+/// 用户可见的排序；`date_created` 是服务端的入库时间，抄进列里只是为了能走索引
+/// 排序（见 [`MIGRATION_V6`]）。
+///
+/// `date_created = COALESCE(excluded.date_created, items.date_created)`：
+/// 详情 / 搜索这些端点的响应不一定带 `DateCreated`（`Fields` 没写就不给），
+/// 不能把已有的入库时间用 NULL 盖掉——那会让刚点开的片在「最近添加」里掉到最后。
 pub(crate) const SQL_UPSERT_ITEM: &str = "
 INSERT INTO items (
     server_id, id, kind, title, sort_title, year, runtime_ms,
-    parent_id, index_number, played, resume_ms, payload, updated_at
-) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+    parent_id, index_number, played, resume_ms, payload, updated_at, date_created
+) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
 ON CONFLICT(server_id, id) DO UPDATE SET
     kind         = excluded.kind,
     title        = excluded.title,
@@ -166,13 +175,14 @@ ON CONFLICT(server_id, id) DO UPDATE SET
     played       = excluded.played,
     resume_ms    = excluded.resume_ms,
     payload      = excluded.payload,
-    updated_at   = excluded.updated_at
+    updated_at   = excluded.updated_at,
+    date_created = COALESCE(excluded.date_created, items.date_created)
 ";
 
 /// 只更新观看状态（`played` / `resume_ms` / `payload`），**不动** `updated_at`。
 ///
 /// 退出播放后把服务端回拉的观看状态写回本地（续播点以服务端裁剪结果为准）。
-/// `updated_at` 是「最近添加」的排序键，看一部片不该让它在首页跳到最前。
+/// 这条路径只服务于播放，不该碰缓存里任何排序用的列。
 pub(crate) const SQL_UPDATE_WATCH_STATE: &str = "
 UPDATE items SET played = ?3, resume_ms = ?4, payload = ?5
 WHERE server_id = ?1 AND id = ?2
@@ -210,20 +220,19 @@ pub(crate) const SQL_SELECT_SEARCH: &str = "
 SELECT id, kind, title, payload FROM items
 WHERE server_id = ?1
   AND title LIKE ?2 ESCAPE '\\'
-ORDER BY updated_at DESC, sort_title, id
+ORDER BY date_created DESC, sort_title, id
 ";
 
-/// 同 [`SQL_SELECT_CHILDREN`]，但按**加入时间倒序**（"最近添加"排序）。
+/// 同 [`SQL_SELECT_CHILDREN`]，但按**入库时间倒序**（"最近添加"排序）。
 ///
-/// `updated_at` 是同步时写入的时间戳（有 `idx_items_updated_at` 索引）。
-/// 之前"最近添加"直接沿用 `SQL_SELECT_CHILDREN` 的顺序，而那一条是按
-/// `index_number, sort_title` 排的——电影没有集号，于是变成**字母序**，
-/// 与标签写的"最近添加"根本不是一回事。
+/// `date_created` 是服务端的 `DateCreated`（v6 列）。SQLite 的 `DESC` 把 NULL
+/// 排在最后，所以“服务端没给 / 解析失败”的条目自然落在有时间的条目之后，
+/// 再用 `sort_title, id` 兜底保证顺序稳定。
 pub(crate) const SQL_SELECT_CHILDREN_RECENT: &str = "
 SELECT server_id, id, payload FROM items
 WHERE server_id = ?1
   AND ((?2 IS NULL AND parent_id IS NULL) OR parent_id = ?2)
-ORDER BY updated_at DESC, sort_title, id
+ORDER BY date_created DESC, sort_title, id
 ";
 
 /// 跨库的顶层条目，按**加入时间倒序**（首页「最近添加」）。
@@ -234,13 +243,18 @@ ORDER BY updated_at DESC, sort_title, id
 pub(crate) const SQL_SELECT_BROWSE_RECENT: &str = "
 SELECT id, kind, payload FROM items
 WHERE server_id = ?1
-ORDER BY updated_at DESC, sort_title, id
+ORDER BY date_created DESC, sort_title, id
 ";
 
 /// "继续观看"：过滤条件在 SQL 侧完成，等价于 `MediaItem::is_in_progress(min_seconds)`。
 ///
 /// `resume_ms * 100 < runtime_ms * 95` 是 `progress_fraction() < 0.95` 的整数形式
 /// （`progress_fraction` 会把比例 clamp 到 1.0，所以 `resume > runtime` 时同样被排除）。
+///
+/// 顺序：调用方按服务端的 `LastPlayedDate` 重排（见 `Database::continue_watching`）。
+/// 这里给的是**没有播放时间时的基础顺序**，与 v6 之前完全一致（`updated_at DESC`）：
+/// 真机实测 Emby 的列表接口不给 `LastPlayedDate`（只有详情端点给），那种服务器上
+/// 所有条目都没有播放时间，退回老顺序才不会让这一行突然变成字母序。
 pub(crate) const SQL_SELECT_IN_PROGRESS: &str = "
 SELECT server_id, id, payload FROM items
 WHERE server_id = ?1
@@ -248,7 +262,7 @@ WHERE server_id = ?1
   AND runtime_ms > 0
   AND resume_ms >= ?2
   AND resume_ms * 100 < runtime_ms * 95
-ORDER BY updated_at DESC, sort_title
+ORDER BY updated_at DESC, sort_title, id
 ";
 
 /// 某个服务器的条目总数。
@@ -523,6 +537,33 @@ CREATE TABLE scrape_dismissed (
     PRIMARY KEY (server_id, item_id),
     FOREIGN KEY (server_id, item_id) REFERENCES items(server_id, id) ON DELETE CASCADE
 );
+";
+
+/// v6：把服务端的**入库时间**（`DateCreated`）抄成一列，并停用 `updated_at` 索引。
+///
+/// 背景：`updated_at` 是本地写库时间（秒级）。整库同步在一次调用里写完全库，
+/// 所有条目落在同一秒，`ORDER BY updated_at DESC, sort_title` 实际退化成标题序；
+/// 而详情刷新 / 搜索命中 / `NextUp` 补条目又各自写 `unix_now()`，点开过详情的片
+/// 会跳到「最近添加」最前。现在排序改用服务端的 `DateCreated`（unix 秒，解析不出
+/// 就是 NULL），`updated_at` 退化为纯本地记账。
+///
+/// 旧行的 `date_created` 是 NULL（旧 payload 里根本没有这个字段，没法回填），
+/// 表现是顺序退化为 `sort_title`——与升级前的实际效果一致，下一次整库同步就把
+/// 真实时间写进来。`DESC` 在 SQLite 里把 NULL 排最后，所以“没时间”的条目不会
+/// 拦住有时间的条目。
+///
+/// 为什么不直接 `json_extract(payload, '$.date_created')` 排序：真机库副本
+/// （9978 行）实测一次排序 18–20ms，加了列之后（走 `idx_items_date_created`）
+/// 5ms 左右，而且每次首页重建都要跑一遍；这里跟其它可排序字段一样，摊平成列。
+///
+/// `idx_items_updated_at` 一并删掉：那一条索引只服务于“按 `updated_at` 排序”，
+/// 而那条路径已经全部改成 `date_created`，留着只会拖慢写入。
+pub(crate) const MIGRATION_V6: &str = "
+ALTER TABLE items ADD COLUMN date_created INTEGER;
+
+CREATE INDEX idx_items_date_created ON items(server_id, date_created);
+
+DROP INDEX IF EXISTS idx_items_updated_at;
 ";
 
 // ---------------------------------------------------------------------------

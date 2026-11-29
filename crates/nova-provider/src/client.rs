@@ -976,9 +976,13 @@ impl MediaProvider for Provider {
         //
         // 注意别把 `RunTimeTicks` 加进来：它**不**在 `ItemFields` 枚举里，服务端静默
         // 忽略（这也是为什么列表里的时长一直是 `None`）。加字段前先确认它在枚举里。
+        //
+        // `DateCreated` 是「最近添加」的排序键的唯一来源：列表接口不请求时
+        // `DateCreated` 是 `null`（实测，与 `ProductionYear` 同理），整库缓存里
+        // 就一条入库时间都没有，那一行只能退化成标题序。
         params.push((
             "Fields".to_owned(),
-            "MediaSources,ChildCount,ProductionYear,Overview,ProviderIds".to_owned(),
+            "MediaSources,ChildCount,ProductionYear,Overview,ProviderIds,DateCreated".to_owned(),
         ));
         if let Some(start) = query.start {
             params.push(("StartIndex".to_owned(), start.to_string()));
@@ -1039,7 +1043,11 @@ impl MediaProvider for Provider {
                 // `Overview` 恒为 `null`（实测 Emby），面板上只能显示集标题。
                 // `ProviderIds` 与 `items()` 同理：列表类端点不请求就不给
                 // （理由与枚举依据见 `items()` 里 `Fields` 的注释）。
-                ("Fields", "ChildCount,ProductionYear,Overview,ProviderIds"),
+                // `DateCreated` 同列表：入库时间要显式要（季 / 集的「最近添加」用它）。
+                (
+                    "Fields",
+                    "ChildCount,ProductionYear,Overview,ProviderIds,DateCreated",
+                ),
             ],
         )?;
         let response: RawItemsResponse = self.get_json(url).await?;

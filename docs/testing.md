@@ -372,6 +372,8 @@ scripts/jellyfin-dev.sh reset   # 清库（下次 up 重新初始化）
 |---|---|
 | `GET /Items?Fields=MediaSources` **有效**，会带回 `MediaSources` | 列表可以直接带资源 |
 | `Overview` / `ProviderIds` 也是列表默认不返回、必须显式写进 `Fields=` 的 | 不请求时全库简介 / 外部 id 为空（真机：7324 部电影里简介非空 0 条） |
+| `DateCreated` 同样要显式请求（列表类端点），详情与 `/Shows/NextUp` 默认带 | 不请求时入库时间是 `null`，「最近添加」只能按标题排；格式实测 `2023-05-01T12:34:56.0000000Z`（七位小数 + `Z`，Emby / Jellyfin 一致），解析在 `mapping::parse_server_date` |
+| `UserData.LastPlayedDate` 在**列表**响应里可能不给：真机实测 Emby 4.x 的 `/Items` 一律是 `null`（连看过的也一样），单条详情端点才给 | 「继续观看」优先按它排（`UserData::last_played_date`），没有时保持 `updated_at DESC, sort_title` 的老顺序；不要假设列表一定带，也不要拿自己的写库时间当播放时间 |
 | `RunTimeTicks` **不是** `ItemFields` 的合法值，加了会被静默忽略 | 列表拿不到时长；详情与 `PlaybackInfo` 才有 |
 | 列表响应**不含 `ParentId`** | 条目无法在列表路径上确定父项 |
 | `Limit` 数的是服务端原始记录（含 `Folder`） | `--limit 5` 可能只返回 3 个可播放条目 |

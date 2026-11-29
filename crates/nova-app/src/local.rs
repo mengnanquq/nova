@@ -1148,8 +1148,9 @@ impl Local {
     /// 退出播放后回拉服务端观看状态：只更新缓存里这条条目的观看状态。
     ///
     /// 只回填缓存里已有条目的观看状态（`Database::update_item_watch_state` 只读
-    /// `user_data`，不会用单条详情响应覆盖 images / runtime 等字段）。`updated_at`
-    /// 不动，所以「最近添加」的排序不会被一次播放打乱。条目不在缓存里时是空操作。
+    /// `user_data`，不会用单条详情响应覆盖 images / runtime 等字段）。排序用的列
+    /// （`date_created`）与 `updated_at` 都不动，所以「最近添加」不会被一次播放打乱。
+    /// 条目不在缓存里时是空操作。
     pub fn refresh_item_watch_state(&self, item: &MediaItem) -> Result<(), AppError> {
         let Some(server) = self.server() else {
             return Ok(());
@@ -1384,18 +1385,25 @@ fn keep_library_membership(db: &Database, server: &ServerId, item: &MediaItem) -
     if !matches!(item.kind, MediaKind::Movie | MediaKind::Series) {
         return item;
     }
-    if let Ok(Some(cached)) = db.item(server, &item.id)
-        && cached.parent_id.is_some()
-    {
-        if cached.parent_id != item.parent_id {
-            tracing::debug!(
-                item = item.id.as_str(),
-                cached = ?cached.parent_id,
-                fresh = ?item.parent_id,
-                "详情 / 搜索的父项与库归属不同，保留库归属"
-            );
+    if let Ok(Some(cached)) = db.item(server, &item.id) {
+        if cached.parent_id.is_some() {
+            if cached.parent_id != item.parent_id {
+                tracing::debug!(
+                    item = item.id.as_str(),
+                    cached = ?cached.parent_id,
+                    fresh = ?item.parent_id,
+                    "详情 / 搜索的父项与库归属不同，保留库归属"
+                );
+            }
+            item.parent_id = cached.parent_id;
         }
-        item.parent_id = cached.parent_id;
+        // 入库时间不是这一条响应的事实：详情 / 搜索不带 `DateCreated`（`Fields` 没写
+        // 就不给），用它的 `None` 盖掉缓存值会让刚点开的片在「最近添加」里掉到最后。
+        // 缓存里已经有入库时间、新响应又没有时，保留缓存值（payload 与 `date_created`
+        // 列因此不会各说各话）。
+        if item.date_created.is_none() {
+            item.date_created = cached.date_created;
+        }
     }
     item
 }
@@ -1523,6 +1531,7 @@ mod tests {
             images: ImageSet::default(),
             user_data: UserData::default(),
             provider_ids: ProviderIds::default(),
+            date_created: None,
         }
     }
 
@@ -1701,6 +1710,75 @@ mod tests {
                 .expect("写条目");
         }
         Local::open_with(&env, None, None).expect("打开状态目录")
+    }
+
+    /// 打开详情页（`spawn_detail` → `cache_item_and_sources`）不能改变「最近添加」的顺序。
+    ///
+    /// 修复前这条路径用 `unix_now()` 写 `updated_at`，而首页那一行按它排序，
+    /// 于是点开过的片立刻跳到第一位。现在排序键是服务端的 `DateCreated`：
+    /// 详情响应里没有这个字段时保留缓存值（`keep_library_membership`），
+    /// 有值也只写列，不参与任何“按写库时间”的排序。
+    #[test]
+    fn detail_refresh_does_not_reorder_recently_added() {
+        let dir = tempfile::tempdir().expect("临时目录");
+        let env = Env {
+            data_dir: dir.path().to_path_buf(),
+            credentials: CredentialMode::Memory,
+        };
+        let server = ServerId::new("srv-a");
+        {
+            let db = Database::open(dir.path().join("nova.db")).expect("建库");
+            db.upsert_server(&info("srv-a"), 1).expect("写服务器");
+            let mut newest = movie("aaa", "AAA");
+            newest.parent_id = Some(nova_core::ItemId::new("lib-anime"));
+            newest.date_created = Some(1_700_002_000);
+            let mut oldest = movie("zzz", "ZZZ");
+            oldest.parent_id = Some(nova_core::ItemId::new("lib-anime"));
+            oldest.date_created = Some(1_700_000_000);
+            // 整库同步：一次写入，`updated_at` 全是同一秒（旧实现就在这里退化成标题序）。
+            db.upsert_items(&server, &[oldest, newest], 1_700_000_100)
+                .expect("写条目");
+        }
+        let local = Local::open_with(&env, None, None).expect("打开状态目录");
+        let titles = |local: &Local| -> Vec<String> {
+            local
+                .home(None)
+                .expect("构建首页")
+                .recently_added
+                .into_iter()
+                .map(|card| card.title)
+                .collect()
+        };
+        assert_eq!(titles(&local), vec!["AAA", "ZZZ"], "入库时间新的在前");
+
+        // 详情响应：没带 DateCreated（`Fields` 没写就是这样），只有简介之类的字段。
+        let mut detail = movie("zzz", "ZZZ");
+        detail.parent_id = Some(nova_core::ItemId::new("zzz-physical-parent"));
+        detail.overview = Some("详情页刚拉到的简介".to_owned());
+        local
+            .cache_item_and_sources(&detail, &[])
+            .expect("写详情缓存");
+
+        assert_eq!(titles(&local), vec!["AAA", "ZZZ"], "打开详情后顺序不变");
+        let stored = local
+            .db
+            .item(&server, &nova_core::ItemId::new("zzz"))
+            .expect("读条目")
+            .expect("条目还在");
+        assert_eq!(
+            stored.date_created,
+            Some(1_700_000_000),
+            "payload 里的入库时间也要保住"
+        );
+        assert_eq!(stored.overview.as_deref(), Some("详情页刚拉到的简介"));
+
+        // 详情响应带了 DateCreated（`Fields=DateCreated` 生效时）：照抄，顺序照旧。
+        let mut with_date = movie("zzz", "ZZZ");
+        with_date.date_created = Some(1_700_000_000);
+        local
+            .cache_item_and_sources(&with_date, &[])
+            .expect("写详情缓存");
+        assert_eq!(titles(&local), vec!["AAA", "ZZZ"], "带时间也不改顺序");
     }
 
     /// 体检 R4-3：详情刷新回来的 `ParentId` 是物理父项（Emby 里可能是合集 / 子
@@ -2379,6 +2457,7 @@ mod settings_toggle_tests {
                 imdb: Some("tt1234567".to_owned()),
                 ..ProviderIds::default()
             },
+            date_created: None,
         }
     }
 

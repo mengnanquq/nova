@@ -41,6 +41,7 @@ fn item(played: bool, resume_secs: u64, runtime_secs: u64) -> MediaItem {
             ..UserData::default()
         },
         provider_ids: ProviderIds::default(),
+        date_created: None,
     }
 }
 

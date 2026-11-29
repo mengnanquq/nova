@@ -2368,6 +2368,7 @@ mod tests {
                     ..nova_core::UserData::default()
                 },
                 provider_ids: ProviderIds::default(),
+                date_created: None,
             };
             db.upsert_items(&server.id, &[item.clone(), second_item()], 2)
                 .expect("写条目");
@@ -2438,6 +2439,7 @@ mod tests {
                 ..nova_core::UserData::default()
             },
             provider_ids: ProviderIds::default(),
+            date_created: None,
         }
     }
 
@@ -2766,6 +2768,7 @@ mod tests {
                 images: nova_core::ImageSet::default(),
                 user_data: nova_core::UserData::default(),
                 provider_ids: ProviderIds::default(),
+                date_created: None,
             };
             db.upsert_items(&server_id, &[item], 2).expect("写条目");
             let source = nova_core::MediaSource {
@@ -3215,6 +3218,7 @@ mod tests {
                     images: nova_core::ImageSet::default(),
                     user_data: nova_core::UserData::default(),
                     provider_ids: ProviderIds::default(),
+                    date_created: None,
                 })
                 .collect();
             db.upsert_items(&server.id, &items, 2).expect("写条目");
@@ -3553,6 +3557,7 @@ mod tests {
             images: nova_core::ImageSet::default(),
             user_data: nova_core::UserData::default(),
             provider_ids: ProviderIds::default(),
+            date_created: None,
         }
     }
 

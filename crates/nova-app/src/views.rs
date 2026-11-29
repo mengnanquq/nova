@@ -72,7 +72,7 @@ impl LibrarySort {
     /// 顺序仍然确定，不会因为 `sort` 的不稳定性导致每次点击结果不同。
     pub fn apply(self, items: &mut [MediaItem]) {
         match self {
-            // 查询已经按 `updated_at` 倒序取回（`Database::children_recent`），
+            // 查询已经按 `date_created` 倒序取回（`Database::children_recent`），
             // 这里保持原样，不要再按标题洗一遍。
             Self::RecentlyAdded => {}
             Self::TitleAsc => items.sort_by(|left, right| {
@@ -130,7 +130,7 @@ const HOME_RECENT_LIMIT: usize = 200;
 
 /// 顺序：
 /// 1. “继续观看”来自 [`Database::continue_watching`]（SQL 侧过滤）；
-/// 2. “最近添加”来自所有库的电影 / 剧集（按 `updated_at` 倒序，见 [`HOME_RECENT_LIMIT`]）；
+/// 2. “最近添加”来自所有库的电影 / 剧集（按服务端的 `DateCreated` 倒序，见 [`HOME_RECENT_LIMIT`]）；
 /// 3. 各媒体库前 [`LIBRARY_ROW_LIMIT`] 条（标题 = 库名；缓存里没有该库的条目时整行略过）；
 /// 4. hero 取继续观看第一条，否则最近添加第一条；
 /// 5. 离线/过期状态不再占用 hero 位：hero 始终是真实内容，状态由顶部横幅表达
@@ -232,7 +232,7 @@ pub fn library_view(
     } else {
         Some(ItemId::new(tab.id.clone()))
     };
-    // 「最近添加」要真的按加入时间排（`updated_at`），不能用 `children` 的顺序
+    // 「最近添加」要真的按服务端入库时间排（`date_created`），不能用 `children` 的顺序
     // ——那是 `index_number, sort_title`，电影没有集号时就退化成字母序。
     // 合成的「全部」标签（空 id，老缓存 / 媒体库列表还没持久化时才有）
     // 按类型跨库列电影 / 剧集：库归属写对之后 `parent_id IS NULL` 的顶层行几乎不存在。
@@ -586,7 +586,7 @@ pub fn card_view(item: &MediaItem, overlay: &Overlay) -> CardView {
         card = card.with_subtitle(subtitle);
     }
     // 简介：服务端优先，没有才用刮削 overlay 的（列表页没有走 `overlay.apply`，
-    // 这里按同一条口径补；标题 / 排序 / `updated_at` 一概不碰）。
+    // 这里按同一条口径补；标题 / 排序 / 入库时间一概不碰）。
     let overview = item
         .overview
         .as_deref()
@@ -1094,8 +1094,10 @@ mod tests {
                 play_count: 0,
                 favorite: false,
                 played_percentage: None,
+                last_played_date: None,
             },
             provider_ids: ProviderIds::default(),
+            date_created: None,
         }
     }
 

@@ -339,6 +339,7 @@ mod tests {
             images: ImageSet::default(),
             user_data: Default::default(),
             provider_ids: Default::default(),
+            date_created: None,
         };
         db.upsert_items(&server_id(), &[item], 1).expect("写条目");
         db

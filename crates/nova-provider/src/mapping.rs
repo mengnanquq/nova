@@ -310,6 +310,12 @@ pub(crate) struct RawItem {
     /// 用下面的 [`RawProviderIds`] 按大小写不敏感匹配。
     #[serde(default, deserialize_with = "optional_provider_ids")]
     pub(crate) provider_ids: RawProviderIds,
+    /// 入库时间（`DateCreated`）：**列表接口必须显式写进 `Fields=`**，
+    /// 详情（`/Users/{id}/Items/{id}`）与 `/Shows/NextUp` 默认就带。
+    /// 值是服务端的日期文本（`2023-05-01T12:34:56.0000000Z`），由
+    /// [`parse_server_date`] 转成 unix 秒。
+    #[serde(default)]
+    pub(crate) date_created: Option<String>,
     #[serde(default)]
     pub(crate) collection_type: Option<String>,
     /// 条目的物理位置类型（`FileSystem` / `Virtual` / `Remote` …）。
@@ -456,6 +462,10 @@ pub(crate) struct RawUserData {
     /// 服务端算好的已观看百分比（`0..100`，允许小数）。
     #[serde(default)]
     pub(crate) played_percentage: Option<f64>,
+    /// 最近播放时间（`LastPlayedDate`）：服务端的日期文本，
+    /// 「继续观看」的顺序靠它（由 [`parse_server_date`] 转成 unix 秒）。
+    #[serde(default)]
+    pub(crate) last_played_date: Option<String>,
 }
 
 /// 列表响应（`/Items`、`/Users/{id}/Views` 等）。
@@ -643,6 +653,96 @@ pub(crate) fn runtime_from_ticks(ticks: Option<i64>) -> Option<Duration> {
 /// 续播位置：缺失或负值都视为 0（"没看过"）。
 pub(crate) fn resume_from_ticks(ticks: Option<i64>) -> Duration {
     ticks_to_duration(ticks.unwrap_or(0)).unwrap_or(Duration::ZERO)
+}
+
+/// 服务端的日期文本（`DateCreated` / `LastPlayedDate`）→ unix 秒。
+///
+/// 两家服务端给的都是 ISO-8601 形状，实测（Jellyfin 12.4 / Emby 4.x）：
+/// `2023-05-01T12:34:56.0000000Z`（七位小数 + `Z`）。宽容处理：
+///
+/// - 小数位任意位（`…:56.1Z` / `…:56.1234567Z`）或根本没有小数；
+/// - 结尾 `Z` / `z`、时区偏移 `+02:00` / `-05:00`，或者不写（按 UTC）；
+/// - 前后空白；`null` / 空串 / 格式不认识 → `None`（调用方当作“服务端没给”）。
+///
+/// 只做“把墙上时间换算成 unix 秒”这一件事，**不**引时区库：服务端给的就是
+/// UTC（或者带明确偏移），为一个字段拖一个时区依赖不值得。
+pub(crate) fn parse_server_date(raw: Option<&str>) -> Option<i64> {
+    let raw = raw?.trim();
+    let (date, rest) = raw.split_once('T').or_else(|| raw.split_once(' '))?;
+    let mut parts = date.split('-');
+    let year: i64 = parts.next()?.parse().ok()?;
+    let month: i64 = parts.next()?.parse().ok()?;
+    let day: i64 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    if year < 1 || !(1..=12).contains(&month) || day < 1 || day > days_in_month(year, month) {
+        return None;
+    }
+    let (time, offset) = split_utc_offset(rest)?;
+    let mut clock = time.split(':');
+    let hour: i64 = clock.next()?.parse().ok()?;
+    let minute: i64 = clock.next()?.parse().ok()?;
+    let second_text = clock.next()?;
+    if clock.next().is_some() {
+        return None;
+    }
+    // 小数位只可能是秒的小数部分：整秒精度足够排序，直接截掉。
+    let second: i64 = second_text.split('.').next()?.parse().ok()?;
+    if !(0..24).contains(&hour) || !(0..60).contains(&minute) || !(0..=60).contains(&second) {
+        return None;
+    }
+    let seconds = days_from_civil(year, month, day) * 86_400 + hour * 3_600 + minute * 60 + second;
+    Some(seconds - offset)
+}
+
+/// 月份天数（含闰年）。
+fn days_in_month(year: i64, month: i64) -> i64 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 => 29,
+        2 => 28,
+        _ => 0,
+    }
+}
+
+/// 公历日期 → 自 1970-01-01 起的天数（Howard Hinnant 的 `days_from_civil`）。
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let year_of_era = year - era * 400;
+    let month_prime = (month + 9) % 12;
+    let day_of_year = (153 * month_prime + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
+}
+
+/// 拆掉时间后面的时区后缀，返回 `(时间文本, 偏移秒数)`。
+///
+/// 没写后缀按 UTC（服务端都是这个习惯）；后缀认识不了就当解析失败。
+fn split_utc_offset(time: &str) -> Option<(&str, i64)> {
+    if let Some(time) = time.strip_suffix('Z').or_else(|| time.strip_suffix('z')) {
+        return Some((time, 0));
+    }
+    let Some(index) = time.find(['+', '-']) else {
+        // 没有后缀：按 UTC。
+        return Some((time, 0));
+    };
+    let (time, offset) = time.split_at(index);
+    let sign = if offset.starts_with('-') { -1 } else { 1 };
+    let digits = offset.trim_start_matches(['+', '-']);
+    let (hours, minutes) = match digits.split_once(':') {
+        Some((hours, minutes)) => (hours, minutes),
+        None if digits.len() == 4 => digits.split_at(2),
+        None => (digits, "0"),
+    };
+    let hours: i64 = hours.parse().ok()?;
+    let minutes: i64 = minutes.parse().ok()?;
+    if !(0..=23).contains(&hours) || !(0..=59).contains(&minutes) {
+        return None;
+    }
+    Some((time, sign * (hours * 3_600 + minutes * 60)))
 }
 
 /// [`Duration`] → 上报进度用的 tick。
@@ -867,6 +967,7 @@ pub(crate) fn map_item(raw: &RawItem, base: &Url) -> Result<MediaItem, ProviderE
         images: map_images(raw, base)?,
         user_data: map_user_data(raw.user_data.as_ref()),
         provider_ids: map_provider_ids(&raw.provider_ids),
+        date_created: parse_server_date(raw.date_created.as_deref()),
     })
 }
 
@@ -939,6 +1040,7 @@ pub(crate) fn map_user_data(raw: Option<&RawUserData>) -> UserData {
             .played_percentage
             .filter(|value| value.is_finite())
             .map(|value| value.clamp(0.0, 100.0) as f32),
+        last_played_date: parse_server_date(raw.last_played_date.as_deref()),
     }
 }
 
@@ -1373,6 +1475,73 @@ mod tests {
         }
     }
 
+    /// `DateCreated` / `LastPlayedDate` 的解析：两家服务端给的都是
+    /// `2023-05-01T12:34:56.0000000Z` 这种形状，但小数位数 / 时区后缀并不固定。
+    #[test]
+    fn server_dates_cover_fractional_digits_and_offsets() {
+        // 基准：2023-05-01T12:34:56Z = 1682944496。
+        assert_eq!(
+            parse_server_date(Some("2023-05-01T12:34:56.0000000Z")),
+            Some(1_682_944_496)
+        );
+        // 小数位任意位数（1 / 3 / 7 位）、四舍五入不进秒（整秒精度足够排序）。
+        for text in [
+            "2023-05-01T12:34:56Z",
+            "2023-05-01T12:34:56.1Z",
+            "2023-05-01T12:34:56.123Z",
+            "2023-05-01T12:34:56.1234567Z",
+            "2023-05-01T12:34:56.9999999Z",
+        ] {
+            assert_eq!(
+                parse_server_date(Some(text)),
+                Some(1_682_944_496),
+                "{text} 应当解析成同一秒"
+            );
+        }
+        // 不带 `Z` 按 UTC（Emby 的部分端点就是这样）。
+        assert_eq!(
+            parse_server_date(Some("2023-05-01T12:34:56.0000000")),
+            Some(1_682_944_496)
+        );
+        // 时区偏移要换算回 UTC：+08:00 的 20:34:56 就是 UTC 的 12:34:56。
+        assert_eq!(
+            parse_server_date(Some("2023-05-01T20:34:56+08:00")),
+            Some(1_682_944_496)
+        );
+        assert_eq!(
+            parse_server_date(Some("2023-05-01T07:34:56-05:00")),
+            Some(1_682_944_496)
+        );
+        // 前后空白。
+        assert_eq!(
+            parse_server_date(Some("  2023-05-01T12:34:56Z ")),
+            Some(1_682_944_496)
+        );
+        // 闰年 / 跨年边界。
+        assert_eq!(
+            parse_server_date(Some("2024-02-29T00:00:00Z")),
+            Some(1_709_164_800)
+        );
+        assert_eq!(parse_server_date(Some("1970-01-01T00:00:00Z")), Some(0));
+        // 解析不了的一律 `None`（排序时当作“没有入库时间”）。
+        for text in [
+            "",
+            "  ",
+            "not-a-date",
+            "2023-05-01",
+            "2023-05-01T12:34",
+            "2023-13-01T00:00:00Z",
+            "2023-05-32T00:00:00Z",
+            "2023-02-30T00:00:00Z",
+            "2023-05-01T24:00:00Z",
+            "2023-05-01T12:60:00Z",
+            "2023-05-01T12:34:56+99:00",
+        ] {
+            assert_eq!(parse_server_date(Some(text)), None, "{text} 应当解析失败");
+        }
+        assert_eq!(parse_server_date(None), None);
+    }
+
     #[test]
     fn language_normalization() {
         assert_eq!(normalize_language(Some("eng")).as_str(), "en");
@@ -1490,6 +1659,11 @@ mod tests {
         assert_eq!(item.user_data.play_count, 1);
         assert!(!item.user_data.favorite);
         assert_eq!(item.user_data.resume_position, Duration::ZERO);
+        // fixture 里 `LastPlayedDate` 是 `2026-01-20T22:41:05.0000000Z`。
+        assert_eq!(item.user_data.last_played_date, Some(1_768_948_865));
+
+        // 入库时间：fixture 的 `DateCreated` 是 `2026-01-11T09:12:33.0000000Z`。
+        assert_eq!(item.date_created, Some(1_768_122_753));
 
         // 图片：绝对地址，且不带令牌。
         assert_eq!(

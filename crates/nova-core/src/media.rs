@@ -88,6 +88,13 @@ pub struct UserData {
     /// 是选集面板上「看到几成」的唯一来源。缺字段时保持 `None`。
     #[serde(default)]
     pub played_percentage: Option<f32>,
+    /// 服务端记录的**最近播放时间**（`LastPlayedDate`，unix 秒）。
+    ///
+    /// 「继续观看」按它倒序（最近看的在前）。以前那一行借用了 `items.updated_at`
+    /// （本地写库时间），整库同步后所有条目同一秒，顺序就退化成标题序。
+    /// 没有这个字段（没播过 / 旧 payload）时为 `None`，排在后面。
+    #[serde(default)]
+    pub last_played_date: Option<i64>,
 }
 
 /// 服务端给出的**外部 id**（`ProviderIds`：TMDB / IMDb / TVDB）。
@@ -165,6 +172,16 @@ pub struct MediaItem {
     /// （`items` 表把整个结构塞进 `payload` 列，加字段不迁移数据库）。
     #[serde(default)]
     pub provider_ids: ProviderIds,
+    /// 服务端记录的**入库时间**（`DateCreated`，unix 秒）。
+    ///
+    /// 首页「最近添加」与媒体库的「最近添加」排序都按它倒序：用本地写库时间排
+    /// 会在整库同步后全落在同一秒，退化成标题序；点开一次详情又会把那条顶到最前。
+    /// 解析不出 / 服务端没给（旧 payload、`Fields` 没请求、格式不认识）时为
+    /// `None`，排序里排在有时间的条目之后。
+    ///
+    /// `#[serde(default)]`：旧 payload 里没有这个键，反序列化必须照常成功。
+    #[serde(default)]
+    pub date_created: Option<i64>,
 }
 
 impl MediaItem {
@@ -243,6 +260,7 @@ mod tests {
                 ..UserData::default()
             },
             provider_ids: ProviderIds::default(),
+            date_created: None,
         }
     }
 
@@ -284,6 +302,10 @@ mod tests {
         assert_eq!(item.title, "哆啦A梦：大雄与翼之勇者");
         assert!(item.provider_ids.is_empty(), "缺字段时默认为空");
         assert!(item.provider_ids.tmdb.is_none());
+        // 同一份旧 payload 也没有 `date_created` / `last_played_date`：
+        // 「最近添加」和「继续观看」把它们当作“服务端没给”。
+        assert_eq!(item.date_created, None);
+        assert_eq!(item.user_data.last_played_date, None);
 
         // 新 payload 带 id：往返不丢，且空的 id 不占体积（skip_serializing_if）。
         let mut item = item;

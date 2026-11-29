@@ -1231,6 +1231,7 @@ mod tests {
             },
             user_data: nova_core::UserData::default(),
             provider_ids: ProviderIds::default(),
+            date_created: None,
         }
     }
 
