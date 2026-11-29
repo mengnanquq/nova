@@ -720,14 +720,8 @@ impl Worker {
                 }
                 // 日志里可能有播放直链（含令牌）：进缓冲区前先脱敏。
                 self.log_tail.push_back(redact_secrets(&text));
-                // 原始日志只到 debug，且同样脱敏。
-                debug!(
-                    target: "nova_playback_mpv",
-                    "{} {} {}",
-                    line.prefix,
-                    line.level,
-                    redact_secrets(&line.text)
-                );
+                // 原始日志同样脱敏，级别按 mpv 自己的级别映射（见 [`log_mpv_line`]）。
+                log_mpv_line(&line);
             }
             MpvEvent::Other(id) => debug!(target: "nova_playback_mpv", "忽略 mpv 事件 {id}"),
         }
@@ -1162,6 +1156,69 @@ pub(crate) fn join_http_headers(headers: &[(String, String)]) -> String {
         .map(|(name, value)| format!("{name}: {}", value.replace(',', "\\,")))
         .collect::<Vec<_>>()
         .join(",")
+}
+
+/// mpv 日志级别 → 我们写日志的级别。
+///
+/// mpv 送来的 `level` 是它自己的字符串（`fatal` / `error` / `warn` / `info` / `v` /
+/// `debug` / `trace`）。以前一律写 `debug!`，而默认日志过滤是 `warn`，于是真正
+/// 出现解码 / 网络错误时 mpv 的原文全被丢掉。现在：
+///
+/// - `fatal` → `error!`（mpv 要放弃这个文件了）；
+/// - `error` / `warn` → `warn!`（默认过滤下就能看到，但不会把普通播放刷成 error）；
+/// - `info` → `debug!`；
+/// - 其余（`v` / `debug` / `trace` / 未知）→ `trace!`，不把逐帧日志灌进默认级别。
+///
+/// 默认 `EngineOptions::log_level` 是 `warn`，所以正常情况下只有前三类会到达这里；
+/// 调低它（排查用）才会看到后面两类。
+fn log_level_for(level: &str) -> tracing::Level {
+    match level.trim().to_ascii_lowercase().as_str() {
+        "fatal" => tracing::Level::ERROR,
+        "error" | "warn" | "warning" => tracing::Level::WARN,
+        "info" => tracing::Level::DEBUG,
+        _ => tracing::Level::TRACE,
+    }
+}
+
+/// 把一条 mpv 日志按它自己的级别写出去（文本先脱敏：里面可能有直链 / 令牌）。
+///
+/// 用 `if` 而不是动态级别的事件：`tracing` 的 callsite 元数据要求级别是常量。
+fn log_mpv_line(line: &crate::ffi::LogLine) {
+    let (prefix, mpv_level, text) = (&line.prefix, &line.level, redact_secrets(&line.text));
+    let level = log_level_for(mpv_level);
+    if level == tracing::Level::ERROR {
+        tracing::error!(
+            target: "nova_playback_mpv",
+            "{} {} {}",
+            prefix,
+            mpv_level,
+            text
+        );
+    } else if level == tracing::Level::WARN {
+        warn!(
+            target: "nova_playback_mpv",
+            "{} {} {}",
+            prefix,
+            mpv_level,
+            text
+        );
+    } else if level == tracing::Level::DEBUG {
+        debug!(
+            target: "nova_playback_mpv",
+            "{} {} {}",
+            prefix,
+            mpv_level,
+            text
+        );
+    } else {
+        tracing::trace!(
+            target: "nova_playback_mpv",
+            "{} {} {}",
+            prefix,
+            mpv_level,
+            text
+        );
+    }
 }
 
 #[cfg(test)]
@@ -1789,5 +1846,25 @@ mod tests {
         // 值里的逗号必须转义，否则 mpv 会把后面的头折成续行。
         assert_eq!(joined.matches("\\,").count(), 2, "{joined}");
         assert_eq!(join_http_headers(&[]), "");
+    }
+
+    /// mpv 日志级别映射：真实的解码 / 网络错误在默认日志（`warn` 过滤）里就要能看见。
+    ///
+    /// 修复前所有 mpv 日志一律 `debug!`，默认过滤下 mpv 的报错原文全被丢掉，
+    /// 只剩 `end-file` 时的分类结论。
+    #[test]
+    fn mpv_log_levels_map_to_the_matching_tracing_level() {
+        assert_eq!(log_level_for("fatal"), tracing::Level::ERROR);
+        assert_eq!(log_level_for("error"), tracing::Level::WARN);
+        assert_eq!(log_level_for("warn"), tracing::Level::WARN);
+        // mpv 的字符串偶尔带空格 / 大小写不同。
+        assert_eq!(log_level_for(" WARN "), tracing::Level::WARN);
+        assert_eq!(log_level_for("info"), tracing::Level::DEBUG);
+        for low in ["v", "debug", "trace", "unknown"] {
+            assert_eq!(log_level_for(low), tracing::Level::TRACE, "{low}");
+        }
+        // 默认过滤是 `warn`：error 这条不能再降级，否则解码报错又看不见了。
+        assert!(log_level_for("error") <= tracing::Level::WARN);
+        assert!(log_level_for("fatal") <= tracing::Level::WARN);
     }
 }

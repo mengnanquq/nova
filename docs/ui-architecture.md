@@ -1011,8 +1011,11 @@ Idle → Opening（黑底 + 标题 + 转圈，超过 400ms 才显示转圈，避
      `time-pos`（`MpvEngine::eof_position`），`position + 40ms >= eof_position` 才算
      片尾。用户从片尾拖回中段后，mpv 的 `eof-reached=false` 可能晚好几秒才到（网络流
      尤甚），只看 `eof-reached` 会把这时的暂停当“播完”，按播放从 0 重播、吞掉刚做的
-     seek。宿主借用中（同一拍里重入）读不到引擎状态就当作“不知道”，宁可
-     少判一次播完，也不能把“片尾前暂停”重播成从 0 开始。
+     seek。**引擎没记下那个位置（`eof_position` 为 `None`）时退回按元数据时长判断**：
+     只有位置在片尾一帧以内才算片尾，`duration` 未知或为 0 就是“不知道”，一律不认
+     作片尾——宁可少判一次播完（停在真实片尾时只是“继续播”，一秒后又结束），也不能
+     把中途暂停当成播完，把 277s 的位置重播成 0。宿主借用中（同一拍里重入）读不到
+     引擎状态同样当作“不知道”。
      拖动 / 跳转（`Command::Seek`）**不清理**引擎侧的 `eof` / `eof_position`：mpv 在片尾之后 `eof-reached` 一直是 `true`，seek 到时长不会让它翻转、也就
      不会再发属性通知，一旦清掉就再也补不回来——两种拖动全靠位置守卫区分：拖回中段
      时 `position + 40ms >= eof_position` 不成立（继续播），拖到 100% 时位置约等于
@@ -1033,7 +1036,12 @@ Idle → Opening（黑底 + 标题 + 转圈，超过 400ms 才显示转圈，避
   与点击按钮同一条路径（`player_retry` → `Player::retry`）。起播（含取直链）失败时
   `request` / `pending` / `target` 已被清空，`retry` 靠最后一次起播目标的快照
   （`Player::last_start`：条目 + 版本）重跑一遍 `begin`（偏好传 `None`，与重播一样读
-  数据库里的当前值）——没有快照时只能静默返回，表现就是“点了没反应”。
+  数据库里的当前值）——没有快照时只能静默返回，表现就是“点了没反应”。这条重开
+  **保留当前位置**：起播位置用当前会话已经播到的位置（`Session::reportable_position`），
+  不从存储里重算续播点（否则本次已经播过的一段会被丢掉，位置跳回上次退出时服务端
+  记的值）；本次打开还没出过画面（没有可信位置）或已停在片尾时才沿用原规则。
+  起播位置的决定会打一条 `info!`（`item` / `resume_at_ms` / `reason` = `stored` /
+  `current` / `replay-from-start`，不记直链与令牌），排查“按了播放却从头开始”先看它。
 - 续播判定在 `nova_playback::resume::resume_position`（纯函数）：续播点为空、或
   `resume_position < resume_min_position`（太靠前）、或剩余时长不大于 `finished_threshold`
   （已看完）时从头播，否则从续播点起播。**`played` 不参与判定**：

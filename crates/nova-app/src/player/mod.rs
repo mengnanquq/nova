@@ -939,6 +939,17 @@ impl SessionIdRetry {
     }
 }
 
+/// 起播位置的决定方式，同时作为日志里的 `reason`（便于排查“为什么从这个位置开始”）。
+#[derive(Clone, Copy, Debug)]
+enum StartResume {
+    /// 按现有规则决定：存储里有效的续播点，或者播完之后从 0。
+    Auto,
+    /// 用调用方给出的位置（重试：当前会话已经播到的位置）。
+    At(Duration),
+    /// 从头重播（播完再按播放）。
+    FromStart,
+}
+
 impl Player {
     /// 新建控制器。
     pub(crate) fn new(
@@ -1000,11 +1011,26 @@ impl Player {
     ///
     /// `prefs` 是起播路径**已经读好**的偏好（`Shell::play` 与播放页初始位置共用同一份，
     /// 偏好只读一次）；`None` 时自己读数据库（重试等自发起播）。
+    ///
+    /// 起播位置按现有规则决定（存储里的续播点 / 播完从 0）。调用方有更准的位置
+    /// （重试保留当前位置）或明确要从头重播时走 [`Player::begin_from`]。
     pub(crate) fn begin(
         &mut self,
         item_id: &str,
         source_id: Option<String>,
         prefs: Option<UserPreferences>,
+        post: &Post,
+    ) {
+        self.begin_from(item_id, source_id, prefs, StartResume::Auto, post);
+    }
+
+    /// [`Player::begin`] 的实现，多一个「起播位置怎么定」的入参。
+    fn begin_from(
+        &mut self,
+        item_id: &str,
+        source_id: Option<String>,
+        prefs: Option<UserPreferences>,
+        start: StartResume,
         post: &Post,
     ) {
         // 播完之后再播**同一个条目** = 重播：用户的明确操作，必须从 0 开始。
@@ -1154,13 +1180,25 @@ impl Player {
                 }
             },
         };
-        let resume_at = if replay {
-            // 重播不读续播点：起播位置由 `Session::begin` / `OpenRequest` 的
-            // 0 决定，服务端那边也会因为新会话的第一个 `Started` 重新开始。
-            Duration::ZERO
-        } else {
-            resume_position_for_item(&item, &prefs)
+        let (resume_at, reason) = match start {
+            // 调用方给的当前位置优先：重试时用户已经播到别处，不能退回存储里的续播点。
+            StartResume::At(position) => (position, "current"),
+            StartResume::FromStart => (Duration::ZERO, "replay-from-start"),
+            StartResume::Auto if replay => {
+                // 重播不读续播点：起播位置由 `Session::begin` / `OpenRequest` 的
+                // 0 决定，服务端那边也会因为新会话的第一个 `Started` 重新开始。
+                (Duration::ZERO, "replay-from-start")
+            }
+            StartResume::Auto => (resume_position_for_item(&item, &prefs), "stored"),
         };
+        // 起播位置的来源要能在默认日志里查到（“按了播放却从头开始”这类问题先看这条）。
+        // 只记条目与位置，不记直链 / 令牌。
+        tracing::info!(
+            item = %item_id,
+            resume_at_ms = resume_at.as_millis(),
+            reason,
+            "起播位置"
+        );
         let duration = source.runtime.or(item.runtime);
         self.tracks = TrackSet::from_source(&source);
         let plan = self.selector.reapply(&self.tracks, &prefs);
@@ -1502,13 +1540,13 @@ impl Player {
     /// 到了 EOF（mpv 的 `eof-reached`）。服务端给的 `runtime` 比真实文件长时
     /// （差几十毫秒到几秒都可能），位置永远贴不到 `duration`，而 mpv 又不会再补发
     /// `Ended`——只靠容差就会把“播放停在真实 EOF 的暂停态”当成“没播完”，按播放
-    /// 什么都不发生（复审 🟡2 的“按了没反应”）。
+    /// 什么都不发生。
     ///
     /// 兜底要求引擎报 EOF **且**位置还在那个片尾附近（[`Player::engine_at_eof`]）：
     /// `eof-reached` 是引擎的实时状态，但用户拖走后它可能晚好几秒才翻成 `false`。
     /// 拖动（`Command::Seek`）时引擎侧的 `eof` / `eof_position` **不清**：mpv 在片尾之后
-    /// `eof-reached` 一直是 `true`，seek 到时长不会再发属性通知，清了这条兜底就失效
-    /// （复审 🟡1）；拖回中段由位置守卫拦下来。
+    /// `eof-reached` 一直是 `true`，seek 到时长不会再发属性通知，清了这条兜底就失效；
+    /// 拖回中段由位置守卫拦下来。
     fn at_end_of_media(&self) -> bool {
         match self.session.state() {
             SessionState::Ended => true,
@@ -1525,12 +1563,15 @@ impl Player {
 
     /// 引擎是否报告已经到片尾（`eof-reached`），**并且**当前位置还在那个片尾附近。
     ///
-    /// 只看 `eof-reached` 不够（复审 🟡）：用户从片尾拖回中段后，mpv 的
+    /// 只看 `eof-reached` 不够：用户从片尾拖回中段后，mpv 的
     /// `eof-reached=false` 可能要好几秒才到（网络流），这期间按播放会被判成“停在片尾”
     /// 从 0 重播、吞掉刚做的 seek。引擎在 `eof-reached` 翻成 `true` 时记下了当时的
     /// `time-pos`（[`MpvEngine::eof_position`]），位置明显往回退了就不再算片尾。
     ///
-    /// 引擎没记下片尾位置（`None`）时退回只看 `eof-reached`：宁可多认一次片尾。
+    /// 引擎没记下片尾位置（`None`）时退回按**元数据时长**判断：位置必须在片尾一帧以内
+    /// （[`END_OF_MEDIA_TOLERANCE`]）才算片尾；拿不到 `duration` 就是“不知道”，
+    /// 一律返回 `false`。不能因为“不知道”就把当前暂停当成片尾——那会让中途暂停
+    /// 按播放直接从头重播（播到 277s 按空格回 0 就是这么来的）。
     ///
     /// 借用中（同一拍里重入）读不到就当作“不知道”：宁可少判一次“播完”，
     /// 也不能凭陈旧读数把“片尾前暂停”重播成从 0 开始。
@@ -1541,9 +1582,14 @@ impl Player {
         if host.eof_reached() != Some(true) {
             return false;
         }
-        match host.eof_position() {
-            Some(at) => self.session.position() + END_OF_MEDIA_TOLERANCE >= at,
-            None => true,
+        if let Some(at) = host.eof_position() {
+            return self.session.position() + END_OF_MEDIA_TOLERANCE >= at;
+        }
+        match self.session.duration() {
+            Some(duration) if !duration.is_zero() => {
+                self.session.position() + END_OF_MEDIA_TOLERANCE >= duration
+            }
+            _ => false,
         }
     }
 
@@ -1715,12 +1761,25 @@ impl Player {
                 );
                 return;
             };
-            self.begin(
+            // 重开的位置用**当前会话已经播到的位置**：`begin` 默认会读存储里的
+            // 续播点（上次退出时服务端记的值），直接重跑就会把本次已经播过的一段
+            // 丢掉——用户看到的是“按重试，位置回到很久以前甚至 0”。
+            //
+            // 本次打开还没真的出过画面（`reportable_position() == None`）、或者已经
+            // 停在片尾时不留位置：前者没有可信读数，后者交给 `begin` 的播完规则
+            // （从头重播）。
+            let resume = if self.at_end_of_media() {
+                None
+            } else {
+                self.session.reportable_position()
+            };
+            self.begin_from(
                 start.item_id.as_str(),
                 start.source_id.clone(),
                 // 偏好传 `None`（与 `replay` 一致）：读数据库里的当前值，
                 // 不用起播那一刻的快照。
                 None,
+                resume.map_or(StartResume::Auto, StartResume::At),
                 &post,
             );
             return;
@@ -1757,7 +1816,14 @@ impl Player {
             return;
         };
         let source = Some(target.source_id.as_str().to_owned());
-        self.begin(target.item_id.as_str(), source, None, &post);
+        // 明确“从头重播”：`begin` 的日志据此记下 `reason=replay-from-start`。
+        self.begin_from(
+            target.item_id.as_str(),
+            source,
+            None,
+            StartResume::FromStart,
+            &post,
+        );
     }
 
     /// 退出播放页：先提交一次进度并尽力补发，再停掉引擎与计时器。
@@ -2959,6 +3025,37 @@ mod tests {
             Some("item-1"),
             "重试必须重新起播同一条目"
         );
+    }
+
+    /// 回归（R6-11）：`request` 已经没了时重试，必须从**当前会话的位置**重开，
+    /// 不能退回存储里的续播点。
+    ///
+    /// 修复前这个分支直接重跑 `begin`，续播位置由 `resume_position_for_item` 从
+    /// 服务端 / 缓存重新算：用户已经播到 4:37，重试却从存储的 45:47 起播。
+    #[test]
+    fn retry_without_a_request_resumes_from_the_current_position() {
+        let (_dir, _local, mut player, _runtime, posted) = resume_fixture(true);
+        let post = post_to(&posted);
+
+        player.begin("item-1", None, None, &post);
+        let first = wait_for_open(&posted).expect("首次起播请求");
+        assert_eq!(
+            first.resume_at,
+            Duration::from_secs(2747),
+            "用例前提：首次起播续在 45:47"
+        );
+        player.target = player.pending.take();
+        player.session.handle(EngineEvent::FirstFrame);
+        let played_to = Duration::from_secs(277);
+        assert!(player.session.seek(played_to));
+        // 引擎侧的请求没了：旧实现就是在这里退回去重跑起播的。
+        player.request = None;
+
+        player.retry();
+
+        let reopened = wait_for_open(&posted).expect("重试请求");
+        assert_eq!(reopened.resume_at, played_to, "重试必须保留当前位置");
+        assert_eq!(player.session.position(), played_to);
     }
 
     /// 取直链失败时 `wait_for_resume_at` 必须**立刻**把引擎错误抛出来。
@@ -5131,6 +5228,56 @@ mod tests {
             player.session_seq > first_seq,
             "重播是新会话（代号递增，{} 应大于 {first_seq}）",
             player.session_seq
+        );
+    }
+
+    /// 回归（R6-11）：会话在 277s 暂停、引擎残留 `eof-reached=true` 却没记下片尾
+    /// 位置时，按播放只继续播，不能重开新会话从 0 开始。
+    ///
+    /// 修复前 `engine_at_eof` 在 `eof_position() == None` 时直接返回 `true`，于是任何
+    /// “引擎侧残留 EOF、但会话只是中途暂停”的情形都被当成播完：按 Space 走到
+    /// `replay()` → 新会话 + 位置 0，用户看到的是“按暂停，位置回 0 继续播”。
+    #[test]
+    fn paused_midway_with_an_unlocated_engine_eof_keeps_its_position() {
+        let (_dir, _local, mut player, _runtime, posted) = resume_fixture(true);
+        let post = post_to(&posted);
+
+        player.begin("item-1", None, None, &post);
+        wait_for_open(&posted).expect("首次起播请求");
+        player.target = player.pending.take();
+        player.session.handle(EngineEvent::FirstFrame);
+        // 播到 4:37（277s）后暂停。
+        let paused_at = Duration::from_secs(277);
+        assert!(player.session.seek(paused_at));
+        assert!(player.session.pause());
+        // 引擎侧残留 `eof-reached=true`，但没有记下片尾位置（`eof_position == None`）。
+        player.host.borrow_mut().set_engine_eof_for_test(true, None);
+        assert!(
+            !player.at_end_of_media(),
+            "位置在 4:37、离片尾很远，不能因为读不到 eof_position 就当播完"
+        );
+        let seq = player.session_seq;
+
+        player.set_playing(true);
+
+        assert_eq!(player.session.state(), SessionState::Playing);
+        assert_eq!(player.session.position(), paused_at, "继续播不重置位置");
+        assert_eq!(player.session_seq, seq, "继续播不是新会话");
+        let queued = posted
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert_eq!(queued.len(), 0, "不能发出新的 open 请求");
+        let trace = Arc::clone(&player.host.borrow().trace);
+        let trace = trace
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert!(
+            trace.iter().any(|entry| entry == "play"),
+            "应当给引擎发 play：{trace:?}"
+        );
+        assert!(
+            !trace.iter().any(|entry| entry.starts_with("open:")),
+            "不能重新起播：{trace:?}"
         );
     }
 

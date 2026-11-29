@@ -241,6 +241,16 @@ NOVA_LOG=debug nova-desktop      # 或 info / warn（默认）
 NOVA_LOG=warn,nova_playback_mpv=debug nova-desktop
 ```
 
+mpv 自己的日志按**它自己的级别**落地（`worker::log_level_for`）：`fatal` → `error`、
+`error` / `warn` → `warn`、`info` → `debug`、`v` / `debug` / `trace` → `trace`。
+`EngineOptions::log_level` 默认只要 `warn` 及以上，所以默认日志（`NOVA_LOG=warn`）里
+就能看到 mpv 的解码 / 网络报错原文（文本已脱敏，不含直链 / 令牌）；要看到更多就把
+`NOVA_LOG` 调到 `debug` / `trace` 并配合 `EngineOptions::log_level` 调低。
+
+起播位置的决定有一条 **info**（`起播位置`）：`item`、`resume_at_ms` 与 `reason`——
+`stored`（服务端 / 缓存里的续播点）、`current`（重试保留当前会话的位置）、
+`replay-from-start`（播完重播，固定 0）。排查“按了播放却从头开始”先看这一条。
+
 退出 / 换片时的进度日志（`crates/nova-app/src/player/{mod,sink}.rs` 与 `ui.rs` 的后台收尾）。
 退出播放**不在界面线程等上报**，一条链路分几段（都是 debug 级，带 `item` 与
 `elapsed_ms`，不含 URL / 令牌）：

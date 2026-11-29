@@ -254,6 +254,65 @@ fn space_toggles_playback_and_volume_keys_step_by_five_percent() {
     assert_eq!(app.ui().get_player().volume_text.as_str(), "静音");
 }
 
+/// 回归（R6-11）：暂停在中途、菜单展开、控制层隐藏这三种状态下按 `Space` 都只切换
+/// 暂停，绝不走起播路径（`on_play` 一次都不能响）。
+///
+/// 界面这一层的证据就是串口回调：旧行为里宿主把“引擎残留 `eof-reached`”当成播完，
+/// 于是界面的每次暂停都变成一次重播（新会话 + 位置 0），表现为 `on_play` 被调。
+#[test]
+fn space_only_toggles_pause_in_every_control_state() {
+    let app = player_app();
+    let restarts = Rc::new(RefCell::new(Vec::new()));
+    {
+        let restarts = restarts.clone();
+        app.on_play(move |item| restarts.borrow_mut().push(item.to_owned()));
+    }
+    let states = Rc::new(RefCell::new(Vec::new()));
+    {
+        let states = states.clone();
+        app.on_player_play_pause(move |playing| states.borrow_mut().push(playing));
+    }
+
+    // 1) 暂停在中途，控制层可见。
+    app.set_player(&player_view().with_playing(false));
+    press(&app, Key::Space);
+    assert_eq!(states.borrow().as_slice(), &[true], "暂停时按空格 = 继续播");
+
+    // 2) 菜单展开（字幕菜单）时按空格。
+    press_text(&app, "s");
+    assert!(
+        app.ui().get_player().subtitle_menu_open,
+        "用例前提：字幕菜单已展开"
+    );
+    press(&app, Key::Space);
+    assert_eq!(
+        states.borrow().as_slice(),
+        &[true, false],
+        "菜单展开时按空格 = 暂停"
+    );
+
+    // 3) 控制层已隐藏（3 秒无输入）。
+    app.set_player(&player_view());
+    app.tick_player(Duration::from_secs(4));
+    assert!(
+        !app.ui().get_player().controls_visible,
+        "用例前提：控制层已隐藏"
+    );
+    press(&app, Key::Space);
+    assert_eq!(
+        states.borrow().as_slice(),
+        &[true, false, false],
+        "控制层隐藏时按空格 = 暂停"
+    );
+
+    assert!(
+        restarts.borrow().is_empty(),
+        "按空格不能重开播放：{:?}",
+        restarts.borrow()
+    );
+    assert_eq!(app.page(), Page::Player, "不能离开播放页");
+}
+
 /// 菜单展开时 `Esc` / `Backspace` **先收菜单**，再按一次才退出播放；
 /// 退出播放（含点「返回」直接退）时菜单状态必须复位。
 ///
