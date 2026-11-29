@@ -310,3 +310,204 @@ fn home_with_long_rows() -> HomeView {
         .collect();
     home
 }
+
+// ---- 详情页选集面板的剧照窗口（一季 200 集只请求视口附近那几行）----
+
+/// 200 集的季：剧照只按「可见行 ± 预取行」请求，滚到底部才轮到最后几集。
+///
+/// 修复前 `DetailView::image_keys()` 把整季 200 张剧照一次性塞进
+/// `ImageScope::Detail`，打开一季就是 200 个下载请求（这里用上报的窗口长度断言）。
+#[test]
+fn detail_episode_thumbnails_follow_the_visible_window() {
+    let app = app_1280x800();
+    let mut view = common::series_detail_view();
+    view.seasons = vec![
+        common::season_row("s1-1", "第 1 季", 200),
+        common::season_row("s1-2", "第 2 季", 2),
+    ];
+    view.episodes = (0..200)
+        .map(|index| {
+            common::episode_row(
+                &format!("s1-e{index:03}"),
+                &(index + 1).to_string(),
+                &format!("第 {} 集", index + 1),
+            )
+        })
+        .collect();
+    let seen: Rc<RefCell<Vec<Vec<ImageKey>>>> = Rc::new(RefCell::new(Vec::new()));
+    {
+        let seen = Rc::clone(&seen);
+        app.on_detail_images(move |keys| seen.borrow_mut().push(keys.to_vec()));
+    }
+    app.set_detail(&view);
+    app.open_detail("s1");
+    app.ui().show().expect("显示窗口");
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(400));
+
+    let head = seen
+        .borrow()
+        .last()
+        .cloned()
+        .expect("详情页落地后必须上报集图片窗口");
+    // 海报 + 背景图恒在集合里；剧照最多「可见 ~5 行 + 上下各 3 行预取」。
+    let max_thumbs = 5 + 2 * 3 + 1;
+    assert!(
+        head.iter().any(|key| key == &ImageKey::poster("s1")),
+        "海报必须在请求集合里：{head:?}"
+    );
+    let head_thumbs = head
+        .iter()
+        .filter(|key| key.kind == nova_ui::ImageKind::Thumb)
+        .count();
+    assert!(
+        head_thumbs <= max_thumbs,
+        "打开 200 集的季最多请求可见行 + 预取行（≤ {max_thumbs} 张，实际 {head_thumbs} 张）；\
+         修复前这里是 200 张"
+    );
+    assert!(
+        !head.contains(&ImageKey::thumb("s1-e199")),
+        "最后几集还在屏幕之外，不该被请求"
+    );
+
+    // 滚到底部：最后几集的剧照进入窗口。
+    for _ in 0..120 {
+        wheel(&app, W / 2.0, H / 2.0, -360.0);
+    }
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(200));
+    let tail = seen.borrow().last().cloned().expect("滚动后必须重新上报");
+    assert!(
+        app.ui().get_detail_scroll_y() < 0.0,
+        "前提：页面真的滚下去了"
+    );
+    assert!(
+        tail.contains(&ImageKey::thumb("s1-e199")),
+        "滚到底部后最后一集必须在请求集合里"
+    );
+    assert!(
+        !tail.contains(&ImageKey::thumb("s1-e000")),
+        "开头那几集早就滚出视口，不该还在请求集合里"
+    );
+    assert!(
+        tail.iter()
+            .filter(|key| key.kind == nova_ui::ImageKind::Thumb)
+            .count()
+            <= max_thumbs,
+        "滚动过程中每次也只请求可见行 + 预取行：{tail:?}"
+    );
+}
+
+/// 键盘 ↓ 换集时窗口跟着走：焦点那一集的剧照进入请求集合。
+#[test]
+fn detail_window_follows_keyboard_focus() {
+    let app = app_1280x800();
+    let mut view = common::series_detail_view();
+    view.seasons = vec![common::season_row("s1-1", "第 1 季", 200)];
+    view.episodes = (0..200)
+        .map(|index| {
+            common::episode_row(
+                &format!("s1-e{index:03}"),
+                &(index + 1).to_string(),
+                &format!("第 {} 集", index + 1),
+            )
+        })
+        .collect();
+    let seen: Rc<RefCell<Vec<Vec<ImageKey>>>> = Rc::new(RefCell::new(Vec::new()));
+    {
+        let seen = Rc::clone(&seen);
+        app.on_detail_images(move |keys| seen.borrow_mut().push(keys.to_vec()));
+    }
+    app.set_detail(&view);
+    app.open_detail("s1");
+    app.ui().show().expect("显示窗口");
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(400));
+
+    // 单季没有季选择器：第一次 ↓ 就进第一集，再走几集。
+    let base = app.ui().get_detail_episode_base() as usize;
+    assert_eq!(base, 1, "单季时季选择器不存在");
+    press_n(&app, Key::DownArrow, 1 + 8);
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(200));
+    let focused = app.focus_index();
+    assert!(focused > base, "焦点必须真的进到集行里");
+    let keys = seen
+        .borrow()
+        .last()
+        .cloned()
+        .expect("键盘移动后必须重新上报");
+    let episode = focused - base;
+    assert!(
+        keys.contains(&ImageKey::thumb(format!("s1-e{episode:03}"))),
+        "焦点那一集（第 {episode} 集）的剧照必须在请求集合里：{keys:?}"
+    );
+}
+
+/// 切季：上报的剧照窗口整个换成新一季，旧季的剧照不再被请求。
+#[test]
+fn switching_seasons_reports_only_the_new_season_thumbnails() {
+    let app = app_1280x800();
+    let mut first = common::series_detail_view();
+    first.seasons = vec![
+        common::season_row("s1-1", "第 1 季", 3),
+        common::season_row("s1-2", "第 2 季", 200),
+    ];
+    first.episodes = (0..3)
+        .map(|index| {
+            common::episode_row(&format!("s1-e{index}"), &(index + 1).to_string(), "第一季")
+        })
+        .collect();
+    let mut second = first.clone();
+    second.selected_season = 1;
+    second.episodes = (0..200)
+        .map(|index| {
+            common::episode_row(
+                &format!("s2-e{index:03}"),
+                &(index + 1).to_string(),
+                &format!("第 {} 集", index + 1),
+            )
+        })
+        .collect();
+    let seen: Rc<RefCell<Vec<Vec<ImageKey>>>> = Rc::new(RefCell::new(Vec::new()));
+    {
+        let seen = Rc::clone(&seen);
+        app.on_detail_images(move |keys| seen.borrow_mut().push(keys.to_vec()));
+    }
+    app.set_detail(&first);
+    app.open_detail("s1");
+    app.ui().show().expect("显示窗口");
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(400));
+    assert!(
+        seen.borrow()
+            .iter()
+            .flatten()
+            .any(|key| key == &ImageKey::thumb("s1-e1")),
+        "前提：第一季的三张剧照都上报过"
+    );
+
+    app.set_detail(&second);
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(400));
+    let tail = seen.borrow().last().cloned().expect("切季后必须重新上报");
+    let thumbs: Vec<&str> = tail
+        .iter()
+        .filter(|key| key.kind == nova_ui::ImageKind::Thumb)
+        .map(|key| key.item_id.as_str())
+        .collect();
+    assert!(
+        !thumbs.iter().any(|id| id.starts_with("s1-e")),
+        "切季后旧季的剧照不能再出现在请求集合里：{thumbs:?}"
+    );
+    assert!(
+        thumbs.iter().any(|id| id.starts_with("s2-e")),
+        "新一季可见窗口里的剧照要请求：{thumbs:?}"
+    );
+    assert!(
+        thumbs.len() <= 12,
+        "切季后也只请求新一季的可见行 + 预取行（实际 {} 张；修复前整季 200 张）",
+        thumbs.len()
+    );
+}
+
+/// 按 `n` 次方向键。
+fn press_n(app: &App, key: Key, n: usize) {
+    for _ in 0..n {
+        press(app, key);
+    }
+}

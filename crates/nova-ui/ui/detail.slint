@@ -28,6 +28,9 @@ export component DetailPage inherits Rectangle {
     callback scrape-rematch();
     // 署名行里的链接（有来源页的那几行）：点是打开浏览器，白名单在上层。
     callback credit-open(string);
+    // 选集面板的可见集窗口 `(first, count)`：Rust 只把它换成图片键去请求剧照。
+    // 一季 200 集时不能一次请求 200 张（见文件末尾「集缩略图的可见窗口」）。
+    callback episode-images(int, int);
 
     // ---- 调试通道：可交互目标（见 docs/ui-architecture.md）----
     // 返回 / 我的列表是页面直接摆放的常驻控件 → 声明式列出；
@@ -73,6 +76,12 @@ export component DetailPage inherits Rectangle {
     // 是否已在「我的列表」：由 Rust 侧根据本地数据库决定（`DetailView.in_my_list`），
     // 界面只负责显示与发回调。以前这里是纯局部 bool，重开详情就归零。
     in property <bool> in-my-list: false;
+    // 页面是否在前台（`app.slint` 传 `page == 2`）：离屏时上报空窗口，把
+    // `ImageScope::Detail` 里的键放掉（与首页各行 `page-active` 同一口径）。
+    in property <bool> page-active: true;
+    // 视图落地一代（Rust 每次 `set_detail` +1）：强制重报一次窗口，即使行区间没变
+    // ——换条目 / 换季 / 从播放页回来都要重新上报（`begin_window` 会去重）。
+    in property <int> image-gen: 0;
     in-out property <bool> drop-open: false;
     // 季选择器是否展开、菜单光标停在哪一季（键盘 ←→/↑↓ 移动，Enter 确认）。
     in-out property <bool> season-open: false;
@@ -168,6 +177,46 @@ export component DetailPage inherits Rectangle {
     out property <length> probe-viewport-h: flick.height;
     out property <length> probe-episode-row-h: Theme.detail-episode-row-height;
     out property <length> probe-episode-thumb-w: Theme.detail-episode-thumb-w;
+
+    // ---- 集缩略图的可见窗口 ----
+    //
+    // 集行本身全部实例化（每行只是一个 Rectangle + 文字，200 行的代价很小），
+    // 但缩略图是 640 宽的剧照：一季 200 集时一次请求 200 张会把下载队列塞满，
+    // 一屏根本用不到。这里按**可见行 ± `episode-prefetch` 行**上报区间，
+    // Rust 只把行号换成 `ImageKey::thumb`（与媒体库网格 / 首页行同一套做法：
+    // 几何在 `.slint`，Rust 不重算布局）。
+    //
+    // 集行是选集面板的最后几个子项，而选集面板又是内容块的最后一块，所以
+    // **末行下沿 = 内容块下沿**；第一行上沿由总高度反推，不用重算标题 / 季选择器
+    // 的高度（它们会随季菜单展开 / 简介行数变化）。
+    property <length> episode-gap: Theme.space-3;
+    property <int> episode-count: root.data.episodes.length;
+    property <length> episode-row-pitch: Theme.detail-episode-row-height + root.episode-gap;
+    property <length> episode-rows-height: root.episode-count == 0 ? 0px
+        : root.episode-count * Theme.detail-episode-row-height
+            + (root.episode-count - 1) * root.episode-gap;
+    property <length> episode-rows-top: body.y + body.height - root.episode-rows-height;
+    property <int> episode-prefetch: 3;
+    property <int> episode-first-visible: root.episode-count == 0 ? 0
+        : clamp(floor((-flick.content-y - root.episode-rows-top) / root.episode-row-pitch)
+            - root.episode-prefetch, 0, root.episode-count - 1);
+    property <int> episode-last-visible: root.episode-count == 0 ? 0
+        : clamp(ceil((-flick.content-y + flick.height - root.episode-rows-top)
+            / root.episode-row-pitch) + root.episode-prefetch, 0, root.episode-count);
+    // 上报口径：页面不在前台时报空窗口（滚动 / 切页 / 切季都会重算）。
+    out property <int> episode-image-first: root.page-active ? root.episode-first-visible : 0;
+    out property <int> episode-image-count: root.page-active
+        ? max(0, root.episode-last-visible - root.episode-first-visible) : 0;
+
+    function report-episode-images() {
+        root.episode-images(root.episode-image-first, root.episode-image-count);
+    }
+    changed episode-image-first => { root.report-episode-images(); }
+    changed episode-image-count => { root.report-episode-images(); }
+    // 视图落地：行区间可能没变（电影 / 同一季重贴），但上层可能在离屏时释放过
+    // 这个 scope，必须重报一次。
+    changed image-gen => { root.report-episode-images(); }
+    changed page-active => { root.report-episode-images(); }
 
     flick := Flickable {
         width: parent.width;
@@ -877,7 +926,9 @@ export component DetailPage inherits Rectangle {
                 episodes := VerticalLayout {
                     width: parent.width;
                     height: self.preferred-height;
-                    spacing: Theme.space-3;
+                    // 行距同时用于可见窗口的几何折算（`episode-row-pitch`），只在这里
+                    // 定义一次，避免“布局一个值、窗口另算一个值”。
+                    spacing: root.episode-gap;
                     alignment: start;
 
                     // 区块标题「选集」：官方详情页的区块标题是 32px / 700，这里

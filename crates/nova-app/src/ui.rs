@@ -2802,7 +2802,6 @@ impl Shell {
             let overlay = self.series_overlay(&detail.item_id);
             views::apply_series_to_detail(&mut detail, series, hero.as_ref(), &overlay);
         }
-        let keys = detail.image_keys();
         // 服务端回灌的详情永远把第一个版本标成选中（`detail_from_item` 的行为），
         // 会把用户在版本下拉里选的那个重置掉。这里补回用户的选择。
         if let Some(selected) = self.selected_source.borrow().clone()
@@ -2820,7 +2819,8 @@ impl Shell {
         state.detail = Some(detail);
         state.series = series;
         drop(state);
-        self.request_images(ImageScope::Detail, keys);
+        // 图片由 `.slint` 的可见窗口上报（`set_detail` 推一档代次）：只请求海报 /
+        // 背景图与视口附近那几集的剧照，不再按整季 200 集一次请求。
         self.after_view_applied();
     }
 
@@ -2877,7 +2877,6 @@ impl Shell {
         let hero = self.local.series_hero_play(&item_id);
         let overlay = self.series_overlay(&item_id);
         views::apply_series_to_detail(detail_view, &series, hero.as_ref(), &overlay);
-        let keys = detail_view.image_keys();
         // 切季后焦点**停在季选择器上**（多季时；单季没有选择器，落在第一集）。
         // 不跟着数据跳到第一集：真机上键盘焦点跟走后用户以为还在原处，一按
         // Enter 就误播第一集。选择器滚回视口，`↓` 才进第一集。
@@ -2893,7 +2892,6 @@ impl Shell {
         if multi_season {
             self.app.ui().invoke_scroll_detail_to_season();
         }
-        self.request_images(ImageScope::Detail, keys);
         self.after_view_applied();
     }
 
@@ -2924,7 +2922,6 @@ impl Shell {
         let hero = self.local.series_hero_play(item_id);
         let overlay = self.series_overlay(item_id);
         views::apply_series_to_detail(view, &series, hero.as_ref(), &overlay);
-        let keys = view.image_keys();
         let applied = view.clone();
         self.app.set_detail(&applied);
         {
@@ -2932,7 +2929,6 @@ impl Shell {
             state.series = Some(series);
             state.detail = Some(applied.clone());
         }
-        self.request_images(ImageScope::Detail, keys);
         self.clamp_detail_focus(&applied);
         self.after_view_applied();
         Some(applied)
@@ -3044,27 +3040,10 @@ impl Shell {
         }
         if page != Page::Detail {
             self.images.release_scope(ImageScope::Detail);
-        } else {
-            // 回到详情页（例如从播放页返回）：Detail scope 在离开时被释放了，
-            // 这里重新上报一次当前详情的图（磁盘缓存命中，不重复下载）。
-            // 只在路由里的条目与已持有的详情一致时才报：从首页点开另一部时，
-            // `set_page` 先于 `Shell::open_detail` 取到新详情，这里报旧键是没用的
-            // （新详情落地时 `open_detail` 自己会请求）。
-            let keys = match self.app.current_route() {
-                Some(Route::Detail { item_id }) => self
-                    .state
-                    .borrow()
-                    .detail
-                    .as_ref()
-                    .filter(|detail| detail.item_id == item_id)
-                    .map(DetailView::image_keys)
-                    .unwrap_or_default(),
-                _ => Vec::new(),
-            };
-            if !keys.is_empty() {
-                self.request_images(ImageScope::Detail, keys);
-            }
         }
+        // 回到详情页（例如从播放页返回）：Detail scope 在离开时被释放了，
+        // `nova-ui` 会在 `set_page` 里推一档视图代次，由 `.slint` 按当前滚动位置
+        // 重报可见窗口（海报 / 背景图 + 可见集的剧照，`begin_window` 会去重）。
     }
 
     fn open_detail(&self, item_id: &str) {
@@ -3107,13 +3086,11 @@ impl Shell {
                     let overlay = self.series_overlay(&detail.item_id);
                     views::apply_series_to_detail(&mut detail, series, hero.as_ref(), &overlay);
                 }
-                let keys = detail.image_keys();
                 self.app.set_detail(&detail);
                 let mut state = self.state.borrow_mut();
                 state.detail = Some(detail);
                 state.series = series;
                 drop(state);
-                self.request_images(ImageScope::Detail, keys);
                 self.after_view_applied();
             }
             Ok(None) => {
@@ -3697,6 +3674,16 @@ fn install_callbacks(shell: &Rc<Shell>) {
         shell.app.on_home_images(move |row, first, count| {
             if let Some(shell) = weak.upgrade() {
                 shell.request_home_images(row, first, count);
+            }
+        });
+    }
+    {
+        // 详情页剧照按可见窗口请求：`.slint` 报可见集区间，上层只把行区间换成
+        // 图片键（海报 / 背景图恒在集合里）。
+        let weak = Rc::downgrade(shell);
+        shell.app.on_detail_images(move |keys| {
+            if let Some(shell) = weak.upgrade() {
+                shell.request_images(ImageScope::Detail, keys.to_vec());
             }
         });
     }
@@ -5248,7 +5235,7 @@ mod tests {
     use std::sync::atomic::AtomicU64;
     use std::sync::{Arc, Mutex};
 
-    use nova_ui::{App, AppWindow, Page};
+    use nova_ui::{App, AppWindow, ImageKey, Page};
 
     use nova_core::{
         AuthState, ItemId, Language, MediaItem, MediaKind, ProviderIds, ServerId, ServerInfo,
@@ -5633,6 +5620,122 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(20));
         };
         assert!(requests > 0, "恢复匹配后必须重新发请求");
+    }
+
+    /// 详情页剧照按可见窗口请求：打开一个 200 集的季，只请求视口附近那几行。
+    ///
+    /// 修复前 `Shell::apply_detail` / `show_cached_detail` 把
+    /// `DetailView::image_keys()`（海报 + 背景图 + **整季每一集**的剧照）一次性
+    /// 交给 `ImageScope::Detail`：打开一季就是 200 个下载请求。这里直接数
+    /// `ImageService` 里“已发起”的剧照键。
+    #[test]
+    fn opening_a_200_episode_season_requests_only_the_visible_thumbnails() {
+        init_test_backend();
+        let dir = tempfile::tempdir().expect("临时目录");
+        let server_id = ServerId::new("srv-a");
+        let episodes_on_disk = 200usize;
+        {
+            let db = nova_storage::Database::open(dir.path().join("nova.db")).expect("建库");
+            db.upsert_server(&server_info(), 1).expect("写服务器");
+            let mut series = item("eff-s1", "邪恶力量", "");
+            series.kind = MediaKind::Series;
+            series.parent_id = None;
+            let mut season = item("eff-se1", "第 1 季", "eff-s1");
+            season.kind = MediaKind::Season;
+            season.index_number = Some(1);
+            season.child_count = Some(episodes_on_disk as u32);
+            let episodes: Vec<MediaItem> = (1..=episodes_on_disk)
+                .map(|number| {
+                    let mut episode = item(
+                        &format!("eff-e{number:03}"),
+                        &format!("第 {number} 集"),
+                        "eff-se1",
+                    );
+                    episode.kind = MediaKind::Episode;
+                    episode.index_number = Some(number as u32);
+                    episode
+                })
+                .collect();
+            db.upsert_items(&server_id, &[series, season], 1)
+                .expect("写剧集与季");
+            db.upsert_items(&server_id, &episodes, 1).expect("写集");
+        }
+        let env = crate::env::Env {
+            data_dir: dir.path().to_path_buf(),
+            credentials: crate::env::CredentialMode::Memory,
+        };
+        let local = Arc::new(crate::local::Local::open_with(&env, None, None).expect("打开状态"));
+        let runtime = multi_thread_runtime();
+        let app = Rc::new(App::new_with(AppWindow::new().expect("窗口")));
+        app.ui()
+            .window()
+            .set_size(slint::LogicalSize::new(1280.0, 800.0));
+        let shell = Rc::new(super::Shell::for_test(
+            Rc::clone(&app),
+            Arc::clone(&local),
+            runtime.handle().clone(),
+        ));
+        super::SHELL.with(|slot| *slot.borrow_mut() = Some(Rc::clone(&shell)));
+        super::install_callbacks(&shell);
+
+        app.open_detail("eff-s1");
+        app.ui().show().expect("显示窗口");
+        i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(400));
+
+        let thumbs: Vec<ImageKey> = (1..=episodes_on_disk)
+            .map(|number| ImageKey::thumb(format!("eff-e{number:03}")))
+            .collect();
+        // 「请求集合」= `ImageScope::Detail` 当前的可见窗口并集（`begin_window` 写入，
+        // 与下载成败无关）。修复前这里会是整季 200 张。
+        let requested = || -> Vec<ImageKey> {
+            shell
+                .images
+                .visible_keys()
+                .into_iter()
+                .filter(|key| key.kind == nova_ui::ImageKind::Thumb)
+                .collect()
+        };
+        // 一屏（800 高，集行 150 + 行距 12）约 5 行，上下各预取 3 行 ⇒ ≤ 12 张，
+        // 加一行容差。不是写死的“200 张”。
+        assert!(
+            requested().len() <= 12,
+            "打开 200 集的季最多请求可见行 + 预取行（实际 {} 张；修复前是 200 张）",
+            requested().len()
+        );
+        assert!(
+            !requested().contains(&thumbs[episodes_on_disk - 1]),
+            "最后一集在屏幕之外，不该被请求"
+        );
+
+        // 滚到底部：最后几集的剧照进入窗口、真的发起请求。
+        for _ in 0..160 {
+            shell
+                .app
+                .ui()
+                .window()
+                .dispatch_event(slint::platform::WindowEvent::PointerMoved {
+                    position: slint::LogicalPosition::new(640.0, 400.0),
+                });
+            shell
+                .app
+                .ui()
+                .window()
+                .dispatch_event(slint::platform::WindowEvent::PointerScrolled {
+                    position: slint::LogicalPosition::new(640.0, 400.0),
+                    delta_x: 0.0,
+                    delta_y: -360.0,
+                });
+        }
+        i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(400));
+        assert!(
+            requested().contains(&thumbs[episodes_on_disk - 1]),
+            "滚到底部后最后一集的剧照必须进入请求集合（说明窗口跟着滚动走）"
+        );
+        assert!(
+            requested().len() <= 24,
+            "滚到底部后请求的剧照仍该是视口附近那几行（实际 {} 张）",
+            requested().len()
+        );
     }
 
     /// S3b 复审：重新匹配 / 恢复匹配落地时**也要**忘掉当前的刮削图片键。

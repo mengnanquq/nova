@@ -301,6 +301,9 @@ export component AppWindow inherits Window {
     // 首页某一行（或 hero，`row = -1`）当前可见的图片区间：`(row, first, count)`。
     // 只在区间变化 / 行重新进入视口 / 首页数据更新时发，Rust 据此按可见窗口请求海报。
     callback home-image-window(int, int, int);
+    // 详情页选集面板当前可见的集区间 `(first, count)`：Rust 只请求这一段里的剧照
+    // （一季 200 集时不能一次请求 200 张，见 `detail.slint`）。
+    callback detail-episode-images(int, int);
     // 首页某一行当前的**行内横向滚动**偏移（`CardRow.flick.content-x`）。
     // 只在 `sweep` 要快照 / 写回时被要求上报（行内滚动是 Slint 局部状态，见 home.slint）。
     callback home-row-scroll(int, length);
@@ -636,6 +639,12 @@ export component AppWindow inherits Window {
                 data: root.detail;
                 // 「我的列表」的真实状态来自 Rust（本地数据库），界面不再自己改。
                 in-my-list: root.detail.in-my-list;
+                // 集缩略图的可见窗口：页面在前台 + 每次视图落地一代。
+                page-active: root.page == 2;
+                image-gen: root.detail-image-gen;
+                episode-images(first, count) => {
+                    root.detail-episode-images(first, count);
+                }
                 focus-index <=> root.detail-focus;
                 my-list-toggle => {
                     root.focus-global();
@@ -1027,6 +1036,8 @@ export component AppWindow inherits Window {
     // （调试状态摘要要读；两者都只存在于 .slint 局部状态里）。
     // 下拉状态需要**双向**：Esc 要先收下拉、再按一次才返回（`key-pressed` 里处理）。
     in-out property <bool> detail-drop-open <=> detail-page.drop-open;
+    // 详情页视图落地一代：Rust 每次 `set_detail` +1，`.slint` 据此重报集图片窗口。
+    in-out property <int> detail-image-gen: 0;
     // 季选择器（选集面板）的展开态 / 菜单光标：与 `detail-drop-open` 同理只存在于
     // `.slint`，Rust 需要读写（键盘 Enter 展开、Esc 关闭、←→ 移动光标、扫描恢复）。
     in-out property <bool> detail-season-open <=> detail-page.season-open;

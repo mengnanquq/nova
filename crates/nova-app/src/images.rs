@@ -2095,6 +2095,98 @@ mod tests {
         });
     }
 
+    /// 按 id 前缀计数的下载器（切季测试用）。
+    struct SeasonFetcher {
+        old_calls: AtomicUsize,
+        new_calls: AtomicUsize,
+    }
+
+    impl SeasonFetcher {
+        fn new() -> Self {
+            Self {
+                old_calls: AtomicUsize::new(0),
+                new_calls: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl Fetcher for SeasonFetcher {
+        fn fetch<'a>(&'a self, url: &'a str) -> FetchFuture<'a> {
+            Box::pin(async move {
+                if url.contains("/s1e") {
+                    self.old_calls.fetch_add(1, Ordering::SeqCst);
+                } else {
+                    self.new_calls.fetch_add(1, Ordering::SeqCst);
+                }
+                Ok(PNG_1X1.to_vec())
+            })
+        }
+    }
+
+    /// 切季：旧季**还没开始**的剧照请求在新窗口上报后不再发出（拿到名额前被丢弃）。
+    ///
+    /// 修复前整季 200 张剧照一次进队列：切季后这 200 个任务照样排队、照样下载，
+    /// 新的季要排在它们后面。现在旧季的键不在任何可见窗口里，
+    /// `cancel_if_unwanted` 会在下载前把它们丢掉。
+    #[test]
+    fn switching_seasons_drops_queued_thumbnails_of_the_old_season() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("测试 runtime");
+        runtime.block_on(async {
+            let dir = tempfile::tempdir().expect("临时目录");
+            let mut ids: Vec<String> = (0..200).map(|index| format!("s1e{index:03}")).collect();
+            ids.extend((0..12).map(|index| format!("s2e{index:03}")));
+            let local = local_with_items(dir.path(), &ids);
+            let db = Arc::new(Database::open_in_memory().expect("内存库"));
+            let cache = Arc::new(
+                ImageCache::new(dir.path().join("images"), db, IMAGE_CACHE_BUDGET)
+                    .expect("缓存目录"),
+            );
+            let fetcher = Arc::new(SeasonFetcher::new());
+            let service = Arc::new(ImageService::new(
+                Arc::clone(&cache),
+                fetcher.clone() as Arc<dyn Fetcher>,
+            ));
+            let handle = runtime.handle().clone();
+            let old: Vec<ImageKey> = ids[..200]
+                .iter()
+                .map(|id| ImageKey::thumb(id.clone()))
+                .collect();
+            let new: Vec<ImageKey> = ids[200..]
+                .iter()
+                .map(|id| ImageKey::thumb(id.clone()))
+                .collect();
+
+            // 两次上报都在同一个 tick 内完成（current_thread runtime 只在 await 点轮转），
+            // 所以旧季的任务一张都还没来得及开始下载。
+            service.request_window(&local, ImageScope::Detail, &old, &handle, |_, _| {});
+            service.request_window(&local, ImageScope::Detail, &new, &handle, |_, _| {});
+
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while fetcher.new_calls.load(Ordering::SeqCst) < new.len() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "新一季的剧照应当照常下载（已下载 {} 张）",
+                    fetcher.new_calls.load(Ordering::SeqCst)
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            assert_eq!(
+                fetcher.old_calls.load(Ordering::SeqCst),
+                0,
+                "旧季已经没人要的剧照一张都不该再下载"
+            );
+            for key in &old {
+                assert!(
+                    !service.was_requested(key),
+                    "{key:?} 的「已请求」必须被解除，否则切回这一季时不会重新请求"
+                );
+            }
+        });
+    }
+
     #[test]
     fn leaving_home_discards_queued_prefetch() {
         let runtime = tokio::runtime::Builder::new_multi_thread()

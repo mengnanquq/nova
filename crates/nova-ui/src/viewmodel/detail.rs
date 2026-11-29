@@ -189,10 +189,42 @@ impl DetailView {
         }
     }
 
-    /// 详情页需要的图片键。
+    /// 详情页需要的**全部**图片键：海报 + 背景图 + 当前季每一集的缩略图。
+    ///
+    /// 供快照 / 预取 / “解除匹配后忘掉旧图”这类“一次拿全”的场景用；页面上的
+    /// 实际请求走可见窗口（[`Self::window_image_keys`]），一季 200 集时不会
+    /// 一次请求 200 张剧照。
     pub fn image_keys(&self) -> Vec<ImageKey> {
-        let mut keys = vec![self.poster_key(), self.backdrop_key()];
+        let mut keys = self.static_image_keys();
         keys.extend(self.episodes.iter().map(|episode| episode.thumb.clone()));
+        keys
+    }
+
+    /// 详情页常驻的图片键：海报 + 背景图（不随集窗口变化）。
+    pub fn static_image_keys(&self) -> Vec<ImageKey> {
+        vec![self.poster_key(), self.backdrop_key()]
+    }
+
+    /// 选集面板可见窗口 `[first, first + count)` 内的剧照键。
+    ///
+    /// `first` / `count` 由 `.slint` 侧的可见行几何算出（与媒体库网格同一套
+    /// 口径），越界区间会被夹住。
+    pub fn episode_window_keys(&self, first: usize, count: usize) -> Vec<ImageKey> {
+        let start = first.min(self.episodes.len());
+        let end = start.saturating_add(count).min(self.episodes.len());
+        self.episodes[start..end]
+            .iter()
+            .map(|episode| episode.thumb.clone())
+            .collect()
+    }
+
+    /// 详情页当前要请求的图片键：常驻的海报 / 背景图 + 可见窗口内的剧照。
+    ///
+    /// 整页一次请求这个集合（`ImageScope::Detail`）：海报与背景图必须在集合里，
+    /// 否则 `begin_window` 换窗口时它们会被当成“没人要”的键放掉。
+    pub fn window_image_keys(&self, first: usize, count: usize) -> Vec<ImageKey> {
+        let mut keys = self.static_image_keys();
+        keys.extend(self.episode_window_keys(first, count));
         keys
     }
 

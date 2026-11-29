@@ -104,6 +104,16 @@ CI 的 `tmdb-live` job 只在 master 的 push 上运行，从 GitHub environment
 `scrape_urls_never_reach_the_provider_fetcher`（`nova-scrape://` 不走 `ProviderFetcher`，
 所以不可能带服务器令牌）。
 
+**可见窗口**（首页行 / 媒体库网格 / 详情页选集）的用例：
+
+| 用例 | 钉住什么 |
+|---|---|
+| `nova-ui` `tests/image_window.rs::detail_episode_thumbnails_follow_the_visible_window` | 200 集的季打开时只请求可见行 ± 预取行的剧照（修复前 200 张），滚到底部才请求最后几集 |
+| `nova-ui` `tests/image_window.rs::detail_window_follows_keyboard_focus` | 键盘 `↓` 换集后焦点那一集的剧照进入请求集合 |
+| `nova-ui` `tests/image_window.rs::switching_seasons_reports_only_the_new_season_thumbnails` | 切季后请求集合整个换成新一季，旧季的不再出现 |
+| `nova-app` `ui::tests::opening_a_200_episode_season_requests_only_the_visible_thumbnails` | 走真实 `Shell::open_detail`：`ImageScope::Detail` 的可见集合 ≤ 12 张剧照，滚到底部后最后一集进来 |
+| `nova-app` `images::tests::switching_seasons_drops_queued_thumbnails_of_the_old_season` | 切季后旧季还没开始的剧照请求一张都不再下载，且「已请求」标记被解除 |
+
 依赖方向变了：`nova-app` 现在直接依赖 `nova-scrape`（转换行结构、按目标抓）与 `reqwest`
 （第三方图片的独立客户端）。`nova-storage` 仍然不依赖 `nova-scrape`。
 

@@ -266,6 +266,8 @@ struct Callbacks {
     library_images: Option<ImagesHandler>,
     search_images: Option<ImagesHandler>,
     home_images: Option<RowImagesHandler>,
+    /// 详情页选集面板的可见窗口：窗口内的剧照 + 常驻的海报 / 背景图。
+    detail_images: Option<ImagesHandler>,
     /// 页面切换（上层据此释放离开页面的图片可见窗口）。
     page_changed: Option<PageHandler>,
     connect_server: Option<VoidHandler>,
@@ -1777,6 +1779,10 @@ impl App {
         } else if self.ui.get_detail_focus() != focus as i32 {
             self.ui.set_detail_focus(focus as i32);
         }
+        // 集缩略图按可见窗口请求：每次视图落地都推一档，让 `.slint` 重报窗口——
+        // 换条目 / 换季 / 电影没有集（窗口恒为空）都要重报一次把海报与背景图带上。
+        let next = self.ui.get_detail_image_gen().wrapping_add(1);
+        self.ui.set_detail_image_gen(next);
     }
 
     /// 设置播放页视图并刷新界面。
@@ -2242,6 +2248,14 @@ impl App {
         self.state.borrow_mut().callbacks.home_images = Some(Rc::new(handler));
     }
 
+    /// 详情页选集面板当前可见窗口的图片键（海报 / 背景图 + 可见集的剧照）。
+    ///
+    /// 窗口由 `.slint` 按滚动 / 集行几何算出（可见行 ± 预取行），一季 200 集时
+    /// 只请求视口附近的那几十张；滚动、切季、键盘下移都会重报。
+    pub fn on_detail_images(&self, handler: impl Fn(&[ImageKey]) + 'static) {
+        self.state.borrow_mut().callbacks.detail_images = Some(Rc::new(handler));
+    }
+
     /// 顶栏「设置」入口回调（nova-ui 已经压好路由并切页，上层只需贴视图）。
     pub fn on_settings_open(&self, handler: impl Fn() + 'static) {
         self.state.borrow_mut().callbacks.settings_open = Some(Rc::new(handler));
@@ -2305,6 +2319,25 @@ fn wire(ui: &AppWindow, state: &Rc<RefCell<State>>) {
         ui.on_search_grid_viewport_changed(move || {
             if let Some(ui) = weak.upgrade() {
                 sync_grid_window(&ui, &state, Page::Search);
+            }
+        });
+    }
+    {
+        let state = state.clone();
+        // 详情页选集面板自己按可见行区间上报（行距 / 滚动 / 集行几何在 `.slint`）。
+        ui.on_detail_episode_images(move |first, count| {
+            let first = usize::try_from(first).unwrap_or(0);
+            let count = usize::try_from(count).unwrap_or(0);
+            // 不拿着 state 的 borrow 回调：上层收到后可能重贴详情视图。
+            let (handler, keys) = {
+                let state = state.borrow();
+                (
+                    state.callbacks.detail_images.clone(),
+                    state.detail.window_image_keys(first, count),
+                )
+            };
+            if let Some(handler) = handler {
+                handler(&keys);
             }
         });
     }
@@ -4224,7 +4257,13 @@ fn set_page(ui: &AppWindow, state: &Rc<RefCell<State>>, page: Page) {
                 set_focus(ui, state, Page::Search, index);
                 scroll_focus_into_view(ui, state, Page::Search);
             }
-            Page::Home | Page::Detail | Page::Settings | Page::Player => {}
+            Page::Detail => {
+                // 详情页的可见窗口在离屏时被上层释放过：换回来时推一档视图代次，
+                // 让 `.slint` 重报一次（`begin_window` 会去重，不会重复下载）。
+                let next = ui.get_detail_image_gen().wrapping_add(1);
+                ui.set_detail_image_gen(next);
+            }
+            Page::Home | Page::Settings | Page::Player => {}
         }
         let handler = state.borrow().callbacks.page_changed.clone();
         if let Some(handler) = handler {
