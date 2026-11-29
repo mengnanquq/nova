@@ -275,7 +275,7 @@ async fn jellyfin_flow_from_login_to_progress() {
     provider
         .report_progress(&PlaybackProgress {
             session_seq: 0,
-            play_session_id: None,
+            play_session_id: Some("sess-test".to_owned()),
             item_id: ItemId::new(ITEM_ID),
             source_id: SourceId::new(SOURCE_ID),
             position: Duration::from_millis(490_800),
@@ -471,7 +471,7 @@ async fn sub_items_and_played_progress_stop_the_session() {
 
     let progress = PlaybackProgress {
         session_seq: 0,
-        play_session_id: None,
+        play_session_id: Some("sess-test".to_owned()),
         item_id: ItemId::new(ITEM_ID),
         source_id: SourceId::new(SOURCE_ID),
         position: Duration::from_secs(9816),
@@ -736,7 +736,7 @@ async fn progress_report_carries_pause_state_and_play_method() {
     provider
         .report_progress(&PlaybackProgress {
             session_seq: 0,
-            play_session_id: None,
+            play_session_id: Some("sess-test".to_owned()),
             item_id: ItemId::new(ITEM_ID),
             source_id: SourceId::new(SOURCE_ID),
             position: Duration::from_secs(6000),
@@ -763,7 +763,7 @@ async fn progress_report_carries_pause_state_and_play_method() {
     provider
         .report_progress(&PlaybackProgress {
             session_seq: 0,
-            play_session_id: None,
+            play_session_id: Some("sess-test".to_owned()),
             item_id: ItemId::new(ITEM_ID),
             source_id: SourceId::new(SOURCE_ID),
             position: Duration::from_secs(6100),

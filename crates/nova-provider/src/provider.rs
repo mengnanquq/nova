@@ -184,15 +184,17 @@ pub trait MediaProvider: Send + Sync {
     /// 条目**最近一次** `PlaybackInfo` 给出的服务端会话标识（`PlaySessionId`）。
     ///
     /// player 在起播那一刻（`PlaybackInfo` 刚返回）把它记进**本会话**，随后写进每条
-    /// [`PlaybackProgress::play_session_id`]，上报时原样带回；上报端只在进度没带标识时
-    /// 才回退到这里（旧版本落盘的待发文件）。不能等到发送时再查：同一部片重播（或
-    /// 重试）时会再取一次 `PlaybackInfo`，条目上的记录已被新会话覆盖，旧会话的 `stop`
-    /// 就会带上新会话的标识。
+    /// [`PlaybackProgress::play_session_id`]，上报时原样带回。上报端**不**在发送时回退
+    /// 到这里：进度没带标识就不发（见 `docs/ui-architecture.md`「进度与“继续观看”」）。
+    /// 唯一的调用方是 sink 给**旧版本落盘的**待发项（会话代号 `0`）补标识
+    /// （`sink::Progress::stamp`）：它们没有别的来源。不能等到发送时再查：同一部片重播
+    /// （或重试）时会再取一次 `PlaybackInfo`，条目上的记录已被新会话覆盖，旧会话的
+    /// `stop` 就会带上新会话的标识。
     ///
     /// "最近一次"也意味着它**不是**某个会话的常量：播放期间详情页刷新（`sources()`）
     /// 同样会覆盖它，所以只能当兜底，不能当会话身份。
     ///
-    /// 默认 `None`：不记会话的实现（测试假 provider、离线方言）上报时退回老行为。
+    /// 默认 `None`：不记会话的实现（测试假 provider、离线方言）拿不到兜底标识。
     fn latest_play_session_id(&self, _item: &ItemId) -> Option<String> {
         None
     }

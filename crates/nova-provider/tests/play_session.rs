@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use common::{ITEM_ID, SOURCE_ID, provider};
 use nova_core::{ItemId, PlayMethod, PlaybackProgress, SourceId};
-use nova_provider::{Flavor, MediaProvider};
+use nova_provider::{Flavor, MediaProvider, ProviderError};
 use nova_secrets::{MemoryStore, SecretString};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
@@ -145,16 +145,25 @@ async fn replayed_item_keeps_the_old_play_session_id_on_stop() {
         "重播后旧会话的 stop 必须带旧会话的 PlaySessionId"
     );
 
-    // 兼容：没有携带标识的进度（旧版本落盘的待发文件、`play_session_id` 为 `None`）
-    // 退回"按条目查最近一次"的老行为，而不是干脆不带标识。
-    provider
+    // 没有携带标识的进度（`play_session_id = None`）**不猜**"按条目查最近一次"：
+    // 那是上一次 `PlaybackInfo` 留下的，服务端认不认没有依据。provider 不打发请求，
+    // 打一条 warn 并按不可发报错（sink 把它归为被拒：不重试、不算送达）。
+    let error = provider
         .report_stopped(&progress(0, None))
         .await
-        .expect("没有标识的 stop 也应当成功");
+        .expect_err("没有标识就不发这条上报");
+    assert!(
+        matches!(error, ProviderError::Unsupported(_)),
+        "不可发：{error:?}"
+    );
+    assert!(
+        error.to_string().contains("会话标识"),
+        "错误信息要说清原因: {error}"
+    );
     assert_eq!(
         posted_sessions(&server, "/Sessions/Playing/Stopped").await,
-        [Some("sess-old".to_owned()), Some("sess-new".to_owned())],
-        "没有标识时退回条目上最近一次的会话标识"
+        [Some("sess-old".to_owned())],
+        "没有标识的上报一条都不发（不能带条目上最近一次的标识）"
     );
 }
 

@@ -1725,3 +1725,80 @@ fn an_empty_resume_list_clears_the_whole_order() {
         "空列表 → 全部清成 NULL，退回老顺序"
     );
 }
+
+/// 本地的「未同步续播点」只在下一次同步之前有效：`SQL_UPSERT_ITEM` 只对
+/// `date_created` 做 COALESCE，`resume_ms` 与 payload 整行都换成服务端给的值。
+///
+/// 这是**有意的现行行为**（续播点以服务端为准，见 `docs/ui-architecture.md`
+/// 「进度与"继续观看"」的已知限制）：不带 `PlaySessionId` 的上报会被服务端丢弃，
+/// 本地写下的值永远同步不上去；保护它只会让本地和服务端长期分叉、别的设备也看不到。
+/// 这条测试钉住"会被覆盖"，免得以后有人当成 bug 顺手加 COALESCE。
+#[test]
+fn a_full_sync_overwrites_the_unsynced_local_resume_point() {
+    let db = Database::open_in_memory().expect("内存库");
+    db.upsert_server(&server_info(), 1).expect("服务器");
+    db.upsert_items(
+        &server_id(),
+        &[movie("aaa", Duration::from_secs(600), false)],
+        10,
+    )
+    .expect("写入");
+
+    // 退出播放时没拿到会话标识：player 只把本次位置写进本地缓存
+    // （`cache_unsynced_position` → `Database::update_item_watch_state`），顺带置顶。
+    db.upsert_items(
+        &server_id(),
+        &[movie("zzz", Duration::from_secs(300), false)],
+        20,
+    )
+    .expect("写入");
+    let mut local = movie("aaa", Duration::from_secs(1200), false);
+    local.user_data.played_percentage = Some(20.0);
+    assert!(
+        db.update_item_watch_state(&server_id(), &local)
+            .expect("写本地续播点"),
+        "本地写入要命中这一行"
+    );
+    assert_eq!(
+        db.item(&server_id(), &ItemId::new("aaa"))
+            .expect("读条目")
+            .expect("存在")
+            .user_data
+            .resume_position,
+        Duration::from_secs(1200),
+        "前提：本地续播点是这次的位置"
+    );
+
+    // 下一次整库同步：服务端那边还是旧值（它没收到那次上报）。
+    db.upsert_items(
+        &server_id(),
+        &[movie("aaa", Duration::from_secs(600), false)],
+        30,
+    )
+    .expect("整库同步");
+
+    let back = db
+        .item(&server_id(), &ItemId::new("aaa"))
+        .expect("读条目")
+        .expect("存在");
+    assert_eq!(
+        back.user_data.resume_position,
+        Duration::from_secs(600),
+        "服务端是续播点的权威：整库同步用它的值覆盖本地未同步的位置"
+    );
+    assert_eq!(
+        back.user_data.played_percentage, None,
+        "payload 也是整行覆盖（本地写入的百分比留不住）"
+    );
+    let ids: Vec<String> = db
+        .continue_watching(&server_id(), 30)
+        .expect("继续观看")
+        .into_iter()
+        .map(|entry| entry.id.into_inner())
+        .collect();
+    assert_eq!(
+        ids,
+        vec!["aaa", "zzz"],
+        "`resume_rank` 不在整库同步语句里，置顶顺序要等下一次 Resume 顺序同步才被改写"
+    );
+}

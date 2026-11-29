@@ -734,8 +734,16 @@ hero 按钮行只剩「更多信息」；`pages::app` 的 `hero_slots` 随之变
   续播点。`sink` 的兜底命令 `ExitWithoutReport`（本会话没有标识、直接 `submit_exit`
   的调用方）同样回报 `NotReported`（不是 `Sent`）：走 UI 的同一条“不回拉 + 重建”
   分支（这条兜底没有 player 侧的缓存写入，重建读的就是现有缓存）。
-  局限：下一次与服务端同步（详情刷新 / 下次退出回拉）时这个值会被服务端的旧值覆盖
-  （Emby 会丢弃不带 `PlaySessionId` 的上报，见 `docs/roadmap.md`）。
+  这次写入顺带把条目排到「继续观看」第一条（`update_item_watch_state` 同时把
+  `resume_rank` 写成当前最大值 +1），所以本次运行里首页那一行、详情都看得到它。
+  **已知限制**：本地这个值**只在下一次同步之前有效**——整库同步的 `SQL_UPSERT_ITEM`
+  只对 `date_created` 做 COALESCE，`resume_ms` 与 `payload` 整行换成服务端给的值
+  （服务端没收到那次上报，还是旧值），置顶用的 `resume_rank` 也会在下一次 Resume
+  顺序同步时被服务端顺序改写。**有意不保护**：续播点以服务端为准（见「进度与
+  “继续观看”」一节），不带 `PlaySessionId` 的上报会被 Emby 丢弃（见
+  `docs/roadmap.md`），本地值永远同步不上去；保护它只会让本地和服务端长期分叉，
+  别的设备看到的仍是另一个值。现行行为由 `nova-storage` 的
+  `a_full_sync_overwrites_the_unsynced_local_resume_point` 钉住。
 - **确认送达** → 后台任务 `provider.item(正在播的条目)` 回拉一次，用
   `Local::refresh_item_watch_state` / `Database::update_item_watch_state` **只回填观看
   状态**（`played` / 续播点 / `played_percentage`，后者缺省时**保留缓存旧值**；不整行
@@ -1220,7 +1228,9 @@ hero 上那种深色圆钮（`rgba(22,22,22,.7)` + 描边）**不用于播放器
   记录，入队时查到的是第三个标识，`Exit` 照样关错会话。
   `sink::Progress::stamp` 只给**旧版本落盘的**（会话代号 `0`）进度兜底：它没有别的来源，
   只能退回“按条目查最近一次”（`MediaProvider::latest_play_session_id`）。本进程的会话
-  （代号 `> 0`）绝不走这条路（见下一条）。
+  （代号 `> 0`）绝不走这条路（见下一条）。provider 的上报路径**自己不再查**这一份
+  “最近一次”：连它也查不到时直接打一条 `warn`、不发这条上报，按不可发报错
+  （`ProviderError::Unsupported`，sink 归为被拒：不重试、也不算送达）。
 - 起播前那次刷新有 400ms 上限（`refresh_before_play`）：超时 / 失败时**不猜标识**。
   条目上的“最近一次”属于上一次 `PlaybackInfo`，服务端还认不认它没有任何已验证的依据，
   所以不用它上报。**服务端在 `PlaybackInfo` 里本来就没给标识**（字段为空）也是同一
@@ -1244,8 +1254,9 @@ hero 上那种深色圆钮（`rgba(22,22,22,.7)` + 描边）**不用于播放器
   3. **一直没补到**：不上报任何东西（`ExitOutcome::NotReported`），也**不回拉**；
      本次位置写进本地缓存（没看完只回填续播点；看到片尾则同时 `played` /
      `played_percentage = 100`、续播点清零），本次运行里的续播点是对的，界面照常
-     重建（`PlaybackSettled`）。已知限制：下一次与服务端同步时会被服务端的值覆盖
-     （Emby 会丢弃不带 `PlaySessionId` 的上报，见 `docs/roadmap.md`）。
+     重建（`PlaybackSettled`）。已知限制：这个本地值只在下一次同步之前有效（整库同步
+     会用服务端的 `resume_ms` / payload 覆盖它，详见上一节的「已知限制」；Emby 会丢弃
+     不带 `PlaySessionId` 的上报，见 `docs/roadmap.md`）。
   代价：第 3 种情形下服务端续播点不更新。取直链（`stream_target`）只按已有资源
   拼地址、不取 `PlaybackInfo`，所以补取是拿标识的唯一机会。
   这条降级路径有单测（`player::tests::startup_refresh_timeout_*` 证明走的是 400ms
@@ -1256,6 +1267,8 @@ hero 上那种深色圆钮（`rgba(22,22,22,.7)` + 描边）**不用于播放器
   回来的标识不会落到已结束的会话；`exit_fetches_one_more_*` /
   `exit_without_a_session_id_keeps_this_watch_in_the_local_cache` /
   `exit_without_a_session_id_marks_a_finished_watch_as_played` 证明退出时的两种结果；
+  `exit_without_a_session_id_puts_this_watch_first_in_continue_watching` 证明写进本地
+  的那条同时排到「继续观看」第一条；
   `paused_playback_stops_refetching_and_resuming_restarts_the_backoff` 锁住“暂停期间
   零请求、超过上限停掉排期、恢复后重新开始退避”；
   `submit_exit_without_a_session_id_returns_not_reported` 锁住兜底路径的结果是
@@ -1291,7 +1304,8 @@ hero 上那种深色圆钮（`rgba(22,22,22,.7)` + 描边）**不用于播放器
   清零代号**（上个进程的会话都已结束），所以补发只发 `Progress`、不发 `Started`——否则服务端
   会把已结束的会话记成在播，而之后再也没人 `stop`。服务端会话标识（`play_session_id`）相反是
   **保留**的：它标识"这条进度属于哪个会话"，带着已死会话的标识补发最多被服务端忽略；清掉就会
-  退回"按条目查最近一次"，把旧位置记到一个还活着的新会话上。
+  退回 `sink::Progress::stamp` 的兜底（按条目查最近一次），把旧位置记到一个还活着的新会话上
+  （provider 收到没有标识的进度则根本不发，见「进度与“继续观看”」）。
 - "看完"用剩余时长阈值（`UserPreferences::finished_threshold`），不用百分比。
 - 从详情页进来时，按钮文案与起播位置都走 `resume::resume_position`：续播点
   `>= resume_min_position` 且剩余时长多于 `finished_threshold` 时，文案为"从 12:34 继续"

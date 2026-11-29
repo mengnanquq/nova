@@ -201,8 +201,11 @@ pub struct Provider {
     ///
     /// 上报进度必须带它，否则服务端把上报当成"无媒体信息的会话"直接忽略（实测）。
     /// 由 [`Provider::playback_info`]（`sources()` / `sources_with_session()` 的共同实现）
-    /// 写入；上报时只当作**兼容兜底**：进度里已经带着起播时按会话快照的标识（见
-    /// `PlaybackProgress::play_session_id`），这里只给没有标识的进度用。
+    /// 写入；上报路径**不**读它：进度里已经带着起播时按会话快照的标识（见
+    /// `PlaybackProgress::play_session_id`），没有标识就不发（见
+    /// [`Provider::report_play_session`]）。这里的"最近一次"只留给
+    /// [`MediaProvider::latest_play_session_id`](crate::MediaProvider::latest_play_session_id)
+    /// 给旧版本落盘的待发项补标识（`sink::Progress::stamp`）。
     play_sessions: std::sync::Mutex<std::collections::HashMap<String, String>>,
 }
 
@@ -603,15 +606,26 @@ impl Provider {
 
     /// 上报要带的会话标识。
     ///
-    /// 优先用进度里携带的那一个：它是**起播时**按会话快照的（见 `Player::play_session_id`），同一部片重播时
-    /// 新会话的 `PlaybackInfo` 不会把它改成新会话的标识（旧会话的 `stop` 带新标识，
-    /// 服务端关掉的就是新会话，旧会话一直留着）。没有携带（旧版本落盘的待发文件、
-    /// 没取过 `PlaybackInfo`）才退回"这个条目最近一次"的老行为。
-    fn report_play_session(&self, progress: &PlaybackProgress) -> Option<String> {
-        progress
-            .play_session_id
-            .clone()
-            .or_else(|| self.play_session_for(progress.item_id.as_str()))
+    /// **只认进度里携带的那一个**：它是**起播时**按会话快照的（见
+    /// `Player::play_session_id`），同一部片重播时新会话的 `PlaybackInfo` 不会把它改成
+    /// 新会话的标识（旧会话的 `stop` 带新标识，服务端关掉的就是新会话，旧会话一直留着）。
+    ///
+    /// 没携带时**不猜**"这个条目最近一次"的标识：那是上一次 `PlaybackInfo` 留下的，
+    /// 服务端认不认没有任何已验证的依据。player 保证不会把 `play_session_id = None`
+    /// 交到上报路径（起播拿不到标识时按退避补取，退出时再补取一次，仍然拿不到就
+    /// `ExitOutcome::NotReported`、一条都不发），旧版本落盘的待发项在 sink 侧
+    /// （`Progress::stamp`）就已经补过标识了。走到这里只剩"既没带标识、条目上也查不到
+    /// 会话"：打一条 warn 并按**不可发**返回错误——不发这条上报，也不当成已送达
+    /// （sink 把它归为被拒：不重试、不算送达）。
+    fn report_play_session(&self, progress: &PlaybackProgress) -> Result<String, ProviderError> {
+        progress.play_session_id.clone().ok_or_else(|| {
+            tracing::warn!(
+                item = progress.item_id.as_str(),
+                session_seq = progress.session_seq,
+                "播放进度没有服务端会话标识：这条上报不发"
+            );
+            ProviderError::Unsupported("播放进度缺少服务端会话标识")
+        })
     }
 
     fn url(&self, segments: &[&str], query: &[(&str, &str)]) -> Result<Url, ProviderError> {
@@ -1234,9 +1248,10 @@ impl MediaProvider for Provider {
     }
 
     async fn report_started(&self, progress: &PlaybackProgress) -> Result<(), ProviderError> {
+        let play_session_id = self.report_play_session(progress)?;
         let position_ticks = duration_to_ticks(progress.position);
         let body = ProgressReport {
-            play_session_id: self.report_play_session(progress),
+            play_session_id,
             item_id: progress.item_id.as_str().to_owned(),
             media_source_id: progress.source_id.as_str().to_owned(),
             position_ticks,
@@ -1250,8 +1265,9 @@ impl MediaProvider for Provider {
     }
 
     async fn report_stopped(&self, progress: &PlaybackProgress) -> Result<(), ProviderError> {
+        let play_session_id = self.report_play_session(progress)?;
         let body = ProgressReport {
-            play_session_id: self.report_play_session(progress),
+            play_session_id,
             item_id: progress.item_id.as_str().to_owned(),
             media_source_id: progress.source_id.as_str().to_owned(),
             position_ticks: duration_to_ticks(progress.position),
@@ -1265,8 +1281,9 @@ impl MediaProvider for Provider {
     }
 
     async fn report_progress(&self, progress: &PlaybackProgress) -> Result<(), ProviderError> {
+        let play_session_id = self.report_play_session(progress)?;
         let body = ProgressReport {
-            play_session_id: self.report_play_session(progress),
+            play_session_id,
             item_id: progress.item_id.as_str().to_owned(),
             media_source_id: progress.source_id.as_str().to_owned(),
             position_ticks: duration_to_ticks(progress.position),
@@ -1321,10 +1338,9 @@ impl MediaProvider for Provider {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "PascalCase")]
 struct ProgressReport {
-    /// 没有会话标识时省略：服务端会把它当成"没有媒体信息"的会话而忽略，
-    /// 但发一个空串更糟（有些版本会 400）。
-    #[serde(skip_serializing_if = "Option::is_none")]
-    play_session_id: Option<String>,
+    /// 上报必须带它（[`Provider::report_play_session`] 保证非空）：服务端会丢弃不带
+    /// 标识的上报，发一个空串更糟（有些版本会 400）。
+    play_session_id: String,
     item_id: String,
     media_source_id: String,
     position_ticks: i64,

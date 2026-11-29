@@ -4880,6 +4880,61 @@ mod tests {
         assert!(!item.user_data.played, "只回填续播点，不把这次观看标成已看");
     }
 
+    /// `NotReported` 写本地缓存那条走的是**回拉写入用的同一个函数**
+    /// （`Database::update_item_watch_state`），所以它同时被置顶
+    /// （`resume_rank = MAX + 1`）：「继续观看」的第一条就是这次退出的条目，不用等下一次
+    /// 整库同步。v7 引入 `resume_rank` 之后这个行为自动成立（player 侧不用改），
+    /// 这条测试只是把它钉住。
+    #[test]
+    fn exit_without_a_session_id_puts_this_watch_first_in_continue_watching() {
+        let provider = Arc::new(SessionProvider::new(&[]).stalling().fail_sources(1));
+        let (_dir, local, mut player, runtime, _recorder) =
+            awaiting_session_fixture(Arc::clone(&provider), vec![Duration::from_secs(60)]);
+        let server = local.server_id().expect("服务器");
+        let order = |local: &Local| -> Vec<String> {
+            local
+                .db
+                .continue_watching(&server, 30)
+                .expect("继续观看")
+                .into_iter()
+                .map(|entry| entry.id.into_inner())
+                .collect()
+        };
+
+        // 前提：另一条已经在「继续观看」里，而且本地记账时间比 a 新（旧版的
+        // `updated_at DESC` 会把它排前面）。
+        let mut other = local
+            .db
+            .item(&server, &ItemId::new("b"))
+            .expect("读条目")
+            .expect("条目在缓存里");
+        other.user_data.resume_position = Duration::from_secs(300);
+        local
+            .db
+            .upsert_items(&server, &[other], 3)
+            .expect("写另一条的续播点");
+        assert_eq!(
+            order(&local),
+            vec!["b".to_owned()],
+            "前提：这一条已经在继续观看里"
+        );
+
+        let exit = player
+            .exit(Duration::ZERO)
+            .expect("退出后台流程要交回完成信号");
+        let outcome = runtime.block_on(exit).expect("Exit 结果");
+        assert!(
+            matches!(outcome, ExitOutcome::NotReported),
+            "补不到标识只能不报: {outcome:?}"
+        );
+
+        assert_eq!(
+            order(&local),
+            vec!["a".to_owned(), "b".to_owned()],
+            "本次退出的条目要排到「继续观看」第一条（靠 resume_rank，不靠本地记账时间）"
+        );
+    }
+
     /// R2：本次已经看到片尾（剩余时长 ≤ `finished_threshold`）、又没同步到服务端时，
     /// 本地也要标成已看：`played = true`、`played_percentage = 100`、续播点清零
     /// （与服务端「看完」同口径）。
