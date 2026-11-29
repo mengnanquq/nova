@@ -898,8 +898,8 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use nova_core::{
-        AuthState, ImageSet, ItemId, Language, MediaItem, MediaKind, ServerId, ServerInfo,
-        ServerKind,
+        AuthState, ImageSet, ItemId, Language, MediaItem, MediaKind, ProviderIds, ServerId,
+        ServerInfo, ServerKind,
     };
     use nova_images::ImageCache;
     use nova_storage::Database;
@@ -969,6 +969,7 @@ mod tests {
                 backdrop_tag: Some("btag".to_owned()),
             },
             user_data: nova_core::UserData::default(),
+            provider_ids: ProviderIds::default(),
         }
     }
 

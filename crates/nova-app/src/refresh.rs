@@ -498,8 +498,8 @@ pub async fn local_item_count(local: &Arc<Local>) -> u64 {
 #[cfg(test)]
 mod tests {
     use nova_core::{
-        AuthState, ItemId, Language, MediaItem, MediaKind, ServerId, ServerInfo, ServerKind,
-        UserData,
+        AuthState, ItemId, Language, MediaItem, MediaKind, ProviderIds, ServerId, ServerInfo,
+        ServerKind, UserData,
     };
     use nova_storage::StoredServer;
 
@@ -560,6 +560,7 @@ mod tests {
                 child_count: None,
                 images: nova_core::ImageSet::default(),
                 user_data: UserData::default(),
+                provider_ids: ProviderIds::default(),
             };
             db.upsert_items(&ServerId::new("srv-a"), &[item], 1)
                 .expect("写条目");
@@ -596,8 +597,8 @@ mod tests {
 #[cfg(test)]
 mod paging_tests {
     use nova_core::{
-        AuthState, ImageSet, ItemId, Language, MediaItem, MediaKind, MediaSource, ServerId,
-        ServerInfo, ServerKind, SourceId, UserData,
+        AuthState, ImageSet, ItemId, Language, MediaItem, MediaKind, MediaSource, ProviderIds,
+        ServerId, ServerInfo, ServerKind, SourceId, UserData,
     };
     use nova_provider::{Flavor, Provider, ProviderConfig, RetryPolicy};
     use nova_secrets::{CredentialStore, MemoryStore, SecretString};
@@ -654,6 +655,7 @@ mod paging_tests {
             child_count: None,
             images: ImageSet::default(),
             user_data: UserData::default(),
+            provider_ids: ProviderIds::default(),
         }
     }
 

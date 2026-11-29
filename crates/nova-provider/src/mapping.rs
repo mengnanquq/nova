@@ -29,6 +29,7 @@
 //!   在**单条获取**时明确报 [`ProviderError::InvalidResponse`]，不猜、不崩。
 
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -36,8 +37,8 @@ use url::Url;
 
 use nova_core::{
     AudioDetails, HdrFormat, ImageSet, ItemId, Language, MediaItem, MediaKind, MediaSource,
-    MediaStream, PlayMethod, ServerKind, SourceId, StreamKind, SubtitleDetails, UserData,
-    VideoDetails,
+    MediaStream, PlayMethod, ProviderIds, ServerKind, SourceId, StreamKind, SubtitleDetails,
+    UserData, VideoDetails,
 };
 
 use crate::error::ProviderError;
@@ -302,6 +303,13 @@ pub(crate) struct RawItem {
     pub(crate) user_data: Option<RawUserData>,
     #[serde(default, deserialize_with = "capped_media_sources")]
     pub(crate) media_sources: Vec<RawMediaSource>,
+    /// 外部 id（`ProviderIds`）：TMDB / IMDb / TVDB。
+    ///
+    /// 字典的**键大小写**两家不统一：Jellyfin 写 `Tmdb` / `Imdb` / `Tvdb`，
+    /// 部分 Emby 库写 `TMDB`。所以不能靠 `rename_all`（它管不到 `HashMap` 的键），
+    /// 用下面的 [`RawProviderIds`] 按大小写不敏感匹配。
+    #[serde(default, deserialize_with = "optional_provider_ids")]
+    pub(crate) provider_ids: RawProviderIds,
     #[serde(default)]
     pub(crate) collection_type: Option<String>,
     /// 条目的物理位置类型（`FileSystem` / `Virtual` / `Remote` …）。
@@ -321,6 +329,73 @@ impl RawItem {
         self.location_type
             .as_deref()
             .is_some_and(|value| value.eq_ignore_ascii_case("virtual"))
+    }
+}
+
+/// `ProviderIds` 字典（外部 id：TMDB / IMDb / TVDB）。
+///
+/// 单独一个类型而不直接 `HashMap<String, String>`：键的大小写不可信（`Tmdb` / `TMDB` /
+/// `tmdb` 都见过），值也可能不是字符串（个别插件写数字）。这里按**大小写不敏感**
+/// 归一化成三个固定字段，认不出的键（`TvRage` / `AniList` …）直接忽略，不认识比报错好。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RawProviderIds {
+    pub(crate) tmdb: Option<String>,
+    pub(crate) imdb: Option<String>,
+    pub(crate) tvdb: Option<String>,
+}
+
+/// `ProviderIds` 缺失 / 为 `null` 时退化成空字典。
+fn optional_provider_ids<'de, D>(deserializer: D) -> Result<RawProviderIds, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<RawProviderIds>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+impl<'de> Deserialize<'de> for RawProviderIds {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct IdsVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for IdsVisitor {
+            type Value = RawProviderIds;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("外部 id 字典")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut ids = RawProviderIds::default();
+                while let Some((key, value)) = map.next_entry::<String, serde_json::Value>()? {
+                    // 只收字符串或数字：`null` / 布尔 / 嵌套对象当成“没给”。
+                    let value = match value {
+                        serde_json::Value::String(text) => Some(text),
+                        serde_json::Value::Number(number) => Some(number.to_string()),
+                        _ => None,
+                    }
+                    .map(|text| text.trim().to_owned())
+                    .filter(|text| !text.is_empty());
+                    if value.is_none() {
+                        continue;
+                    }
+                    // 同一种 id 出现两次（`Tmdb` 与 `TMDB`）时保留第一个非空值。
+                    match key.to_ascii_lowercase().as_str() {
+                        "tmdb" => ids.tmdb = ids.tmdb.or(value),
+                        "imdb" => ids.imdb = ids.imdb.or(value),
+                        "tvdb" => ids.tvdb = ids.tvdb.or(value),
+                        _ => {}
+                    }
+                }
+                Ok(ids)
+            }
+        }
+
+        deserializer.deserialize_map(IdsVisitor)
     }
 }
 
@@ -749,6 +824,7 @@ pub(crate) fn map_item(raw: &RawItem, base: &Url) -> Result<MediaItem, ProviderE
         child_count: raw.child_count.and_then(|n| u32::try_from(n).ok()),
         images: map_images(raw, base)?,
         user_data: map_user_data(raw.user_data.as_ref()),
+        provider_ids: map_provider_ids(&raw.provider_ids),
     })
 }
 
@@ -792,6 +868,15 @@ pub(crate) fn map_items(
         }
     }
     items
+}
+
+/// 外部 id：空串 / 空白串一律当“没给”（服务端偶尔写 `""`）。
+pub(crate) fn map_provider_ids(raw: &RawProviderIds) -> ProviderIds {
+    ProviderIds {
+        tmdb: raw.tmdb.clone(),
+        imdb: raw.imdb.clone(),
+        tvdb: raw.tvdb.clone(),
+    }
 }
 
 /// 用户观看状态。
@@ -1337,6 +1422,12 @@ mod tests {
         assert_eq!(item.sort_title, "Blade Runner 2049");
         assert_eq!(item.original_title.as_deref(), Some("Blade Runner 2049"));
         assert_eq!(item.year, Some(2017));
+        assert_eq!(
+            item.provider_ids.tmdb.as_deref(),
+            Some("335984"),
+            "ProviderIds 要映射进 MediaItem::provider_ids"
+        );
+        assert_eq!(item.provider_ids.imdb.as_deref(), Some("tt1856101"));
         assert!(
             item.overview
                 .as_deref()
@@ -1526,6 +1617,9 @@ mod tests {
             item.images.backdrop_tag.as_deref(),
             Some("9f8e7d6c5b4a39281706f5e4d3c2b1a0")
         );
+        // 外部 id：详情接口不带 `Fields` 也会给（Emby / Jellyfin 都如此），集走 Tvdb。
+        assert_eq!(item.provider_ids.tvdb.as_deref(), Some("7661779"));
+        assert_eq!(item.provider_ids.tmdb.as_deref(), Some("1399"));
         // 续播位置 12 分 34 秒 = 754 秒。
         assert_eq!(item.user_data.resume_position, Duration::from_secs(754));
         assert_eq!(item.user_data.play_count, 2);
@@ -1553,6 +1647,14 @@ mod tests {
             vec![Some(2017), Some(2021), Some(2016)]
         );
         assert!(items.iter().all(|item| item.kind == MediaKind::Movie));
+        // 外部 id：`Tmdb`（PascalCase）与 `TMDB`（全大写）都要认，空串不当成 id，
+        // 字段缺失（第三条）就是空——列表响应里这几种形态都真的出现过。
+        assert_eq!(items[0].provider_ids.tmdb.as_deref(), Some("335984"));
+        assert!(items[0].provider_ids.tvdb.is_none(), "空串不算是 id");
+        assert_eq!(items[1].provider_ids.tmdb.as_deref(), Some("438631"));
+        assert_eq!(items[1].provider_ids.imdb.as_deref(), Some("tt1160419"));
+        assert_eq!(items[1].provider_ids.tvdb.as_deref(), Some("105126"));
+        assert!(items[2].provider_ids.is_empty());
         // 带路径前缀的基址也要拼对。
         assert!(
             items[0]
@@ -1562,6 +1664,64 @@ mod tests {
                 .unwrap()
                 .starts_with("https://media.example.com/emby/Items/")
         );
+    }
+
+    /// `ProviderIds` 的三种情形：给了就映射、没给就是空、键的大小写不可信。
+    ///
+    /// 键名字两家不统一（Jellyfin 写 `Tmdb`，有 Emby 库写 `TMDB`），值也可能是空串 /
+    /// 数字。这些都不能让条目丢掉或让映射报错——`ProviderIds` 只是额外信息。
+    #[test]
+    fn provider_ids_are_case_insensitive_and_optional() {
+        let cases = [
+            // 标准 PascalCase。
+            (
+                r#"{"Id":"m1","Type":"Movie","ProviderIds":{"Tmdb":"335984","Imdb":"tt1856101","Tvdb":"12345"}}"#,
+                [Some("335984"), Some("tt1856101"), Some("12345")],
+            ),
+            // 全大写（部分 Emby 库）。
+            (
+                r#"{"Id":"m2","Type":"Movie","ProviderIds":{"TMDB":"438631","IMDB":"tt1160419","TVDB":"105126"}}"#,
+                [Some("438631"), Some("tt1160419"), Some("105126")],
+            ),
+            // 小写。
+            (
+                r#"{"Id":"m3","Type":"Movie","ProviderIds":{"tmdb":"693134","imdb":"","tvdb":"  "}}"#,
+                [Some("693134"), None, None],
+            ),
+            // 整个字段缺失。
+            (r#"{"Id":"m4","Type":"Movie"}"#, [None, None, None]),
+            // 空字典 / null。
+            (
+                r#"{"Id":"m5","Type":"Movie","ProviderIds":{}}"#,
+                [None, None, None],
+            ),
+            (
+                r#"{"Id":"m6","Type":"Movie","ProviderIds":null}"#,
+                [None, None, None],
+            ),
+        ];
+        for (json, expected) in cases {
+            let raw: RawItem =
+                serde_json::from_str(json).unwrap_or_else(|e| panic!("{json} 应当能解析：{e}"));
+            let item = map_item(&raw, &base()).unwrap_or_else(|e| panic!("{json} 应当能映射：{e}"));
+            assert_eq!(item.provider_ids.tmdb.as_deref(), expected[0], "{json}");
+            assert_eq!(item.provider_ids.imdb.as_deref(), expected[1], "{json}");
+            assert_eq!(item.provider_ids.tvdb.as_deref(), expected[2], "{json}");
+        }
+
+        // 不认识的键、非字符串值、重复的大小写变体都不能让整条失败。
+        let raw: RawItem = serde_json::from_str(
+            r#"{"Id":"m7","Type":"Movie","ProviderIds":{"TvRage":"9999","Tmdb":335984,"TMDB":"111","Imdb":{"bad":true}}}"#,
+        )
+        .expect("未知键 / 数字值 / 嵌套值都不该让条目解析失败");
+        let item = map_item(&raw, &base()).expect("应当能映射");
+        assert_eq!(
+            item.provider_ids.tmdb.as_deref(),
+            Some("335984"),
+            "数字也当 id（转成字符串），并且保留第一个出现的"
+        );
+        assert!(item.provider_ids.imdb.is_none(), "嵌套对象当“没给”");
+        assert!(item.provider_ids.tvdb.is_none());
     }
 
     #[test]

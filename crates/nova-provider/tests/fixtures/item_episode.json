@@ -11,6 +11,10 @@
   "SeriesName": "海滨旅馆",
   "SeasonName": "第一季",
   "Overview": "开业第一天，旅馆迎来了第一位客人。",
+  "ProviderIds": {
+    "Tvdb": "7661779",
+    "Tmdb": "1399"
+  },
   "IsFolder": false,
   "MediaType": "Video",
   "ImageTags": {

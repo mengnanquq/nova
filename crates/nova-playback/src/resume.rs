@@ -72,7 +72,7 @@ fn format_position(position: Duration) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nova_core::{ImageSet, ItemId, MediaKind};
+    use nova_core::{ImageSet, ItemId, MediaKind, ProviderIds};
 
     fn prefs() -> UserPreferences {
         UserPreferences::default()
@@ -192,6 +192,7 @@ mod tests {
             child_count: None,
             images: ImageSet::default(),
             user_data: user(false, resume_secs),
+            provider_ids: ProviderIds::default(),
         };
 
         assert_eq!(

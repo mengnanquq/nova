@@ -90,6 +90,34 @@ pub struct UserData {
     pub played_percentage: Option<f32>,
 }
 
+/// 服务端给出的**外部 id**（`ProviderIds`：TMDB / IMDb / TVDB）。
+///
+/// 这是服务端自己的元数据，不是 Nova 的去向判断：它标明「这一条在外部站点上是哪部片」，
+/// 用来匹配 / 显示，不参与可见性。
+///
+/// 三个字段都是 `Option`：服务端只给它在元数据里抓到的那些（只配了 IMDb 抓取器就没有
+/// `Tmdb`），整体缺失时保持 [`ProviderIds::default`]——所以旧 payload（没有
+/// `provider_ids` 这个键）能照常反序列化，不需要迁移数据库。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderIds {
+    /// TMDB id。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tmdb: Option<String>,
+    /// IMDb id（`tt` 开头）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub imdb: Option<String>,
+    /// TVDB id（剧集 / 集常用）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tvdb: Option<String>,
+}
+
+impl ProviderIds {
+    /// 三个 id 一个都没有。
+    pub fn is_empty(&self) -> bool {
+        self.tmdb.is_none() && self.imdb.is_none() && self.tvdb.is_none()
+    }
+}
+
 /// 统一的媒体条目。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MediaItem {
@@ -131,6 +159,12 @@ pub struct MediaItem {
     pub images: ImageSet,
     /// 用户观看状态。
     pub user_data: UserData,
+    /// 服务端给出的外部 id（TMDB / IMDb / TVDB）。
+    ///
+    /// `#[serde(default)]`：旧 payload 里没有这个键，反序列化必须照常成功
+    /// （`items` 表把整个结构塞进 `payload` 列，加字段不迁移数据库）。
+    #[serde(default)]
+    pub provider_ids: ProviderIds,
 }
 
 impl MediaItem {
@@ -208,7 +242,61 @@ mod tests {
                 resume_position: resume,
                 ..UserData::default()
             },
+            provider_ids: ProviderIds::default(),
         }
+    }
+
+    /// 旧 payload（没有 `provider_ids` 这个键）必须照常反序列化。
+    ///
+    /// `items.payload` 存的是整个 [`MediaItem`]，所以像「给条目加字段」这种改动
+    /// **一层迁移都不做**：老行由 `#[serde(default)]` 兑底成 [`ProviderIds::default`]，
+    /// 刷新后自然写上新值。
+    #[test]
+    fn deserializes_legacy_payload_without_provider_ids() {
+        let legacy = r#"{
+            "id": "6489",
+            "kind": "movie",
+            "title": "哆啦A梦：大雄与翼之勇者",
+            "sort_title": "哆啦A梦：大雄与翼之勇者",
+            "original_title": null,
+            "year": 2001,
+            "overview": null,
+            "genres": [],
+            "runtime": null,
+            "parent_id": null,
+            "index_number": null,
+            "index_number_end": null,
+            "child_count": null,
+            "images": {
+                "poster": null,
+                "backdrop": null,
+                "logo": null,
+                "thumb": null
+            },
+            "user_data": {
+                "played": false,
+                "resume_position": { "secs": 0, "nanos": 0 },
+                "play_count": 0,
+                "favorite": false
+            }
+        }"#;
+        let item: MediaItem = serde_json::from_str(legacy).expect("旧 payload 必须能解析");
+        assert_eq!(item.title, "哆啦A梦：大雄与翼之勇者");
+        assert!(item.provider_ids.is_empty(), "缺字段时默认为空");
+        assert!(item.provider_ids.tmdb.is_none());
+
+        // 新 payload 带 id：往返不丢，且空的 id 不占体积（skip_serializing_if）。
+        let mut item = item;
+        item.provider_ids = ProviderIds {
+            tmdb: Some("162".to_owned()),
+            imdb: Some("tt0297993".to_owned()),
+            tvdb: None,
+        };
+        let json = serde_json::to_string(&item).expect("应当能序列化");
+        assert!(json.contains("\"provider_ids\""), "{json}");
+        assert!(!json.contains("tvdb"), "空的 id 不写进 payload：{json}");
+        let back: MediaItem = serde_json::from_str(&json).expect("应当能解析");
+        assert_eq!(back, item);
     }
 
     #[test]

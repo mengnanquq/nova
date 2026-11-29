@@ -28,7 +28,7 @@ mod track_selection;
 
 pub use ids::{ItemId, ServerId, SourceId};
 pub use language::Language;
-pub use media::{ImageSet, MediaItem, MediaKind, UserData};
+pub use media::{ImageSet, MediaItem, MediaKind, ProviderIds, UserData};
 pub use playback::{PlayMethod, PlaybackProgress, PlaybackSession, PlaybackStatus};
 pub use prefs::{SubtitleMode, Theme, UserPreferences};
 pub use server::{AuthState, ServerInfo, ServerKind};

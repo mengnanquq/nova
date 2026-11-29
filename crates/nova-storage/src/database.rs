@@ -182,7 +182,7 @@ fn read_user_version(conn: &Connection) -> rusqlite::Result<i64> {
 
 #[cfg(test)]
 mod tests {
-    use nova_core::{ImageSet, ItemId, MediaItem, MediaKind, ServerId, UserData};
+    use nova_core::{ImageSet, ItemId, MediaItem, MediaKind, ProviderIds, ServerId, UserData};
     use rusqlite::params;
 
     use super::*;
@@ -229,6 +229,7 @@ mod tests {
                 resume_position: std::time::Duration::from_secs(600),
                 ..UserData::default()
             },
+            provider_ids: ProviderIds::default(),
         };
         db.upsert_items(&server.id, &[item], 1).expect("写条目");
         // 直接破坏 payload：下一次回拉解码失败。
@@ -261,6 +262,7 @@ mod tests {
                 resume_position: std::time::Duration::ZERO,
                 ..UserData::default()
             },
+            provider_ids: ProviderIds::default(),
         };
         fresh.user_data.played_percentage = None;
 
@@ -323,6 +325,7 @@ mod tests {
                 resume_position: std::time::Duration::from_secs(600),
                 ..UserData::default()
             },
+            provider_ids: ProviderIds::default(),
         };
         db.upsert_items(&server.id, std::slice::from_ref(&cached), 7)
             .expect("写条目");
@@ -350,6 +353,7 @@ mod tests {
                 played_percentage: None,
                 ..UserData::default()
             },
+            provider_ids: ProviderIds::default(),
         };
         fresh.user_data.played_percentage = Some(92.0);
 
@@ -420,6 +424,7 @@ mod tests {
             child_count: None,
             images: ImageSet::default(),
             user_data: UserData::default(),
+            provider_ids: ProviderIds::default(),
         };
         db.upsert_items(&server.id, &[item], 1).expect("写条目");
         let after_upsert = db.content_generation();
@@ -454,6 +459,7 @@ mod tests {
             child_count: None,
             images: ImageSet::default(),
             user_data: UserData::default(),
+            provider_ids: ProviderIds::default(),
         };
         {
             // 手工做一个 v2 库（v1 + v2 的 DDL + user_version=2），写入要保住的旧数据。

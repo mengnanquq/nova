@@ -12,8 +12,8 @@ use std::time::Duration;
 
 use nova_cli::{App, CredentialMode, Env, run_in};
 use nova_core::{
-    AuthState, ImageSet, ItemId, Language, MediaItem, MediaKind, ServerId, ServerInfo, ServerKind,
-    UserData, UserPreferences,
+    AuthState, ImageSet, ItemId, Language, MediaItem, MediaKind, ProviderIds, ServerId, ServerInfo,
+    ServerKind, UserData, UserPreferences,
 };
 
 const SERVER_ID: &str = "srv-cli-info";
@@ -71,6 +71,7 @@ fn played_item_with_mid_resume_point() -> MediaItem {
             favorite: false,
             played_percentage: None,
         },
+        provider_ids: ProviderIds::default(),
     }
 }
 

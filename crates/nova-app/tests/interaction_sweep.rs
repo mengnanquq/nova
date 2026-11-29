@@ -28,8 +28,8 @@ use nova_app::env::{CredentialMode, Env};
 use nova_app::ui::{PlayerAudio, restore_player_audio};
 use nova_app::views::LibrarySort;
 use nova_core::{
-    AuthState, ImageSet, ItemId, Language, MediaItem, MediaKind, ServerId, ServerInfo, ServerKind,
-    UserData,
+    AuthState, ImageSet, ItemId, Language, MediaItem, MediaKind, ProviderIds, ServerId, ServerInfo,
+    ServerKind, UserData,
 };
 use nova_provider::Library;
 use nova_storage::Database;
@@ -117,6 +117,7 @@ fn movie(id: &str, title: &str, year: u16, progress: u64) -> MediaItem {
             favorite: false,
             played_percentage: None,
         },
+        provider_ids: ProviderIds::default(),
     }
 }
 

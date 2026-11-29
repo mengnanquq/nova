@@ -14,7 +14,7 @@
 use std::time::Duration;
 
 use nova_app::views::{detail_from_item, player_from_item};
-use nova_core::{ImageSet, ItemId, MediaItem, MediaKind, UserData, UserPreferences};
+use nova_core::{ImageSet, ItemId, MediaItem, MediaKind, ProviderIds, UserData, UserPreferences};
 use nova_playback::{resume_label, resume_position_for_item};
 
 fn item(played: bool, resume_secs: u64, runtime_secs: u64) -> MediaItem {
@@ -39,6 +39,7 @@ fn item(played: bool, resume_secs: u64, runtime_secs: u64) -> MediaItem {
             resume_position: Duration::from_secs(resume_secs),
             ..UserData::default()
         },
+        provider_ids: ProviderIds::default(),
     }
 }
 

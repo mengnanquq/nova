@@ -4212,8 +4212,8 @@ mod tests {
     use nova_ui::{App, AppWindow, Page};
 
     use nova_core::{
-        AuthState, ItemId, Language, MediaItem, MediaKind, ServerId, ServerInfo, ServerKind,
-        UserData,
+        AuthState, ItemId, Language, MediaItem, MediaKind, ProviderIds, ServerId, ServerInfo,
+        ServerKind, UserData,
     };
     use nova_provider::{ChildrenReport, Library, MediaProvider};
 
@@ -7490,6 +7490,7 @@ mod tests {
             child_count: None,
             images: nova_core::ImageSet::default(),
             user_data: UserData::default(),
+            provider_ids: ProviderIds::default(),
         }
     }
 

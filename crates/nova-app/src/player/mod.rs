@@ -2211,7 +2211,7 @@ fn pick_source(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nova_core::{MediaSource, SourceId};
+    use nova_core::{MediaSource, ProviderIds, SourceId};
     use nova_playback::{ManualClock, ProgressSink, ReportError};
 
     fn source(id: &str) -> MediaSource {
@@ -2367,6 +2367,7 @@ mod tests {
                     resume_position: Duration::from_secs(2747),
                     ..nova_core::UserData::default()
                 },
+                provider_ids: ProviderIds::default(),
             };
             db.upsert_items(&server.id, &[item.clone(), second_item()], 2)
                 .expect("写条目");
@@ -2436,6 +2437,7 @@ mod tests {
                 resume_position: Duration::from_secs(1800),
                 ..nova_core::UserData::default()
             },
+            provider_ids: ProviderIds::default(),
         }
     }
 
@@ -2763,6 +2765,7 @@ mod tests {
                 child_count: None,
                 images: nova_core::ImageSet::default(),
                 user_data: nova_core::UserData::default(),
+                provider_ids: ProviderIds::default(),
             };
             db.upsert_items(&server_id, &[item], 2).expect("写条目");
             let source = nova_core::MediaSource {
@@ -3211,6 +3214,7 @@ mod tests {
                     child_count: None,
                     images: nova_core::ImageSet::default(),
                     user_data: nova_core::UserData::default(),
+                    provider_ids: ProviderIds::default(),
                 })
                 .collect();
             db.upsert_items(&server.id, &items, 2).expect("写条目");
@@ -3548,6 +3552,7 @@ mod tests {
             child_count: None,
             images: nova_core::ImageSet::default(),
             user_data: nova_core::UserData::default(),
+            provider_ids: ProviderIds::default(),
         }
     }
 

@@ -13,6 +13,10 @@
   "Type": "Movie",
   "ParentId": "f1e2d3c4b5a69788796a5b4c3d2e1f00",
   "Genres": ["剧情", "科幻"],
+  "ProviderIds": {
+    "Tmdb": "335984",
+    "Imdb": "tt1856101"
+  },
   "SortName": "Blade Runner 2049",
   "OriginalTitle": "Blade Runner 2049",
   "Overview": "复制人 K 在追查一桩旧案时，发现了一个足以改变人类与复制人关系的事实。",

@@ -962,9 +962,23 @@ impl MediaProvider for Provider {
         // 整页条目的 `ProductionYear` 都是 `null`（详情接口才会无条件带上），
         // 结果本地缓存几千条里只有点开过详情的几条有年份 →「发行年份从新到旧」
         // 排序退化成标题序。加上它之后同一接口立刻返回年份（已用真实服务器验证）。
+        //
+        // `Overview` / `ProviderIds` 同理，**列表接口必须显式请求**：两者都是
+        // `ItemFields` 枚举的合法成员（Jellyfin OpenAPI `components.schemas.ItemFields`），
+        // 但服务端不会默认带上。真机证据（Emby 4.x，7324 部电影 + 2500 部剧集，
+        // 走完整的整库刷新而不是只看一页）：
+        // - 不加 `Overview`：全库简介非空 **0 条**（电影 / 剧集都是 0），只有点开过
+        //   详情的几条有简介；加上之后 7318/7324 部电影、2500/2500 部剧集有简介
+        //   （剩下 6 部是服务端本身就没写简介）；
+        // - 不加 `ProviderIds`：`provider_ids` 一条都没有；加上之后 7320/7324 部电影
+        //   有 TMDB id、2500/2500 部剧集有 TMDB id（列表是这个字段的唯一大面积来源，
+        //   详情接口只负责补单条）。
+        //
+        // 注意别把 `RunTimeTicks` 加进来：它**不**在 `ItemFields` 枚举里，服务端静默
+        // 忽略（这也是为什么列表里的时长一直是 `None`）。加字段前先确认它在枚举里。
         params.push((
             "Fields".to_owned(),
-            "MediaSources,ChildCount,ProductionYear".to_owned(),
+            "MediaSources,ChildCount,ProductionYear,Overview,ProviderIds".to_owned(),
         ));
         if let Some(start) = query.start {
             params.push(("StartIndex".to_owned(), start.to_string()));
@@ -1023,7 +1037,9 @@ impl MediaProvider for Provider {
                 //
                 // `Overview` 是选集面板的集简介：不请求时 `children()` 回来的集
                 // `Overview` 恒为 `null`（实测 Emby），面板上只能显示集标题。
-                ("Fields", "ChildCount,ProductionYear,Overview"),
+                // `ProviderIds` 与 `items()` 同理：列表类端点不请求就不给
+                // （理由与枚举依据见 `items()` 里 `Fields` 的注释）。
+                ("Fields", "ChildCount,ProductionYear,Overview,ProviderIds"),
             ],
         )?;
         let response: RawItemsResponse = self.get_json(url).await?;

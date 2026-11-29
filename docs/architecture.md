@@ -153,6 +153,51 @@ TLS：`reqwest` 使用 `rustls-tls-native-roots`，默认校验证书与主机�
 | 图片缓存 | 文件系统，按内容哈希命名 | 有容量上限与 LRU 淘汰 |
 | 凭证 | 系统凭证存储 | 不落 SQLite，不落日志 |
 
+### 整库刷新请求哪些字段（`Fields`）
+
+`items()`（整库刷新，每页 200 条）和 `children()`（季 / 集）都是**列表类**端点，
+服务端默认只给一部分字段，想要的必须写进 `Fields=`：
+
+| 端点 | `Fields` |
+|---|---|
+| `GET /Users/{id}/Items`（`items()`） | `MediaSources,ChildCount,ProductionYear,Overview,ProviderIds` |
+| `GET /Users/{id}/Items?ParentId=…`（`children()`） | `ChildCount,ProductionYear,Overview,ProviderIds` |
+| `GET /Shows/NextUp` / 单条详情 | 详情与 NextUp 本身就是完整 DTO（详情不带 `Fields`），NextUp 只额外要 `Overview` |
+
+为什么要这五个：
+
+- `MediaSources`：资源的 `Size` / `Container` / `MediaStreams`（详情页的规格行）。
+- `ChildCount`：剧集的季数 / 季的集数。
+- `ProductionYear`：不请求时列表整页年份为 `null`（实测 Emby 4.x），「发行年份从新到旧」
+  排序会退化成标题序。
+- `Overview`：不请求时**全库**简介为空——真机实测：修复前本地 7324 部电影 +
+  2500 部剧集里简介非空的 **0 条**（只有点开过详情的几条会单独补齐）；加进 `Fields`
+  之后整页都有。
+- `ProviderIds`：TMDB / IMDb / TVDB 外部 id（`MediaItem::provider_ids`），同样只有
+  显式请求才给；不请求时全库一条都没有。字典的键大小写不可信（Jellyfin 写 `Tmdb`，
+  部分 Emby 库写 `TMDB`），所以映射层按大小写不敏感归一化（`RawProviderIds`）。
+
+两个坑：
+
+1. **不在 `ItemFields` 枚举里的字段会被服务端静默忽略**（例如 `RunTimeTicks`，它不
+   是合法成员，列表里永远拿不到时长；枚举见 Jellyfin OpenAPI 的
+   `components.schemas.ItemFields`）。加字段前先去枚举里确认，不要凭 DTO 字段名猜。
+2. `MediaSources` 虽然能把资源带回来，但列表里 `MediaSources[].RunTimeTicks` 仍然是
+   `null`，时长只有详情 / `PlaybackInfo` 才有。
+
+体积与超时（真机实测，Emby 4.x、7324 部电影 + 2500 部剧集）：单部电影的 payload
+947 B → 1214 B（简介平均 195 字节，外部 id 额外几十字节），全库 `items.payload`
+合计约 +2.6 MB（≈11.96 MB）；一页 200 条约 200–300 KB 响应，远低于 30 秒的单请求
+超时（`DEFAULT_REQUEST_TIMEOUT`）。所以分页策略（`ITEMS_PER_PAGE`）、超时、重试都
+不需要改。同一台服务器上整库刷新的耗时：修复前 15 s / 修复后 19 s（同一台机器、
+同一天、同一命令行，单次采样）。
+
+修复后仍为空的部分是**服务端真的没有数据**，不是同步漏字段：6 部电影没有简介、
+4 部电影一个外部 id 都没有、96 部电影 + 1 部剧集没有海报也没有背景图。
+
+`provider_ids` 在 `MediaItem` 上是 `#[serde(default)]`：`items.payload` 存整个结构，
+旧行没有这个键也能反序列化，加字段**不需要数据库迁移**，刷新后自然写上新值。
+
 ### 季 / 集是按需缓存，不是刷新的一部分
 
 列表刷新（`refresh::sync_library`）只拉**媒体库的直接子项**（电影 / 剧集）：季与集

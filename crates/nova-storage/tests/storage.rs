@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use nova_core::{
     AuthState, ImageSet, ItemId, Language, MediaItem, MediaKind, MediaSource, MediaStream,
-    ServerId, ServerInfo, ServerKind, SubtitleMode, UserPreferences,
+    ProviderIds, ServerId, ServerInfo, ServerKind, SubtitleMode, UserPreferences,
 };
 use nova_storage::{CachedImage, Database, StorageError, SyncState};
 use rusqlite::Connection;
@@ -55,6 +55,7 @@ fn item(id: &str, kind: MediaKind, parent: Option<&str>, index: Option<u32>) -> 
             ..ImageSet::default()
         },
         user_data: Default::default(),
+        provider_ids: ProviderIds::default(),
     }
 }
 

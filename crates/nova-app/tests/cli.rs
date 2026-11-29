@@ -10,8 +10,8 @@ use std::path::Path;
 use std::process::Command;
 
 use nova_core::{
-    AuthState, ImageSet, ItemId, Language, MediaItem, MediaKind, ServerId, ServerInfo, ServerKind,
-    UserData,
+    AuthState, ImageSet, ItemId, Language, MediaItem, MediaKind, ProviderIds, ServerId, ServerInfo,
+    ServerKind, UserData,
 };
 use nova_storage::Database;
 
@@ -66,6 +66,7 @@ fn movie(id: &str, title: &str) -> MediaItem {
         child_count: None,
         images: ImageSet::default(),
         user_data: UserData::default(),
+        provider_ids: ProviderIds::default(),
     }
 }
 

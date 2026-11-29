@@ -290,8 +290,8 @@ pub(crate) fn stream_json(stream: &MediaStream) -> Value {
 mod tests {
     use super::*;
     use nova_core::{
-        AudioDetails, ImageSet, ItemId, MediaItem, MediaKind, MediaStream, SourceId, UserData,
-        VideoDetails,
+        AudioDetails, ImageSet, ItemId, MediaItem, MediaKind, MediaStream, ProviderIds, SourceId,
+        UserData, VideoDetails,
     };
     use serde_json::json;
     use std::time::Duration;
@@ -324,6 +324,7 @@ mod tests {
                 favorite: true,
                 played_percentage: None,
             },
+            provider_ids: ProviderIds::default(),
         }
     }
 

@@ -969,8 +969,8 @@ mod tests {
     use std::time::Duration;
 
     use nova_core::{
-        AuthState, ImageSet, ItemId, Language, MediaItem, MediaKind, ServerId, ServerInfo,
-        ServerKind, UserData, UserPreferences,
+        AuthState, ImageSet, ItemId, Language, MediaItem, MediaKind, ProviderIds, ServerId,
+        ServerInfo, ServerKind, UserData, UserPreferences,
     };
     use nova_storage::{Database, StoredServer};
 
@@ -1011,6 +1011,7 @@ mod tests {
                 favorite: false,
                 played_percentage: None,
             },
+            provider_ids: ProviderIds::default(),
         }
     }
 

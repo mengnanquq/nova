@@ -90,9 +90,12 @@ async fn jellyfin_flow_from_login_to_progress() {
         .and(query_param("Recursive", "true"))
         .and(query_param("SortBy", "PremiereDate"))
         .and(query_param("SortOrder", "Ascending"))
+        // 列表接口必须**显式**请求 `Overview` / `ProviderIds`：不请求时服务端
+        // （实测 Emby 4.x）返回的简介与外部 id 都是 null，本地几千条只有点开过
+        // 详情的几条有简介（见 `client.rs` 里 `Fields` 的注释）。
         .and(query_param(
             "Fields",
-            "MediaSources,ChildCount,ProductionYear",
+            "MediaSources,ChildCount,ProductionYear,Overview,ProviderIds",
         ))
         .and(common::auth_header("authorization", Some(JELLYFIN_TOKEN)))
         .respond_with(ResponseTemplate::new(200).set_body_json(json_fixture("items_movies")))
@@ -124,6 +127,38 @@ async fn jellyfin_flow_from_login_to_progress() {
         Some("d41d8cd98f00b204e9800998ecf8427e"),
         "列表响应里的 ImageTags 要映射成版本标记"
     );
+    // 外部 id：键的大写形式不同（`Tmdb` / `TMDB`）都要认出来，空串不当成 id，
+    // 整个字段缺失时退化为空（不报错、不丢条目）。
+    assert_eq!(
+        page.items[0].provider_ids.tmdb.as_deref(),
+        Some("335984"),
+        "ProviderIds.Tmdb 要映射进 MediaItem::provider_ids"
+    );
+    assert_eq!(
+        page.items[0].provider_ids.imdb.as_deref(),
+        Some("tt1856101")
+    );
+    assert!(
+        page.items[0].provider_ids.tvdb.is_none(),
+        "空串不能当成 id：{:?}",
+        page.items[0].provider_ids
+    );
+    assert_eq!(
+        page.items[1].provider_ids.tmdb.as_deref(),
+        Some("438631"),
+        "大写键 `TMDB` 与 `Tmdb` 等价"
+    );
+    assert_eq!(
+        page.items[1].provider_ids.imdb.as_deref(),
+        Some("tt1160419"),
+        "大写键 `IMDB` 与 `Imdb` 等价"
+    );
+    assert_eq!(page.items[1].provider_ids.tvdb.as_deref(), Some("105126"));
+    assert!(
+        page.items[2].provider_ids.is_empty(),
+        "响应里没有 ProviderIds 时为空，不能报错：{:?}",
+        page.items[2].provider_ids
+    );
     assert!(
         !page.has_more(),
         "40 + 3 已经越过报告的总数 4，不该谎称还有下一页"
@@ -144,6 +179,12 @@ async fn jellyfin_flow_from_login_to_progress() {
         .expect("应当能取到条目");
     assert_eq!(item.kind, MediaKind::Movie);
     assert_eq!(item.runtime, Some(Duration::from_secs(9816)));
+    assert_eq!(
+        item.provider_ids.tmdb.as_deref(),
+        Some("335984"),
+        "详情接口（不带 Fields）本来就返回 ProviderIds"
+    );
+    assert_eq!(item.provider_ids.imdb.as_deref(), Some("tt1856101"));
     assert_eq!(item.user_data.play_count, 1);
     assert!(item.images.poster.is_some());
     assert_eq!(
@@ -292,7 +333,10 @@ async fn sub_items_and_played_progress_stop_the_session() {
         .and(query_param("Recursive", "false"))
         .and(query_param("SortBy", "ParentIndexNumber,IndexNumber"))
         // 选集面板的集简介：不请求 `Overview` 时 `children()` 回来的集简介恒为 null。
-        .and(query_param("Fields", "ChildCount,ProductionYear,Overview"))
+        .and(query_param(
+            "Fields",
+            "ChildCount,ProductionYear,Overview,ProviderIds",
+        ))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "Items": [json_fixture("item_episode")],
             "TotalRecordCount": 1,
@@ -313,6 +357,11 @@ async fn sub_items_and_played_progress_stop_the_session() {
         children[0].overview.as_deref(),
         Some("开业第一天，旅馆迎来了第一位客人。"),
         "`Fields` 加上 Overview 之后集简介要进模型（选集面板的集简介）"
+    );
+    assert_eq!(
+        children[0].provider_ids.tvdb.as_deref(),
+        Some("7661779"),
+        "`Fields` 加上 ProviderIds 之后集的外部 id 要进模型"
     );
     assert_eq!(
         children[0].parent_id.as_ref().map(ItemId::as_str),
@@ -760,7 +809,10 @@ async fn children_drop_virtual_items_and_keep_played_percentage() {
         .and(path(format!("/Users/{USER_ID}/Items")))
         .and(query_param("ParentId", SEASON_ID))
         .and(query_param("Recursive", "false"))
-        .and(query_param("Fields", "ChildCount,ProductionYear,Overview"))
+        .and(query_param(
+            "Fields",
+            "ChildCount,ProductionYear,Overview,ProviderIds",
+        ))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "Items": [
                 {

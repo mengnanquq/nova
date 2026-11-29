@@ -1120,7 +1120,8 @@ fn library_from_stored(library: nova_storage::StoredLibrary) -> Library {
 #[cfg(test)]
 mod tests {
     use nova_core::{
-        AuthState, ImageSet, Language, MediaItem, MediaKind, ServerId, ServerInfo, UserData,
+        AuthState, ImageSet, Language, MediaItem, MediaKind, ProviderIds, ServerId, ServerInfo,
+        UserData,
     };
 
     use super::*;
@@ -1165,6 +1166,7 @@ mod tests {
             child_count: None,
             images: ImageSet::default(),
             user_data: UserData::default(),
+            provider_ids: ProviderIds::default(),
         }
     }
 
