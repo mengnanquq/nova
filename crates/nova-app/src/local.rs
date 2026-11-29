@@ -1105,6 +1105,17 @@ impl Local {
         Ok(())
     }
 
+    /// 把服务端「继续观看」的顺序写进缓存（见 [`Database::set_resume_order`]）。
+    ///
+    /// 返回更新行数；没有服务器时是空操作。顺序只影响「继续观看」一行，
+    /// 不碰 `updated_at` / `date_created`，也不改变任何条目的库归属。
+    pub fn set_resume_order(&self, ordered: &[nova_core::ItemId]) -> Result<usize, AppError> {
+        let Some(server) = self.server() else {
+            return Ok(0);
+        };
+        Ok(self.db.set_resume_order(&server.info.id, ordered)?)
+    }
+
     /// 写搜索结果条目（幂等批量）。
     ///
     /// 与 [`Local::cache_items`]（列表刷新，媒体库归属的权威来源）的区别：搜索结果里

@@ -90,9 +90,11 @@ pub struct UserData {
     pub played_percentage: Option<f32>,
     /// 服务端记录的**最近播放时间**（`LastPlayedDate`，unix 秒）。
     ///
-    /// 「继续观看」按它倒序（最近看的在前）。以前那一行借用了 `items.updated_at`
-    /// （本地写库时间），整库同步后所有条目同一秒，顺序就退化成标题序。
-    /// 没有这个字段（没播过 / 旧 payload）时为 `None`，排在后面。
+    /// 只有单条详情端点稳定给这个字段；列表 / Resume 响应里它是 `null`（真机实测
+    /// Emby 4.x），所以「继续观看」的**顺序不按它排**，而是按服务端 Resume 的顺序
+    /// 编号（见 `nova-storage` 的 `resume_rank`）。这里保留它是为了不丢掉详情已经
+    /// 拿到的播放时间（播放回拉时会写进 `items.last_played_at`）。
+    /// 没有这个字段（没播过 / 旧 payload）时为 `None`。
     #[serde(default)]
     pub last_played_date: Option<i64>,
 }

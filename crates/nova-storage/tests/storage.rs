@@ -273,44 +273,54 @@ fn continue_watching_matches_is_in_progress_semantics() {
     }
 }
 
-/// 「继续观看」按服务端的 `LastPlayedDate` 倒序，不按本地写库时间。
+/// 「继续观看」按服务端 Resume 的顺序（`resume_rank`）排；整库同步之后顺序不变。
 ///
-/// 修复前这一行的 SQL 是 `ORDER BY updated_at DESC, sort_title`：整库同步后所有
-/// 条目同一秒，顺序退化成标题序（这里的标题顺序与播放时间顺序**故意相反**）。
+/// 修复前这一行按 `last_played_date` 分块排序：列表接口把这个字段冲成 null 之后
+/// 顺序退化成标题序；而「有日期 / 没日期」两块之间还会倒挂。
 #[test]
-fn continue_watching_is_ordered_by_last_played_date() {
+fn continue_watching_follows_the_server_resume_order_across_a_full_sync() {
     let db = Database::open_in_memory().expect("内存库");
     db.upsert_server(&server_info(), 1).expect("服务器");
 
-    let mut aaa_old = movie("aaa", Duration::from_secs(600), false);
-    aaa_old.title = "AAA".into();
-    aaa_old.sort_title = "AAA".into();
-    aaa_old.user_data.last_played_date = Some(1_700_000_000);
-    let mut zzz_new = movie("zzz", Duration::from_secs(600), false);
-    zzz_new.title = "ZZZ".into();
-    zzz_new.sort_title = "ZZZ".into();
-    zzz_new.user_data.last_played_date = Some(1_700_000_900);
-    // 没有播放时间的：排在后面（`None` 不是最小值）。
-    let mut mmm_unknown = movie("mmm", Duration::from_secs(600), false);
-    mmm_unknown.title = "MMM".into();
-    mmm_unknown.sort_title = "MMM".into();
-    mmm_unknown.user_data.last_played_date = None;
-
-    // 分三次写入，写库时间与播放时间顺序**相反**：按 updated_at 排会得到 aaa, zzz。
-    db.upsert_items(&server_id(), &[aaa_old], 10).expect("写入");
-    db.upsert_items(&server_id(), &[zzz_new], 20).expect("写入");
-    db.upsert_items(&server_id(), &[mmm_unknown], 30)
+    // 标题顺序（AAA, ZZZ）与服务端顺序（zzz 最近播放在前）故意相反。
+    let mut aaa = movie("aaa", Duration::from_secs(600), false);
+    aaa.title = "AAA".into();
+    aaa.sort_title = "AAA".into();
+    let mut zzz = movie("zzz", Duration::from_secs(600), false);
+    zzz.title = "ZZZ".into();
+    zzz.sort_title = "ZZZ".into();
+    db.upsert_items(&server_id(), &[aaa, zzz], 10)
         .expect("写入");
-    let ids: Vec<String> = db
-        .continue_watching(&server_id(), 30)
-        .expect("继续观看")
-        .into_iter()
-        .map(|entry| entry.id.into_inner())
-        .collect();
+
+    // 服务端 Resume：zzz 在前，aaa 在后。
+    db.set_resume_order(&server_id(), &[ItemId::new("zzz"), ItemId::new("aaa")])
+        .expect("写顺序");
+
+    let ids = |items: Vec<MediaItem>| -> Vec<String> {
+        items
+            .into_iter()
+            .map(|entry| entry.id.into_inner())
+            .collect()
+    };
     assert_eq!(
-        ids,
-        vec!["zzz", "aaa", "mmm"],
-        "最近播放的在前，没有时间的在后"
+        ids(db.continue_watching(&server_id(), 30).expect("继续观看")),
+        vec!["zzz", "aaa"],
+        "服务端顺序优先于标题 / 本地写库时间"
+    );
+
+    // 整库同步：同一批写入、列表响应没有 LastPlayedDate。
+    let mut aaa_list = movie("aaa", Duration::from_secs(600), false);
+    aaa_list.title = "AAA".into();
+    aaa_list.sort_title = "AAA".into();
+    let mut zzz_list = movie("zzz", Duration::from_secs(600), false);
+    zzz_list.title = "ZZZ".into();
+    zzz_list.sort_title = "ZZZ".into();
+    db.upsert_items(&server_id(), &[aaa_list, zzz_list], 100)
+        .expect("整库同步");
+    assert_eq!(
+        ids(db.continue_watching(&server_id(), 30).expect("继续观看")),
+        vec!["zzz", "aaa"],
+        "整库同步不能把服务端顺序冲掉"
     );
 }
 
@@ -524,7 +534,7 @@ fn migration_is_idempotent_across_opens() {
 
     for _ in 0..3 {
         let db = Database::open(&path).expect("打开");
-        assert_eq!(db.schema_version().expect("版本"), 6);
+        assert_eq!(db.schema_version().expect("版本"), 7);
         db.upsert_server(&server_info(), 1).expect("写入");
     }
 
@@ -533,7 +543,7 @@ fn migration_is_idempotent_across_opens() {
     let version: i64 = conn
         .pragma_query_one(None, "user_version")
         .expect("读取版本");
-    assert_eq!(version, 6);
+    assert_eq!(version, 7);
 
     // 文件库必须走 WAL。
     let journal: String = conn
@@ -559,7 +569,7 @@ fn schema_newer_than_supported_is_rejected() {
             error,
             StorageError::SchemaTooNew {
                 found: 99,
-                supported: 6
+                supported: 7
             }
         ),
         "错误的变体：{error:?}"
@@ -580,7 +590,7 @@ fn migration_failure_rolls_back() {
 
     let error = Database::open(&path).expect_err("迁移应失败");
     assert!(
-        matches!(error, StorageError::Migrate { from: 0, to: 6, .. }),
+        matches!(error, StorageError::Migrate { from: 0, to: 7, .. }),
         "错误的变体：{error:?}"
     );
 
@@ -1529,4 +1539,119 @@ fn child_counts_groups_by_parent_and_filters_kinds() {
         .child_counts(&server_id(), &[], &[MediaKind::Episode])
         .expect("空列表");
     assert!(empty.is_empty());
+}
+
+/// 刚播完的条目要排到「继续观看」最前，并且详情里最新的 `LastPlayedDate` 必须写回缓存。
+///
+/// 修复前 `update_item_watch_state` 只覆盖 `played` / `resume_position`，服务端在详情
+/// 里给的新播放时间被丢掉；排序又只看 `last_played_date`，于是刚播完的片子仍停在
+/// 原来（更旧）的位置。
+#[test]
+fn a_just_played_item_goes_first_and_keeps_the_server_play_time() {
+    let db = Database::open_in_memory().expect("内存库");
+    db.upsert_server(&server_info(), 1).expect("服务器");
+
+    let mut older = movie("aaa", Duration::from_secs(600), false);
+    older.title = "AAA".into();
+    older.sort_title = "AAA".into();
+    older.user_data.last_played_date = Some(1_700_000_000);
+    let mut newer = movie("zzz", Duration::from_secs(600), false);
+    newer.title = "ZZZ".into();
+    newer.sort_title = "ZZZ".into();
+    newer.user_data.last_played_date = Some(1_700_000_900);
+    db.upsert_items(&server_id(), &[older], 10).expect("写入");
+    db.upsert_items(&server_id(), &[newer], 20).expect("写入");
+
+    // 用户刚播完 aaa：服务端回拉的详情给了更新的播放时间与新的续播点。
+    let mut fresh = movie("aaa", Duration::from_secs(700), false);
+    fresh.user_data.last_played_date = Some(1_700_001_000);
+    assert!(
+        db.update_item_watch_state(&server_id(), &fresh)
+            .expect("更新观看状态")
+    );
+
+    let ids: Vec<String> = db
+        .continue_watching(&server_id(), 30)
+        .expect("继续观看")
+        .into_iter()
+        .map(|entry| entry.id.into_inner())
+        .collect();
+    assert_eq!(ids, vec!["aaa", "zzz"], "刚播完的条目排第一");
+
+    let back = db
+        .item(&server_id(), &ItemId::new("aaa"))
+        .expect("读条目")
+        .expect("存在");
+    assert_eq!(
+        back.user_data.last_played_date,
+        Some(1_700_001_000),
+        "详情里最新的 LastPlayedDate 不能丢"
+    );
+}
+
+/// 从没打开过详情的条目（没有播放时间）不能被“打开过详情”的条目永远压住。
+///
+/// 修复前按 `last_played_date` 把条目分成「有日期 / 没日期」两块：哪怕这一条刚刚
+/// 被写进缓存（`updated_at` 更新），只要点开过的那条有日期，它就永远排在前面。
+/// 没有服务端顺序时应当退回**整体的本地记账顺序**，而不是分块。
+#[test]
+fn a_newer_unopened_item_is_not_pushed_below_an_older_opened_one() {
+    let db = Database::open_in_memory().expect("内存库");
+    db.upsert_server(&server_info(), 1).expect("服务器");
+
+    let mut opened = movie("zzz", Duration::from_secs(600), false);
+    opened.title = "ZZZ".into();
+    opened.sort_title = "ZZZ".into();
+    opened.user_data.last_played_date = Some(1_700_000_000);
+    // 先写“打开过详情”的那条（旧的写库时间）。
+    db.upsert_items(&server_id(), &[opened], 10).expect("写入");
+
+    let mut unopened = movie("aaa", Duration::from_secs(600), false);
+    unopened.title = "AAA".into();
+    unopened.sort_title = "AAA".into();
+    // 后写、且没有播放时间：老逻辑里它会因为有日期的那块而排到后面。
+    db.upsert_items(&server_id(), &[unopened], 20)
+        .expect("写入");
+
+    let ids: Vec<String> = db
+        .continue_watching(&server_id(), 30)
+        .expect("继续观看")
+        .into_iter()
+        .map(|entry| entry.id.into_inner())
+        .collect();
+    assert_eq!(
+        ids,
+        vec!["aaa", "zzz"],
+        "没有播放时间的条目按本地记账顺序排，不分块倒挂"
+    );
+}
+
+/// 整库同步（列表响应里 `LastPlayedDate` 是 null）不能把已经拿到的播放时间冲掉。
+#[test]
+fn a_full_sync_does_not_null_the_known_play_time() {
+    let dir = tempfile::tempdir().expect("临时目录");
+    let path = dir.path().join("nova.db");
+    {
+        let db = Database::open(&path).expect("建库");
+        db.upsert_server(&server_info(), 1).expect("服务器");
+        let mut seen = movie("aaa", Duration::from_secs(600), false);
+        seen.user_data.last_played_date = Some(1_700_000_000);
+        db.upsert_items(&server_id(), &[seen], 10).expect("写入");
+
+        // 整库同步：列表接口不给 LastPlayedDate（实测 Emby 4.x 一律 null）。
+        let mut from_list = movie("aaa", Duration::from_secs(600), false);
+        from_list.user_data.last_played_date = None;
+        db.upsert_items(&server_id(), &[from_list], 20)
+            .expect("整库同步");
+    }
+
+    let conn = Connection::open(&path).expect("重开库");
+    let stored: Option<i64> = conn
+        .query_row(
+            "SELECT last_played_at FROM items WHERE server_id = 'server-1' AND id = 'aaa'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("读取 last_played_at");
+    assert_eq!(stored, Some(1_700_000_000), "整库同步不能冲掉播放时间");
 }

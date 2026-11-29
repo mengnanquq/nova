@@ -5,7 +5,8 @@
 //!
 //! 写入时双写：`payload` 列存完整 [`MediaItem`] 的 JSON（读取的唯一来源），
 //! 另外把少量查询/排序需要的字段摊平成列（`kind`、`title`、`sort_title`、`year`、
-//! `runtime_ms`、`parent_id`、`index_number`、`played`、`resume_ms`、`updated_at`）。
+//! `runtime_ms`、`parent_id`、`index_number`、`played`、`resume_ms`、`updated_at`、
+//! `date_created`、`last_played_at`、`resume_rank`）。
 //!
 //! 这样做的收益是双向的：
 //!
@@ -58,6 +59,7 @@ impl Database {
                     codec::encode(item)?,
                     updated_at,
                     item.date_created,
+                    item.user_data.last_played_date,
                 ])?;
             }
         }
@@ -72,10 +74,14 @@ impl Database {
     /// 可改），本地没法复刻，所以退出播放后不自己写续播点：等 `Exit` 上报确认送达，
     /// 再 `item()` 回拉一次，用这个函数写回。
     ///
-    /// **只回填观看状态**（`played` / 续播点 / `played_percentage`）：单条详情响应
-    /// 里缺的字段（`images` / `runtime` / `child_count` / 简介…）不能整行覆盖掉缓存；
-    /// `played_percentage` 为 `None` 时保留旧值。只更新已存在的行；`updated_at` 不动
-    /// （它是「最近添加」的排序键，看一部片不该让它排到最前）。
+    /// **只回填观看状态**（`played` / 续播点 / `played_percentage` /
+    /// `last_played_date`）：单条详情响应里缺的字段（`images` / `runtime` /
+    /// `child_count` / 简介…）不能整行覆盖掉缓存；`played_percentage` 与
+    /// `last_played_date` 为 `None` 时保留旧值。只更新已存在的行；`updated_at` 与
+    /// `date_created` 都不动（「最近添加」的排序键不是本地写库时间）。
+    ///
+    /// 顺序：回拉发生在退出播放之后，所以这条要**排到「继续观看」最前**——把
+    /// `resume_rank` 写成当前最大值 +1（[`schema::SQL_NEXT_RESUME_RANK`]）。
     ///
     /// 读与写在**同一个事务**里（与 [`Database::upsert_items`] 同一写法）：同进程的
     /// 单连接由 `Mutex<Connection>` 串行化，但事务保证 SELECT → 改 payload → UPDATE
@@ -100,9 +106,19 @@ impl Database {
         )?;
         cached.user_data.played = item.user_data.played;
         cached.user_data.resume_position = item.user_data.resume_position;
+        // 详情响应里的 `LastPlayedDate` 是服务端最新的播放时间：以前这里只覆盖
+        // `played` / 续播点，把这个字段连同排序依据一起丢掉了。
+        if item.user_data.last_played_date.is_some() {
+            cached.user_data.last_played_date = item.user_data.last_played_date;
+        }
         if item.user_data.played_percentage.is_some() {
             cached.user_data.played_percentage = item.user_data.played_percentage;
         }
+        let next_rank: i64 = tx.query_row(
+            schema::SQL_NEXT_RESUME_RANK,
+            params![server_id.as_str()],
+            |row| row.get(0),
+        )?;
         let payload = codec::encode(&cached)?;
         let updated = tx.execute(
             schema::SQL_UPDATE_WATCH_STATE,
@@ -116,6 +132,8 @@ impl Database {
                 },
                 codec::millis(Some(cached.user_data.resume_position)),
                 payload,
+                cached.user_data.last_played_date,
+                next_rank,
             ],
         )?;
         tx.commit()?;
@@ -279,13 +297,10 @@ impl Database {
     /// 语义等同于 [`MediaItem::is_in_progress`]，但过滤在 SQL 里完成——
     /// 媒体库可能有几万条条目，不能全表拉出来再筛。
     ///
-    /// 顺序按服务端的**最近播放时间**（`UserData.LastPlayedDate`，即
-    /// [`MediaItem::user_data`] 里的 `last_played_date`）倒序：在 SQL 里排不了，
-    /// 因为它是 payload 里的字段。"继续观看"一行最多几条到几十条，拉出来排没问题。
-    ///
-    /// 没有这个时间的条目（真机实测 Emby 的列表接口不给它，只有详情端点给）**保持
-    /// 基础顺序**（SQL 里的 `updated_at DESC, sort_title`，与 v6 之前一致）：`sort_by`
-    /// 是稳定排序，缺时间的行只会被挤到有时间的行后面，其余相对顺序不变。
+    /// 顺序在 SQL 里定（[`schema::SQL_SELECT_IN_PROGRESS`]）：`resume_rank DESC`，
+    /// 即服务端 `/Users/{id}/Items/Resume` 返回的顺序（最近播放在前）。整库同步
+    /// 不会清掉 `resume_rank`，所以刷新后顺序保持；没有服务端顺序的行退回
+    /// `updated_at DESC, sort_title` 的整体老顺序，**不再**按有没有播放时间分块。
     pub fn continue_watching(
         &self,
         server_id: &ServerId,
@@ -295,20 +310,42 @@ impl Database {
         let mut stmt = conn.prepare(schema::SQL_SELECT_IN_PROGRESS)?;
         let min_ms = codec::seconds(min_seconds).saturating_mul(1000);
         let mut rows = stmt.query(params![server_id.as_str(), min_ms])?;
-        let mut items = read_items(&mut rows)?;
-        // `None` 排最后：直接比 `Option` 会把 `None` 当最小值，`->` 方向就错了。
-        items.sort_by(|left, right| {
-            match (
-                left.user_data.last_played_date,
-                right.user_data.last_played_date,
-            ) {
-                (Some(left), Some(right)) => right.cmp(&left),
-                (Some(_), None) => std::cmp::Ordering::Less,
-                (None, Some(_)) => std::cmp::Ordering::Greater,
-                (None, None) => std::cmp::Ordering::Equal,
+        read_items(&mut rows)
+    }
+
+    /// 把服务端「继续观看」的顺序写进 `resume_rank`（数值越大越靠前），返回更新行数。
+    ///
+    /// `ordered` 是服务端 Resume 列表的原样顺序（最近播放在前）。每次刷新取一个
+    /// 比现有最大值更大的起始编号，让这一批整体落在旧顺序之上：新进入「继续观看」
+    /// 的条目确实比之前那一批更近；批内顺序与服务端逐条一致。列表里已经不在本地
+    /// 缓存中的 id 会被跳过（不做 upsert：列表响应没有 `ParentId`，整行写会破坏
+    /// 库归属），它们会在下一次整库同步 / 打开详情后进来。
+    pub fn set_resume_order(&self, server_id: &ServerId, ordered: &[ItemId]) -> Result<usize> {
+        if ordered.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.conn()?;
+        let tx = conn.transaction()?;
+        let base: i64 = tx.query_row(
+            schema::SQL_NEXT_RESUME_RANK,
+            params![server_id.as_str()],
+            |row| row.get(0),
+        )?;
+        let count = i64::try_from(ordered.len()).unwrap_or(i64::MAX);
+        let mut updated = 0_usize;
+        {
+            let mut stmt = tx.prepare(schema::SQL_SET_RESUME_RANK)?;
+            for (index, id) in ordered.iter().enumerate() {
+                let index = i64::try_from(index).unwrap_or(i64::MAX);
+                let rank = base.saturating_add(count.saturating_sub(1).saturating_sub(index));
+                updated += stmt.execute(params![server_id.as_str(), id.as_str(), rank])?;
             }
-        });
-        Ok(items)
+        }
+        tx.commit()?;
+        if updated > 0 {
+            self.bump_content_generation();
+        }
+        Ok(updated)
     }
 
     /// 跨库的顶层条目，按**加入时间倒序**；只保留 `kinds` 里的类型，最多 `limit` 条。

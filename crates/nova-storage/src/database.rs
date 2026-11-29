@@ -176,6 +176,10 @@ fn migrate(conn: &mut Connection, path: Option<&Path>) -> Result<()> {
         tx.execute_batch(schema::MIGRATION_V6)
             .map_err(|source| StorageError::Migrate { from, to, source })?;
     }
+    if from < 7 {
+        tx.execute_batch(schema::MIGRATION_V7)
+            .map_err(|source| StorageError::Migrate { from, to, source })?;
+    }
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)
         .map_err(|source| StorageError::Migrate { from, to, source })?;
     tx.commit()
@@ -700,7 +704,7 @@ INSERT INTO items (
     /// `upsert_items`（写 14 个参数）会直接报 "table items has no column named
     /// date_created"，`browse_recent` 也会因为 ORDER BY 引用了不存在的列而失败。
     #[test]
-    fn v5_database_is_upgraded_to_v6_and_gets_date_created() {
+    fn v5_database_is_upgraded_to_latest_and_gets_date_created() {
         let dir = tempfile::tempdir().expect("临时目录");
         let path = dir.path().join("nova.db");
         let legacy = MediaItem {
@@ -783,7 +787,7 @@ INSERT INTO items (
 
         let server_id = ServerId::new("srv-old");
         let db = Database::open(&path).expect("打开旧库并升级");
-        assert_eq!(db.schema_version().expect("读版本"), 6);
+        assert_eq!(db.schema_version().expect("读版本"), SCHEMA_VERSION);
         // 旧行照常读出来，入库时间是 NULL（旧 payload 里没有这个字段）。
         let old = db
             .item(&server_id, &ItemId::new("m1"))
@@ -818,7 +822,7 @@ INSERT INTO items (
         // 再次打开幂等。
         drop(db);
         let db = Database::open(&path).expect("再次打开");
-        assert_eq!(db.schema_version().expect("读版本"), 6);
+        assert_eq!(db.schema_version().expect("读版本"), SCHEMA_VERSION);
         assert_eq!(db.item_count(&server_id).expect("条目数"), 2);
     }
 
@@ -895,7 +899,7 @@ INSERT INTO items (
         let server_id = ServerId::new("srv-old");
         let item_id = ItemId::new("m1");
         let db = Database::open(&path).expect("打开旧库并升级");
-        assert_eq!(db.schema_version().expect("读版本"), 6);
+        assert_eq!(db.schema_version().expect("读版本"), SCHEMA_VERSION);
         // 旧数据都在。
         assert_eq!(db.item_count(&server_id).expect("条目数"), 1);
         assert_eq!(db.libraries(&server_id).expect("读媒体库").len(), 1);
@@ -945,7 +949,7 @@ INSERT INTO items (
         // 再次打开幂等：版本不回退、数据不变。
         drop(db);
         let db = Database::open(&path).expect("再次打开");
-        assert_eq!(db.schema_version().expect("读版本"), 6);
+        assert_eq!(db.schema_version().expect("读版本"), SCHEMA_VERSION);
         assert_eq!(db.item_count(&server_id).expect("条目数"), 1);
         assert_eq!(
             db.scrape_rows(&server_id, &item_id)

@@ -135,6 +135,19 @@ pub trait MediaProvider: Send + Sync {
         Err(ProviderError::Unsupported("NextUp"))
     }
 
+    /// 服务端「继续观看」列表，**按最后播放时间倒序**（服务端顺序就是权威顺序）。
+    ///
+    /// Emby / Jellyfin 的 `/Users/{id}/Items/Resume` 默认按 `DatePlayed` 降序返回；
+    /// 但它的列表响应**不带** `UserData.LastPlayedDate`（真机实测 Emby 4.x 一律不给，
+    /// 单条详情端点才给），所以调用方只能拿顺序、拿不到时间戳——刷新时把顺序写进
+    /// 本地（`resume_rank`），「继续观看」按它排。
+    ///
+    /// 默认实现返回空：不支持该端点的 provider（测试假 provider、离线方言）不参与
+    /// 排序，上层保留已有顺序，不会把“没有实现”当成“没有续播”。
+    async fn resume_items(&self, _limit: u32) -> Result<Vec<MediaItem>, ProviderError> {
+        Ok(Vec::new())
+    }
+
     /// 取条目的可播放资源（同一部片的多个版本各算一个）。
     ///
     /// 只要资源时用它；需要**本会话**的服务端会话标识时用

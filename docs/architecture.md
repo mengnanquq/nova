@@ -344,7 +344,9 @@ v5 新增两张表，存客户端刮削（服务端缺海报 / 简介 / 剧照�
 就算传了存储层也会归一化成 0）。
 
 v6 给 `items` 加了 `date_created`（服务端的 `DateCreated`，unix 秒）与索引
-`idx_items_date_created(server_id, date_created)`，并删掉 `idx_items_updated_at`：
+`idx_items_date_created(server_id, date_created)`，并删掉 `idx_items_updated_at`；
+v7 又给「继续观看」加了 `resume_rank`（服务端 Resume 的返回顺序）与 `last_played_at`
+（单条详情给的 `LastPlayedDate`）：
 
 - **`updated_at` 是纯本地记账**（这一行最后一次被写进来的时间），不再是任何用户可见
   的排序键。整库同步在一次调用里写完全库，秒级时间戳全落在同一秒，
@@ -353,14 +355,21 @@ v6 给 `items` 加了 `date_created`（服务端的 `DateCreated`，unix 秒）�
 - 「最近添加」（首页那一行、库页的「最近添加」排序、本地搜索的顺序）改成
   `ORDER BY date_created DESC, sort_title, id`。SQLite 的 `DESC` 把 NULL 排最后，
   所以“服务端没给 / 解析失败”的条目自然落在有时间的条目之后，再用标题兜底保证稳定。
-- 「继续观看」以前也借 `updated_at` 排序，现在优先按服务端的
-  `UserData.LastPlayedDate`（`UserData::last_played_date`）倒序。过滤仍在 SQL
-  （行数不多，排序在 Rust 侧做）；**没有播放时间的条目保持基础顺序**
-  （`updated_at DESC, sort_title`，与 v6 之前一致）排在后面——真机实测 Emby 4.x 的
-  列表接口根本不返回 `LastPlayedDate`（只有单条详情端点给），全部换成新口径会让这一
-  行直接退化成字母序，那是把现在的顺序改坏。
-- 旧行的 `date_created` 是 NULL（旧 payload 里没有这个字段，没法回填），顺序暂时
-  退化为标题序——与升级前的实际表现一致，下一次整库同步就写入真实时间。
+- 「继续观看」的顺序来自**服务端 Resume 列表**（`/Users/{id}/Items/Resume`，实测
+  按 `DatePlayed` 倒序）：刷新时把这个顺序写进 `resume_rank`（数值越大越靠前），
+  首页按 `resume_rank DESC` 排。整库同步不写 `resume_rank`，所以刷新一次顺序不会丢。
+  **不按有没有 `last_played_date` 分块**：Emby 4.x 的列表响应一律不给这个字段
+  （只有单条详情给），按它排会让「打开过详情」的条目永远压在「没打开过」的前面，
+  两块之间还会倒挂。没有服务端顺序的行（旧缓存 / Resume 失败 / 不支持的服务器）
+  退回整体老顺序 `updated_at DESC, sort_title`，`resume_rank IS NULL` 保证有顺序的
+  排在前面；过滤后只剩几十行，排序不需要 `updated_at` 索引。
+- `last_played_at` 只存服务端的真实播放时间：退出播放后回拉的单条详情有最新的
+  `LastPlayedDate`，写进这一列（`payload` 也同步更新），同时把 `resume_rank` 写成
+  当前最大值 +1——刚播完的片不需要等下一次刷新就排到第一。整库同步的列表响应里
+  这个字段是 `null`，`SQL_UPSERT_ITEM` 用 `COALESCE` 保护，不会把已有时间冲掉。
+- 旧行的 `date_created` 是 NULL（旧 payload 里没有这个字段，没法回填）。升级后
+  首次整库同步完成前，「最近添加」暂时按标题排序，同步后恢复。迁移里**不回填**：
+  旧 payload 根本没有这个字段，回填结果注定全是 NULL。
 - 为什么摊平成列而不是 `json_extract(payload, '$.date_created')`：真机库副本
   （9978 行）实测一次排序 18–20ms，加了列之后（走索引）约 5ms，而且每次首页重建都
   要跑一遍。索引只在 `(server_id, date_created)` 上，末尾的 `sort_title, id` 交给

@@ -316,6 +316,55 @@ async fn jellyfin_flow_from_login_to_progress() {
     assert!(debug.contains("jellyfin/srv-1/token"));
 }
 
+/// 「继续观看」的顺序来自服务端 Resume，客户端要按 `DatePlayed` 倒序去问，
+/// 并且**原样保留**返回顺序（不重新排序）。
+#[tokio::test]
+async fn resume_items_are_requested_and_returned_in_date_played_order() {
+    let server = MockServer::start().await;
+    let store = Arc::new(MemoryStore::new());
+    let flavor = Flavor::Jellyfin;
+    let provider = provider_without_retry(&server, flavor, Arc::clone(&store));
+
+    common::mount_login(&server, flavor).await;
+    provider
+        .authenticate("tester", &SecretString::new("correct horse"))
+        .await
+        .expect("登录应当成功");
+
+    Mock::given(method("GET"))
+        .and(path(format!("/Users/{USER_ID}/Items/Resume")))
+        // `Recursive=true` 不能省：真机实测不带它时服务端返回空列表。
+        .and(query_param("Recursive", "true"))
+        .and(query_param("IncludeItemTypes", "Movie,Episode"))
+        .and(query_param("SortBy", "DatePlayed"))
+        .and(query_param("SortOrder", "Descending"))
+        .and(query_param("Limit", "5"))
+        .and(common::auth_header(
+            flavor.auth_header_name(),
+            Some(JELLYFIN_TOKEN),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "Items": [
+                { "Id": "zzz", "Name": "最新看的", "Type": "Movie" },
+                { "Id": "aaa", "Name": "更早看的", "Type": "Episode" }
+            ],
+            "TotalRecordCount": 2
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let items = provider.resume_items(5).await.expect("取继续观看");
+    assert_eq!(
+        items
+            .iter()
+            .map(|item| item.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["zzz", "aaa"],
+        "服务端顺序（最近播放在前）不能被客户端重排"
+    );
+}
+
 #[tokio::test]
 async fn sub_items_and_played_progress_stop_the_session() {
     let server = MockServer::start().await;

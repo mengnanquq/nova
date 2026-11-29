@@ -759,9 +759,9 @@ fn hero_label(verb: &str, season_number: Option<u32>, episode_number: u32) -> St
 /// 剧集 hero 的播放目标：从**已加载的那一季**里挑一集。
 ///
 /// 规则（用户已拍板；本轮不调 NextUp，所以只看当前加载的季）：
-/// 1. 有续播点的集 → 「继续」。多集都有时取**最近看的那集**；数据模型里没有
-///    `LastPlayedDate`（`MediaItem` 只有 `played` / `resume_position` /
-///    `played_percentage`），拿不到时间戳，所以退化为「集号最大」的那一集；
+/// 1. 有续播点的集 → 「继续」。多集都有时取**最近看的那集**；但列表响应不给
+///    `LastPlayedDate`（真机 Emby 4.x 一律是 null），拿不到可比较的时间戳，
+///    所以退化为「集号最大」的那一集；
 /// 2. 否则取第一个未看完（`played == false`）的集 → 「播放」；
 /// 3. 全部看完 → 这一季第 1 集。
 ///

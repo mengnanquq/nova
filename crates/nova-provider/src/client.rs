@@ -1019,6 +1019,34 @@ impl MediaProvider for Provider {
         })
     }
 
+    async fn resume_items(&self, limit: u32) -> Result<Vec<MediaItem>, ProviderError> {
+        let user_id = self.user_id().await?;
+        let types = [MediaKind::Movie, MediaKind::Episode]
+            .into_iter()
+            .map(kind_to_api)
+            .collect::<Vec<_>>()
+            .join(",");
+        // `Recursive=true` 不能省：真机（Emby 4.x）实测不带它 / 不带
+        // `IncludeItemTypes` 时 `/Items/Resume` 返回**空列表**，即使服务端明明有 35 条
+        // 续播（带上之后立刻返回，且顺序与逐条详情的 `LastPlayedDate` 完全一致）。
+        //
+        // `SortBy=DatePlayed&SortOrder=Descending` 是 Resume 的默认顺序，显式写出来
+        // 防止不同版本默认值漂移；实测与不写时逐条一致。
+        let params = vec![
+            ("Recursive".to_owned(), "true".to_owned()),
+            ("IncludeItemTypes".to_owned(), types),
+            ("SortBy".to_owned(), "DatePlayed".to_owned()),
+            ("SortOrder".to_owned(), "Descending".to_owned()),
+            ("Limit".to_owned(), limit.to_string()),
+        ];
+        let url = self.url(
+            &["Users", &user_id, "Items", "Resume"],
+            &Self::pairs(&params),
+        )?;
+        let response: RawItemsResponse = self.get_json(url).await?;
+        Ok(map_items(&response.items, &self.base, None))
+    }
+
     async fn item(&self, id: &ItemId) -> Result<MediaItem, ProviderError> {
         let raw = self.item_detail(id).await?;
         map_item(&raw, &self.base)

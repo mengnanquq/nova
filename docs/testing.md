@@ -373,7 +373,10 @@ scripts/jellyfin-dev.sh reset   # 清库（下次 up 重新初始化）
 | `GET /Items?Fields=MediaSources` **有效**，会带回 `MediaSources` | 列表可以直接带资源 |
 | `Overview` / `ProviderIds` 也是列表默认不返回、必须显式写进 `Fields=` 的 | 不请求时全库简介 / 外部 id 为空（真机：7324 部电影里简介非空 0 条） |
 | `DateCreated` 同样要显式请求（列表类端点），详情与 `/Shows/NextUp` 默认带 | 不请求时入库时间是 `null`，「最近添加」只能按标题排；格式实测 `2023-05-01T12:34:56.0000000Z`（七位小数 + `Z`，Emby / Jellyfin 一致），解析在 `mapping::parse_server_date` |
-| `UserData.LastPlayedDate` 在**列表**响应里可能不给：真机实测 Emby 4.x 的 `/Items` 一律是 `null`（连看过的也一样），单条详情端点才给 | 「继续观看」优先按它排（`UserData::last_played_date`），没有时保持 `updated_at DESC, sort_title` 的老顺序；不要假设列表一定带，也不要拿自己的写库时间当播放时间 |
+| `UserData.LastPlayedDate` 在**列表**响应里可能不给：真机实测 Emby 4.x 的 `/Items`（含 `Filters=IsResumable`）与 `/Items/Resume` 一律是 `null`（连看过的也一样），单条详情端点才给 | 「继续观看」的**顺序不按它排**，按服务端 Resume 的返回顺序（`resume_rank`）；单条详情给的时间写 `items.last_played_at`，整库同步的 null 用 `COALESCE` 保护。不要拿自己的写库时间当播放时间 |
+| `/Users/{id}/Items/Resume` 默认按 `DatePlayed` 倒序返回（`SortBy=DatePlayed&SortOrder=Descending` 与默认一致；`Ascending` 被忽略） | 顺序抄它，不自己按标题 / 本地时间重排 |
+| `/Items/Resume` **不带** `Recursive=true`（或 `IncludeItemTypes`）时返回空列表，即使服务端有几十条续播 | 请求必须带 `Recursive=true` + `IncludeItemTypes=Movie,Episode`；真机实测带上后立刻返回 35 条 |
+| `/Items?Filters=IsResumable&SortBy=DatePlayed&SortOrder=Descending` 的顺序**不可靠**：真机第 9 / 10 条与逐条详情的 `LastPlayedDate` 不符 | 不要用它当顺序来源；用 `/Items/Resume`（同一台机器上与详情日期逐条一致） |
 | `RunTimeTicks` **不是** `ItemFields` 的合法值，加了会被静默忽略 | 列表拿不到时长；详情与 `PlaybackInfo` 才有 |
 | 列表响应**不含 `ParentId`** | 条目无法在列表路径上确定父项 |
 | `Limit` 数的是服务端原始记录（含 `Folder`） | `--limit 5` 可能只返回 3 个可播放条目 |
