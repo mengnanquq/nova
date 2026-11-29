@@ -643,3 +643,87 @@ fn empty_season_requests_poster_and_backdrop_without_thumbnails() {
         "整个过程（含落地前）都不该出现剧照键"
     );
 }
+
+/// 滚到中途（第 ~50 行）时请求的剧照必须**正好**是「可见行 ± 预取行」那一段。
+///
+/// 上一条用例只断言「≤ 12 张 / 滚到底部能到最后一集」，抓不住窗口整体错位
+/// （比如 off-by-one 把行号算成上一条的下标范围）。这里按 `.slint` 自己的几何
+/// 探针复算窗口：`episode-rows-top`（反推的第一行上沿）、`detail-scroll-y`、
+/// `detail-viewport-h`，再与上报的键集逐行对账。
+#[test]
+fn detail_window_at_a_mid_scroll_position_covers_exactly_the_visible_rows() {
+    let app = app_1280x800();
+    let count = 200usize;
+    let mut view = common::series_detail_view();
+    view.seasons = vec![common::season_row("s1-1", "第 1 季", count)];
+    view.episodes = (0..count)
+        .map(|index| {
+            common::episode_row(
+                &format!("s1-e{index:03}"),
+                &(index + 1).to_string(),
+                &format!("第 {} 集", index + 1),
+            )
+        })
+        .collect();
+    let seen: Rc<RefCell<Vec<Vec<ImageKey>>>> = Rc::new(RefCell::new(Vec::new()));
+    {
+        let seen = Rc::clone(&seen);
+        app.on_detail_images(move |keys| seen.borrow_mut().push(keys.to_vec()));
+    }
+    app.set_detail(&view);
+    app.open_detail("s1");
+    app.ui().show().expect("显示窗口");
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(400));
+
+    let theme = app.ui().global::<nova_ui::Theme>();
+    let pitch = f64::from(theme.get_detail_episode_row_height() + theme.get_space_3());
+    assert!(pitch > 0.0, "行距必须是正的：{pitch}");
+    let rows_top = f64::from(app.ui().get_detail_episode_rows_top());
+    // 滚到「第 50 行贴住视口上沿」（滚轮一步 360px，最多多走两行）：落在季中间。
+    let target = rows_top + 50.0 * pitch;
+    for _ in 0..400 {
+        if -f64::from(app.ui().get_detail_scroll_y()) >= target {
+            break;
+        }
+        wheel(&app, W / 2.0, H / 2.0, -360.0);
+    }
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(200));
+
+    let scroll_y = f64::from(app.ui().get_detail_scroll_y());
+    let viewport = f64::from(app.ui().get_detail_viewport_h());
+    assert!(
+        -scroll_y >= target,
+        "前提：页面真的滚到了第 50 行附近（content-y = {scroll_y}，需要 ≤ {})",
+        -target
+    );
+
+    // 与 `detail.slint` 的 `episode-first-visible` / `episode-last-visible` 同一套算式
+    // （可见行 ± `episode-prefetch` = 3）。
+    let prefetch = 3.0;
+    let first = (((-scroll_y - rows_top) / pitch).floor() - prefetch)
+        .clamp(0.0, (count - 1) as f64) as usize;
+    let last = (((-scroll_y + viewport - rows_top) / pitch).ceil() + prefetch)
+        .clamp(0.0, count as f64) as usize;
+    let expected: Vec<String> = (first..last).map(|index| format!("s1-e{index:03}")).collect();
+    assert!(
+        (45..=56).contains(&first),
+        "前提：这条用例要停在第 50 行附近（实际 first = {first}）"
+    );
+
+    let reported = seen.borrow().last().cloned().expect("滚动后必须重新上报");
+    let mut actual: Vec<String> = reported
+        .iter()
+        .filter(|key| key.kind == nova_ui::ImageKind::Thumb)
+        .map(|key| key.item_id.clone())
+        .collect();
+    actual.sort();
+    assert!(
+        reported.contains(&ImageKey::poster("s1")),
+        "海报仍在集合里：{reported:?}"
+    );
+    assert_eq!(
+        actual, expected,
+        "第 {first}..{last} 行（可见行 ± 3）才是要请求的剧照；content-y = {scroll_y}, \
+         rows-top = {rows_top}, pitch = {pitch}, viewport = {viewport}"
+    );
+}
