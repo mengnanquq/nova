@@ -69,6 +69,7 @@ CI 的 `tmdb-live` job 只在 master 的 push 上运行，从 GitHub environment
 | `no_external_id_makes_zero_requests` | 没有外部 id 时零请求 |
 | `failure_records_backoff_and_retries_later` | 404 → `no_match` 行、`fetched_at = 0`、退避期间不到期 |
 | `stale_result_is_dropped` | 详情代次 / 路由不匹配的刮削结果丢弃（`ui::accept_detail`） |
+| `nova-app` `local::settings_toggle_tests::stale_scrape_write_result_is_dropped` | 连点开关两个写库请求并发时，旧序号的 `actual` 整份丢弃，不覆盖新值 |
 | `episode_stills_come_from_the_series_row` | 一次剧集请求写完整部剧的剧照；读回不再发请求 |
 | `purge_runs_at_startup_and_keeps_fresh_rows` | 过期 TMDB 行与**图片文件**一起删，新鲜行留着 |
 | `purge_removes_images_written_by_the_image_service` | 走 `ImageService` 真实落盘路径种图，purge 后文件与索引都不在 |

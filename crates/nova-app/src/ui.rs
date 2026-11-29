@@ -173,6 +173,11 @@ pub enum ScrapeAction {
 
 /// 设置页开关写库的结果（见 [`UiMessage::Settings`]）。
 struct SettingsOutcome {
+    /// 发起这次写库时的序号（[`Local::begin_scrape_write`]）。
+    ///
+    /// 连点开关会有多个后台写库并发，乱序回来的结果由 [`Local::apply_scrape_result`]
+    /// 按序号丢弃：旧的 `actual` 不能覆盖新的。
+    write_seq: u64,
     /// 落库后的真值：成功时就是刚写进去的值；失败时是库里实际的值（回滚目标）。
     pref_scrape_enabled: bool,
     /// 失败文案；`None` 表示成功。
@@ -3320,6 +3325,7 @@ impl Shell {
         let view = self.settings_view();
         self.app.set_settings(&view);
         self.refresh_scrape_views();
+        let write_seq = self.local.begin_scrape_write();
         let local = Arc::clone(&self.local);
         let channel = Arc::clone(&self.channel);
         self.runtime.spawn(async move {
@@ -3337,14 +3343,17 @@ impl Shell {
             .await;
             let outcome = match result {
                 Ok((Ok(()), actual)) => SettingsOutcome {
+                    write_seq,
                     pref_scrape_enabled: actual,
                     error: None,
                 },
                 Ok((Err(error), actual)) => SettingsOutcome {
+                    write_seq,
                     pref_scrape_enabled: actual,
                     error: Some(format!("无法保存刮削开关：{error}")),
                 },
                 Err(error) => SettingsOutcome {
+                    write_seq,
                     pref_scrape_enabled: !target,
                     error: Some(format!("保存刮削开关的后台任务失败：{error}")),
                 },
@@ -3354,8 +3363,16 @@ impl Shell {
     }
 
     /// 开关写库结果落地：以库里的真值为准重贴开关与数据。
+    ///
+    /// 只接受最近一次写库请求的结果：连点开关时旧请求可能后到，它的 `actual`
+    /// 会把新值盖回去（见 [`Local::apply_scrape_result`]）。
     fn apply_settings(&self, outcome: SettingsOutcome) {
-        self.local.set_scrape_pref(outcome.pref_scrape_enabled);
+        if !self
+            .local
+            .apply_scrape_result(outcome.write_seq, outcome.pref_scrape_enabled)
+        {
+            return;
+        }
         *self.settings_error.borrow_mut() = outcome.error;
         let view = self.settings_view();
         self.app.set_settings(&view);

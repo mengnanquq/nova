@@ -16,7 +16,7 @@
 //! `spawn_blocking`，避免阻塞 tokio 工作线程。
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use nova_core::{
@@ -96,6 +96,13 @@ pub struct Local {
     /// `scrape_enabled()` 是唯一即时读点，写库在后台、由 UI 线程先在
     /// [`Local::set_scrape_pref`] 里更新它（失败时回滚）。
     scrape_enabled: AtomicBool,
+    /// 刮削开关写库请求的**最近序号**（乱序返回时以它为准）。
+    ///
+    /// 连点开关会在后台并发写 `prefs.scrape_enabled`：旧请求的写库结果可能后到，
+    /// 用它的 `actual` 回滚会把新值盖掉（旧 actual 覆盖新 actual）。UI 线程发请求前
+    /// [`Local::begin_scrape_write`] 取号，结果落地时 [`Local::apply_scrape_result`]
+    /// 只接受序号等于最近一次的那个，旧结果整份丢弃。
+    scrape_write_seq: AtomicU64,
     /// 调试通道的刮削开关（`{"cmd":"scrape","enable":true}`）。
     ///
     /// **只在 debug 构建里生效**，只写内存：不写 `preferences`、不写密钥环、不产生
@@ -225,6 +232,7 @@ impl Local {
             next_up_requests: Mutex::new(std::collections::HashMap::new()),
             next_up_seq: std::sync::atomic::AtomicU64::new(0),
             scrape_enabled,
+            scrape_write_seq: AtomicU64::new(0),
             scrape_override: AtomicBool::new(false),
             scrape_bases: nova_scrape::BaseUrls::default(),
         })
@@ -820,6 +828,28 @@ impl Local {
     /// 写库在后台做；写失败再由 [`Local::set_scrape_pref`] 回滚到真实值。
     pub fn set_scrape_pref(&self, enabled: bool) -> bool {
         self.scrape_enabled.swap(enabled, Ordering::SeqCst) != enabled
+    }
+
+    /// 取一个写库请求序号（发后台任务前调用）。序号单调递增。
+    pub fn begin_scrape_write(&self) -> u64 {
+        self.scrape_write_seq.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// 最近一次写库请求的序号。
+    pub fn scrape_write_seq(&self) -> u64 {
+        self.scrape_write_seq.load(Ordering::SeqCst)
+    }
+
+    /// 把一次后台写库结果落地：只有**最近一次**请求的结果算数。
+    ///
+    /// 乱序回来的旧结果返回 `false` 且不改运行时值——否则旧请求的 `actual`
+    /// （失败回滚 / 成功真值）会把后发请求的乐观值或新真值盖回去。
+    pub fn apply_scrape_result(&self, seq: u64, actual: bool) -> bool {
+        if seq != self.scrape_write_seq() {
+            return false;
+        }
+        self.set_scrape_pref(actual);
+        true
     }
 
     /// 把刮削偏好写进本地库（后台线程调用；不碰 `Local.preferences` 启动快照）。
@@ -2294,6 +2324,36 @@ mod settings_toggle_tests {
         let reopened = Local::open(&env(dir.path()), None).expect("重开");
         assert!(reopened.pref_scrape_enabled(), "重启后开关仍是开");
         assert!(reopened.scrape_enabled());
+    }
+
+    /// 连点开关：两个写库请求同时在飞，乱序回来的旧结果不能覆盖新值。
+    ///
+    /// 修复前 `Shell::apply_settings` 直接 `set_scrape_pref(outcome.pref_scrape_enabled)`：
+    /// 第一次点「开」的写库结果若在第二次点「关」之后才到，会把运行时值改回开。
+    #[test]
+    fn stale_scrape_write_result_is_dropped() {
+        let dir = tempfile::tempdir().expect("临时目录");
+        let local = Local::open(&env(dir.path()), None).expect("打开状态目录");
+
+        // 第一次点：开（乐观值）。第二次点：关（新的乐观值）。
+        let first = local.begin_scrape_write();
+        local.set_scrape_pref(true);
+        let second = local.begin_scrape_write();
+        local.set_scrape_pref(false);
+        assert!(second > first, "序号必须单调递增");
+
+        // 旧请求（开）的结果后到：必须整份丢弃，不能把值改回 true。
+        assert!(
+            !local.apply_scrape_result(first, true),
+            "旧序号的结果必须被丢弃"
+        );
+        assert!(
+            !local.pref_scrape_enabled(),
+            "旧 actual 不能覆盖后发请求的乐观值"
+        );
+        // 新请求的结果才落地。
+        assert!(local.apply_scrape_result(second, false));
+        assert!(!local.pref_scrape_enabled());
     }
 
     /// 测试辅助：装好 mock + Local（bases 指向 wiremock），返回 `（Local, 条目 id）`。
