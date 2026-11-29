@@ -358,10 +358,9 @@ export component DetailPage inherits Rectangle {
                 // 行文本全部由 `nova-app` 的 `Overlay::credits` 算好（已包含
                 // TMDB 的 notice 行），界面不自己拼署名。
                 if (root.data.credit-lines.length > 0) : credit-lines := VerticalLayout {
-                    // 与 `overview-wrap` 同一写法：**不定宽**，跟着内容列走。
-                    // 曾经给内层布局写死 `width: 697px`：在 1280 宽的窗口里（
-                    // 内容列 1104px）它被居中到 291.5px，署名整块缩在中间，与左边
-                    // 齐平的标题 / 简介错开。每行 `width: parent.width` 就不会再居中。
+                    // 与 `overview-wrap` 同一写法：**不定宽**，跟着内容列走，每行
+                    // `width: parent.width`，左沿与标题 / 简介齐平（给内层布局定宽会被
+                    // 居中，见 `credits_start_on_the_same_left_edge_as_the_overview`）。
                     width: parent.width;
                     height: self.preferred-height;
                     spacing: Theme.space-1;
