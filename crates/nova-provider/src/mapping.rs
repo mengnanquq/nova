@@ -462,8 +462,9 @@ pub(crate) struct RawUserData {
     /// 服务端算好的已观看百分比（`0..100`，允许小数）。
     #[serde(default)]
     pub(crate) played_percentage: Option<f64>,
-    /// 最近播放时间（`LastPlayedDate`）：服务端的日期文本，
-    /// 「继续观看」的顺序靠它（由 [`parse_server_date`] 转成 unix 秒）。
+    /// 最近播放时间（`LastPlayedDate`）：服务端的日期文本，由
+    /// [`parse_server_date`] 转成 unix 秒。列表 / Resume 响应通常不给
+    /// （真机 Emby 4.x 为 `null`），只有单条详情端点是可靠来源。
     #[serde(default)]
     pub(crate) last_played_date: Option<String>,
 }
@@ -676,7 +677,11 @@ pub(crate) fn parse_server_date(raw: Option<&str>) -> Option<i64> {
     if parts.next().is_some() {
         return None;
     }
-    if year < 1 || !(1..=12).contains(&month) || day < 1 || day > days_in_month(year, month) {
+    if !(1..=9999).contains(&year)
+        || !(1..=12).contains(&month)
+        || day < 1
+        || day > days_in_month(year, month)
+    {
         return None;
     }
     let (time, offset) = split_utc_offset(rest)?;
@@ -1523,6 +1528,11 @@ mod tests {
             Some(1_709_164_800)
         );
         assert_eq!(parse_server_date(Some("1970-01-01T00:00:00Z")), Some(0));
+        // 年份范围 `1..=9999`：四位年份的上界也要拒绝，不能把 10000 年当成合法日期。
+        assert_eq!(
+            parse_server_date(Some("9999-12-31T23:59:59Z")),
+            Some(253_402_300_799)
+        );
         // 解析不了的一律 `None`（排序时当作“没有入库时间”）。
         for text in [
             "",
@@ -1536,6 +1546,8 @@ mod tests {
             "2023-05-01T24:00:00Z",
             "2023-05-01T12:60:00Z",
             "2023-05-01T12:34:56+99:00",
+            "10000-01-01T00:00:00Z",
+            "0000-01-01T00:00:00Z",
         ] {
             assert_eq!(parse_server_date(Some(text)), None, "{text} 应当解析失败");
         }
