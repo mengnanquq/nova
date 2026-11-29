@@ -21,7 +21,7 @@ use tokio::runtime::Runtime;
 
 use crate::args::{Cli, RouteArg};
 use crate::error::AppError;
-use crate::images::{ImageService, ProviderFetcher, image_from_decoded};
+use crate::images::{ImageService, RoutingFetcher, image_from_decoded};
 use crate::local::Local;
 use crate::refresh;
 use crate::status::STATUS_ITEM_ID;
@@ -169,6 +169,10 @@ fn kind_rank(key: &ImageKey) -> u8 {
         nova_ui::ImageKind::Logo => 2,
         // 集缩略图只在选集面板里用，快照的首屏预热把它的优先级排在最后。
         nova_ui::ImageKind::Thumb => 3,
+        // 刮削图的优先级与服务端同类图一致（服务端有图时根本不会出现这些键）。
+        nova_ui::ImageKind::ScrapedPoster => 0,
+        nova_ui::ImageKind::ScrapedBackdrop => 1,
+        nova_ui::ImageKind::ScrapedThumb => 3,
     }
 }
 
@@ -186,7 +190,7 @@ where
     }
     let service = Arc::new(ImageService::new(
         Arc::clone(&local.image_cache),
-        Arc::new(ProviderFetcher::from_local(Arc::clone(local))),
+        Arc::new(RoutingFetcher::from_local(Arc::clone(local))),
     ));
 
     let loaded = runtime.block_on(async {

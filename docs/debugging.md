@@ -35,6 +35,7 @@ printf '{"cmd":"view"}\n' | socat - UNIX-CONNECT:/tmp/nova.sock
 | `{"cmd":"tab","library":"<id>"}` | 切媒体库标签；`"library":"@home"` = 首页，空串 / 缺省也按首页处理（R6-12，合成「全部」库不再能从这条命令直达） |
 | `{"cmd":"search","term":"..."}` | 用本地缓存过滤首页（旧行为，兼容保留） |
 | `{"cmd":"search","term":"...","page":true}` | 进搜索页并把查询词填好（本地缓存立即出结果，同时打一次服务端搜索） |
+| `{"cmd":"scrape","enable":true}` | 打开 / 关闭客户端刮削（`enable` 必填）。**只写内存**：不动 `preferences`、不碰密钥环、不产生文件，所以可以在真实数据目录上开（S4 之前界面上没有开关入口）。回包 `{"ok":true,"enabled":…,"override":…}`；开关真的变了时按当前路由从缓存重贴一次（关掉立刻回到纯服务端数据）。**release 构建直接返回 `{"ok":false,"error":"release 不支持"}`**，不会静默生效 |
 | `{"cmd":"screenshot","path":"/tmp/x.png"}` | 窗口自截（见下），**异步**：等文件出现；无显示器 / 锁屏时约 200ms 后自动改走离屏渲染，不必等帧回调 |
 | `{"cmd":"targets"}` | 当前页面的**可交互目标清单**（按钮 / 开关 / 输入框 / 卡片 / 标签 / 滑杆 / 滚动箭头） |
 | `{"cmd":"click","target":"library.sort"}` | 按名字点一个目标（发 `PointerMoved` → `PointerPressed` → `PointerReleased`） |
@@ -162,6 +163,7 @@ UI 属性）；`view.focus` 是 Rust 侧镜像，只在键盘移动 / 确认时�
 | `detail.play_target` / `detail.play_label` / `detail.playable` | hero 播放按钮：`play_target` 是起播条目（电影 / 单集是自身 id，剧集是**下一集**的 id，没有可播的集时是 `null`），`play_label` 是按钮文案（`"播放 第1季第1集"` / `"继续 第1季第2集"` / 电影的 `"播放"` / `"从 12:34 继续"`），`playable` 是按钮是否实例化。打开剧集详情后核对“按钮指向哪一集”先读这三项 |
 | `detail.play_source` | hero 播放目标的来源：`next_up`（服务端 `NextUp` 给的下一集）/ `local`（拿不到结论或服务端回空列表 → 本地规则：续播点 → 第一个未看完 → 本季第 1 集）。与 `detail.play_target` / `detail.play_label` 一起核对“hero 到底按哪个口径算”；`null` 表示不是剧集（电影 / 单集的入口就是自身） |
 | `detail.seasons` / `detail.selected_season` / `detail.episodes_count` | 剧集的选集数据（`nova-app` 侧 `views::SeriesEpisodes`）：`seasons` 是 `[{index, episodes}]`（季号 + 该季集数，**特别篇排最后**），`selected_season` 是默认 / 选中季的季号，`episodes_count` 是选中季已缓存的集数。核对“季数 / 默认季 / 集数是否和服务端一致”看这三项；不一致先看日志里 `拉取季 / 集失败`（失败时季 / 集为空，不会弹错误卡） |
+| `detail.scrape` | 客户端刮削状态（详情页才有）：`enabled`（实际生效，含调试覆盖）/ `override`（是否来自 `{"cmd":"scrape"}`）/ `dismissed`（已解除匹配）/ `sources`（`[{source,status,fetched_at,fail_count,next_retry_at}]`）/ `fields_from_scrape`（实际补到的字段：`overview` / `poster` / `backdrop` / `episode_stills`）/ `credits`（署名行）/ `buttons`（S3b 起填，当前恒为 `[]`）。核对“开关是否生效、哪个来源成功、补了哪些字段”先读它 |
 | `detail.season_open` / `detail.season_cursor` | 季菜单是否展开、菜单光标停在第几季（下标）。核对“切季后焦点停在季选择器上”“Enter 重新打开菜单”“没误播第一集”时先读这两个值（真机事故后加的探针） |
 | `detail.episodes` | 选集面板**实际渲染**的集：`[{id, number, progress}]`（集 id / 集号 / 进度，没有进度时 `progress` 是 `null`）。核对“真机 18778 有 16 集”“点第 3 集播的是第 3 集”“进度条只在 progress > 0 时出现”用它 |
 | `dialog.open` / `address` / `user` / `password_len` / `error` | 「添加服务器」对话框的字段与错误文案；**密码只报字符长度**，不回显明文 |

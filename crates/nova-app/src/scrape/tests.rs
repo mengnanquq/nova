@@ -1,0 +1,893 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Nova contributors
+
+//! 合并层 / 触发 / 清理的回归测试（方案 §7 + §12）。
+
+use nova_core::{
+    AuthState, ImageSet, ItemId, Language, MediaKind, ProviderIds, ServerId, ServerInfo, ServerKind,
+};
+use nova_storage::{Database, ScrapeSource, ScrapeStatus};
+use wiremock::matchers::{method, path, query_param};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+use super::*;
+
+const SERVER: &str = "srv-scrape";
+
+fn server_id() -> ServerId {
+    ServerId::new(SERVER)
+}
+
+/// 临时目录里的真实 `Database`（含一台服务器 + 写进去的条目）。
+fn database(dir: &std::path::Path, items: &[MediaItem]) -> Database {
+    let db = Database::open(dir.join("nova.db")).expect("建库");
+    db.upsert_server(
+        &ServerInfo {
+            id: server_id(),
+            kind: ServerKind::Jellyfin,
+            name: "刮削测试".to_owned(),
+            base_url: "http://127.0.0.1:8096".to_owned(),
+            version: None,
+            user_id: None,
+            auth: AuthState::Unauthorized,
+            metadata_language: Language::undetermined(),
+        },
+        1,
+    )
+    .expect("写服务器");
+    if !items.is_empty() {
+        db.upsert_items(&server_id(), items, 1).expect("写条目");
+    }
+    db
+}
+
+fn item(kind: MediaKind, id: &str) -> MediaItem {
+    MediaItem {
+        kind,
+        id: ItemId::new(id),
+        title: format!("条目 {id}"),
+        sort_title: String::new(),
+        original_title: None,
+        year: Some(2005),
+        overview: None,
+        genres: Vec::new(),
+        runtime: None,
+        parent_id: None,
+        parent_index_number: None,
+        index_number: None,
+        index_number_end: None,
+        child_count: None,
+        images: ImageSet::default(),
+        user_data: Default::default(),
+        provider_ids: ProviderIds::default(),
+    }
+}
+
+fn series_with_imdb() -> MediaItem {
+    let mut series = item(MediaKind::Series, "67044");
+    series.provider_ids.imdb = Some("tt0460681".to_owned());
+    series
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_row(
+    db: &Database,
+    item_id: &str,
+    source: ScrapeSource,
+    overview: Option<(&str, &str)>,
+    poster: Option<&str>,
+    backdrop: Option<&str>,
+    episodes: Option<serde_json::Value>,
+    fetched_at: i64,
+) {
+    let row = ScrapeRow {
+        source,
+        external_id: Some("42".to_owned()),
+        status: ScrapeStatus::Ok,
+        overview: overview.map(|(text, _lang)| text.to_owned()),
+        overview_lang: overview.map(|(_text, lang)| lang.to_owned()),
+        poster_url: poster.map(str::to_owned),
+        poster_credit: None,
+        backdrop_url: backdrop.map(str::to_owned),
+        backdrop_credit: None,
+        page_url: None,
+        episodes,
+        fetched_at,
+        fail_count: 0,
+        next_retry_at: None,
+    };
+    assert!(
+        db.upsert_scrape_row(&server_id(), &ItemId::new(item_id), &row)
+            .expect("写刮削行"),
+        "写刮削行不该被跳过"
+    );
+}
+
+fn episodes_json(entries: &[(u32, u32, &str, Option<&str>)]) -> serde_json::Value {
+    let mut map = serde_json::Map::new();
+    for (season, episode, overview, still) in entries {
+        map.insert(
+            format!("{season}:{episode}"),
+            serde_json::json!({ "overview": overview, "still": still }),
+        );
+    }
+    serde_json::Value::Object(map)
+}
+
+fn settings_with_key() -> ScrapeSettings {
+    ScrapeSettings {
+        enabled: true,
+        tmdb_key: Some("0123456789abcdef0123456789abcdef".to_owned()),
+        ..ScrapeSettings::default()
+    }
+}
+
+fn settings_enabled() -> ScrapeSettings {
+    ScrapeSettings::default().with_enabled()
+}
+
+// ---------------------------------------------------------------------------
+// 1. 只补空缺
+// ---------------------------------------------------------------------------
+
+#[test]
+fn merge_prefers_server_and_fills_only_gaps() {
+    let dir = tempfile::tempdir().expect("临时目录");
+    let mut with_server = series_with_imdb();
+    with_server.overview = Some("服务端简介".to_owned());
+    with_server.images.poster = Some("http://host/Items/67044/Images/Primary".to_owned());
+    let mut without = item(MediaKind::Movie, "m-empty");
+    without.provider_ids.imdb = Some("tt2271315".to_owned());
+    let db = database(dir.path(), &[with_server.clone(), without.clone()]);
+
+    write_row(
+        &db,
+        "67044",
+        ScrapeSource::TvMaze,
+        Some(("刮削简介", "en")),
+        Some("https://img/tvmaze.jpg"),
+        Some("https://img/tvmaze-bd.jpg"),
+        None,
+        10,
+    );
+    write_row(
+        &db,
+        "m-empty",
+        ScrapeSource::Wikipedia,
+        Some(("维基简介", "zh")),
+        Some("https://img/wiki.jpg"),
+        None,
+        None,
+        10,
+    );
+    let settings = settings_enabled();
+    let overlay = Overlay::load(
+        &db,
+        &server_id(),
+        &[ItemId::new("67044"), ItemId::new("m-empty")],
+        &settings,
+    );
+
+    let mut items = vec![with_server, without];
+    overlay.apply(&mut items);
+    assert_eq!(
+        items[0].overview.as_deref(),
+        Some("服务端简介"),
+        "服务端简介优先，刮削不覆盖"
+    );
+    assert_eq!(
+        items[1].overview.as_deref(),
+        Some("维基简介"),
+        "服务端为空时才补"
+    );
+    assert_eq!(
+        overlay.poster_kind(&items[0]),
+        nova_ui::ImageKind::Poster,
+        "服务端有海报时用服务端的键"
+    );
+    assert_eq!(
+        overlay.poster_kind(&items[1]),
+        nova_ui::ImageKind::ScrapedPoster,
+        "服务端没海报时用刮削的键"
+    );
+    assert_eq!(items[0].title, "条目 67044", "标题不动");
+}
+
+// ---------------------------------------------------------------------------
+// 2. 来源优先级
+// ---------------------------------------------------------------------------
+
+#[test]
+fn merge_priority_movie_is_tmdb_then_wikipedia() {
+    let dir = tempfile::tempdir().expect("临时目录");
+    let movie = item(MediaKind::Movie, "m1");
+    let db = database(dir.path(), std::slice::from_ref(&movie));
+    write_row(
+        &db,
+        "m1",
+        ScrapeSource::Tmdb,
+        Some(("TMDB 简介", "en")),
+        Some("https://img/tmdb.jpg"),
+        None,
+        None,
+        10,
+    );
+    write_row(
+        &db,
+        "m1",
+        ScrapeSource::Wikipedia,
+        Some(("维基简介", "en")),
+        Some("https://img/wiki.jpg"),
+        None,
+        None,
+        10,
+    );
+    let id = ItemId::new("m1");
+
+    // 有 key：TMDB 优先。
+    let overlay = Overlay::load(
+        &db,
+        &server_id(),
+        std::slice::from_ref(&id),
+        &settings_with_key(),
+    );
+    assert_eq!(
+        overlay
+            .overview(&id, MediaKind::Movie)
+            .map(|(text, _)| text),
+        Some("TMDB 简介")
+    );
+    assert_eq!(
+        overlay.poster_url(&id, MediaKind::Movie),
+        Some("https://img/tmdb.jpg")
+    );
+
+    // 没有 key：TMDB 不参与（方案 §12.2）。
+    let overlay = Overlay::load(
+        &db,
+        &server_id(),
+        std::slice::from_ref(&id),
+        &settings_enabled(),
+    );
+    assert_eq!(
+        overlay
+            .overview(&id, MediaKind::Movie)
+            .map(|(text, _)| text),
+        Some("维基简介")
+    );
+    assert_eq!(
+        overlay.poster_url(&id, MediaKind::Movie),
+        Some("https://img/wiki.jpg")
+    );
+}
+
+#[test]
+fn merge_priority_series_is_tvmaze_then_tmdb_then_wikipedia() {
+    let dir = tempfile::tempdir().expect("临时目录");
+    let series = series_with_imdb();
+    let db = database(dir.path(), std::slice::from_ref(&series));
+    let id = ItemId::new("67044");
+    write_row(
+        &db,
+        "67044",
+        ScrapeSource::TvMaze,
+        Some(("TVmaze 简介", "en")),
+        Some("https://img/tvmaze.jpg"),
+        None,
+        None,
+        10,
+    );
+    write_row(
+        &db,
+        "67044",
+        ScrapeSource::Tmdb,
+        Some(("TMDB 简介", "en")),
+        Some("https://img/tmdb.jpg"),
+        None,
+        None,
+        10,
+    );
+    write_row(
+        &db,
+        "67044",
+        ScrapeSource::Wikipedia,
+        Some(("维基简介", "en")),
+        Some("https://img/wiki.jpg"),
+        None,
+        None,
+        10,
+    );
+
+    let overlay = Overlay::load(
+        &db,
+        &server_id(),
+        std::slice::from_ref(&id),
+        &settings_with_key(),
+    );
+    assert_eq!(
+        overlay
+            .overview(&id, MediaKind::Series)
+            .map(|(text, _)| text),
+        Some("TVmaze 简介")
+    );
+    assert_eq!(
+        overlay.poster_url(&id, MediaKind::Series),
+        Some("https://img/tvmaze.jpg")
+    );
+
+    // 删掉 TVmaze 行 → 退到 TMDB；没有 key 时再退到维基。
+    db.purge_source(ScrapeSource::TvMaze).expect("清 TVmaze");
+    let overlay = Overlay::load(
+        &db,
+        &server_id(),
+        std::slice::from_ref(&id),
+        &settings_with_key(),
+    );
+    assert_eq!(
+        overlay
+            .overview(&id, MediaKind::Series)
+            .map(|(text, _)| text),
+        Some("TMDB 简介")
+    );
+    let overlay = Overlay::load(
+        &db,
+        &server_id(),
+        std::slice::from_ref(&id),
+        &settings_enabled(),
+    );
+    assert_eq!(
+        overlay
+            .overview(&id, MediaKind::Series)
+            .map(|(text, _)| text),
+        Some("维基简介")
+    );
+}
+
+#[test]
+fn overview_prefers_chinese_across_sources() {
+    let dir = tempfile::tempdir().expect("临时目录");
+    let series = series_with_imdb();
+    let db = database(dir.path(), std::slice::from_ref(&series));
+    let id = ItemId::new("67044");
+    // 优先级更高的 TVmaze 只有英文，TMDB 有中文 → 中文优先（方案 §12.3）。
+    write_row(
+        &db,
+        "67044",
+        ScrapeSource::TvMaze,
+        Some(("English summary", "en")),
+        None,
+        None,
+        None,
+        10,
+    );
+    write_row(
+        &db,
+        "67044",
+        ScrapeSource::Tmdb,
+        Some(("中文简介", "zh-Hans")),
+        None,
+        None,
+        None,
+        10,
+    );
+    let overlay = Overlay::load(
+        &db,
+        &server_id(),
+        std::slice::from_ref(&id),
+        &settings_with_key(),
+    );
+    assert_eq!(
+        overlay.overview(&id, MediaKind::Series),
+        Some(("中文简介", Some("zh-Hans"))),
+        "跨来源也要中文优先"
+    );
+
+    // 没有中文时按优先级取第一个（有 key 是 TvMaze，没 key 也还是 TvMaze）。
+    db.purge_source(ScrapeSource::Tmdb).expect("清 TMDB");
+    let overlay = Overlay::load(
+        &db,
+        &server_id(),
+        std::slice::from_ref(&id),
+        &settings_with_key(),
+    );
+    assert_eq!(
+        overlay
+            .overview(&id, MediaKind::Series)
+            .map(|(text, _)| text),
+        Some("English summary")
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 3. 关闭 / 解除匹配 ⇒ 不显示、不请求
+// ---------------------------------------------------------------------------
+
+#[test]
+fn disabled_scrape_shows_no_cached_overlay() {
+    let dir = tempfile::tempdir().expect("临时目录");
+    let series = series_with_imdb();
+    let db = database(dir.path(), std::slice::from_ref(&series));
+    write_row(
+        &db,
+        "67044",
+        ScrapeSource::TvMaze,
+        Some(("刮削简介", "en")),
+        Some("https://img/tvmaze.jpg"),
+        None,
+        None,
+        10,
+    );
+    let settings = ScrapeSettings::disabled();
+    let id = ItemId::new("67044");
+    let overlay = Overlay::load(&db, &server_id(), std::slice::from_ref(&id), &settings);
+    assert!(!overlay.has_rows(&id), "关闭时连已缓存的刮削也不显示");
+    let mut items = vec![series];
+    overlay.apply(&mut items);
+    assert!(items[0].overview.is_none(), "关闭时不补简介");
+    assert_eq!(
+        overlay.poster_kind(&items[0]),
+        nova_ui::ImageKind::Poster,
+        "关闭时不换图片键"
+    );
+}
+
+#[test]
+fn dismissed_items_get_no_overlay_and_no_target() {
+    let dir = tempfile::tempdir().expect("临时目录");
+    let series = series_with_imdb();
+    let db = database(dir.path(), std::slice::from_ref(&series));
+    let id = ItemId::new("67044");
+    write_row(
+        &db,
+        "67044",
+        ScrapeSource::TvMaze,
+        Some(("刮削简介", "en")),
+        Some("https://img/tvmaze.jpg"),
+        None,
+        None,
+        10,
+    );
+    db.dismiss(&server_id(), &id, 100).expect("解除匹配");
+
+    let settings = settings_enabled();
+    let overlay = Overlay::load(&db, &server_id(), std::slice::from_ref(&id), &settings);
+    assert!(overlay.dismissed(&id));
+    assert!(!overlay.has_rows(&id), "解除匹配的条目整条不参与");
+    assert!(
+        plan(&db, &server_id(), &series, &settings, 100, false).is_none(),
+        "解除匹配之后不再排请求"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 4. 触发：零请求 / 退避
+// ---------------------------------------------------------------------------
+
+/// 一个带 imdb 的剧集条目（TVmaze 可按 imdb 查）。
+fn scrape_series() -> MediaItem {
+    let mut series = item(MediaKind::Series, "67044");
+    series.provider_ids.imdb = Some("tt0460681".to_owned());
+    series
+}
+
+#[tokio::test]
+async fn disabled_scrape_makes_zero_requests() {
+    let mock = MockServer::start().await;
+    // 关闭时一个匹配都不该命中；开了之后同一组 mock 必须真的收到请求。
+    Mock::given(method("GET"))
+        .and(path("/tvmaze/lookup/shows"))
+        .and(query_param("imdb", "tt0460681"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": 18,
+            "url": "https://www.tvmaze.com/shows/18/supernatural",
+            "summary": "<p>英文简介</p>",
+            "image": {"medium": "https://img/tvmaze-medium.jpg"}
+        })))
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/tvmaze/shows/18/episodes"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/tvmaze/shows/18/images"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+        .mount(&mock)
+        .await;
+
+    let dir = tempfile::tempdir().expect("临时目录");
+    let series = scrape_series();
+    let db = database(dir.path(), std::slice::from_ref(&series));
+    let bases = BaseUrls::all(&mock.uri());
+    let disabled = ScrapeSettings::disabled().with_bases(bases.clone());
+    let outcome = scrape_item(&db, &server_id(), &series, &disabled, 100, true).await;
+    assert!(outcome.is_none());
+    assert!(
+        mock.received_requests()
+            .await
+            .unwrap_or_default()
+            .is_empty(),
+        "scrape_enabled=false 必须零请求"
+    );
+
+    // 同一组 mock、同一个条目，打开开关后必须真的发请求（证明上面的 mock 接得住）。
+    let enabled = ScrapeSettings::default().with_enabled().with_bases(bases);
+    let outcome = scrape_item(&db, &server_id(), &series, &enabled, 100, true).await;
+    assert!(outcome.is_some(), "打开后应当拿到并写入结果");
+    assert!(
+        !mock
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .is_empty(),
+        "打开后应当真的发出请求"
+    );
+}
+
+#[tokio::test]
+async fn no_external_id_makes_zero_requests() {
+    let mock = MockServer::start().await;
+    let dir = tempfile::tempdir().expect("临时目录");
+    // 没有 IMDb / TVDB / TMDB id 的剧集：无从匹配，一个请求都不该发。
+    let movie = item(MediaKind::Movie, "m-noid");
+    let db = database(dir.path(), std::slice::from_ref(&movie));
+    let settings = ScrapeSettings::default()
+        .with_enabled()
+        .with_bases(BaseUrls::all(&mock.uri()));
+    let outcome = scrape_item(&db, &server_id(), &movie, &settings, 100, false).await;
+    assert!(outcome.is_none());
+    assert!(
+        mock.received_requests()
+            .await
+            .unwrap_or_default()
+            .is_empty(),
+        "没有外部 id 时必须零请求"
+    );
+}
+
+#[tokio::test]
+async fn failure_records_backoff_and_retries_later() {
+    let mock = MockServer::start().await;
+    // Wikidata 一律 404：电影（只有 imdb，没有 key）会回退到维基并失败。
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&mock)
+        .await;
+    let dir = tempfile::tempdir().expect("临时目录");
+    let mut movie = item(MediaKind::Movie, "m1");
+    movie.provider_ids.imdb = Some("tt2271315".to_owned());
+    let db = database(dir.path(), std::slice::from_ref(&movie));
+    let settings = ScrapeSettings::default()
+        .with_enabled()
+        .with_bases(BaseUrls::all(&mock.uri()));
+    let now = 1_000_000;
+    let outcome = scrape_item(&db, &server_id(), &movie, &settings, now, false).await;
+    assert!(outcome.is_none(), "404 不该产生结果");
+
+    let rows = db
+        .scrape_rows(&server_id(), &ItemId::new("m1"))
+        .expect("读行");
+    assert_eq!(rows.len(), 1, "失败也要记账一行");
+    assert_eq!(rows[0].status, ScrapeStatus::NoMatch, "404 记 no_match");
+    assert_eq!(rows[0].fetched_at, 0, "失败行不写 fetched_at");
+    let deadline = rows[0].next_retry_at.expect("有下次重试时间");
+    assert!(deadline > now, "要到未来才重试");
+
+    let id = ItemId::new("m1");
+    assert!(
+        !db.due_for_scrape(&server_id(), &id, ScrapeSource::Wikipedia, now)
+            .expect("查到期"),
+        "退避期间不到期"
+    );
+    assert!(
+        db.due_for_scrape(&server_id(), &id, ScrapeSource::Wikipedia, deadline)
+            .expect("查到期"),
+        "到点后重新到期"
+    );
+    assert!(
+        plan(&db, &server_id(), &movie, &settings, now, false).is_none(),
+        "退避期间不排请求"
+    );
+}
+
+#[test]
+fn stale_result_is_dropped() {
+    use nova_ui::Route;
+
+    let detail_a = Route::Detail {
+        item_id: "a".to_owned(),
+    };
+    assert!(crate::ui::accept_detail(3, 3, Some(&detail_a), "a"));
+    assert!(
+        !crate::ui::accept_detail(3, 2, Some(&detail_a), "a"),
+        "代次不匹配的结果要丢弃"
+    );
+    assert!(
+        !crate::ui::accept_detail(3, 3, Some(&detail_a), "b"),
+        "与当前路由不一致的结果要丢弃"
+    );
+    assert!(
+        !crate::ui::accept_detail(3, 3, None, "a"),
+        "已经离开详情页时丢弃"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 5. 单集剧照只来自剧集行
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn episode_stills_come_from_the_series_row() {
+    let mock = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/tvmaze/lookup/shows"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": 18,
+            "url": "https://www.tvmaze.com/shows/18/supernatural",
+            "summary": "<p>英文简介</p>",
+            "image": {"medium": "https://img/tvmaze-medium.jpg"}
+        })))
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/tvmaze/shows/18/episodes"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+            {"season": 1, "number": 1, "summary": "<p>第一集</p>",
+             "image": {"medium": "https://img/e1.jpg"}},
+            {"season": 1, "number": 2, "summary": "<p>第二集</p>",
+             "image": {"medium": "https://img/e2.jpg"}},
+            {"season": 1, "number": 3, "summary": null, "image": null}
+        ])))
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/tvmaze/shows/18/images"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+            {"type": "background", "main": true,
+             "resolutions": {"original": {"url": "https://img/bd.jpg"}}}
+        ])))
+        .mount(&mock)
+        .await;
+
+    let dir = tempfile::tempdir().expect("临时目录");
+    let series = scrape_series();
+    let db = database(dir.path(), std::slice::from_ref(&series));
+    let settings = ScrapeSettings::default()
+        .with_enabled()
+        .with_bases(BaseUrls::all(&mock.uri()));
+    let outcome = scrape_item(&db, &server_id(), &series, &settings, 100, true).await;
+    let outcome = outcome.expect("一次剧集请求应当带回剧照");
+
+    // 一次 lookup + 一次 episodes + 一次 images：**没有逐集请求**。
+    assert_eq!(
+        mock.received_requests().await.unwrap_or_default().len(),
+        3,
+        "单集剧照只能随剧集一次带回"
+    );
+
+    let id = ItemId::new("67044");
+    let overlay = Overlay::load_detail(&db, &server_id(), std::slice::from_ref(&id), &settings);
+    assert_eq!(
+        overlay.still(&id, 1, 1).as_deref(),
+        Some("https://img/e1.jpg")
+    );
+    assert_eq!(overlay.still(&id, 1, 3), None, "没有剧照的集不编一个");
+    assert_eq!(
+        overlay.episode_overview(&id, Some(1), Some(1)).as_deref(),
+        Some("第一集")
+    );
+    assert_eq!(outcome.item_id, id);
+    assert_eq!(
+        mock.received_requests().await.unwrap_or_default().len(),
+        3,
+        "读回 overlay 不该再发请求"
+    );
+
+    // 集图片键 → 刮削请求（走 `nova-scrape://`，不经服务端）：缓存里没有这条集
+    // 条目时（集 → 季 → 剧集走不通）返回 None，不会凭空拼出一个请求。
+    assert!(
+        image_spec(
+            &db,
+            &server_id(),
+            &nova_ui::ImageKey::scraped_thumb("e-missing"),
+            &settings,
+        )
+        .is_none(),
+        "解析不到所属剧集时不构造请求"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 6. 清理
+// ---------------------------------------------------------------------------
+
+#[test]
+fn purge_runs_at_startup_and_keeps_fresh_rows() {
+    let dir = tempfile::tempdir().expect("临时目录");
+    let movie = item(MediaKind::Movie, "m1");
+    let db = database(dir.path(), std::slice::from_ref(&movie));
+    let now = 2_000_000_000;
+    write_row(
+        &db,
+        "m1",
+        ScrapeSource::Tmdb,
+        Some(("旧简介", "en")),
+        Some("https://img/old.jpg"),
+        None,
+        None,
+        now - MAX_CACHE_AGE_SECONDS - 10,
+    );
+    let cache = ImageCache::new(
+        dir.path().join("images"),
+        std::sync::Arc::new(db_open(dir.path())),
+        1,
+    )
+    .expect("图片缓存");
+    // 旧图的缓存文件与索引都在。
+    let stale_key = nova_images::cache_key("https://img/old.jpg", None);
+    let stale_path = cache.path_for(&stale_key);
+    std::fs::create_dir_all(stale_path.parent().expect("分桶目录")).expect("建目录");
+    std::fs::write(&stale_path, b"old bytes").expect("写缓存文件");
+    db.record_image(
+        &stale_key,
+        &format!("{}/{}.img", &stale_key[..2], stale_key),
+        9,
+    )
+    .expect("记图片");
+
+    let deleted = purge(
+        &db,
+        &cache,
+        ScrapeSource::Tmdb,
+        Some(now - MAX_CACHE_AGE_SECONDS),
+    )
+    .expect("清理过期行");
+    assert_eq!(deleted, 1, "只删过期的 TMDB 行");
+    assert!(!stale_path.exists(), "过期行的图片文件要一起删");
+    assert!(
+        db.cached_image(&stale_key).expect("查索引").is_none(),
+        "图片索引也删掉"
+    );
+    assert!(
+        db.scrape_rows(&server_id(), &ItemId::new("m1"))
+            .expect("读行")
+            .is_empty(),
+        "行已删"
+    );
+
+    // 新鲜的行留着。
+    write_row(
+        &db,
+        "m1",
+        ScrapeSource::Tmdb,
+        Some(("新简介", "en")),
+        None,
+        None,
+        None,
+        now - 10,
+    );
+    let deleted = purge(
+        &db,
+        &cache,
+        ScrapeSource::Tmdb,
+        Some(now - MAX_CACHE_AGE_SECONDS),
+    )
+    .expect("再清一次");
+    assert_eq!(deleted, 0);
+    assert_eq!(
+        db.scrape_rows(&server_id(), &ItemId::new("m1"))
+            .expect("读行")
+            .len(),
+        1,
+        "新鲜的 TMDB 行不删"
+    );
+
+    // 删 key 时（`before = None`）清空全部 TMDB 行。
+    assert_eq!(
+        purge(&db, &cache, ScrapeSource::Tmdb, None).expect("清空 TMDB"),
+        1
+    );
+}
+
+/// `ImageCache::new` 需要一个 `Arc<Database>`（索引在这里），与上面那个 `db` 共用文件。
+fn db_open(dir: &std::path::Path) -> Database {
+    Database::open(dir.join("nova.db")).expect("再开一次库")
+}
+
+// ---------------------------------------------------------------------------
+// 7. 调试开关
+// ---------------------------------------------------------------------------
+
+#[test]
+fn debug_override_does_not_write_prefs() {
+    let dir = tempfile::tempdir().expect("临时目录");
+    let env = crate::env::Env {
+        data_dir: dir.path().to_path_buf(),
+        credentials: crate::env::CredentialMode::Memory,
+    };
+    let local = crate::local::Local::open(&env, None).expect("打开状态目录");
+    assert!(!local.scrape_enabled(), "默认关");
+
+    #[cfg(debug_assertions)]
+    {
+        assert!(local.set_scrape_override(true), "第一次切换算变化");
+        assert!(local.scrape_enabled(), "调试开关生效");
+        assert!(
+            !local.db.preferences().expect("读偏好").scrape_enabled,
+            "调试开关不写 prefs"
+        );
+        assert!(!local.set_scrape_override(true), "重复设置不算变化");
+        assert!(local.set_scrape_override(false));
+        assert!(!local.scrape_enabled());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 8. 调试通道 JSON
+// ---------------------------------------------------------------------------
+
+#[test]
+fn debug_json_reports_sources_fields_and_credits() {
+    let dir = tempfile::tempdir().expect("临时目录");
+    let series = series_with_imdb();
+    let db = database(dir.path(), std::slice::from_ref(&series));
+    write_row(
+        &db,
+        "67044",
+        ScrapeSource::TvMaze,
+        Some(("英文简介", "en")),
+        Some("https://img/tvmaze.jpg"),
+        None,
+        Some(episodes_json(&[(
+            1,
+            1,
+            "第一集",
+            Some("https://img/e1.jpg"),
+        )])),
+        10,
+    );
+    let settings = settings_enabled();
+    let detail = nova_ui::DetailView::new("67044", "邪恶力量");
+    let json = debug_json(&db, &server_id(), &settings, false, &detail);
+    assert_eq!(json["enabled"], serde_json::json!(true));
+    assert_eq!(json["dismissed"], serde_json::json!(false));
+    assert_eq!(json["sources"][0]["source"], serde_json::json!("tvmaze"));
+    assert_eq!(json["sources"][0]["status"], serde_json::json!("ok"));
+    assert_eq!(
+        json["fields_from_scrape"],
+        serde_json::json!(["overview", "poster", "episode_stills"])
+    );
+    assert!(
+        json["credits"]
+            .as_array()
+            .is_some_and(|lines| lines.iter().any(|line| line == "简介：TVmaze")),
+        "署名行要说明简介来自 TVmaze"
+    );
+    assert_eq!(json["buttons"], serde_json::json!([]), "S3b 才填按钮");
+}
+
+// ---------------------------------------------------------------------------
+// 9. 单集编号解析
+// ---------------------------------------------------------------------------
+
+#[test]
+fn episode_numbers_walk_up_to_the_series() {
+    let dir = tempfile::tempdir().expect("临时目录");
+    let series = scrape_series();
+    let mut season = item(MediaKind::Season, "s1");
+    season.parent_id = Some(series.id.clone());
+    season.index_number = Some(1);
+    let mut episode = item(MediaKind::Episode, "e1");
+    episode.parent_id = Some(season.id.clone());
+    episode.index_number = Some(5);
+    let db = database(dir.path(), &[series, season, episode]);
+    let numbers = episode_numbers(&db, &server_id(), &ItemId::new("e1")).expect("解析集号");
+    assert_eq!(numbers.series_id, ItemId::new("67044"));
+    assert_eq!(numbers.season, 1);
+    assert_eq!(numbers.episode, 5);
+    assert!(
+        episode_numbers(&db, &server_id(), &ItemId::new("missing")).is_none(),
+        "条目不存在时返回 None"
+    );
+}

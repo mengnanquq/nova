@@ -16,6 +16,7 @@
 //! `spawn_blocking`，避免阻塞 tokio 工作线程。
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use nova_core::{
@@ -38,6 +39,7 @@ use nova_ui::{
 use crate::env::Env;
 use crate::error::AppError;
 use crate::images::{IMAGE_CACHE_BUDGET, ImageSpec};
+use crate::scrape::{self, MAX_CACHE_AGE_SECONDS, Overlay, ScrapePlan, ScrapeSettings};
 use crate::status::Status;
 use crate::views;
 
@@ -86,6 +88,14 @@ pub struct Local {
     next_up_requests: Mutex<std::collections::HashMap<String, u64>>,
     /// NextUp 请求序号的发号器。
     next_up_seq: std::sync::atomic::AtomicU64,
+    /// 调试通道的刮削开关（`{"cmd":"scrape","enable":true}`）。
+    ///
+    /// **只在 debug 构建里生效**，只写内存：不写 `preferences`、不写密钥环、不产生
+    /// 文件，所以在真实数据目录上也能开（真机验收用，见 `docs/testing.md`）。
+    /// 发布构建里命令直接报错，这个标志永远是 `false`。
+    scrape_override: AtomicBool,
+    /// 刮削来源地址（生产用 [`nova_scrape::BaseUrls::default`]，测试注入 wiremock）。
+    scrape_bases: nova_scrape::BaseUrls,
 }
 
 /// 状态变化回调：参数是刚刚生效的 [`Status`]。
@@ -160,6 +170,18 @@ impl Local {
             Ok(_) => {}
             Err(error) => tracing::warn!(%error, "启动时清理图片缓存失败"),
         }
+        // TMDB 条款：缓存不得超过 6 个月。启动清一次（每天一次的定时任务在
+        // `ui::run_window` 里），连同对应的图片文件一起删。
+        match scrape::purge(
+            &db,
+            &image_cache,
+            nova_storage::ScrapeSource::Tmdb,
+            Some(nova_storage::unix_now() - MAX_CACHE_AGE_SECONDS),
+        ) {
+            Ok(0) => {}
+            Ok(deleted) => tracing::info!(deleted, "启动时清理了过期的 TMDB 刮削缓存"),
+            Err(error) => tracing::warn!(%error, "启动时清理过期刮削缓存失败"),
+        }
 
         // 媒体库列表是持久化的（schema v3）：离线启动时标签仍是真实库名，
         // 而不是靠"缓存里有条目就合成一个「全部」"。旧库里还没写过列表时
@@ -193,6 +215,8 @@ impl Local {
             next_up_generation: std::sync::atomic::AtomicU64::new(0),
             next_up_requests: Mutex::new(std::collections::HashMap::new()),
             next_up_seq: std::sync::atomic::AtomicU64::new(0),
+            scrape_override: AtomicBool::new(false),
+            scrape_bases: nova_scrape::BaseUrls::default(),
         })
     }
 
@@ -297,6 +321,7 @@ impl Local {
                     &status,
                     tabs,
                     search,
+                    &self.scrape_settings(),
                 )?;
                 self.fill_hero_play(&mut view);
                 Ok(view)
@@ -651,13 +676,20 @@ impl Local {
             tabs,
             search,
             sort,
+            &self.scrape_settings(),
         )?)
     }
 
     /// 用缓存构建搜索结果页（离线可用；输入时的即时反馈也走这里）。
     pub fn search_view(&self, term: &str, limit: usize) -> Result<SearchView, AppError> {
         match self.server() {
-            Some(server) => Ok(views::search_view(&self.db, &server.info.id, term, limit)?),
+            Some(server) => Ok(views::search_view(
+                &self.db,
+                &server.info.id,
+                term,
+                limit,
+                &self.scrape_settings(),
+            )?),
             None => Ok(SearchView::from_cards(term, Vec::new())),
         }
     }
@@ -684,7 +716,12 @@ impl Local {
         let Some(server) = self.server() else {
             return Ok(None);
         };
-        Ok(views::detail_view(&self.db, &server.info.id, item_id)?)
+        Ok(views::detail_view(
+            &self.db,
+            &server.info.id,
+            item_id,
+            &self.scrape_settings(),
+        )?)
     }
 
     /// 切换「我的列表」的本地状态，返回切换后的状态。
@@ -723,20 +760,135 @@ impl Local {
     }
 
     /// 界面图片键 → 具体请求（条目没有这张图时返回 `None`）。
+    ///
+    /// 服务端图片走 `ImageSpec::from_key`，刮削图片走 `scrape::image_spec`
+    /// （地址在 `scrape_cache` 里，合成 URL 换成 `nova-scrape://`，不带服务器令牌）。
     pub fn image_spec(&self, key: &ImageKey) -> Option<ImageSpec> {
         let server = self.server()?;
-        let item = match self.db.item(
-            &server.info.id,
-            &nova_core::ItemId::new(key.item_id.clone()),
-        ) {
-            Ok(Some(item)) => item,
-            Ok(None) => return None,
-            Err(error) => {
-                tracing::warn!(%error, "读取条目失败，跳过图片");
-                return None;
+        match key.kind {
+            nova_ui::ImageKind::ScrapedPoster
+            | nova_ui::ImageKind::ScrapedBackdrop
+            | nova_ui::ImageKind::ScrapedThumb => {
+                scrape::image_spec(&self.db, &server.info.id, key, &self.scrape_settings())
             }
+            nova_ui::ImageKind::Poster
+            | nova_ui::ImageKind::Backdrop
+            | nova_ui::ImageKind::Logo
+            | nova_ui::ImageKind::Thumb => {
+                let item = match self.db.item(
+                    &server.info.id,
+                    &nova_core::ItemId::new(key.item_id.clone()),
+                ) {
+                    Ok(Some(item)) => item,
+                    Ok(None) => return None,
+                    Err(error) => {
+                        tracing::warn!(%error, "读取条目失败，跳过图片");
+                        return None;
+                    }
+                };
+                ImageSpec::from_key(key, &item)
+            }
+        }
+    }
+
+    /// 刮削是否生效：偏好里的开关，或（仅 debug 构建）调试通道的覆盖开关。
+    ///
+    /// 这是**唯一**的开关读取点：所有网络入口先过它，关闭时一个请求都不发。
+    pub fn scrape_enabled(&self) -> bool {
+        self.preferences.scrape_enabled || self.scrape_override.load(Ordering::SeqCst)
+    }
+
+    /// 调试开关当前是否打开（`view.detail.scrape.override` 用）。
+    pub fn scrape_override(&self) -> bool {
+        self.scrape_override.load(Ordering::SeqCst)
+    }
+
+    /// 打开 / 关闭调试用的刮削开关，返回是否真的变了。
+    ///
+    /// **不写 `preferences`、不写密钥环、不产生文件**：真机验收可以在真实数据目录上
+    /// 开它，退出进程就恢复成偏好里的值（默认关）。
+    #[cfg(debug_assertions)]
+    pub fn set_scrape_override(&self, enable: bool) -> bool {
+        let previous = self.scrape_override.swap(enable, Ordering::SeqCst);
+        if previous != enable {
+            tracing::info!(enable, "调试通道切换了刮削开关（只写内存）");
+        }
+        previous != enable
+    }
+
+    /// 当前生效的刮削配置（开关 + key + 来源地址）。
+    pub fn scrape_settings(&self) -> ScrapeSettings {
+        ScrapeSettings {
+            enabled: self.scrape_enabled(),
+            tmdb_key: self.tmdb_key(),
+            bases: self.scrape_bases.clone(),
+            rate_limits: nova_scrape::RateLimits::default(),
+        }
+    }
+
+    /// TMDB key。
+    ///
+    /// **S4 才接密钥环**：在那之前恒为 `None`，于是 TMDB 来源既不请求也不参与显示
+    /// （免 key 的 TVmaze / 维基照常工作）。
+    pub fn tmdb_key(&self) -> Option<String> {
+        None
+    }
+
+    /// 一批条目 → 去重后的 id（刮削 overlay 的查询参数）。
+    pub fn item_ids(&self, items: &[MediaItem]) -> Vec<nova_core::ItemId> {
+        views::item_ids(items)
+    }
+
+    /// 读一批条目的刮削结果（**不含**集剧照，列表页用）。
+    pub fn overlay(&self, ids: &[nova_core::ItemId]) -> Overlay {
+        let Some(server) = self.server() else {
+            return Overlay::empty();
         };
-        ImageSpec::from_key(key, &item)
+        Overlay::load(&self.db, &server.info.id, ids, &self.scrape_settings())
+    }
+
+    /// 读一批条目的完整刮削结果（含集剧照，详情页用）。
+    pub fn overlay_detail(&self, ids: &[nova_core::ItemId]) -> Overlay {
+        let Some(server) = self.server() else {
+            return Overlay::empty();
+        };
+        Overlay::load_detail(&self.db, &server.info.id, ids, &self.scrape_settings())
+    }
+
+    /// 缓存里的条目（不存在 / 读失败时为 `None`）。
+    pub fn cached_item(&self, id: &nova_core::ItemId) -> Option<MediaItem> {
+        let server = self.server()?;
+        match self.db.item(&server.info.id, id) {
+            Ok(item) => item,
+            Err(error) => {
+                tracing::warn!(%error, "读取条目失败");
+                None
+            }
+        }
+    }
+
+    /// 现在该不该为这条刮一次；`None` 时一个请求都不发。
+    ///
+    /// `needs_stills`：当前可见的集里有没有缺剧照的（由调用方按选集数据判断）。
+    pub fn scrape_plan(&self, item: &MediaItem, needs_stills: bool) -> Option<ScrapePlan> {
+        let server = self.server()?;
+        scrape::plan(
+            &self.db,
+            &server.info.id,
+            item,
+            &self.scrape_settings(),
+            nova_storage::unix_now(),
+            needs_stills,
+        )
+    }
+
+    /// 按来源（或时间）清刮削缓存，连同图片文件一起删。返回删掉的行数。
+    pub fn purge_scrape(
+        &self,
+        source: nova_storage::ScrapeSource,
+        before: Option<i64>,
+    ) -> Result<usize, AppError> {
+        scrape::purge(&self.db, &self.image_cache, source, before)
     }
 
     /// 写条目缓存（幂等批量）。

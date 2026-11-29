@@ -13,6 +13,7 @@
 
 use std::time::Duration;
 
+use nova_app::scrape::Overlay;
 use nova_app::views::{detail_from_item, player_from_item};
 use nova_core::{ImageSet, ItemId, MediaItem, MediaKind, ProviderIds, UserData, UserPreferences};
 use nova_playback::{resume_label, resume_position_for_item};
@@ -61,7 +62,7 @@ fn detail_label_matches_the_position_playback_starts_from() {
     ] {
         let item = item(played, resume_secs, runtime_secs);
         let at = resume_position_for_item(&item, &prefs);
-        let view = detail_from_item(&item, &[], &prefs);
+        let view = detail_from_item(&item, &[], &prefs, &Overlay::empty());
         assert_eq!(
             view.play_label,
             resume_label(at),
@@ -77,7 +78,7 @@ fn detail_label_matches_the_position_playback_starts_from() {
 fn played_item_with_a_mid_resume_point_keeps_the_label_and_the_position() {
     let prefs = UserPreferences::default();
     let item = item(true, 2747, 5483);
-    let view = detail_from_item(&item, &[], &prefs);
+    let view = detail_from_item(&item, &[], &prefs, &Overlay::empty());
     assert_eq!(view.play_label, "从 45:47 继续");
     assert_eq!(
         resume_position_for_item(&item, &prefs),

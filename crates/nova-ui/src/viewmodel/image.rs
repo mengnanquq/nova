@@ -17,6 +17,23 @@ pub enum ImageKind {
     /// 图源是该条目自己的 Primary（剧集 / 集的 Primary 本身就是 16:9 剧照），
     /// 只是按更小的宽度请求，所以它和 [`ImageKind::Poster`] 是两张分开缓存的图。
     Thumb,
+    /// 客户端刮削来的竖版海报（第三方来源，不经过媒体服务器）。
+    ///
+    /// 与服务端海报必须是**两个键**：同一个条目同一视角换图源时，同键会被图片
+    /// 服务当成“已请求”而永远看不到新图。
+    ScrapedPoster,
+    /// 客户端刮削来的横版背景图。
+    ScrapedBackdrop,
+    /// 客户端刮削来的集剧照（16:9）。
+    ScrapedThumb,
+}
+
+impl Default for ImageKind {
+    /// 默认是服务端海报：视图模型大多靠 `..Default::default()` 构造，
+    /// 不显式设置图片种类时保持旧行为。
+    fn default() -> Self {
+        Self::Poster
+    }
 }
 
 /// 图片键：条目 id + 图片种类。
@@ -53,5 +70,20 @@ impl ImageKey {
     /// 集缩略图键（16:9 剧照，选集面板用）。
     pub fn thumb(item_id: impl Into<String>) -> Self {
         Self::new(item_id, ImageKind::Thumb)
+    }
+
+    /// 刮削海报键。
+    pub fn scraped_poster(item_id: impl Into<String>) -> Self {
+        Self::new(item_id, ImageKind::ScrapedPoster)
+    }
+
+    /// 刮削背景图键。
+    pub fn scraped_backdrop(item_id: impl Into<String>) -> Self {
+        Self::new(item_id, ImageKind::ScrapedBackdrop)
+    }
+
+    /// 刮削集剧照键。
+    pub fn scraped_thumb(item_id: impl Into<String>) -> Self {
+        Self::new(item_id, ImageKind::ScrapedThumb)
     }
 }

@@ -26,7 +26,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 
-use nova_core::{ItemId, MediaKind, UserPreferences};
+use nova_core::{ItemId, MediaItem, MediaKind, UserPreferences};
 use nova_images::DecodedImage;
 use nova_provider::{ChildrenReport, ItemQuery, MediaProvider};
 use nova_secrets::SecretString;
@@ -42,11 +42,12 @@ use tokio::task::JoinHandle;
 use crate::connect::{ConnectedServer, connect};
 use crate::error::AppError;
 use crate::images::{
-    IMAGE_STORE_BUDGET, ImageScope, ImageService, ProviderFetcher, image_from_decoded,
+    IMAGE_STORE_BUDGET, ImageScope, ImageService, RoutingFetcher, image_from_decoded,
 };
 use crate::local::Local;
 use crate::player::{self, Message, Player, Post, StartPlay};
 use crate::refresh;
+use crate::scrape::{self, MAX_CACHE_AGE_SECONDS, MAX_SLOWFILL_PER_PASS, SLOWFILL_CONCURRENCY};
 use crate::status::{STATUS_ITEM_ID, Status};
 use crate::views;
 
@@ -130,6 +131,18 @@ enum UiMessage {
     /// 退出播放后的收尾：`Exit` 进度已确认送达（或确认失败），服务端回拉的观看状态
     /// 已写回缓存。处理时按当前路由从缓存重建首页 / 详情（保留选集里选中的季）。
     PlaybackSettled,
+    /// 一条条目的刮削结果已落地（写进了 `scrape_cache`，或确认被跳过）。
+    ///
+    /// 处理时按当前路由重建：详情页重新贴（保留选中季），列表页按当前路由重建。
+    /// 失败不推这条消息——只写退避行，界面保持原样。
+    Scrape {
+        /// 发起这次刮削时的详情代次（[`accept_detail`] 丢弃过期结果）。
+        generation: u64,
+        /// 写行的那条条目（剧集 / 电影；季与集都归到所在剧集）。
+        item_id: String,
+    },
+    /// 一次视图落地后延迟 1s 的「慢补」：只针对当时可见、且服务端缺图的条目。
+    SlowFill,
 }
 
 /// 挂起的一次窗口自截。
@@ -268,6 +281,12 @@ pub(crate) struct Shell {
     /// 切季没有取消机制：连续点季 1、季 2 时季 1 的响应可能后到，用它比对丢弃，
     /// 否则 `selected` 会被改回季 1，面板上高亮的季与集列表对不上。
     season_request: RefCell<Option<(String, String)>>,
+    /// 慢补的并发闸门：同时最多 [`SLOWFILL_CONCURRENCY`] 个刮削请求。
+    slowfill_permits: Arc<tokio::sync::Semaphore>,
+    /// 慢补是否已经排了一轮（1s 去抖：一次落地里连贴几个视图只算一次）。
+    slowfill_pending: Arc<std::sync::atomic::AtomicBool>,
+    /// 正在刮的条目 id：同一轮里慢补与「打开详情」可能同时排同一条，只发一次请求。
+    scrape_inflight: Arc<Mutex<HashSet<String>>>,
     /// 测试：替换退出播放后回拉观看状态用的 provider（生产走 `Local` 的 provider）。
     ///
     /// 回拉要求“`Exit` 已确认送达”，顺序与失败分支都要能用假 provider 断言，
@@ -350,7 +369,7 @@ pub fn run_window(
     // 应用内登录成功，或者刷新把状态从过期变成已连接，下一张图就能下载。
     let images = Arc::new(ImageService::new(
         Arc::clone(&local.image_cache),
-        Arc::new(ProviderFetcher::from_local(Arc::clone(&local))),
+        Arc::new(RoutingFetcher::from_local(Arc::clone(&local))),
     ));
     let channel = Arc::new(UiChannel::new(app.ui().as_weak()));
     {
@@ -412,6 +431,9 @@ pub fn run_window(
         playback_epoch: Arc::new(AtomicU64::new(0)),
         playback_return: RefCell::new(None),
         season_request: RefCell::new(None),
+        slowfill_permits: Arc::new(tokio::sync::Semaphore::new(SLOWFILL_CONCURRENCY)),
+        slowfill_pending: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        scrape_inflight: Arc::new(Mutex::new(HashSet::new())),
         #[cfg(test)]
         refetch_provider: RefCell::new(None),
     });
@@ -426,6 +448,12 @@ pub fn run_window(
     // 永远发现不了，要等到播放失败才看到一句模糊的错误。刷新只写缓存与状态，
     // 不切路由，也不改变播放页内容。
     shell.spawn_refresh(false);
+    // TMDB 条款：缓存不得超过 180 天。`Local::open` 启动时已经清过一次，这里挂一个
+    // 每天一次的后台任务（首 tick 立即跑，与启动那次幂等），连同图片文件一起删。
+    {
+        let local = Arc::clone(&local);
+        runtime_for_scrape_purge(&runtime, local);
+    }
     // `--search <term>`：启动后直接进搜索页（本地缓存立即出结果，同时打一次服务端）。
     if let Some(term) = initial_search.as_deref().map(str::trim) {
         if !term.is_empty() {
@@ -1276,6 +1304,15 @@ impl Shell {
                             "label": source.title,
                             "selected": source.selected,
                         })).collect::<Vec<_>>(),
+                        // 客户端刮削：开关 / 覆盖 / 解除匹配 / 各来源状态 / 实际补到
+                        // 哪些字段 / 署名行（S3a 起可用，S3b 只往里填 buttons）。
+                        "scrape": shell.local.server().map(|server| scrape::debug_json(
+                            &shell.local.db,
+                            &server.info.id,
+                            &shell.local.scrape_settings(),
+                            shell.local.scrape_override(),
+                            view,
+                        )),
                     })),
                     "detail_geometry": detail_geometry,
                     "search": state.search.as_ref().map(|view| serde_json::json!({
@@ -1369,6 +1406,7 @@ impl Shell {
                 shell.app.open_detail(&item);
                 serde_json::json!({ "ok": true, "item": item })
             }
+            Cmd::Scrape { enable } => debug_scrape(shell, enable),
             Cmd::Tab { library } => {
                 shell.activate_tab(&library);
                 serde_json::json!({ "ok": true, "library": library })
@@ -1652,7 +1690,7 @@ impl Shell {
     fn for_test(app: Rc<App>, local: Arc<Local>, runtime: Handle) -> Self {
         let images = Arc::new(ImageService::new(
             Arc::clone(&local.image_cache),
-            Arc::new(ProviderFetcher::from_local(Arc::clone(&local))),
+            Arc::new(RoutingFetcher::from_local(Arc::clone(&local))),
         ));
         let home = local.home(None).unwrap_or_default();
         Self {
@@ -1690,6 +1728,9 @@ impl Shell {
             playback_epoch: Arc::new(AtomicU64::new(0)),
             playback_return: RefCell::new(None),
             season_request: RefCell::new(None),
+            slowfill_permits: Arc::new(tokio::sync::Semaphore::new(SLOWFILL_CONCURRENCY)),
+            slowfill_pending: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            scrape_inflight: Arc::new(Mutex::new(HashSet::new())),
             #[cfg(test)]
             refetch_provider: RefCell::new(None),
         }
@@ -2024,7 +2065,9 @@ impl Shell {
                         } else {
                             0
                         };
-                        views::search_view_from_items(&view_term, &items)
+                        // 刮削结果只补空缺：overlay 按条目 id 一次读出来（关闭时是空的）。
+                        let overlay = build_local.overlay(&build_local.item_ids(&items));
+                        views::search_view_from_items(&view_term, &items, &overlay)
                             .with_total(total.max(local_total))
                     })
                     .await;
@@ -2252,6 +2295,194 @@ impl Shell {
             }
         }
         self.prefetch_images(keys);
+        self.after_view_applied();
+    }
+
+    /// 一次视图落地之后：安排一轮 1s 去抖的「慢补」。
+    ///
+    /// 只安排一次（`slowfill_pending`）：`apply_detail` / `apply_series` /
+    /// `apply_refresh` 常常连着落地，一个刷新周期里只需要跑一轮。
+    fn after_view_applied(&self) {
+        if !self.local.scrape_enabled() {
+            return;
+        }
+        if self.slowfill_pending.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let channel = Arc::clone(&self.channel);
+        self.runtime.spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            channel.post(UiMessage::SlowFill);
+        });
+    }
+
+    /// 慢补：只对**当前可见**、且服务端缺图的条目发起刮削。
+    ///
+    /// 不做整库扫描（7324 部电影一次性扫会打爆第三方限流，也违反「只针对可见」）：
+    /// 取图片服务的可见窗口并集，逐键判断服务端有没有这张图，最多
+    /// [`MAX_SLOWFILL_PER_PASS`] 条、并发 [`SLOWFILL_CONCURRENCY`]。
+    fn slowfill_visible(&self) {
+        self.slowfill_pending.store(false, Ordering::SeqCst);
+        if !self.local.scrape_enabled() {
+            return;
+        }
+        let mut keys: Vec<ImageKey> = self.images.visible_keys().into_iter().collect();
+        // 顺序固定，便于复现与测试（HashSet 的迭代顺序不保证）。
+        keys.sort_by(|left, right| {
+            left.item_id
+                .cmp(&right.item_id)
+                .then_with(|| format!("{:?}", left.kind).cmp(&format!("{:?}", right.kind)))
+        });
+        let mut seen: HashSet<ItemId> = HashSet::new();
+        let mut candidates: Vec<MediaItem> = Vec::new();
+        for key in keys {
+            // 只有海报 / 背景图能靠刮削补；集缩略图走剧集行（不在这里触发）。
+            if !matches!(
+                key.kind,
+                nova_ui::ImageKind::Poster | nova_ui::ImageKind::Backdrop
+            ) {
+                continue;
+            }
+            let id = ItemId::new(key.item_id.clone());
+            if !seen.insert(id.clone()) {
+                continue;
+            }
+            // 服务端还有这张图（或者条目已不在缓存里）：不用补。
+            if self.local.image_spec(&key).is_some() {
+                continue;
+            }
+            let Some(item) = self.local.cached_item(&id) else {
+                continue;
+            };
+            // 季 / 集在慢补里不单独请求（它们的剧照随剧集一起回来）。
+            if matches!(item.kind, MediaKind::Season | MediaKind::Episode) {
+                continue;
+            }
+            let needs_stills = self.needs_stills_for(&item);
+            if self.local.scrape_plan(&item, needs_stills).is_none() {
+                continue;
+            }
+            candidates.push(item);
+            if candidates.len() >= MAX_SLOWFILL_PER_PASS {
+                break;
+            }
+        }
+        if candidates.is_empty() {
+            return;
+        }
+        tracing::debug!(count = candidates.len(), "开始一轮刮削慢补");
+        let generation = *self.detail_generation.borrow();
+        for item in candidates {
+            spawn_scrape_task(
+                &self.runtime,
+                &self.local,
+                &self.channel,
+                Arc::clone(&self.slowfill_permits),
+                Arc::clone(&self.scrape_inflight),
+                item,
+                generation,
+                false,
+            );
+        }
+    }
+
+    /// 剧集详情的刮削 overlay（含集剧照映射；关闭刮削时是空的）。
+    fn series_overlay(&self, series_id: &str) -> crate::scrape::Overlay {
+        self.local
+            .overlay_detail(&[ItemId::new(series_id.to_owned())])
+    }
+
+    /// 当前打开的详情是不是这部剧、且它的集里有没有缺剧照的。
+    ///
+    /// 只对**正在看的这部剧**返回 true：首页别的剧的卡片不该因为这部剧缺剧照
+    /// 就一起被拉一遍。
+    fn needs_stills_for(&self, item: &MediaItem) -> bool {
+        if item.kind != MediaKind::Series {
+            return false;
+        }
+        let state = self.state.borrow();
+        let Some(detail) = state.detail.as_ref() else {
+            return false;
+        };
+        if detail.item_id != item.id.as_str() {
+            return false;
+        }
+        let Some(series) = state.series.as_ref() else {
+            return false;
+        };
+        series
+            .episodes
+            .iter()
+            .any(|episode| episode.images.poster.as_deref().is_none_or(str::is_empty))
+    }
+
+    /// 打开详情页时的按需刮削（不等待结果，落地后走 [`UiMessage::Scrape`]）。
+    fn spawn_scrape(&self, item_id: &str, generation: u64) {
+        if !self.local.scrape_enabled() {
+            return;
+        }
+        let Some(item) = self.local.cached_item(&ItemId::new(item_id)) else {
+            return;
+        };
+        let needs_stills = self.needs_stills_for(&item);
+        // 先算一次计划：不该拉时连任务都不建。
+        if self.local.scrape_plan(&item, needs_stills).is_none() {
+            return;
+        }
+        spawn_scrape_task(
+            &self.runtime,
+            &self.local,
+            &self.channel,
+            Arc::clone(&self.slowfill_permits),
+            Arc::clone(&self.scrape_inflight),
+            item,
+            generation,
+            needs_stills,
+        );
+    }
+
+    /// 刮削结果落地：详情页重建（保留选中季），列表页按当前路由重建。
+    ///
+    /// 代次 / 路由判定用 [`accept_detail`]：点开 A 立刻又点开 B 时，A 的结果不能
+    /// 把 B 的详情页盖回去。列表页没有这类竞态（重建的是当前路由的数据）。
+    fn apply_scrape(&self, generation: u64, item_id: String) {
+        let route = self.app.current_route();
+        if accept_detail(
+            *self.detail_generation.borrow(),
+            generation,
+            route.as_ref(),
+            &item_id,
+        ) {
+            let season = self
+                .state
+                .borrow()
+                .series
+                .as_ref()
+                .and_then(|series| series.selected.clone());
+            self.show_cached_detail(&item_id, season.as_deref());
+            return;
+        }
+        match route {
+            Some(Route::Detail { .. }) => tracing::debug!(
+                item = item_id,
+                generation,
+                "丢弃过期 / 与当前路由不一致的刮削结果"
+            ),
+            Some(Route::Library { .. }) => {
+                if let Some(view) = self.rebuild_library_after_refresh() {
+                    self.state.borrow_mut().library = Some(view);
+                }
+            }
+            Some(Route::Search { term }) => {
+                if let Ok(view) = self.local.search_view(&term, views::SEARCH_LIMIT) {
+                    let generation = self.search_generation.load(Ordering::Relaxed);
+                    self.apply_search_message(generation, view);
+                }
+            }
+            Some(Route::Home) | None => self.apply_search(""),
+            // 播放页 / 添加服务器不需要列表重建：回到详情时会重新贴缓存。
+            Some(Route::Player { .. }) => {}
+        }
     }
 
     /// 状态变化落地：横幅与 `state.status` 一起更新。
@@ -2331,7 +2562,8 @@ impl Shell {
         if let Some(series) = series.as_ref() {
             // hero 播放按钮：服务端 NextUp 优先（规则在 `views::hero_play`）。
             let hero = self.local.series_hero_play(&detail.item_id);
-            views::apply_series_to_detail(&mut detail, series, hero.as_ref());
+            let overlay = self.series_overlay(&detail.item_id);
+            views::apply_series_to_detail(&mut detail, series, hero.as_ref(), &overlay);
         }
         let keys = detail.image_keys();
         // 服务端回灌的详情永远把第一个版本标成选中（`detail_from_item` 的行为），
@@ -2352,6 +2584,7 @@ impl Shell {
         state.series = series;
         drop(state);
         self.request_images(ImageScope::Detail, keys);
+        self.after_view_applied();
     }
 
     /// 切季的结果落地。
@@ -2405,7 +2638,8 @@ impl Shell {
         // hero 不跟着选中季走：`series_hero_play` 一律按**整部剧**算
         // （NextUp / 本地规则都只看默认季），切季不会改变它。
         let hero = self.local.series_hero_play(&item_id);
-        views::apply_series_to_detail(detail_view, &series, hero.as_ref());
+        let overlay = self.series_overlay(&item_id);
+        views::apply_series_to_detail(detail_view, &series, hero.as_ref(), &overlay);
         let keys = detail_view.image_keys();
         // 切季后焦点**停在季选择器上**（多季时；单季没有选择器，落在第一集）。
         // 不跟着数据跳到第一集：真机上键盘焦点跟走后用户以为还在原处，一按
@@ -2423,6 +2657,7 @@ impl Shell {
             self.app.ui().invoke_scroll_detail_to_season();
         }
         self.request_images(ImageScope::Detail, keys);
+        self.after_view_applied();
     }
 
     /// 把选集数据写进 `state.series` 与详情视图模型：重贴界面、请求新一季的缩略图。
@@ -2450,7 +2685,8 @@ impl Shell {
             return None;
         }
         let hero = self.local.series_hero_play(item_id);
-        views::apply_series_to_detail(view, &series, hero.as_ref());
+        let overlay = self.series_overlay(item_id);
+        views::apply_series_to_detail(view, &series, hero.as_ref(), &overlay);
         let keys = view.image_keys();
         let applied = view.clone();
         self.app.set_detail(&applied);
@@ -2461,6 +2697,7 @@ impl Shell {
         }
         self.request_images(ImageScope::Detail, keys);
         self.clamp_detail_focus(&applied);
+        self.after_view_applied();
         Some(applied)
     }
 
@@ -2597,6 +2834,8 @@ impl Shell {
         }
         let generation = self.next_detail_generation();
         self.show_cached_detail(item_id, None);
+        // 刮削按需触发：先用缓存贴一屏，再决定要不要问第三方（关闭时一个请求都不发）。
+        self.spawn_scrape(item_id, generation);
         self.spawn_detail(item_id.to_owned(), generation);
     }
 
@@ -2626,7 +2865,8 @@ impl Shell {
                 // 缓存路径同样先填选集（离线时选集面板只能靠这份缓存）。
                 if let Some(series) = series.as_ref() {
                     let hero = self.local.series_hero_play(&detail.item_id);
-                    views::apply_series_to_detail(&mut detail, series, hero.as_ref());
+                    let overlay = self.series_overlay(&detail.item_id);
+                    views::apply_series_to_detail(&mut detail, series, hero.as_ref(), &overlay);
                 }
                 let keys = detail.image_keys();
                 self.app.set_detail(&detail);
@@ -2635,6 +2875,7 @@ impl Shell {
                 state.series = series;
                 drop(state);
                 self.request_images(ImageScope::Detail, keys);
+                self.after_view_applied();
             }
             Ok(None) => {
                 let placeholder = detail_placeholder(item_id);
@@ -3361,6 +3602,79 @@ fn prefetch_images(
     });
 }
 
+/// 从「正在刮」集合里移除条目（任务结束、取消或提前返回都算）。
+struct InflightGuard {
+    set: Arc<Mutex<HashSet<String>>>,
+    key: String,
+}
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        lock(&self.set).remove(&self.key);
+    }
+}
+
+/// 后台刮一条，并把结果（或者“被跳过”）投回主线程。
+///
+/// 这是窗口模式下唯一的刮削任务构造点：拿到并发名额后再问一次当前状态，
+/// 结果由 [`UiMessage::Scrape`] 在主线程落地（代次 / 路由判定在那边做）。
+#[allow(clippy::too_many_arguments)]
+fn spawn_scrape_task(
+    runtime: &Handle,
+    local: &Arc<Local>,
+    channel: &Arc<UiChannel>,
+    permits: Arc<tokio::sync::Semaphore>,
+    inflight: Arc<Mutex<HashSet<String>>>,
+    item: MediaItem,
+    generation: u64,
+    needs_stills: bool,
+) {
+    // 同一条目同时只刮一次：慢补与「打开详情」会各自算一次计划，命中同一部片时
+    // 不该为它发两遍请求（第三方限流下尤其浪费）。
+    let item_key = item.id.as_str().to_owned();
+    {
+        let mut set = lock(&inflight);
+        if !set.insert(item_key.clone()) {
+            return;
+        }
+    }
+    let local = Arc::clone(local);
+    let channel = Arc::clone(channel);
+    runtime.spawn(async move {
+        let _inflight = InflightGuard {
+            set: inflight,
+            key: item_key,
+        };
+        let Ok(_permit) = permits.acquire().await else {
+            return;
+        };
+        let Some(server) = local.server() else {
+            return;
+        };
+        let settings = local.scrape_settings();
+        if !settings.enabled {
+            return;
+        }
+        let now = nova_storage::unix_now();
+        let Some(outcome) = scrape::scrape_item(
+            &local.db,
+            &server.info.id,
+            &item,
+            &settings,
+            now,
+            needs_stills,
+        )
+        .await
+        else {
+            return;
+        };
+        channel.post(UiMessage::Scrape {
+            generation,
+            item_id: outcome.item_id.as_str().to_owned(),
+        });
+    });
+}
+
 fn image_keys(
     home: &HomeView,
     library: Option<&LibraryView>,
@@ -3453,6 +3767,11 @@ fn apply_message(message: UiMessage) {
         UiMessage::AddServer(outcome) => shell.apply_add_server(*outcome),
         UiMessage::Status(status) => shell.apply_status(status),
         UiMessage::PlaybackSettled => shell.apply_playback_settled(),
+        UiMessage::Scrape {
+            generation,
+            item_id,
+        } => shell.apply_scrape(generation, item_id),
+        UiMessage::SlowFill => shell.slowfill_visible(),
     }
 }
 
@@ -3573,6 +3892,67 @@ pub(crate) fn accept_search_result(
 /// 详情写进 `state.detail/series` 会毁掉选中季与焦点（QA R-S4-1/R-S4-2）。
 /// 播放页自己的标题 / 进度由 `Player` 的视图刷新负责，不走这条；
 /// 电影同样适用（不需要在播放页上重建详情）。
+/// 每天一次清理过期的 TMDB 刮削缓存（条款要求缓存不超过 180 天）。
+fn runtime_for_scrape_purge(runtime: &Handle, local: Arc<Local>) {
+    runtime.spawn(async move {
+        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(24 * 60 * 60));
+        loop {
+            ticker.tick().await;
+            let before = nova_storage::unix_now() - MAX_CACHE_AGE_SECONDS;
+            match local.purge_scrape(nova_storage::ScrapeSource::Tmdb, Some(before)) {
+                Ok(0) => {}
+                Ok(deleted) => tracing::info!(deleted, "每日清理了过期的 TMDB 刮削缓存"),
+                Err(error) => tracing::warn!(%error, "每日清理过期刮削缓存失败"),
+            }
+        }
+    });
+}
+
+/// 调试通道的刮削开关（`{"cmd":"scrape","enable":true}`）。
+///
+/// **只写内存**：不动 `preferences`、不碰密钥环、不产生文件，所以在真实数据目录上
+/// 也能开（`docs/testing.md` 的真机规则）。发布构建里直接报错，不会静默生效。
+fn debug_scrape(shell: &Shell, enable: bool) -> serde_json::Value {
+    #[cfg(debug_assertions)]
+    {
+        let changed = shell.local.set_scrape_override(enable);
+        if changed {
+            // 开关真的变了：按当前路由从缓存重贴一次（关掉时立刻回到纯服务端数据；
+            // 打开时已缓存的刮削结果马上出现）。当前在详情页时再按需拉一次。
+            match shell.app.current_route() {
+                Some(Route::Detail { item_id }) => {
+                    let generation = *shell.detail_generation.borrow();
+                    shell.show_cached_detail(&item_id, None);
+                    shell.spawn_scrape(&item_id, generation);
+                }
+                Some(Route::Library { .. }) => {
+                    if let Some(view) = shell.rebuild_library_after_refresh() {
+                        shell.state.borrow_mut().library = Some(view);
+                    }
+                }
+                Some(Route::Search { term }) => {
+                    if let Ok(view) = shell.local.search_view(&term, views::SEARCH_LIMIT) {
+                        let generation = shell.search_generation.load(Ordering::Relaxed);
+                        shell.apply_search_message(generation, view);
+                    }
+                }
+                Some(Route::Home) | None => shell.apply_search(""),
+                Some(Route::Player { .. }) => {}
+            }
+        }
+        serde_json::json!({
+            "ok": true,
+            "enabled": shell.local.scrape_enabled(),
+            "override": shell.local.scrape_override(),
+        })
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        let _ = enable;
+        serde_json::json!({ "ok": false, "error": "release 不支持" })
+    }
+}
+
 pub(crate) fn accept_detail(
     current_generation: u64,
     message_generation: u64,

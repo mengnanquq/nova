@@ -4,7 +4,7 @@
 //! 首页视图模型。
 
 use crate::viewmodel::card::CardView;
-use crate::viewmodel::image::{ImageKey, ImageKind};
+use crate::viewmodel::image::ImageKey;
 use crate::viewmodel::library::LibraryTab;
 
 /// 首页里的一个媒体库行（16:9，标题 = 库名，最多 20 条）。
@@ -77,10 +77,7 @@ impl HomeView {
     /// hero 需要的图（背景图 + 海报兜底）；没有 hero 时为空。
     pub fn hero_image_keys(&self) -> Vec<ImageKey> {
         match &self.hero {
-            Some(hero) => vec![
-                ImageKey::new(hero.item_id.clone(), ImageKind::Backdrop),
-                hero.poster_key(),
-            ],
+            Some(hero) => vec![hero.backdrop_key(), hero.poster_key()],
             None => Vec::new(),
         }
     }

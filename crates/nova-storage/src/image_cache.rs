@@ -64,6 +64,17 @@ impl Database {
         Ok(image)
     }
 
+    /// 删一条图片缓存索引记录（文件由调用方删），返回是否真的删到了行。
+    ///
+    /// 与 [`Database::evict_images_to_budget`] 的区别：这里只删指定的键，不参与预算
+    /// 计算，也不会返回路径。按条款清掉第三方来源的图片时用它（见 `nova-app` 的
+    /// `scrape::purge`）。
+    pub fn delete_image(&self, url_hash: &str) -> Result<bool> {
+        let conn = self.conn()?;
+        let changed = conn.execute(schema::SQL_DELETE_IMAGE, params![url_hash])?;
+        Ok(changed > 0)
+    }
+
     /// 当前缓存占用的总字节数。
     pub fn image_cache_bytes(&self) -> Result<u64> {
         let conn = self.conn()?;

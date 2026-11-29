@@ -610,6 +610,19 @@ WHERE server_id = ?1 AND item_id IN (SELECT value FROM json_each(?2))
 ORDER BY item_id, source
 ";
 
+/// 一次读出多个条目的刮削行，**不读 `episodes` 列**（列表可见页用）。
+///
+/// 剧集行里的 `episodes` 是「（季,集）→ 剧照」的整份 JSON（327 集实测 50–150 KiB），
+/// 列表页一张卡只需要海报 / 简介，连它一起读等于为每张卡解码几十 KiB。
+/// 这里把该列固定成 NULL，行结构与 [`SQL_SELECT_SCRAPE_ROWS_FOR`] 保持一致。
+pub(crate) const SQL_SELECT_SCRAPE_ROWS_SUMMARY_FOR: &str = "
+SELECT item_id, source, external_id, status, overview, overview_lang, poster_url, poster_credit,
+       backdrop_url, backdrop_credit, page_url, NULL, fetched_at, fail_count, next_retry_at
+FROM scrape_cache
+WHERE server_id = ?1 AND item_id IN (SELECT value FROM json_each(?2))
+ORDER BY item_id, source
+";
+
 /// 一条刮削行的重试状态（失败计数 / 下次重试时间）。
 pub(crate) const SQL_SELECT_SCRAPE_RETRY: &str = "
 SELECT fail_count, next_retry_at FROM scrape_cache
@@ -655,6 +668,37 @@ DELETE FROM scrape_dismissed WHERE server_id = ?1 AND item_id = ?2
 /// 读「解除匹配」的标记时间。
 pub(crate) const SQL_SELECT_SCRAPE_DISMISSED: &str = "
 SELECT dismissed_at FROM scrape_dismissed WHERE server_id = ?1 AND item_id = ?2
+";
+
+/// 列出某个来源的全部缓存行（按条款清缓存时先取出来，删图片文件用）。
+///
+/// 语句里没有 `server_id`：与 [`SQL_PURGE_SCRAPE_SOURCE`] 同一口径（见 `scrape.rs`
+/// 模块文档）。列顺序与 [`SQL_SELECT_SCRAPE_ROWS`] 相同，只是前面多了 `server_id` /
+/// `item_id`。
+pub(crate) const SQL_SELECT_SCRAPE_ROWS_BY_SOURCE: &str = "
+SELECT server_id, item_id, source, external_id, status, overview, overview_lang, poster_url,
+       poster_credit, backdrop_url, backdrop_credit, page_url, episodes, fetched_at, fail_count,
+       next_retry_at
+FROM scrape_cache
+WHERE source = ?1
+ORDER BY server_id, item_id
+";
+
+/// 列出某个来源里「内容已过期」的行（`0 < fetched_at < ?2`），顺序同
+/// [`SQL_SELECT_SCRAPE_ROWS_BY_SOURCE`]。
+pub(crate) const SQL_SELECT_SCRAPE_ROWS_BY_SOURCE_OLDER_THAN: &str = "
+SELECT server_id, item_id, source, external_id, status, overview, overview_lang, poster_url,
+       poster_credit, backdrop_url, backdrop_credit, page_url, episodes, fetched_at, fail_count,
+       next_retry_at
+FROM scrape_cache
+WHERE source = ?1 AND fetched_at > 0 AND fetched_at < ?2
+ORDER BY server_id, item_id
+";
+
+/// 一次读出多个条目里已「解除匹配」的 id（`?2` 是条目 id 的 JSON 数组）。
+pub(crate) const SQL_SELECT_SCRAPE_DISMISSED_FOR: &str = "
+SELECT item_id FROM scrape_dismissed
+WHERE server_id = ?1 AND item_id IN (SELECT value FROM json_each(?2))
 ";
 
 /// 删掉某个来源的全部缓存行（删 key / 条款要求清空时用）。
@@ -713,6 +757,7 @@ mod tests {
             SQL_UPSERT_SCRAPE_ROW,
             SQL_SELECT_SCRAPE_ROWS,
             SQL_SELECT_SCRAPE_ROWS_FOR,
+            SQL_SELECT_SCRAPE_ROWS_SUMMARY_FOR,
             SQL_SELECT_SCRAPE_RETRY,
             SQL_UPSERT_SCRAPE_FAILURE,
             SQL_DELETE_SCRAPE_ROWS,
@@ -721,6 +766,9 @@ mod tests {
             SQL_SELECT_SCRAPE_DISMISSED,
             SQL_PURGE_SCRAPE_SOURCE,
             SQL_PURGE_SCRAPE_OLDER_THAN,
+            SQL_SELECT_SCRAPE_ROWS_BY_SOURCE,
+            SQL_SELECT_SCRAPE_ROWS_BY_SOURCE_OLDER_THAN,
+            SQL_SELECT_SCRAPE_DISMISSED_FOR,
             SQL_UPSERT_IMAGE,
             SQL_TOUCH_IMAGE,
             SQL_SELECT_IMAGE,

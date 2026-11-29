@@ -7,7 +7,7 @@ use crate::viewmodel::format::progress_percent;
 use crate::viewmodel::image::{ImageKey, ImageKind};
 
 /// 一张海报卡。
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct CardView {
     /// 条目标识（回调与图片键使用）。
     pub item_id: String,
@@ -31,6 +31,32 @@ pub struct CardView {
     /// 播放入口文案：`"播放 第1季第2集"` / `"继续 第1季第2集"`。
     /// `None` 表示用默认的「播放」。
     pub play_label: Option<String>,
+    /// 海报取自哪里（服务端海报 / 刮削海报）。
+    ///
+    /// 默认 [`ImageKind::Poster`]；服务端没有海报、客户端刮削补了一张时由生产方
+    /// 改成 [`ImageKind::ScrapedPoster`]，[`CardView::poster_key`] 跟着走。
+    pub poster_kind: ImageKind,
+    /// 背景图取自哪里（首页 hero 与详情页用）。
+    pub backdrop_kind: ImageKind,
+}
+
+impl Default for CardView {
+    fn default() -> Self {
+        Self {
+            item_id: String::new(),
+            title: String::new(),
+            subtitle: None,
+            progress: None,
+            badge: None,
+            overview: None,
+            playable: false,
+            play_target: None,
+            play_label: None,
+            poster_kind: ImageKind::Poster,
+            // 背景图默认是 `Backdrop`（`ImageKind::default()` 是海报，不能直接 derive）。
+            backdrop_kind: ImageKind::Backdrop,
+        }
+    }
 }
 
 impl CardView {
@@ -101,7 +127,12 @@ impl CardView {
 
     /// 这张卡需要的海报键。
     pub fn poster_key(&self) -> ImageKey {
-        ImageKey::new(self.item_id.clone(), ImageKind::Poster)
+        ImageKey::new(self.item_id.clone(), self.poster_kind)
+    }
+
+    /// 这张卡需要的背景图键（首页 hero）。
+    pub fn backdrop_key(&self) -> ImageKey {
+        ImageKey::new(self.item_id.clone(), self.backdrop_kind)
     }
 }
 

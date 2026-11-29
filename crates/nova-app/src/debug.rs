@@ -59,6 +59,14 @@ pub(crate) enum Command {
         /// 是否进独立搜索页（`true`）还是沿用旧的"过滤首页"（`false`）。
         page: bool,
     },
+    /// 打开 / 关闭客户端刮削（**只写内存，不写 prefs / 密钥环**）。
+    ///
+    /// 仅 debug 构建支持（S4 之前界面上没有开关入口）：真机验收要在真实数据目录
+    /// 上验证刮削，又不能改用户的偏好。发布构建里直接返回错误。
+    Scrape {
+        /// 是否启用。
+        enable: bool,
+    },
     /// 自截窗口到 PNG（回读自己的 back buffer）。
     /// 调整窗口逻辑尺寸（等价于用户拖拽窗口边框；Wayland 下由窗口系统下发 configure）。
     Resize {
@@ -198,6 +206,12 @@ impl Command {
                     height: height.max(240.0) as u32,
                 })
             }
+            "scrape" => Ok(Self::Scrape {
+                enable: value
+                    .get("enable")
+                    .and_then(|enable| enable.as_bool())
+                    .ok_or_else(|| "scrape 需要 enable（true / false）".to_owned())?,
+            }),
             "screenshot" => Ok(Self::Screenshot {
                 path: PathBuf::from(text("path").ok_or_else(|| "screenshot 需要 path".to_owned())?),
             }),
@@ -408,6 +422,14 @@ mod tests {
                 path: std::path::PathBuf::from("/tmp/a.png")
             })
         );
+        assert_eq!(
+            Command::parse(r#"{"cmd":"scrape","enable":true}"#),
+            Ok(Command::Scrape { enable: true })
+        );
+        assert_eq!(
+            Command::parse(r#"{"cmd":"scrape","enable":false}"#),
+            Ok(Command::Scrape { enable: false })
+        );
         assert_eq!(Command::parse(r#"{"cmd":"quit"}"#), Ok(Command::Quit));
         assert_eq!(Command::parse(r#"{"cmd":"targets"}"#), Ok(Command::Targets));
         assert_eq!(
@@ -610,6 +632,11 @@ mod tests {
             Command::parse(r#"{"cmd":"wait","ms":-1}"#)
                 .unwrap_err()
                 .contains("负")
+        );
+        assert!(
+            Command::parse(r#"{"cmd":"scrape"}"#)
+                .unwrap_err()
+                .contains("enable")
         );
     }
 }

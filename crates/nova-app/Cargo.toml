@@ -21,6 +21,7 @@ nova-images = { path = "../nova-images" }
 nova-playback = { path = "../nova-playback" }
 nova-playback-mpv = { path = "../nova-playback-mpv" }
 nova-provider = { path = "../nova-provider" }
+nova-scrape = { workspace = true }
 nova-secrets = { path = "../nova-secrets" }
 nova-storage = { path = "../nova-storage" }
 nova-ui = { path = "../nova-ui" }
@@ -29,6 +30,8 @@ nova-ui = { path = "../nova-ui" }
 async-trait = { workspace = true }
 # 调试通道的命令/响应都是 JSON（`--debug-socket`）。
 serde_json = { workspace = true }
+# 刮削缓存行里的署名 / 单集映射是 JSON 列（结构在本 crate 里定义）。
+serde = { workspace = true }
 
 # 只为了 `futures::Stream` 这个 trait：引擎事件流是 `&mut dyn Stream`（不 await，只 poll 一次）。
 futures = "0.3"
@@ -49,6 +52,8 @@ png = "0.18"
 
 tokio = { workspace = true }
 url = { workspace = true }
+# 第三方（刮削）图片用独立客户端：只有 UA，绝不带服务器令牌。
+reqwest = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }

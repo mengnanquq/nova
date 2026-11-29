@@ -107,6 +107,26 @@ pub const THUMB_WIDTH: u32 = 640;
 const URL_SCHEME: &str = "nova-image";
 const URL_HOST: &str = "image";
 
+/// 刮削图片的合成 scheme。
+///
+/// 与服务端图片**必须**分成两个 scheme：`parse_synthetic_url` 只认 `nova-image`，
+/// 所以第三方地址永远走不到 `ProviderFetcher`（也就带不上服务器令牌），
+/// 缓存键（`sha256(url ‖ 0x00 ‖ tag)`）也天然不同。
+const SCRAPE_SCHEME: &str = "nova-scrape";
+
+/// 一张图片的下载来源。
+///
+/// 分流在 [`RoutingFetcher`] 里做：服务端图片经 [`ProviderFetcher`]（带会话令牌），
+/// 第三方图片经 [`RemoteImageFetcher`]（独立客户端、只有 UA）。类型上分开是为了
+/// 让“第三方请求带上服务器令牌”这件事根本写不出来。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageOrigin {
+    /// 服务端图片（`nova-image://`）。
+    Server(ProviderImageKind),
+    /// 第三方图片（`nova-scrape://`，地址里带着真实 URL）。
+    Remote,
+}
+
 /// 一张待装载的图片。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ImageSpec {
@@ -116,11 +136,11 @@ pub struct ImageSpec {
     pub url: String,
     /// 服务端条目 id（背景图可能属于父条目）。
     pub item_id: String,
-    /// 服务端图片种类。
-    pub provider_kind: ProviderImageKind,
+    /// 下载来源。
+    pub origin: ImageOrigin,
     /// 目标宽度。
     pub width: u32,
-    /// 服务端版本 tag。
+    /// 服务端版本 tag（第三方图片没有）。
     pub tag: Option<String>,
 }
 
@@ -151,9 +171,32 @@ impl ImageSpec {
             key,
             url,
             item_id,
-            provider_kind,
+            origin: ImageOrigin::Server(provider_kind),
             width,
             tag,
+        })
+    }
+
+    /// 刮削图片请求：`real_url` 是第三方给的真实地址。
+    ///
+    /// 缓存键由 `nova-scrape://` 合成 URL 决定（里面带着真实地址），与服务端图片
+    /// 不撞；真实地址不会进日志（日志只打 [`nova_images::endpoint_of`] 的结果）。
+    pub fn from_scrape(key: &ImageKey, real_url: &str, width: u32) -> Option<Self> {
+        let kind = key.kind;
+        if !matches!(
+            kind,
+            ImageKind::ScrapedPoster | ImageKind::ScrapedBackdrop | ImageKind::ScrapedThumb
+        ) {
+            return None;
+        }
+        let url = synthetic_scrape_url(&key.item_id, kind, real_url, width)?;
+        Some(Self {
+            key: key.clone(),
+            url,
+            item_id: key.item_id.clone(),
+            origin: ImageOrigin::Remote,
+            width,
+            tag: None,
         })
     }
 
@@ -182,7 +225,12 @@ impl ImageSpec {
                 item.images.poster_tag.clone(),
                 THUMB_WIDTH,
             ),
-            ImageKind::Logo => return None,
+            // 刮削图片不走服务端：它们的地址在 `scrape_cache` 里（见
+            // `scrape::image_spec`），这里返回 `None` 避免被误当服务端图。
+            ImageKind::Logo
+            | ImageKind::ScrapedPoster
+            | ImageKind::ScrapedBackdrop
+            | ImageKind::ScrapedThumb => return None,
         };
         // 背景图经常指向父条目（单集自己的 backdrop 是父剧集的），所以从服务端
         // 图片地址里解析真实条目 id，而不是直接用 key 里的 item_id。
@@ -793,7 +841,11 @@ fn provider_kind(kind: ImageKind) -> Option<ProviderImageKind> {
         // 只是换个宽度，所以 HTTP 端点仍是 `Images/Primary`；缓存隔离靠合成
         // URL 的 `thumb` 段与 `w=640`（见 [`synthetic_url`]）。
         ImageKind::Thumb => Some(ProviderImageKind::Poster),
-        ImageKind::Logo => None,
+        // 刮削图不是服务端图片，没有 provider 端点。
+        ImageKind::Logo
+        | ImageKind::ScrapedPoster
+        | ImageKind::ScrapedBackdrop
+        | ImageKind::ScrapedThumb => None,
     }
 }
 
@@ -802,7 +854,11 @@ fn kind_segment(kind: ImageKind) -> Option<&'static str> {
         ImageKind::Poster => Some("poster"),
         ImageKind::Backdrop => Some("backdrop"),
         ImageKind::Thumb => Some("thumb"),
-        ImageKind::Logo => None,
+        // 刮削图片用 `nova-scrape://`（见 [`synthetic_scrape_url`]），不走这个分段表。
+        ImageKind::Logo
+        | ImageKind::ScrapedPoster
+        | ImageKind::ScrapedBackdrop
+        | ImageKind::ScrapedThumb => None,
     }
 }
 
@@ -878,6 +934,184 @@ fn parse_synthetic_url(url: &str) -> Option<ParsedImage> {
         width,
         tag,
     })
+}
+
+/// 构造刮削图片的合成 URL：`nova-scrape://image/<条目>/<段>?u=<真实地址>&w=<宽度>`。
+///
+/// 真实地址放在查询串里（`query_pairs_mut` 会做百分号编码）：第三方地址经常带
+/// 自己的查询串，直接拼进路径会把它截断。缓存键由整个合成 URL 决定，所以同一个
+/// 条目的服务端图与刮削图不会互相顶替。
+fn synthetic_scrape_url(
+    item_id: &str,
+    kind: ImageKind,
+    real_url: &str,
+    width: u32,
+) -> Option<String> {
+    let segment = scrape_kind_segment(kind)?;
+    let mut url = Url::parse(&format!("{SCRAPE_SCHEME}://{URL_HOST}/item")).ok()?;
+    {
+        let mut segments = url.path_segments_mut().ok()?;
+        segments.push(item_id).push(segment);
+    }
+    {
+        let mut query = url.query_pairs_mut();
+        query.append_pair("u", real_url);
+        query.append_pair("w", &width.to_string());
+    }
+    Some(url.into())
+}
+
+/// 刮削图片种类 → URL 分段。
+fn scrape_kind_segment(kind: ImageKind) -> Option<&'static str> {
+    match kind {
+        ImageKind::ScrapedPoster => Some("scraped-poster"),
+        ImageKind::ScrapedBackdrop => Some("scraped-backdrop"),
+        ImageKind::ScrapedThumb => Some("scraped-thumb"),
+        ImageKind::Poster | ImageKind::Backdrop | ImageKind::Thumb | ImageKind::Logo => None,
+    }
+}
+
+/// 刮削图片合成 URL 的还原结果。
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ParsedScrape {
+    /// 第三方给的真实地址。
+    url: String,
+}
+
+/// 还原 [`synthetic_scrape_url`]；不是刮削 scheme 时返回 `None`。
+fn parse_scrape_url(url: &str) -> Option<ParsedScrape> {
+    let parsed = Url::parse(url).ok()?;
+    if parsed.scheme() != SCRAPE_SCHEME {
+        return None;
+    }
+    let segments: Vec<&str> = parsed.path_segments()?.collect();
+    if segments.len() != 3 || segments[0] != "item" {
+        return None;
+    }
+    let mut real_url = None;
+    for (key, value) in parsed.query_pairs() {
+        if key == "u" {
+            real_url = Some(value.into_owned());
+        }
+    }
+    Some(ParsedScrape { url: real_url? })
+}
+
+/// 是否刮削图片的合成地址（分流用）。
+fn is_scrape_url(url: &str) -> bool {
+    url.starts_with(SCRAPE_SCHEME)
+}
+
+/// 第三方图片下载器：**独立** `reqwest::Client`，只有 User-Agent，没有任何服务器头。
+///
+/// 复用 [`nova_images::HttpFetcher`] 的限大小 / 超时 / 错误口径，只多一步
+/// “合成 URL → 真实地址”。
+pub struct RemoteImageFetcher {
+    client: Option<nova_images::HttpFetcher>,
+}
+
+impl RemoteImageFetcher {
+    /// 建一个独立客户端（UA 取 `nova_scrape::USER_AGENT`，与刮削请求一致）。
+    ///
+    /// 客户端建不起来（证书库 / TLS 后端）时记一条 warn 并保持为 `None`：
+    /// 之后每次请求都按临时失败处理，界面继续显示服务端数据。
+    pub fn new() -> Self {
+        let built = reqwest::Client::builder()
+            .user_agent(nova_scrape::USER_AGENT)
+            .timeout(nova_images::DEFAULT_TIMEOUT)
+            .build();
+        match built {
+            Ok(client) => Self {
+                client: Some(nova_images::HttpFetcher::new(client)),
+            },
+            Err(error) => {
+                tracing::warn!(%error, "无法创建第三方图片客户端，本次跳过刮削图片");
+                Self { client: None }
+            }
+        }
+    }
+
+    async fn download(&self, url: &str) -> Result<Vec<u8>, FetchError> {
+        let endpoint = nova_images::endpoint_of(url);
+        let Some(parsed) = parse_scrape_url(url) else {
+            tracing::warn!(endpoint, "无法解析刮削图片请求，按空响应处理");
+            return Ok(Vec::new());
+        };
+        let real_endpoint = nova_images::endpoint_of(&parsed.url);
+        let Some(client) = &self.client else {
+            return Err(FetchError::Transient {
+                endpoint: real_endpoint,
+            });
+        };
+        client.fetch(&parsed.url).await
+    }
+}
+
+impl Default for RemoteImageFetcher {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Fetcher for RemoteImageFetcher {
+    fn fetch<'a>(&'a self, url: &'a str) -> FetchFuture<'a> {
+        Box::pin(self.download(url))
+    }
+}
+
+impl std::fmt::Debug for RemoteImageFetcher {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("RemoteImageFetcher")
+            .field("available", &self.client.is_some())
+            .finish()
+    }
+}
+
+/// 按图片 scheme 分派的下载器：服务端走 provider，第三方走独立客户端。
+pub struct RoutingFetcher {
+    server: ProviderFetcher,
+    remote: RemoteImageFetcher,
+}
+
+impl RoutingFetcher {
+    /// 跟着 [`Local`] 的会话状态走（服务端图片）并自带第三方客户端。
+    pub fn from_local(local: Arc<Local>) -> Self {
+        Self {
+            server: ProviderFetcher::from_local(local),
+            remote: RemoteImageFetcher::new(),
+        }
+    }
+
+    /// 测试 / 快照用固定 provider（第三方图片照旧走独立客户端）。
+    pub fn new(provider: Option<Arc<dyn MediaProvider>>) -> Self {
+        Self {
+            server: ProviderFetcher::new(provider),
+            remote: RemoteImageFetcher::new(),
+        }
+    }
+}
+
+impl Fetcher for RoutingFetcher {
+    fn fetch<'a>(&'a self, url: &'a str) -> FetchFuture<'a> {
+        Box::pin(async move {
+            if is_scrape_url(url) {
+                self.remote.fetch(url).await
+            } else {
+                self.server.fetch(url).await
+            }
+        })
+    }
+}
+
+impl std::fmt::Debug for RoutingFetcher {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("RoutingFetcher")
+            .field("server", &self.server)
+            .field("remote", &self.remote)
+            .finish()
+    }
 }
 
 /// 从服务端图片地址（`.../Items/<id>/Images/<kind>...`）里取条目 id。
@@ -1894,5 +2128,98 @@ mod tests {
                 "离开首页后，尚未开始的预取不能再发下载"
             );
         });
+    }
+
+    // -----------------------------------------------------------------------
+    // 刮削图片：合成 URL / 缓存键 / 下载分流
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn scraped_and_server_images_have_distinct_keys() {
+        let server = ImageSpec::new("42", ImageKind::Poster, POSTER_WIDTH, Some("v1".into()))
+            .expect("服务端海报");
+        let scraped = ImageSpec::from_scrape(
+            &ImageKey::scraped_poster("42"),
+            "https://image.tmdb.org/t/p/w500/a.jpg",
+            POSTER_WIDTH,
+        )
+        .expect("刮削海报");
+
+        assert_ne!(server.url, scraped.url, "两种图源的合成 URL 必须不同");
+        assert_ne!(
+            key_for(&server.url, None),
+            key_for(&scraped.url, None),
+            "缓存键不同（否则同键会命中旧图）"
+        );
+        // 磁盘文件名由缓存键派生，前缀即分桶名。
+        assert_ne!(
+            &key_for(&server.url, None)[..2],
+            &key_for(&scraped.url, None)[..2],
+            "磁盘分桶/文件名也不同"
+        );
+        assert_eq!(
+            server.origin,
+            ImageOrigin::Server(ProviderImageKind::Poster)
+        );
+        assert_eq!(scraped.origin, ImageOrigin::Remote);
+        // 服务端键解析器永远不认刮削图，provider 分支根本进不去。
+        assert!(parse_synthetic_url(&scraped.url).is_none());
+        assert!(is_scrape_url(&scraped.url));
+        assert!(!is_scrape_url(&server.url));
+        // 刮削键不吃服务端图片种类：`from_scrape` 只接受三种 scraped kind。
+        assert!(
+            ImageSpec::from_scrape(&ImageKey::poster("42"), "https://img/a.jpg", POSTER_WIDTH)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn scrape_url_roundtrips_the_real_url_with_its_own_query() {
+        let real = "https://image.tmdb.org/t/p/w500/a.jpg?token=abc&size=2";
+        let url = synthetic_scrape_url("42", ImageKind::ScrapedBackdrop, real, BACKDROP_WIDTH)
+            .expect("合成刮削 URL");
+        let parsed = parse_scrape_url(&url).expect("还原");
+        assert_eq!(parsed.url, real, "真实地址里的查询串要原样还原");
+        assert!(
+            url.contains("w=1280"),
+            "宽度要进合成 URL（缓存键的一部分）：{url}"
+        );
+        assert!(
+            !url.contains("token=abc"),
+            "真实地址的查询串要被百分号编码进 u=，不能裸露在同一个查询串里"
+        );
+        assert!(parse_scrape_url("nova-image://image/42/poster?w=300").is_none());
+    }
+
+    #[tokio::test]
+    async fn scrape_urls_never_reach_the_provider_fetcher() {
+        // 没有会话的 `ProviderFetcher` 一律返回 `Unavailable`（连请求都不发）。
+        let routing = RoutingFetcher::new(None);
+        let server_url =
+            synthetic_url("42", ImageKind::Poster, POSTER_WIDTH, None).expect("服务端");
+        assert!(
+            matches!(
+                routing.fetch(&server_url).await,
+                Err(FetchError::Unavailable)
+            ),
+            "服务端图片没会话时是 Unavailable"
+        );
+
+        // 刮削图片走独立客户端：这里连不上（127.0.0.1:1），但错误绝不是
+        // `Unavailable`——证明它没有走到 `ProviderFetcher`。
+        let scraped_url = synthetic_scrape_url(
+            "42",
+            ImageKind::ScrapedPoster,
+            "http://127.0.0.1:1/never.jpg",
+            POSTER_WIDTH,
+        )
+        .expect("刮削 URL");
+        assert!(
+            !matches!(
+                routing.fetch(&scraped_url).await,
+                Err(FetchError::Unavailable)
+            ),
+            "第三方请求不能经过 provider（否则会带上服务器令牌）"
+        );
     }
 }

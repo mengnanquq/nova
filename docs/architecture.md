@@ -195,6 +195,82 @@ TVmaze ≤2 次/秒、Wikimedia 串行 ≤1 次/秒、TMDB ≤4 次/秒；
 `#[ignore]` 测试（`tests/live.rs`），TMDB 的真机测试从 `NOVA_TMDB_LIVE_KEY` 读 key，
 没设置就直接跳过。
 
+### 应用侧接入（合并层 / 触发 / 图片 / 清理）
+
+`crates/nova-app/src/scrape.rs` 把 `nova-scrape`（抓）与 `scrape_cache`（存）接到视图层。
+三件事各有一个唯一出口：
+
+| 问题 | 出口 | 行为 |
+|---|---|---|
+| 该不该拉 | `scrape::plan` | 只看本地状态，返回 `None` 时**一个请求都不发** |
+| 怎么显示 | `scrape::Overlay` | 服务端优先，刮削只补空缺；关闭功能时是**空** overlay |
+| 怎么清 | `scrape::purge` | 按来源 / 时间删行，并删掉对应的图片文件 |
+
+**开关与零请求。** 唯一的开关读取点是 `Local::scrape_enabled()` =
+`prefs.scrape_enabled`（默认 false）`||` debug 构建下的调试开关。唯一的网络入口是
+`scrape::scrape_target`，它第一件事就是检查开关（关闭 → `ScrapeError::NoMatch`，不发请求）；
+`plan` 在关闭时直接返回 `None`。wiremock 用例 `disabled_scrape_makes_zero_requests`
+断言 `received_requests` 为空，并在同一组 mock 上打开开关证明“真的会发”。
+
+**合并层只补空缺。** `Overlay::apply` 只填服务端为空的简介，不动标题 / 排序 /
+`updated_at`（所以「最近添加」顺序与本地搜索都不受影响：本地搜索只匹配标题）。
+海报 / 背景图同理：服务端有图就用服务端图片键，没有才用 `ImageKind::ScrapedPoster` /
+`ScrapedBackdrop`（`CardView.poster_kind` / `DetailView.backdrop_kind`）。
+
+来源优先级固定成 `scrape::priority` 里的表（不是散落的 `if`）：
+
+| 字段 | 电影 | 剧集 |
+|---|---|---|
+| 简介 / 海报 / 背景图 | TMDB（有 key）→ Wikipedia | TVmaze → TMDB（有 key）→ Wikipedia |
+| 集剧照 | — | TVmaze → TMDB（只从剧集行的 `episodes` 映射里取，不逐集请求） |
+
+三条额外规则：
+
+- **中文简介跨来源优先**：先按优先级找第一个中文简介，没有中文再按优先级取第一个任意
+  语言的（例：TVmaze 英文 + TMDB 中文 → 用 TMDB 的中文）。
+- **没有 TMDB key 时 TMDB 行完全不参与**（连已缓存的也不用；S4 之前 `Local::tmdb_key()`
+  恒为 `None`）。
+- **已「解除匹配」的条目整条不参与**：`plan` 不发请求，`Overlay` 也不显示。
+- **关闭功能 ⇒ 连已缓存的刮削内容也不显示**（方案 §12.1）：用户关掉功能时期望界面回到
+  纯服务端数据；真机验收会往真实库里写 `scrape_cache`，下次正常启动（prefs=false）不能看到。
+
+**图片管线。** 第三方图片用独立 scheme `nova-scrape://image/<条目>/<段>?u=<真实地址>&w=<宽度>`：
+
+- 缓存键由合成 URL 决定，服务端图与刮削图**不会互相顶替**（同一个条目同一视角换图源时，
+  同键会被图片服务当成“已请求”而永远看不到新图）；
+- `ImageSpec::from_key` 对三种 `Scraped*` kind 直接返回 `None`，服务端图片解析器从不认
+  `nova-scrape://`；
+- 下载器按 scheme 分流（`images::RoutingFetcher`）：服务端图片走 `ProviderFetcher`（带会话
+  令牌），第三方图片走 `RemoteImageFetcher`（**独立** `reqwest::Client`，只有 UA
+  `Nova/<版本> (…)`））。鉴权头因此不可能泄漏到第三方；
+- 复用同一个 `<data>/images` 目录与 `ImageCache`：键空间已由 scheme 隔开；暂不按来源分
+  配额（要分预算得给 `image_cache` 加 `origin` 列 = 下一次迁移）。
+
+**触发。** 不做整库扫描：
+
+- **详情按需**：`Shell::open_detail` 先用缓存贴一屏，再 `spawn_scrape`（剧集走
+  `Scraper::scrape(Series)`，一次带回整部剧的简介 / 海报 / 327 集剧照；电影走
+  `scrape(Movie)`）。季 / 集不单独请求，一律上溯到所在剧集。
+- **后台慢补**：一次视图落地后 1 秒（去抖）取图片服务的**可见窗口并集**，挑服务端缺图的
+  条目，每轮最多 4 条（`MAX_SLOWFILL_PER_PASS`）、并发 2（`SLOWFILL_CONCURRENCY`）。
+- **失败只写退避行，不推消息**：`NotFound` / `NoMatch` → `no_match`（30 天），其余
+  （含 `RateLimited`）→ `error`（1h → 6h → 24h → 7d）。成功写 `status = ok`、
+  `fetched_at = now`；已被解除匹配的写入被 SQL 层跳过，界面不重建。
+- 结果落地走 `UiMessage::Scrape` → `Shell::apply_scrape`：详情页重贴（保留选中季），列表页
+  按当前路由重建；代次 / 路由不匹配的晚到结果丢弃并打一条 debug 日志。
+
+**列表页不读 `episodes`。** 剧集行的 `episodes` 是整份「（季,集）→ 剧照」JSON（327 集实测
+50–150 KiB），列表只需要海报 / 简介：`Overlay::load` 用
+`Database::scrape_rows_summary_for`（该列固定成 NULL），详情页才用 `scrape_rows_for` 读全行。
+
+**清理时机。** TMDB 条款要求缓存不超过 6 个月：
+
+- 启动时 `Local::open` 调一次 `scrape::purge(Tmdb, now - 180 天)`；
+- `ui::run_window` 里挂一个 24 小时的后台任务（首 tick 立即跑，与启动那次幂等）；
+- 用户删 key 时调 `purge(Tmdb, None)`（S4 接入；S3 只提供函数 + 测试）；
+- `purge` 先按行里的海报 / 背景图 / 每集剧照地址算出缓存键（`cache_key(url, None)`），
+  调 `ImageCache::remove` 删文件与索引，再删行。行删了文件还在等于没删。
+
 ## 本地数据
 
 | 数据 | 位置 | 说明 |

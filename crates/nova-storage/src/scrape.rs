@@ -214,6 +214,83 @@ impl Database {
         Ok(out)
     }
 
+    /// 一次读出多个条目的刮削结果（列表可见页用），**不读 `episodes` 列**。
+    ///
+    /// 与 [`Database::scrape_rows_for`] 同一形状，但单集映射列固定为 `None`：
+    /// 剧集行的 `episodes` 是整份「（季,集）→ 剧照」JSON（327 集实测 50–150 KiB），
+    /// 列表页只补海报 / 简介，不该把这份 JSON 一并读回来。需要剧照时用
+    /// [`Database::scrape_rows_for`]（详情页才读全行）。
+    pub fn scrape_rows_summary_for(
+        &self,
+        server_id: &ServerId,
+        item_ids: &[ItemId],
+    ) -> Result<Vec<(ItemId, ScrapeRow)>> {
+        if item_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids = item_ids.iter().map(ItemId::as_str).collect::<Vec<_>>();
+        let ids = serde_json::to_string(&ids).map_err(StorageError::Encode)?;
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(schema::SQL_SELECT_SCRAPE_ROWS_SUMMARY_FOR)?;
+        let mut rows = stmt.query(params![server_id.as_str(), ids])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            let item_id = row.get::<_, String>(0)?;
+            let key = codec::item_key(server_id.as_str(), &item_id);
+            out.push((ItemId::new(item_id), read_row(row, 1, &key)?));
+        }
+        Ok(out)
+    }
+
+    /// 一次读出多个条目里已「解除匹配」的 id。
+    ///
+    /// 解除匹配会删掉缓存行（[`Database::dismiss`]），所以列表页光看行就能判断
+    /// “没有刮削结果”；详情页要告诉用户「恢复匹配」才需要这份标记。
+    pub fn dismissed_items(
+        &self,
+        server_id: &ServerId,
+        item_ids: &[ItemId],
+    ) -> Result<Vec<ItemId>> {
+        if item_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids = item_ids.iter().map(ItemId::as_str).collect::<Vec<_>>();
+        let ids = serde_json::to_string(&ids).map_err(StorageError::Encode)?;
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(schema::SQL_SELECT_SCRAPE_DISMISSED_FOR)?;
+        let mut rows = stmt.query(params![server_id.as_str(), ids])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            out.push(ItemId::new(row.get::<_, String>(0)?));
+        }
+        Ok(out)
+    }
+
+    /// 列出某个来源的全部缓存行（跨服务器，顺序同 [`Database::scrape_rows`]）。
+    ///
+    /// 按条款清缓存时先用它取出待删行的图片地址（删文件），再删行。返回的条目 id
+    /// 属于各自行里的服务器，所以带上 `server_id`。
+    pub fn scrape_rows_by_source(
+        &self,
+        source: ScrapeSource,
+    ) -> Result<Vec<(ServerId, ItemId, ScrapeRow)>> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(schema::SQL_SELECT_SCRAPE_ROWS_BY_SOURCE)?;
+        collect_rows_by_source(&mut stmt.query(params![codec::enum_to_text(&source)?])?)
+    }
+
+    /// 同 [`Database::scrape_rows_by_source`]，但只取「内容已过期」的行
+    /// （`0 < fetched_at < before_ts`，与 [`Database::purge_older_than`] 同一判据）。
+    pub fn scrape_rows_by_source_older_than(
+        &self,
+        source: ScrapeSource,
+        before_ts: i64,
+    ) -> Result<Vec<(ServerId, ItemId, ScrapeRow)>> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(schema::SQL_SELECT_SCRAPE_ROWS_BY_SOURCE_OLDER_THAN)?;
+        collect_rows_by_source(&mut stmt.query(params![codec::enum_to_text(&source)?, before_ts])?)
+    }
+
     /// 写入一条刮削结果（同一条目同一来源只保留一行）。
     ///
     /// 成功拉取后调用：`fail_count` 重置为 0、`next_retry_at` 置 NULL 由调用方
@@ -448,6 +525,24 @@ impl Database {
             .optional()?;
         Ok(dismissed.is_some())
     }
+}
+
+/// 把「一个来源的多行」查询结果读完（列顺序见 `schema::SQL_SELECT_SCRAPE_ROWS_BY_SOURCE`）。
+fn collect_rows_by_source(
+    rows: &mut rusqlite::Rows<'_>,
+) -> Result<Vec<(ServerId, ItemId, ScrapeRow)>> {
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        let server_id = row.get::<_, String>(0)?;
+        let item_id = row.get::<_, String>(1)?;
+        let key = codec::item_key(&server_id, &item_id);
+        out.push((
+            ServerId::new(server_id),
+            ItemId::new(item_id),
+            read_row(row, 2, &key)?,
+        ));
+    }
+    Ok(out)
 }
 
 /// 把一行的 JSON 列原样编码成文本列。

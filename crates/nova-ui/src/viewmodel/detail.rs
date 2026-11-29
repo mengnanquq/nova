@@ -3,7 +3,7 @@
 
 //! 详情页视图模型与多版本播放源。
 
-use crate::viewmodel::image::ImageKey;
+use crate::viewmodel::image::{ImageKey, ImageKind};
 
 /// 一个可播放版本（同一部片子的不同分辨率/编码/音轨）。
 #[derive(Clone, Debug, PartialEq)]
@@ -130,6 +130,10 @@ pub struct DetailView {
     pub selected_season: usize,
     /// 选中季的集。`episodes` 为空时界面不实例化选集面板。
     pub episodes: Vec<EpisodeRow>,
+    /// 海报取自哪里（服务端 / 刮削）。
+    pub poster_kind: ImageKind,
+    /// 背景图取自哪里（服务端 / 刮削）。
+    pub backdrop_kind: ImageKind,
 }
 
 impl Default for DetailView {
@@ -152,6 +156,8 @@ impl Default for DetailView {
             seasons: Vec::new(),
             selected_season: 0,
             episodes: Vec::new(),
+            poster_kind: ImageKind::Poster,
+            backdrop_kind: ImageKind::Backdrop,
         }
     }
 }
@@ -168,22 +174,19 @@ impl DetailView {
 
     /// 详情页需要的图片键。
     pub fn image_keys(&self) -> Vec<ImageKey> {
-        let mut keys = vec![
-            ImageKey::poster(self.item_id.clone()),
-            ImageKey::backdrop(self.item_id.clone()),
-        ];
+        let mut keys = vec![self.poster_key(), self.backdrop_key()];
         keys.extend(self.episodes.iter().map(|episode| episode.thumb.clone()));
         keys
     }
 
     /// 海报键。
     pub fn poster_key(&self) -> ImageKey {
-        ImageKey::poster(self.item_id.clone())
+        ImageKey::new(self.item_id.clone(), self.poster_kind)
     }
 
     /// 背景图键。
     pub fn backdrop_key(&self) -> ImageKey {
-        ImageKey::backdrop(self.item_id.clone())
+        ImageKey::new(self.item_id.clone(), self.backdrop_kind)
     }
 
     /// 按索引取版本。

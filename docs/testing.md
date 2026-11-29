@@ -53,6 +53,36 @@ CI 的 `tmdb-live` job 只在 master 的 push 上运行，从 GitHub environment
 的 secret `TMDB_KEY` 取 key 填进 `NOVA_TMDB_LIVE_KEY`；PR 不跑。key 不进仓库、不进
 发布包，测试输出先脱敏。
 
+## 客户端刮削的应用侧接入（S3a）
+
+`nova-app` 侧的合并 / 触发 / 清理在 `crates/nova-app/src/scrape.rs`，测试在同目录的
+`scrape/tests.rs`（wiremock + 真实临时 SQLite）：
+
+| 用例 | 钉住什么 |
+|---|---|
+| `merge_prefers_server_and_fills_only_gaps` | 服务端简介 / 海报优先；刮削只补空 |
+| `merge_priority_movie_is_tmdb_then_wikipedia` / `merge_priority_series_is_tvmaze_then_tmdb_then_wikipedia` | 来源优先级表；没有 TMDB key 时 TMDB 行不参与 |
+| `overview_prefers_chinese_across_sources` | 中文简介跨来源优先 |
+| `disabled_scrape_shows_no_cached_overlay` | 关闭功能时**连已缓存的刮削内容也不显示** |
+| `dismissed_items_get_no_overlay_and_no_target` | 已解除匹配的条目整条不参与 |
+| `disabled_scrape_makes_zero_requests` | 关闭时 `received_requests` 为空；同一组 mock 打开后真的发请求 |
+| `no_external_id_makes_zero_requests` | 没有外部 id 时零请求 |
+| `failure_records_backoff_and_retries_later` | 404 → `no_match` 行、`fetched_at = 0`、退避期间不到期 |
+| `stale_result_is_dropped` | 详情代次 / 路由不匹配的刮削结果丢弃（`ui::accept_detail`） |
+| `episode_stills_come_from_the_series_row` | 一次剧集请求写完整部剧的剧照；读回不再发请求 |
+| `purge_runs_at_startup_and_keeps_fresh_rows` | 过期 TMDB 行与**图片文件**一起删，新鲜行留着 |
+| `debug_override_does_not_write_prefs` | `{"cmd":"scrape"}` 只写内存，prefs 仍是关 |
+| `debug_json_reports_sources_fields_and_credits` | `view.detail.scrape` 的字段与署名行 |
+| `episode_numbers_walk_up_to_the_series` | 集 → 季 → 剧集的季号 / 集号解析 |
+
+图片管线的两条不变量在 `crates/nova-app/src/images.rs` 的单测里：
+`scraped_and_server_images_have_distinct_keys`（合成 URL / 缓存键 / 磁盘分桶都不同）与
+`scrape_urls_never_reach_the_provider_fetcher`（`nova-scrape://` 不走 `ProviderFetcher`，
+所以不可能带服务器令牌）。
+
+依赖方向变了：`nova-app` 现在直接依赖 `nova-scrape`（转换行结构、按目标抓）与 `reqwest`
+（第三方图片的独立客户端）。`nova-storage` 仍然不依赖 `nova-scrape`。
+
 ## 异步等待：轮询条件，不睡固定时长
 
 后台任务（图片预取、`begin()` 投递 `OpenReady`）的完成时间取决于机器负载，

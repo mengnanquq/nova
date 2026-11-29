@@ -16,6 +16,7 @@ use nova_ui::{
     PlayerShellView, SearchView, SeasonRow, SourceOption,
 };
 
+use crate::scrape::{Overlay, ScrapeSettings};
 use crate::status::Status;
 
 /// 播放页状态文案（阶段 3 只有外壳）。
@@ -97,6 +98,14 @@ impl LibrarySort {
     }
 }
 
+/// 一批条目 → 去重后的 id 列表（刮削 overlay 的查询参数）。
+pub fn item_ids(items: &[MediaItem]) -> Vec<ItemId> {
+    let mut ids: Vec<ItemId> = items.iter().map(|item| item.id.clone()).collect();
+    ids.sort_by(|left, right| left.as_str().cmp(right.as_str()));
+    ids.dedup();
+    ids
+}
+
 /// 标题排序键：优先 `sort_title`（服务端给的排序标题），缺失时退回显示标题。
 fn title_key(item: &MediaItem) -> String {
     let key = item.sort_key().trim();
@@ -133,6 +142,7 @@ pub fn home_view(
     _status: &Status,
     tabs: Vec<LibraryTab>,
     search: Option<&str>,
+    scrape: &ScrapeSettings,
 ) -> Result<HomeView, nova_storage::StorageError> {
     let mut view = HomeView::empty(tabs);
     let in_progress = db.continue_watching(server_id, preferences.resume_min_position.as_secs())?;
@@ -143,33 +153,54 @@ pub fn home_view(
         &[MediaKind::Movie, MediaKind::Series],
         HOME_RECENT_LIMIT,
     )?;
-
-    view.continue_watching = in_progress.iter().map(card_view).collect();
-    view.recently_added = recent.iter().map(card_view).collect();
     // 只为**真正的媒体库**建行：「首页」是导航哨兵（`local::HOME_TAB_ID`），用它查子项
     // 永远是空的。空行会渲染成一整行空白（`visible: false` 的行在纵向布局里照样占位），
     // 用户滑到底会看到一大块空白和它后面的空标题。
-    view.library_rows = view
+    let library_items: Vec<(LibraryTab, Vec<MediaItem>)> = view
         .library_tabs
         .iter()
         .filter(|tab| !tab.id.is_empty() && tab.id != crate::local::HOME_TAB_ID)
         .map(
-            |tab| -> Result<LibraryRowView, nova_storage::StorageError> {
+            |tab| -> Result<(LibraryTab, Vec<MediaItem>), nova_storage::StorageError> {
                 let parent = ItemId::new(tab.id.clone());
                 let items = db
                     .children(server_id, Some(&parent))?
                     .into_iter()
                     .take(LIBRARY_ROW_LIMIT)
-                    .map(|item| card_view(&item))
                     .collect();
-                Ok(LibraryRowView {
-                    library_id: tab.id.clone(),
-                    title: tab.title.clone(),
-                    items,
-                })
+                Ok((tab.clone(), items))
             },
         )
         .collect::<Result<Vec<_>, _>>()?;
+
+    // 刮削只补空缺：先把这一屏涉及的所有条目一次性读出来，再套 overlay。
+    let mut ids: Vec<ItemId> = in_progress.iter().map(|item| item.id.clone()).collect();
+    ids.extend(recent.iter().map(|item| item.id.clone()));
+    ids.extend(
+        library_items
+            .iter()
+            .flat_map(|(_, items)| items.iter().map(|item| item.id.clone())),
+    );
+    ids.sort_by(|left, right| left.as_str().cmp(right.as_str()));
+    ids.dedup();
+    let overlay = Overlay::load(db, server_id, &ids, scrape);
+
+    view.continue_watching = in_progress
+        .iter()
+        .map(|item| card_view(item, &overlay))
+        .collect();
+    view.recently_added = recent
+        .iter()
+        .map(|item| card_view(item, &overlay))
+        .collect();
+    view.library_rows = library_items
+        .into_iter()
+        .map(|(tab, items)| LibraryRowView {
+            library_id: tab.id.clone(),
+            title: tab.title.clone(),
+            items: items.iter().map(|item| card_view(item, &overlay)).collect(),
+        })
+        .collect();
     view.hero = view
         .continue_watching
         .first()
@@ -194,6 +225,7 @@ pub fn library_view(
     tabs: Vec<LibraryTab>,
     search: Option<&str>,
     sort: LibrarySort,
+    scrape: &ScrapeSettings,
 ) -> Result<LibraryView, nova_storage::StorageError> {
     let parent = if tab.id.is_empty() {
         None
@@ -225,7 +257,8 @@ pub fn library_view(
     }
     sort.apply(&mut items);
 
-    let mut cards: Vec<CardView> = items.iter().map(card_view).collect();
+    let overlay = Overlay::load(db, server_id, &item_ids(&items), scrape);
+    let mut cards: Vec<CardView> = items.iter().map(|item| card_view(item, &overlay)).collect();
     if let Some(term) = search {
         retain_matching(&mut cards, term);
     }
@@ -268,17 +301,17 @@ pub fn search_kinds() -> &'static [MediaKind] {
 /// 媒体条目 → 搜索结果卡片。
 ///
 /// 复用 [`card_view`]（首页/媒体库同一个映射函数），只额外过滤类型。
-pub fn search_cards(items: &[MediaItem]) -> Vec<CardView> {
+pub fn search_cards(items: &[MediaItem], overlay: &Overlay) -> Vec<CardView> {
     items
         .iter()
         .filter(|item| is_search_kind(item.kind))
-        .map(card_view)
+        .map(|item| card_view(item, overlay))
         .collect()
 }
 
 /// 由已经拿到的条目构建搜索结果视图（服务端搜索回来后用这个）。
-pub fn search_view_from_items(term: &str, items: &[MediaItem]) -> SearchView {
-    SearchView::from_cards(term, search_cards(items))
+pub fn search_view_from_items(term: &str, items: &[MediaItem], overlay: &Overlay) -> SearchView {
+    SearchView::from_cards(term, search_cards(items, overlay))
 }
 
 /// 用本地缓存构建搜索结果页（离线可用，也是输入时的即时反馈）。
@@ -294,13 +327,15 @@ pub fn search_view(
     server_id: &ServerId,
     term: &str,
     limit: usize,
+    scrape: &ScrapeSettings,
 ) -> Result<SearchView, nova_storage::StorageError> {
     // 单次遍历同时拿到前 `limit` 条与精确总数：以前命中数 ≥ limit 时还要再跑
     // 一次 `search_item_count`，宽泛词（“的”/“大”/“a”）在真实库上要多扫一遍全表。
     let (items, total) = db.search_items_with_count(server_id, &SEARCH_KINDS, term, limit)?;
     // 结果头必须能说出真实总数，而不是本页卡片数：否则会显示“共 60 部”，
     // 用户不知道后面还有（R6-10）。没被截断时 `total == items.len()`。
-    Ok(search_view_from_items(term, &items).with_total(total))
+    let overlay = Overlay::load(db, server_id, &item_ids(&items), scrape);
+    Ok(search_view_from_items(term, &items, &overlay).with_total(total))
 }
 
 /// 用本地缓存构建详情页；条目不在缓存里时返回 `None`。
@@ -308,14 +343,18 @@ pub fn detail_view(
     db: &Database,
     server_id: &ServerId,
     item_id: &str,
+    scrape: &ScrapeSettings,
 ) -> Result<Option<DetailView>, nova_storage::StorageError> {
     let id = ItemId::new(item_id);
-    let Some(item) = db.item(server_id, &id)? else {
+    let Some(mut item) = db.item(server_id, &id)? else {
         return Ok(None);
     };
     let sources = db.sources(server_id, &id)?;
     let prefs = db.preferences()?;
-    let mut view = detail_from_item(&item, &sources, &prefs);
+    // 详情页要读集剧照，所以用完整行；简介只补服务端为空的（不碰标题 / 排序）。
+    let overlay = Overlay::load_detail(db, server_id, std::slice::from_ref(&id), scrape);
+    overlay.apply(std::slice::from_mut(&mut item));
+    let mut view = detail_from_item(&item, &sources, &prefs, &overlay);
     view.in_my_list = db.in_mylist(server_id, &id)?;
     Ok(Some(view))
 }
@@ -519,13 +558,18 @@ fn preferences_or_default_with(
 }
 
 /// 把一条媒体条目压成卡片。
-pub fn card_view(item: &MediaItem) -> CardView {
+///
+/// `overlay` 只决定**图片来自哪里**（服务端 / 刮削）与简介是否补上；服务端有图时
+/// 一律用服务端的键（刮削图不会顶掉服务端的图）。
+pub fn card_view(item: &MediaItem, overlay: &Overlay) -> CardView {
     let progress = if item.user_data.played {
         None
     } else {
         item.progress_fraction().filter(|fraction| *fraction > 0.0)
     };
     let mut card = CardView::new(item.id.as_str(), item.title.clone());
+    card.poster_kind = overlay.poster_kind(item);
+    card.backdrop_kind = overlay.backdrop_kind(item);
     // 首页 hero 取的是第一条卡：主推可能是剧集，播放按钮要按条目类型下架。
     card.playable = item.kind.is_playable();
     // 电影 / 单集的起播条目就是自身；剧集 hero 的下一集由 `home_view` 从缓存补。
@@ -533,6 +577,7 @@ pub fn card_view(item: &MediaItem) -> CardView {
     if let Some(subtitle) = subtitle_for(item) {
         card = card.with_subtitle(subtitle);
     }
+    // 简介：服务端的优先（`overlay.apply` 已经只填空缺，这里直接用条目上的值）。
     if let Some(overview) = &item.overview {
         // billboard 最多 3 行简介；这里不截断，交给界面裁剪。
         card = card.with_overview(overview.clone());
@@ -548,8 +593,11 @@ pub fn detail_from_item(
     item: &MediaItem,
     sources: &[MediaSource],
     prefs: &UserPreferences,
+    overlay: &Overlay,
 ) -> DetailView {
     let mut view = DetailView::new(item.id.as_str(), item.title.clone());
+    view.poster_kind = overlay.poster_kind(item);
+    view.backdrop_kind = overlay.backdrop_kind(item);
     // 播放入口按条目类型下架，与「片源是否为空」无关：剧集 / 季一律没有片源（挂在
     // 单集上，从选集面板播），点剧集本体的「播放」只会落到错误卡（真机 R9-A2 实测）；
     // 单集与电影可以直接播。电影离线时片源也可能为空，但联网后能播，不能按片源判断。
@@ -760,6 +808,7 @@ pub fn apply_series_to_detail(
     view: &mut DetailView,
     series: &SeriesEpisodes,
     hero: Option<&HeroPlay>,
+    overlay: &Overlay,
 ) {
     view.seasons = series
         .seasons
@@ -783,6 +832,12 @@ pub fn apply_series_to_detail(
                 .position(|season| &season.item_id == selected)
         })
         .unwrap_or(0);
+    // 集剧照的映射只有 `(季, 集)`：季号取选中季（特别篇是 0），集号取服务端集号。
+    let season_number = series
+        .seasons
+        .get(view.selected_season)
+        .and_then(|season| season.index_number);
+    let series_id = ItemId::new(view.item_id.clone());
     view.episodes = series
         .episodes
         .iter()
@@ -796,16 +851,26 @@ pub fn apply_series_to_detail(
             if title.trim().is_empty() {
                 title = format!("第 {number_label} 集");
             }
+            // 简介同一条口径：服务端有就用手，没有才用刮削的（整季一次带回的映射）。
+            let overview = episode.overview.clone().or_else(|| {
+                overlay.episode_overview(&series_id, season_number, episode.index_number)
+            });
             EpisodeRow {
                 item_id: episode.id.as_str().to_owned(),
                 number_label,
                 title,
                 duration_label: episode.runtime.map(format_duration),
-                overview: episode.overview.clone(),
+                overview,
                 progress: episode
                     .progress_fraction()
                     .filter(|fraction| *fraction > 0.0),
-                thumb: nova_ui::ImageKey::thumb(episode.id.as_str()),
+                thumb: match season_number {
+                    Some(season) => nova_ui::ImageKey::new(
+                        episode.id.as_str(),
+                        overlay.thumb_kind(&series_id, season, episode),
+                    ),
+                    None => nova_ui::ImageKey::thumb(episode.id.as_str()),
+                },
             }
         })
         .collect();
@@ -1152,6 +1217,7 @@ mod tests {
             &Status::NoServer,
             vec![LibraryTab::new("lib-a", "A 库")],
             None,
+            &ScrapeSettings::disabled(),
         )
         .expect("构建首页");
 
@@ -1189,6 +1255,7 @@ mod tests {
                 LibraryTab::new("lib-b", "B 库（缓存里还没有条目）"),
             ],
             None,
+            &ScrapeSettings::disabled(),
         )
         .expect("构建首页");
 
@@ -1254,6 +1321,7 @@ mod tests {
             },
             vec![LibraryTab::new("lib", "电影")],
             None,
+            &ScrapeSettings::disabled(),
         )
         .expect("构建首页");
 
@@ -1292,6 +1360,7 @@ mod tests {
             &Status::NoServer,
             Vec::new(),
             None,
+            &ScrapeSettings::disabled(),
         )
         .expect("构建首页");
 
@@ -1343,6 +1412,7 @@ mod tests {
             },
             Vec::new(),
             Some("arr"),
+            &ScrapeSettings::disabled(),
         )
         .expect("构建首页");
         assert_eq!(home.recently_added.len(), 1);
@@ -1368,7 +1438,7 @@ mod tests {
         db.upsert_items(&server.info.id, &[movie], 1)
             .expect("写条目");
 
-        let detail = detail_view(&db, &server.info.id, "a")
+        let detail = detail_view(&db, &server.info.id, "a", &ScrapeSettings::disabled())
             .expect("读缓存")
             .expect("条目存在");
         assert_eq!(detail.title, "沙丘");
@@ -1410,7 +1480,7 @@ mod tests {
         db.upsert_items(&server.info.id, &[movie, series, season, episode], 1)
             .expect("写条目");
 
-        let movie_detail = detail_view(&db, &server.info.id, "m")
+        let movie_detail = detail_view(&db, &server.info.id, "m", &ScrapeSettings::disabled())
             .expect("读详情")
             .expect("条目存在");
         assert!(movie_detail.sources.is_empty(), "本用例的电影没有片源");
@@ -1425,13 +1495,13 @@ mod tests {
         );
         assert_eq!(movie_detail.play_label, "播放");
 
-        let series_detail = detail_view(&db, &server.info.id, "s")
+        let series_detail = detail_view(&db, &server.info.id, "s", &ScrapeSettings::disabled())
             .expect("读详情")
             .expect("条目存在");
         assert!(!series_detail.playable, "还没填选集时剧集没有播放入口");
         assert_eq!(series_detail.play_target, None);
 
-        let season_detail = detail_view(&db, &server.info.id, "s1")
+        let season_detail = detail_view(&db, &server.info.id, "s1", &ScrapeSettings::disabled())
             .expect("读详情")
             .expect("条目存在");
         assert!(
@@ -1439,7 +1509,7 @@ mod tests {
             "季也是容器（片源挂在单集上），不该有播放入口"
         );
 
-        let episode_detail = detail_view(&db, &server.info.id, "e1")
+        let episode_detail = detail_view(&db, &server.info.id, "e1", &ScrapeSettings::disabled())
             .expect("读详情")
             .expect("条目存在");
         assert!(episode_detail.playable, "单集可以直接播");
@@ -1511,7 +1581,7 @@ mod tests {
         let mut view = DetailView::new("s1", "X局密档");
         view.playable = false;
         let hero = local_hero(&series, &UserPreferences::default());
-        apply_series_to_detail(&mut view, &series, hero.as_ref());
+        apply_series_to_detail(&mut view, &series, hero.as_ref(), &Overlay::empty());
 
         assert_eq!(
             view.seasons
@@ -1563,7 +1633,12 @@ mod tests {
 
         // 同一份 DetailView 复用给电影时必须清空选集，否则会显示上一部剧的集。
         let mut movie = DetailView::new("m1", "沙丘");
-        apply_series_to_detail(&mut movie, &SeriesEpisodes::default(), None);
+        apply_series_to_detail(
+            &mut movie,
+            &SeriesEpisodes::default(),
+            None,
+            &Overlay::empty(),
+        );
         assert!(movie.seasons.is_empty() && movie.episodes.is_empty());
         assert_eq!(movie.selected_season, 0);
     }
@@ -1677,14 +1752,19 @@ mod tests {
         let mut view = DetailView::new("s1", "剧集");
         view.playable = false;
         let hero = local_hero(&series, &prefs);
-        apply_series_to_detail(&mut view, &series, hero.as_ref());
+        apply_series_to_detail(&mut view, &series, hero.as_ref(), &Overlay::empty());
         assert!(view.playable, "有可播的单集时剧集 hero 要有播放入口");
         assert_eq!(view.play_target.as_deref(), Some("e1"));
         assert_eq!(view.play_label, "继续 第1季第1集");
 
         let mut empty = DetailView::new("s1", "剧集");
         empty.playable = true;
-        apply_series_to_detail(&mut empty, &SeriesEpisodes::default(), None);
+        apply_series_to_detail(
+            &mut empty,
+            &SeriesEpisodes::default(),
+            None,
+            &Overlay::empty(),
+        );
         assert!(!empty.playable, "没有集时不能留一个会落到错误卡的按钮");
         assert_eq!(empty.play_target, None);
         assert_eq!(empty.play_label, "播放");
@@ -1757,7 +1837,10 @@ mod tests {
             (MediaKind::Series, false),
             (MediaKind::Season, false),
         ] {
-            let card = card_view(&item("i", "条目", kind, Duration::ZERO, Some(6000)));
+            let card = card_view(
+                &item("i", "条目", kind, Duration::ZERO, Some(6000)),
+                &Overlay::empty(),
+            );
             assert_eq!(card.playable, playable, "kind = {kind:?}");
             assert_eq!(
                 card.play_target.is_some(),
@@ -1790,6 +1873,7 @@ mod tests {
                 &Status::NoServer,
                 Vec::new(),
                 None,
+                &ScrapeSettings::disabled(),
             )
             .expect("构建首页");
             assert_eq!(
@@ -1826,7 +1910,7 @@ mod tests {
         };
         db.set_preferences(&prefs).expect("写偏好");
 
-        let detail = detail_view(&db, &server.info.id, "a")
+        let detail = detail_view(&db, &server.info.id, "a", &ScrapeSettings::disabled())
             .expect("读详情")
             .expect("条目存在");
         assert_eq!(detail.play_label, "播放");
@@ -1916,7 +2000,7 @@ mod tests {
                 None,
             ),
         ];
-        let view = search_view_from_items("沙丘", &items);
+        let view = search_view_from_items("沙丘", &items, &Overlay::empty());
         assert_eq!(view.state, nova_ui::SearchState::Ready);
         assert_eq!(view.total, 2, "命中数只算电影 / 剧集");
         let ids: Vec<&str> = view
@@ -1931,7 +2015,7 @@ mod tests {
 
     #[test]
     fn search_without_hits_is_empty_not_error() {
-        let view = search_view_from_items("没有这部片", &[]);
+        let view = search_view_from_items("没有这部片", &[], &Overlay::empty());
         assert_eq!(view.state, nova_ui::SearchState::Empty);
         assert_eq!(view.total, 0);
         assert!(view.is_empty());
@@ -1959,12 +2043,20 @@ mod tests {
         db.upsert_items(&server.info.id, &movies, 1)
             .expect("写条目");
 
-        let limited = search_view(&db, &server.info.id, "沙丘", 2).expect("本地搜索");
+        let limited = search_view(&db, &server.info.id, "沙丘", 2, &ScrapeSettings::disabled())
+            .expect("本地搜索");
         assert_eq!(limited.cards.len(), 2, "本页只给 limit 条");
         assert_eq!(limited.total, 7, "总数不能被 limit 截成 2");
 
         // 没触发截断时总数就是卡片数（不多跑一次计数）。
-        let full = search_view(&db, &server.info.id, "沙丘", SEARCH_LIMIT).expect("本地搜索");
+        let full = search_view(
+            &db,
+            &server.info.id,
+            "沙丘",
+            SEARCH_LIMIT,
+            &ScrapeSettings::disabled(),
+        )
+        .expect("本地搜索");
         assert_eq!(full.cards.len(), 7);
         assert_eq!(full.total, 7);
     }
@@ -2010,7 +2102,14 @@ mod tests {
         )
         .expect("写条目");
 
-        let view = search_view(&db, &server.info.id, "dune", SEARCH_LIMIT).expect("本地搜索");
+        let view = search_view(
+            &db,
+            &server.info.id,
+            "dune",
+            SEARCH_LIMIT,
+            &ScrapeSettings::disabled(),
+        )
+        .expect("本地搜索");
         assert_eq!(view.state, nova_ui::SearchState::Ready);
         let ids: Vec<&str> = view
             .cards
@@ -2020,12 +2119,20 @@ mod tests {
         assert_eq!(ids, vec!["a", "c"], "大小写不敏感，且不含集");
 
         // limit 生效；`total` 仍是真实命中数（2 条命中，不是本页的 1 条）。
-        let limited = search_view(&db, &server.info.id, "dune", 1).expect("本地搜索");
+        let limited = search_view(&db, &server.info.id, "dune", 1, &ScrapeSettings::disabled())
+            .expect("本地搜索");
         assert_eq!(limited.cards.len(), 1);
         assert_eq!(limited.total, 2);
 
         // 没有命中 → Empty（不是 Error）。
-        let none = search_view(&db, &server.info.id, "zzz", SEARCH_LIMIT).expect("本地搜索");
+        let none = search_view(
+            &db,
+            &server.info.id,
+            "zzz",
+            SEARCH_LIMIT,
+            &ScrapeSettings::disabled(),
+        )
+        .expect("本地搜索");
         assert_eq!(none.state, nova_ui::SearchState::Empty);
     }
 
@@ -2062,7 +2169,14 @@ mod tests {
         db.upsert_items(&server.info.id, &[movie, series, season, episode], 1)
             .expect("写条目");
 
-        let view = search_view(&db, &server.info.id, "沙丘", SEARCH_LIMIT).expect("本地搜索");
+        let view = search_view(
+            &db,
+            &server.info.id,
+            "沙丘",
+            SEARCH_LIMIT,
+            &ScrapeSettings::disabled(),
+        )
+        .expect("本地搜索");
         assert_eq!(view.state, nova_ui::SearchState::Ready);
         let ids: Vec<&str> = view
             .cards
@@ -2076,12 +2190,20 @@ mod tests {
         );
 
         // limit 在 SQL / 迭代上生效（不是先全取再截断）；`total` 仍是真实命中数。
-        let limited = search_view(&db, &server.info.id, "沙丘", 1).expect("本地搜索");
+        let limited = search_view(&db, &server.info.id, "沙丘", 1, &ScrapeSettings::disabled())
+            .expect("本地搜索");
         assert_eq!(limited.cards.len(), 1);
         assert_eq!(limited.total, 2);
         assert_eq!(limited.cards[0].item_id, "m1");
 
-        let none = search_view(&db, &server.info.id, "不存在的片", SEARCH_LIMIT).expect("本地搜索");
+        let none = search_view(
+            &db,
+            &server.info.id,
+            "不存在的片",
+            SEARCH_LIMIT,
+            &ScrapeSettings::disabled(),
+        )
+        .expect("本地搜索");
         assert_eq!(none.state, nova_ui::SearchState::Empty);
     }
 
@@ -2108,7 +2230,14 @@ mod tests {
         )
         .expect("写条目");
 
-        let percent = search_view(&db, &server.info.id, "%", SEARCH_LIMIT).expect("本地搜索");
+        let percent = search_view(
+            &db,
+            &server.info.id,
+            "%",
+            SEARCH_LIMIT,
+            &ScrapeSettings::disabled(),
+        )
+        .expect("本地搜索");
         let ids: Vec<&str> = percent
             .cards
             .iter()
@@ -2116,7 +2245,14 @@ mod tests {
             .collect();
         assert_eq!(ids, vec!["pct"], "`%` 只能匹配标题里真的含 % 的条目");
 
-        let underscore = search_view(&db, &server.info.id, "_", SEARCH_LIMIT).expect("本地搜索");
+        let underscore = search_view(
+            &db,
+            &server.info.id,
+            "_",
+            SEARCH_LIMIT,
+            &ScrapeSettings::disabled(),
+        )
+        .expect("本地搜索");
         let ids: Vec<&str> = underscore
             .cards
             .iter()
@@ -2129,7 +2265,11 @@ mod tests {
     fn missing_item_is_not_an_error() {
         let db = Database::open_in_memory().expect("内存库");
         let id = ServerId::new("srv-x");
-        assert!(detail_view(&db, &id, "nope").expect("读缓存").is_none());
+        assert!(
+            detail_view(&db, &id, "nope", &ScrapeSettings::disabled())
+                .expect("读缓存")
+                .is_none()
+        );
         assert!(player_view(&db, &id, "nope").expect("读缓存").is_none());
     }
 

@@ -248,6 +248,31 @@ impl ImageCache {
         Ok(freed)
     }
 
+    /// 按缓存键删一张图：删文件 + 删索引记录，返回文件是否真的存在过。
+    ///
+    /// 索引先删、文件后删：反过来的话，文件删了而索引没删会留下“索引说有、磁盘
+    /// 上没有”的记录（只在下次命中时多一次下载，但没必要）。文件不存在不算错
+    /// （可能被用户手工清过），索引删除失败则如实返回错误。
+    ///
+    /// 只给本地缓存用（刮削来源的缓存按条款过期时需要真的删掉，见
+    /// `nova-app` 的 `scrape::purge`）；正常的淘汰仍走 [`ImageCache::evict`]。
+    pub fn remove(&self, key: &str) -> Result<bool, ImageError> {
+        let path = self.dir.join(rel_path(key));
+        let existed = match self.db.cached_image(key)? {
+            Some(_) => true,
+            None => path.exists(),
+        };
+        self.db.delete_image(key)?;
+        match std::fs::remove_file(&path) {
+            Ok(()) => Ok(true),
+            Err(source) if source.kind() == std::io::ErrorKind::NotFound => Ok(existed),
+            Err(source) => {
+                tracing::warn!(path = %path.display(), %source, "删除缓存文件失败");
+                Ok(existed)
+            }
+        }
+    }
+
     /// 当前缓存占用的总字节数（以索引为准）。
     pub fn cached_bytes(&self) -> Result<u64, ImageError> {
         Ok(self.db.image_cache_bytes()?)
