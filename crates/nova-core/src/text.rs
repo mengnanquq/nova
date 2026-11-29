@@ -46,6 +46,23 @@ pub fn fold(text: &str) -> String {
         .to_lowercase()
 }
 
+/// 查询词（用户输入）的归一化：[`fold`] 之前先去掉首尾空白。
+///
+/// 写入侧的 [`fold`]（标题）**不** trim：标题首尾的空白属于原文，不能改。
+/// 查询侧相反——中文输入法选词、遥控器误触、粘贴都会带出尾随空格，`"沙丘 "`
+/// 必须和 `"沙丘"` 等价。首页 / 媒体库的标题过滤与本地搜索（SQL 预筛 +
+/// Rust 复核）都走这个函数，两边不会再在"要不要 trim"上分叉。
+///
+/// 全是空白的查询词折成空串，调用方按"没有有效查询词"处理。
+///
+/// ```text
+/// fold_query("沙丘 ")   == "沙丘"
+/// fold_query(" ＡＢＣ ") == "abc"
+/// ```
+pub fn fold_query(term: &str) -> String {
+    fold(term.trim())
+}
+
 /// 全角 ASCII / 全角空格 → 半角；其余字符原样返回。
 fn width_fold(ch: char) -> char {
     match ch {
@@ -83,6 +100,15 @@ mod tests {
         assert_eq!(fold("Dune 第二部"), "dune 第二部");
         assert_eq!(fold(""), "");
         assert_eq!(fold("%_\\"), "%_\\");
+    }
+
+    #[test]
+    fn query_terms_are_trimmed_before_folding() {
+        assert_eq!(fold_query("沙丘 "), "沙丘");
+        assert_eq!(fold_query(" \t沙丘\n"), "沙丘");
+        assert_eq!(fold_query(" ＡＢＣ "), "abc");
+        assert_eq!(fold_query("   "), "");
+        assert_eq!(fold_query("沙丘"), fold("沙丘"));
     }
 
     /// 希腊语的词尾 sigma：整串 `to_lowercase()` 会按上下文折叠，逐字符折叠不会。

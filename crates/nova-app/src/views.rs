@@ -1019,7 +1019,9 @@ fn non_empty(text: String) -> Option<String> {
 
 fn apply_home_search(view: &mut HomeView, search: Option<&str>) {
     let Some(term) = search else { return };
-    let needle = nova_core::fold(term);
+    // 查询词一律走 [`nova_core::fold_query`]（trim + 折叠），与本地搜索同一口径：
+    // 首页拿 `fold(term)` 时，输入框里多一个尾随空格就一张卡都不剩。
+    let needle = nova_core::fold_query(term);
     view.continue_watching
         .retain(|card| matches(&card.title, &needle));
     view.recently_added
@@ -1040,15 +1042,16 @@ fn apply_home_search(view: &mut HomeView, search: Option<&str>) {
 }
 
 fn retain_matching(cards: &mut Vec<CardView>, term: &str) {
-    let needle = nova_core::fold(term);
+    let needle = nova_core::fold_query(term);
     cards.retain(|card| matches(&card.title, &needle));
 }
 
-/// 标题包含匹配：`needle` 必须是已经过 [`nova_core::fold`] 的查询词。
+/// 标题包含匹配：`needle` 必须是已经过 [`nova_core::fold_query`] 的查询词。
 ///
 /// 口径与本地搜索（SQLite 的 `search_key` 列 + `LIKE` 预筛）**完全一致**：
-/// 全角 ASCII 折半角 + `to_lowercase`。以前这里直接 `title.to_lowercase()`，
-/// SQL 侧却拿 `LIKE` 匹配原串，非 ASCII 大小写与全角字母会在搜索页漏结果。
+/// 去首尾空白 + 全角 ASCII 折半角 + `to_lowercase`。以前这里直接
+/// `title.to_lowercase()`，SQL 侧却拿 `LIKE` 匹配原串，非 ASCII 大小写与全角
+/// 字母会在搜索页漏结果；trim 也是同一类漂移（搜索页 trim、首页不 trim）。
 fn matches(title: &str, needle: &str) -> bool {
     nova_core::fold(title).contains(needle)
 }
@@ -1659,6 +1662,93 @@ mod tests {
             home.hero.as_ref().map(|hero| hero.title.as_str()),
             Some("Arrival")
         );
+    }
+
+    /// 查询词首尾的空白必须对所有标题过滤同等生效。
+    ///
+    /// 修复前：`apply_home_search` / `retain_matching` 直接 `fold(term)`，输入
+    /// `"沙丘 "`（末尾空格——中文输入法选词、遥控器手滑都很容易带出来）折出的
+    /// needle 是 `"沙丘 "`，`"沙丘".contains("沙丘 ")` 为假，首页和媒体库一张卡
+    /// 都不剩；搜索页因为 `Database::search_scan` 里是 `fold(term.trim())` 照样能搜到。
+    /// 现在三条路径都走 `nova_core::fold_query`。
+    #[test]
+    fn title_filters_trim_the_query_like_local_search() {
+        let db = Database::open_in_memory().expect("内存库");
+        let server = server("srv-1");
+        db.upsert_server(&server.info, 1).expect("写服务器");
+        let with_lib = |id: &str, title: &str| {
+            let mut entry = item(id, title, MediaKind::Movie, Duration::ZERO, Some(6000));
+            entry.parent_id = Some(ItemId::new("lib-a"));
+            entry
+        };
+        db.upsert_items(
+            &server.info.id,
+            &[with_lib("a", "沙丘"), with_lib("b", "降临")],
+            1,
+        )
+        .expect("写条目");
+
+        let term = "沙丘 ";
+        let tabs = vec![LibraryTab::new("lib-a", "A 库")];
+        let home = home_view(
+            &db,
+            &server.info.id,
+            &UserPreferences::default(),
+            &Status::NoServer,
+            tabs.clone(),
+            Some(term),
+            &ScrapeSettings::disabled(),
+        )
+        .expect("构建首页");
+        let recent: Vec<&str> = home
+            .recently_added
+            .iter()
+            .map(|card| card.item_id.as_str())
+            .collect();
+        assert_eq!(recent, ["a"], "首页的「最近添加」要忽略尾随空格");
+        let rows: Vec<&str> = home.library_rows[0]
+            .items
+            .iter()
+            .map(|card| card.item_id.as_str())
+            .collect();
+        assert_eq!(rows, ["a"], "首页的库行同一条口径");
+        assert_eq!(
+            home.hero.as_ref().map(|hero| hero.item_id.as_str()),
+            Some("a")
+        );
+
+        let library = library_view(
+            &db,
+            &server.info.id,
+            &LibraryTab::new("lib-a", "A 库"),
+            tabs,
+            Some(term),
+            LibrarySort::default(),
+            &ScrapeSettings::disabled(),
+        )
+        .expect("构建媒体库页");
+        let cards: Vec<&str> = library
+            .cards
+            .iter()
+            .map(|card| card.item_id.as_str())
+            .collect();
+        assert_eq!(cards, ["a"], "媒体库页的过滤也要忽略尾随空格");
+
+        // 搜索页本来就会 trim：三条路径现在给出同一个结果。
+        let search = search_view(
+            &db,
+            &server.info.id,
+            term,
+            SEARCH_LIMIT,
+            &ScrapeSettings::disabled(),
+        )
+        .expect("本地搜索");
+        let hits: Vec<&str> = search
+            .cards
+            .iter()
+            .map(|card| card.item_id.as_str())
+            .collect();
+        assert_eq!(hits, ["a"], "搜索页与首页 / 媒体库同一口径");
     }
 
     #[test]
@@ -2482,6 +2572,23 @@ mod tests {
             .map(|card| card.item_id.as_str())
             .collect();
         assert_eq!(ids, vec!["pct"], "`%` 只能匹配标题里真的含 % 的条目");
+
+        // 全角 `％` 归一化后就是 `%`，必须同样按字面量处理（不能匹配全表）。
+        let full_width = search_view(
+            &db,
+            &server.info.id,
+            "％",
+            SEARCH_LIMIT,
+            &ScrapeSettings::disabled(),
+        )
+        .expect("本地搜索");
+        let ids: Vec<&str> = full_width
+            .cards
+            .iter()
+            .map(|card| card.item_id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["pct"], "全角百分号也只能字面量命中");
+        assert_eq!(full_width.total, 1, "计数不能把整张表算进去");
 
         let underscore = search_view(
             &db,

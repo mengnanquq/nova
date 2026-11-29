@@ -1188,6 +1188,27 @@ fn search_escapes_like_wildcards() {
     let ids: Vec<&str> = hits.iter().map(|item| item.id.as_str()).collect();
     assert_eq!(ids, ["under"]);
 
+    // 全角 ``％`` 折成 ``%`` 之后仍是**字面量**（Fold 在拼 `LIKE` 模式之前做），
+    // 不能变回通配符把全表匹配出来。
+    let hits = db
+        .search_items(&server_id(), &kinds, "％", 10)
+        .expect("搜索");
+    let ids: Vec<&str> = hits.iter().map(|item| item.id.as_str()).collect();
+    assert_eq!(ids, ["pct"], "全角百分号只命中标题里真的含 % 的条目");
+    assert_eq!(
+        db.search_item_count(&server_id(), &kinds, "％")
+            .expect("计数"),
+        1,
+        "计数也不能把全表算进去"
+    );
+
+    // 全角下划线同理。
+    let hits = db
+        .search_items(&server_id(), &kinds, "＿", 10)
+        .expect("搜索");
+    let ids: Vec<&str> = hits.iter().map(|item| item.id.as_str()).collect();
+    assert_eq!(ids, ["under"], "全角下划线也是字面量");
+
     // 反斜杠本身也是转义符，不能把后面那个字符吃掉。
     let mut slash = movie("slash", Duration::ZERO, false);
     slash.title = r"路径 C:\media".into();

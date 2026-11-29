@@ -139,11 +139,18 @@ pub struct Navigator { /* 栈 + back() */ }
   请求返回后各检查一次；主线程 `drain` 里也再检查一次，所以晚到的旧结果不会覆盖新结果；
 - **离线可用**：`Local::search_view` 直接读缓存（标题包含过滤 + 只留电影/剧集），
   没有 provider 时本地结果就是最终结果；
-- **标题匹配口径**（与首页 / 媒体库的标题过滤同一份实现 `nova_core::fold`）：全角
+- **标题匹配口径**（与首页 / 媒体库的标题过滤同一份实现）：查询词走
+  `nova_core::fold_query`（先 `trim()` 再折叠，所以 `"沙丘 "` 等价于 `"沙丘"`），
+  标题走 `nova_core::fold`：全角
   ASCII 折半角（`ＡＢＣ` ← `abc`）+ `to_lowercase()`（`AMÉLIE` ← `amélie` / `É`），
   中文按字节包含匹配，`%` / `_` 按字面量。不做 NFKC、不去重音（`é` 不等于 `e`）。
   归一化后的串存在 `items.search_key`（schema v8，写入时折、迁移时回填），SQL 的
   `LIKE` 只对它预筛，Rust 侧再用同一口径复核；
+- **排序不用这套口径（现行行为，不是这次要改的）**：媒体库「标题 A→Z / Z→A」与
+  「年份」的标题兜底比较走 `views::title_key`：`sort_title`（缺失时用 `title`）的
+  `trim().to_lowercase()`。它**不折全角、不去重音**，所以 `ＡＢＣ` 按码位（`U+FF41`
+  > `U+0061`）排在 `abc` 之后，而同一次搜索能把两者搜到一起。改的话排序结果会变，
+  超出标题匹配这次修复的范围；
 - **图片**：搜索页的图片与其他页走同一条 `ImageKey`/`request_images` 路径；`apply_image`
   重新应用模型时把 `state.search` 也重贴一遍（否则海报晚到后不显示）；
 - **按钮/重试**：`UiMessage::Search` 只在主线程 `apply_message` 里落到

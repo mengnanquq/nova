@@ -654,7 +654,8 @@ ALTER TABLE items ADD COLUMN resume_rank INTEGER;
 /// **必须回填**（`database::migrate` 在同一个事务里做）：新列默认 NULL，
 /// 不填的话所有旧行都匹配不上 `search_key`。回填走 Rust 的 `nova_core::fold`，
 /// 不能用 SQL 的 `lower(title)`——那正是这次要绕开的 ASCII 限制。
-/// 真实库 9991 行实测约 0.12s（debug 构建，含 `ALTER`；见 `docs/architecture.md`）。
+/// 回填是一次性的 O(行数) 成本（与 `ALTER` 在同一个事务里），耗时量级见
+/// `docs/architecture.md` 的 v8 一节；这里不写具体数字，免得测试机器一换就过期。
 pub(crate) const MIGRATION_V8: &str = "
 ALTER TABLE items ADD COLUMN search_key TEXT;
 ";

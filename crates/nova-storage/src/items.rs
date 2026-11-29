@@ -207,6 +207,8 @@ impl Database {
     ///   `search_key` 列，SQL 只对这个已经折好的串做 `LIKE`，Rust 侧再用同一个
     ///   口径复核。所以标题 `AMÉLIE` 能被 `amélie` / `É` 搜到，全角 `ＡＢＣ` 能被
     ///   `abc` 搜到；中文仍是按字节包含匹配；
+    /// - 查询词先经 [`nova_core::fold_query`] 去掉首尾空白再折叠（`"沙丘 "` 等价于
+    ///   `"沙丘"`），首页 / 媒体库的过滤用同一个函数，不让 trim 这种细节两边分叉；
     /// - 顺序是 `date_created DESC`（入库时间新的在前），与首页「最近添加」一致；
     /// - 类型过滤在 Rust 侧做（`MediaKind` 是 `nova-core` 的枚举），并且**先于**
     ///   `limit` 计数：一页里混着的季 / 集不会占掉电影 / 剧集的名额。
@@ -258,7 +260,7 @@ impl Database {
         term: &str,
         limit: usize,
     ) -> Result<(Vec<MediaItem>, usize)> {
-        let needle = nova_core::fold(term.trim());
+        let needle = nova_core::fold_query(term);
         if needle.is_empty() {
             return Ok((Vec::new(), 0));
         }

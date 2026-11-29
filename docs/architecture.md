@@ -387,8 +387,11 @@ v7 又给「继续观看」加了 `resume_rank`（服务端 Resume 的返回顺�
   SQLite 的临时排序。
 
 v8 给 `items` 加了 `search_key`：标题按**本地搜索的口径**归一化之后的串（见
-`docs/ui-architecture.md` 的搜索章节）。真实库 9991 行，`ALTER` + 回填实测约 0.12s
-（debug 构建；同一库迁移后再开 5.6ms，可视为回填本身的量级）。
+`docs/ui-architecture.md` 的搜索章节）。`ALTER` + 全表回填是**一次性**的 O(行数)
+成本，量级：**约 1 万行在 debug 构建下 0.1–0.2 s，10 万行约 1–1.5 s**。1 万行那档
+有一次 debug 构建下的真实迁移做依据，10 万行是按 `nova_core::fold` 的逐行处理量线性
+外推的**推导值**（未实测）。两个数都包含 `ALTER`（与回填在同一个事务里），release
+构建会更快。
 
 - 为什么要这一列：SQLite 的 `LIKE` / `lower()` **只折 ASCII 大小写**，标题 `AMÉLIE`
   用 `amélie` / `É` 查不到（`É` 与 `é` 字节不等），全角 `ＡＢＣ` 用 `abc` 也查不到。

@@ -36,5 +36,5 @@ pub use server::{AuthState, ServerInfo, ServerKind};
 pub use stream::{
     AudioDetails, HdrFormat, MediaSource, MediaStream, StreamKind, SubtitleDetails, VideoDetails,
 };
-pub use text::fold;
+pub use text::{fold, fold_query};
 pub use track_selection::{TrackChoice, select_audio, select_subtitle};
