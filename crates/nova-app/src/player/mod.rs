@@ -100,6 +100,21 @@ const SESSION_ID_RETRY_PAUSE_LIMIT: Duration = Duration::from_secs(10 * 60);
 /// 短素材在开头暂停误判成播完（那样按播放会从头重播，而不是继续播）。
 const END_OF_MEDIA_TOLERANCE: Duration = Duration::from_millis(40);
 
+/// 引擎没记下片尾位置（`eof_position == None`）时，位置至少要到时长的这个比例
+/// 才认作“停在片尾”。
+///
+/// 正常情况下 `engine_at_eof` 用引擎记下的 `time-pos` 做位置守卫，但那个读数可能
+/// 缺失（worker 连实时读 `time-pos` 都拿不到）。缺失时**不能**只看 `eof-reached`：
+/// mpv 的 `eof-reached` 在用户拖回中段后可能晚好几秒才翻成 `false`，那期间的中途
+/// 暂停会被当成片尾、按播放从 0 重播（R6-11 的现象）。也不能只按一帧容差贴着
+/// `duration`：服务端给的 `runtime` 常比真实文件长几十毫秒到几秒，位置永远贴不到
+/// `duration`，同样会把“停在真实 EOF 的暂停态”当成没播完，按播放毫无反应。
+///
+/// 取 90%：元数据偏长的量级是**秒**（长片占比远小于 1%），而中途暂停离片尾通常
+/// 不止 10%（277s / 2900s ≈ 9.5%）。代价是很短的素材（十几秒的片头）在中段暂停也
+/// 会被当成片尾，按播放从头重播——那类素材本来就接近看完，而“按了没反应”更糟。
+const ENGINE_EOF_MIN_RATIO: f64 = 0.9;
+
 /// 没有服务器时播放失败的用户可见文案。
 ///
 /// 这段文字直接进播放页的 `error`（桌面界面），所以只说应用内的入口
@@ -1568,10 +1583,14 @@ impl Player {
     /// 从 0 重播、吞掉刚做的 seek。引擎在 `eof-reached` 翻成 `true` 时记下了当时的
     /// `time-pos`（[`MpvEngine::eof_position`]），位置明显往回退了就不再算片尾。
     ///
-    /// 引擎没记下片尾位置（`None`）时退回按**元数据时长**判断：位置必须在片尾一帧以内
-    /// （[`END_OF_MEDIA_TOLERANCE`]）才算片尾；拿不到 `duration` 就是“不知道”，
-    /// 一律返回 `false`。不能因为“不知道”就把当前暂停当成片尾——那会让中途暂停
-    /// 按播放直接从头重播（播到 277s 按空格回 0 就是这么来的）。
+    /// 引擎没记下片尾位置（`None`，worker 连实时读 `time-pos` 都拿不到时才会发生）
+    /// 时退回按**元数据时长**判断：位置必须已经到时长的 [`ENGINE_EOF_MIN_RATIO`]
+    /// （90%）；拿不到 `duration` 就是“不知道”，一律返回 `false`。
+    ///
+    /// 90% 的下限两边都要：只按一帧容差贴 `duration` 时，元数据偏长的片子停在真实
+    /// EOF 也永远贴不上（按播放没反应）；只看 `eof-reached` 则会把中途暂停当成片尾
+    /// （277s 按空格回 0）。调用方只在会话是 `Paused` 时问这个函数
+    ///（[`Player::at_end_of_media`]），所以“暂停”这一条由调用点保证。
     ///
     /// 借用中（同一拍里重入）读不到就当作“不知道”：宁可少判一次“播完”，
     /// 也不能凭陈旧读数把“片尾前暂停”重播成从 0 开始。
@@ -1587,7 +1606,8 @@ impl Player {
         }
         match self.session.duration() {
             Some(duration) if !duration.is_zero() => {
-                self.session.position() + END_OF_MEDIA_TOLERANCE >= duration
+                let ratio = self.session.position().as_secs_f64() / duration.as_secs_f64();
+                ratio >= ENGINE_EOF_MIN_RATIO
             }
             _ => false,
         }
@@ -5231,8 +5251,48 @@ mod tests {
         );
     }
 
-    /// 回归（R6-11）：会话在 277s 暂停、引擎残留 `eof-reached=true` 却没记下片尾
-    /// 位置时，按播放只继续播，不能重开新会话从 0 开始。
+    /// 复审 🟡1：引擎没记下片尾位置（`eof_position == None`）**且**元数据时长偏长时，
+    /// 停在真实 EOF 的暂停态必须仍认作播完。
+    ///
+    /// `eof_position` 在极端情况下会是 `None`（worker 连实时读 `time-pos` 都拿不到），
+    /// 这时只靠元数据时长的一帧容差永远命中不了：`runtime` 比真实文件长几十毫秒到几秒，
+    /// 位置贴不到 `duration`，mpv 又不再补发 `Ended`——按播放就“按了没反应”。
+    /// 兜底因此改成“位置至少到时长的 [`ENGINE_EOF_MIN_RATIO`]”。
+    #[test]
+    fn unlocated_engine_eof_at_the_real_end_still_replays() {
+        let (_dir, _local, mut player, _runtime, posted) = resume_fixture(true);
+        let post = post_to(&posted);
+
+        player.begin("item-1", None, None, &post);
+        wait_for_open(&posted).expect("首次起播请求");
+        player.target = player.pending.take();
+        let first_seq = player.session_seq;
+        player.session.handle(EngineEvent::FirstFrame);
+        let duration = player.session.duration().expect("用例前提：时长已知");
+        // 播放到真实 EOF：元数据说还差 2 秒。
+        let real_end = duration - Duration::from_secs(2);
+        assert!(player.session.seek(real_end));
+        assert!(player.session.pause());
+        // 引擎报了 EOF，但没记下片尾位置（`eof_position == None`）。
+        player.host.borrow_mut().set_engine_eof_for_test(true, None);
+        assert!(
+            player.at_end_of_media(),
+            "元数据偏长时停在真实 EOF 也要算播完（否则按播放毫无反应）"
+        );
+
+        player.set_playing(true);
+
+        let replay = wait_for_open(&posted).expect("停在真实 EOF，按播放必须从头重播");
+        assert_eq!(replay.resume_at, Duration::ZERO, "必须从 0 开始");
+        assert!(
+            player.session_seq > first_seq,
+            "重播是新会话（代号递增，{} 应大于 {first_seq}）",
+            player.session_seq
+        );
+    }
+
+    /// 会话在 277s 暂停、引擎残留 `eof-reached=true` 却没记下片尾位置时，按播放只
+    /// 继续播，不能重开新会话从 0 开始（R6-11 的回归证据）。
     ///
     /// 修复前 `engine_at_eof` 在 `eof_position() == None` 时直接返回 `true`，于是任何
     /// “引擎侧残留 EOF、但会话只是中途暂停”的情形都被当成播完：按 Space 走到
@@ -5254,7 +5314,7 @@ mod tests {
         player.host.borrow_mut().set_engine_eof_for_test(true, None);
         assert!(
             !player.at_end_of_media(),
-            "位置在 4:37、离片尾很远，不能因为读不到 eof_position 就当播完"
+            "位置在 4:37（约 5%）、离片尾很远，不能因为读不到 eof_position 就当播完"
         );
         let seq = player.session_seq;
 

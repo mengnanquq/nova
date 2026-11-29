@@ -231,6 +231,19 @@ fn apply_eof_observation(
     true
 }
 
+/// 一条 `eof-reached` 观察要用哪个位置（秒）。
+///
+/// `last_time_pos` 是上一拍观察到的 `time-pos`，但换片 / 刚 `file-loaded` 时它是
+/// `None`。那时候若直接拿 `None` 去记账，`SharedState::eof_position` 就永久是
+/// `None`，宿主 (`Player::engine_at_eof`) 只能退回“位置 ≥ 时长的 90%”这种粗判。
+/// 所以缺了就读一次实时位置：只要读得到，精确的位置守卫就还在。
+fn eof_observation_position(
+    last_time_pos: Option<f64>,
+    read_time_pos: impl FnOnce() -> Option<f64>,
+) -> Option<f64> {
+    last_time_pos.or_else(read_time_pos)
+}
+
 /// 轮询的片尾容差（秒）：一帧 @25fps，与宿主 `END_OF_MEDIA_TOLERANCE` 同一个量级。
 ///
 /// 只用在这一拍的**位置守卫**上：轮询读到的 `time-pos` 与 `duration` 是两次独立读取，
@@ -1099,12 +1112,15 @@ impl Worker {
 
     /// 把一次 `eof-reached` 落进共享状态与 [`EndedGuard`]；返回“要不要报 `Ended`”。
     fn handle_eof(&mut self, reached: bool) -> bool {
+        // 上一拍没读到 `time-pos` 时实时补一次（见 [`eof_observation_position`]）：
+        // 缺了它 `eof_position` 是 `None`，宿主的位置守卫就失效。
+        let position = eof_observation_position(self.last_time_pos, || self.read_time_pos());
         let report = apply_eof_observation(
             &self.shared,
             &mut self.ended,
             self.loaded,
             reached,
-            self.last_time_pos,
+            position,
         );
         if !report && reached {
             if self.loaded {
@@ -1456,6 +1472,48 @@ mod tests {
             "片尾位置要留着：位置守卫靠它区分“拖回中段”与“拖到 100%”"
         );
         assert!(!ended.reported, "“已报过片尾”仍要清零");
+    }
+
+    /// 复审 🟡1：`last_time_pos == None` 时，片尾观察要用**实时读**到的位置。
+    ///
+    /// 换片 / 刚 `file-loaded` 时上一拍的位置是空的。修复前直接把 `None` 交给
+    /// `apply_eof_observation`，`shared.eof_position` 永久是 `None`，宿主只剩
+    /// “位置 ≥ 时长 90%”的粗判（或更早的“只看 eof-reached”，那就把中途暂停当成
+    /// 片尾）。这里用 fake 闭包验证：缺了才读、读到了就用、读不到才留 `None`。
+    #[test]
+    fn eof_observation_reads_time_pos_live_when_last_is_missing() {
+        let calls = std::cell::Cell::new(0_u32);
+        let read = || {
+            calls.set(calls.get() + 1);
+            Some(41.5)
+        };
+        assert_eq!(eof_observation_position(None, read), Some(41.5));
+        assert_eq!(calls.get(), 1, "位置缺失时必须实时读一次");
+
+        // 上一拍有读数就不再多读（250ms 一拍，不必每次都分配一次属性读取）。
+        let calls = std::cell::Cell::new(0_u32);
+        let read = || {
+            calls.set(calls.get() + 1);
+            Some(99.0)
+        };
+        assert_eq!(eof_observation_position(Some(41.5), read), Some(41.5));
+        assert_eq!(calls.get(), 0, "有上一拍读数时不应实时读");
+
+        // 实时也读不到（极少见）：保持 `None`，不拿未知读数编一个位置。
+        assert_eq!(eof_observation_position(None, || None), None);
+
+        // 读到的位置真的落进共享状态（宿主的位置守卫就靠它）。
+        let shared = Mutex::new(SharedState::new("auto".to_string()));
+        let mut ended = EndedGuard::default();
+        let position = eof_observation_position(None, || Some(120.0));
+        assert!(apply_eof_observation(
+            &shared, &mut ended, true, true, position
+        ));
+        assert_eq!(
+            lock_shared_state(&shared).eof_position,
+            Some(Duration::from_secs(120)),
+            "补读到的位置要写进 eof_position"
+        );
     }
 
     /// 复审 💡5：过期的 `eof-reached=true`（seek 之前产生、seek 之后才被处理到）
