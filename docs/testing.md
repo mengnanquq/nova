@@ -20,6 +20,7 @@
 | `live_hwdec_mismatch_is_reported` | Jellyfin + GPU |
 | `live_reopen_after_exit_pause_starts_playing` | GPU + ffmpeg（素材现生成） |
 | `live_short_clip_reports_ended_with_eof_position_and_survives_seeks` | GPU + ffmpeg（素材现生成） |
+| `live_polled_eof_guard_ignores_stale_true_and_still_reports_the_end` | GPU + ffmpeg（素材现生成） |
 | `live_render_fills_whole_target_with_dirty_host_state` | GPU + ffmpeg（素材现生成） |
 
 ```bash
@@ -36,8 +37,11 @@ GL 上下文用 `libEGL` 的 surfaceless 平台建，音轨固定 `ao=null`（**
 真实 mpv 会按时送 `eof-reached` 属性通知，所以 `live_short_clip_*` **不**能证明
 “属性通知丢失时轮询兜底生效”（那个场景在真机上无法稳定复现）。轮询的语义由单测
 锁住（`worker::tests::polled_eof_*` / `file_loaded_order_keeps_the_eof_position`）：
-轮询只用来清 `false`（`poll_properties` 除 250ms 定时一拍，另在 `FileLoaded` 与
-`PlaybackRestart` 各调一次）；`true` 只走属性观察 / `end-file` / `FileLoaded` 播种之后。
+`false` 直接落地；`true` 只在**同一拍实时读**的 `time-pos` 与 `duration` 满足
+`time_pos + 40ms >= duration` 时才落地（`poll_properties` 除 250ms 定时一拍，另在
+`FileLoaded` 与 `PlaybackRestart` 各调一次）。`live_polled_eof_guard_*` 用真 mpv
+钉住“不误报”那半边：片尾前 1 秒暂停、片尾后拖回中段都不许报 `Ended`，而拖到 100%
+与真的播到片尾仍然要报。
 
 ## 元数据补全真机用例（`nova-scrape/tests/{live,tmdb_live}.rs`）
 

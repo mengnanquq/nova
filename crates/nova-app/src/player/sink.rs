@@ -304,7 +304,9 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// 失败只落盘，不改这里的判定）。
 #[derive(Debug)]
 pub(crate) enum ExitOutcome {
-    /// 本会话的进度被服务端接受，且 `stop` 成功（续播点已落盘）。
+    /// 本会话的退出链路已经处理完：进度被服务端接受且 `stop` 成功（续播点已落盘），
+    /// 或者**本会话没有可上报的东西**（见 `Command::ExitWithoutReport`）。两种情况都可
+    /// 以回拉服务端续播点。
     Sent,
     /// 本会话的进度没送达（进了补发队列 / 被拒 / 没有上报通道 / 不可重试）。
     NotSent {
@@ -326,6 +328,10 @@ enum Command {
     /// `Flush` 只知道补发队列清空没有，看不出**这一次** `Exit` 的 `report` / `stop`
     /// 有没有被服务端接受；回拉服务端续播点必须等这两个请求都有结果。
     ExitAndWait(PlaybackProgress, oneshot::Sender<ExitOutcome>),
+    /// 退出播放，但本会话**没有**服务端会话标识（起播前刷新超时 / 失败，且后台补取
+    /// 在退出前还没回来）：什么都不上报（不猜标识），只尽力补发旧队列，然后当
+    /// “可以回拉”把结果交回去。
+    ExitWithoutReport(oneshot::Sender<ExitOutcome>),
     /// 退出前尽力补发，结果通过 oneshot 回来（只有测试用它观测补发结果）。
     #[cfg(test)]
     Flush(oneshot::Sender<FlushOutcome>),
@@ -480,6 +486,16 @@ impl Progress {
                             }
                         }
                     }
+                    Command::ExitWithoutReport(reply) => {
+                        // 本会话没有服务端会话标识：不猜、不上报，只把旧队列刷一遍。
+                        // 回拉照常：服务端没收到这次的进度，它的续播点就是旧值（事实）。
+                        let outcome = reporter.flush(sink.as_ref()).await;
+                        tracing::debug!(
+                            ?outcome,
+                            "退出播放：本会话没有服务端会话标识，不上报，只补发旧队列"
+                        );
+                        let _ = reply.send(ExitOutcome::Sent);
+                    }
                     Command::ExitAndWait(progress, reply) => {
                         let started = Instant::now();
                         let outcome = reporter
@@ -565,16 +581,35 @@ impl Progress {
     /// 给**没带**标识的进度盖一个兜底的服务端会话标识。
     ///
     /// 标识绑在会话上，主路径是 player 在起播时就把它快照进进度
-    /// （[`PlaybackProgress::play_session_id`]）；这里只处理 `None`：旧版本落盘的待发项、
-    /// 起播前刷新超时拿不到标识的会话。已经带标识的绝不能改写：那才是"这条进度属于
-    /// 哪个会话"的事实，后面的 `PlaybackInfo`（详情刷新、重播）会把它覆盖成新会话的。
+    /// （[`PlaybackProgress::play_session_id`]）。这里只处理 `None` **且会话代号为 `0`**
+    /// 的进度：那是旧版本落盘的待发项（读回时代号一律清零），它们位置虽然旧，但
+    /// 带着它原会话的标识最有意义；没有标识时才退回条目上的“最近一次”。
+    ///
+    /// **本进程的会话（代号 `> 0`）不走这条路**：条目上的“最近一次”属于上一次
+    /// `PlaybackInfo`，服务端认不认它是未验证行为（见 `Player::awaiting_session_id`）。
+    /// 这类进度在 player 侧就不会提交（`Player::progress_reportable`），退出时走
+    /// [`Progress::submit_exit`] 的 `ExitWithoutReport`，不会经过 `stamp`。
     fn stamp(&self, mut progress: PlaybackProgress) -> PlaybackProgress {
-        if progress.play_session_id.is_none() {
+        if progress.play_session_id.is_none() && progress.session_seq == 0 {
             if let Some(provider) = &self.provider {
                 progress.play_session_id = provider.latest_play_session_id(&progress.item_id);
             }
         }
         progress
+    }
+
+    /// 这条进度能不能上报。
+    ///
+    /// 本进程的会话（代号 `> 0`）还没有服务端会话标识时**一条都不发**：没有标识的上报
+    /// 服务端会当成“没有媒体信息的会话”丢掉（实测），带一个上一会话的旧标识则是靠
+    /// 未验证的服务端行为碰运气。player 在后台补取一次 `PlaybackInfo`
+    /// （`Player::id_refresh`），拿到**新的**标识之后才恢复上报；实时进度丢掉的那几秒
+    /// 由随后的定时上报补齐（续播点只关心最终位置）。
+    ///
+    /// 目前只用在退出路径（[`Progress::submit_exit`]）：实时进度由 player 侧在等待
+    /// 标识期间就不提交（`Player::awaiting_session_id`）。
+    fn reportable(progress: &PlaybackProgress) -> bool {
+        progress.session_seq == 0 || progress.play_session_id.is_some()
     }
 
     /// 提交一次进度（非阻塞）。返回是否**真的排进了**上报队列：`false` 表示
@@ -607,7 +642,13 @@ impl Progress {
     ) -> Option<oneshot::Receiver<ExitOutcome>> {
         let commands = self.commands.as_ref()?;
         let (reply, wait) = oneshot::channel();
-        commands.send(Command::ExitAndWait(progress, reply)).ok()?;
+        if Self::reportable(&progress) {
+            commands.send(Command::ExitAndWait(progress, reply)).ok()?;
+        } else {
+            // 没有标识就不发：`stop` 带旧标识是靠未验证的服务端行为碰运气，条目的
+            // 续播点这次不落盘，但退出流程照常回拉（结果仍然是 `Sent`）。
+            commands.send(Command::ExitWithoutReport(reply)).ok()?;
+        }
         Some(wait)
     }
 
@@ -1189,27 +1230,18 @@ mod tests {
     /// 旧会话一直留着（服务端界面上两条会话，一条僵尸、一条被踢）。
     ///
     /// 修法：标识绑在会话上——player 在起播时快照进进度，随进度一路带到发送；
-    /// [`Progress::stamp`] 只给**没带**标识的旧进度兜底。
+    /// [`Progress::stamp`] 只给**旧版本落盘的**（会话代号 `0`）进度兜底，
+    /// 本进程的会话（代号 `> 0`）没带标识就一条都不发（见 `Progress::reportable`）。
     #[tokio::test]
     async fn replayed_item_stops_the_old_session_with_its_own_play_session_id() {
         let provider = Arc::new(FakeProvider::default());
         provider.set_session("sess-old");
         let sink = ProviderSink::new(Arc::clone(&provider) as Arc<dyn MediaProvider>);
-        let handle = Progress {
-            commands: None,
-            runtime: Handle::current(),
-            gate: Arc::new(TickGate::new(
-                Arc::new(SystemClock),
-                Duration::from_secs(10),
-            )),
-            provider: Some(Arc::clone(&provider) as Arc<dyn MediaProvider>),
-            flush_gate: Arc::new(Mutex::new(None)),
-            flushes: Arc::new(AtomicUsize::new(0)),
-            submits: Arc::new(AtomicUsize::new(0)),
-        };
 
-        // 旧会话退出：后台 worker 晚一步才真发出去，进度里带的是它自己的标识。
-        let leaving = handle.stamp(progress_at("a", 1, 30));
+        // 旧会话退出：后台 worker 晚一步才真发出去，进度里带的是它自己的标识
+        // （生产路径：player 起播时就把标识快照进每条进度）。
+        let mut leaving = progress_at("a", 1, 30);
+        leaving.play_session_id = Some("sess-old".to_owned());
         assert_eq!(leaving.play_session_id.as_deref(), Some("sess-old"));
 
         // 同一部片重播：新会话的 `PlaybackInfo` 覆盖了条目上的记录。
@@ -1225,8 +1257,9 @@ mod tests {
             "重播后旧会话的 stop 不能带新会话的 PlaySessionId"
         );
 
-        // 新会话自己的上报带新标识（盖章的时机是它自己的入队）。
-        let replaying = handle.stamp(progress_at("a", 2, 0));
+        // 新会话自己的上报带新标识。
+        let mut replaying = progress_at("a", 2, 0);
+        replaying.play_session_id = Some("sess-new".to_owned());
         sink.stop(&replaying)
             .await
             .unwrap_or_else(|error| panic!("结束会话失败：{error:?}"));

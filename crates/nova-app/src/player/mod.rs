@@ -769,7 +769,22 @@ pub(crate) struct Player {
     /// 条目上的记录覆盖成别人的标识。
     ///
     /// `None` 表示**不知道**（起播前刷新超时 / 失败，没有拿到 `PlaybackInfo`）。
+    /// 这时绝不拿条目上的旧标识顶替（见 [`Player::awaiting_session_id`]），也不发
+    /// 任何实时进度；由后台补取的那一次 `PlaybackInfo` 把新标识填进来。
     play_session_id: Option<String>,
+    /// 起播前刷新超时 / 失败后，后台补取的那一次 `PlaybackInfo` 的结果。
+    ///
+    /// 为什么补取而不是拿条目上的“最近一次”顶替：那个标识属于**上一次** `PlaybackInfo`，
+    /// 服务端还认不认它没有任何已验证的依据。补取得到的是一次**新的** `PlaybackInfo` 的
+    /// 标识，与正常起播路径同源。结果到达之前本会话不上报实时进度
+    /// （[`Player::awaiting_session_id`]），退出时也不发 `Progress` / `Stopped`
+    /// （`sink::Progress::submit_exit` 走 `Command::ExitWithoutReport`）。
+    id_refresh: Option<tokio::sync::oneshot::Receiver<Option<String>>>,
+    /// 本会话的服务端会话标识还在路上（`id_refresh` 已发出但结果未到 / 没有结果）。
+    ///
+    /// `true` 时实时进度一律不提交：没有标识的上报服务端会丢掉（实测），带旧标识
+    /// 则是碰运气——两者都不做。
+    awaiting_session_id: bool,
     /// 测试：替换 [`Local::provider_dyn`]。
     ///
     /// 真 provider 的会话标识只能从网络拿到（`PlaybackInfo`），player 级用例用假
@@ -861,6 +876,8 @@ impl Player {
             generation: 0,
             session_seq: 0,
             play_session_id: None,
+            id_refresh: None,
+            awaiting_session_id: false,
             #[cfg(test)]
             provider: None,
             capture: capture_options.map(capture::Capture::new),
@@ -931,6 +948,8 @@ impl Player {
         // 旧会话的 `Exit` 已经在上面用旧标识交出去了，这里清掉；本会话的标识要等
         // 起播前的 `PlaybackInfo` 回来（`refresh_before_play`）才知道。
         self.play_session_id = None;
+        self.id_refresh = None;
+        self.awaiting_session_id = false;
         self.error = None;
         self.saw_first_frame = false;
         self.last_session_state = SessionState::Idle;
@@ -1121,6 +1140,7 @@ impl Player {
         self.ensure_open();
         self.pump_events();
         self.reconnect_if_due();
+        self.adopt_refreshed_session_id();
 
         if let Some(error) = self.session.tick() {
             tracing::warn!(%error, "会话判定卡死");
@@ -1220,6 +1240,11 @@ impl Player {
             self.dirty = true;
         }
         let progress = self.build_progress();
+        // 本会话的服务端会话标识还在补取时不上报（见 [`Player::progress_reportable`]）：
+        // `tick_release` 也留着，标识到了之后第一拍就交上去。
+        if !self.progress_reportable() {
+            return;
+        }
         if let Some(progress) = progress {
             if std::mem::take(&mut self.tick_release) {
                 // 恢复播放：门控与 reporter 各放行一次，这一拍就交上去。
@@ -1777,11 +1802,13 @@ impl Player {
             // 换片：界面线程一秒都不能停——用户在等着看新片。`Exit` 交给 worker 就是
             // fire-and-forget（worker 会先 `stop` 再补发积压），不回拉、不等待。
             SessionEnd::Switch => {
-                let submitted = progress
-                    .map(|progress| self.progress.submit(ProgressTrigger::Exit, progress))
-                    .unwrap_or(false);
+                let submitted = self.progress_reportable()
+                    && progress
+                        .map(|progress| self.progress.submit(ProgressTrigger::Exit, progress))
+                        .unwrap_or(false);
                 tracing::debug!(
                     submitted,
+                    awaiting_session_id = self.awaiting_session_id,
                     "结束播放会话：进度已交给上报 worker（换片不等待补发）"
                 );
                 None
@@ -1793,7 +1820,9 @@ impl Player {
 
     /// 进程退出前的收尾（落盘补发文件）。
     pub(crate) fn shutdown(&mut self) {
-        if let Some(progress) = self.build_progress() {
+        if self.progress_reportable()
+            && let Some(progress) = self.build_progress()
+        {
             self.progress.submit(ProgressTrigger::Exit, progress);
         }
         self.progress.shutdown();
@@ -1830,7 +1859,7 @@ impl Player {
     /// 刷新恰好夹在两次调用之间时，本会话就会拿到别人的标识。
     /// 失败 / 超时才没有标识：拿条目上的旧记录顶替会让本会话的 `stop` 带旧标识。
     fn refresh_before_play(
-        &self,
+        &mut self,
         item: nova_core::MediaItem,
         sources: Vec<nova_core::MediaSource>,
     ) -> (
@@ -1842,6 +1871,7 @@ impl Player {
             return (item, sources, None);
         };
         let id = item.id.clone();
+        let item_id = item.id.clone();
         let refreshed = self.runtime.block_on(async {
             // 上限必须小：这段是**同步阻塞起播**的。实测在真实 WAN 上的 Emby，
             // 2 秒超时会把首帧推到 2.001s；400ms 足够覆盖局域网，WAN 超时就退回缓存。
@@ -1878,14 +1908,74 @@ impl Player {
                 self.cache_refreshed(&fresh, &sources);
                 (fresh, sources, session)
             }
-            // 刷新失败 / 超时：拿不到本会话的标识。行为（见 `docs/ui-architecture.md`）：
-            // 本会话的进度 `play_session_id` 是 `None`，入队时 `sink::Progress::stamp`
-            // 退回 provider 的"条目最近一次"映射——那可能是上一次会话的旧标识，
-            // 预期服务端把它当作无效会话丢弃（续播点这次不准；推测，未在服务端验证）。
+            // 刷新失败 / 超时：拿不到本会话的标识。**不猜**：条目上的“最近一次”
+            // （`stamp` 的兜底）属于上一次 `PlaybackInfo`，服务端认不认它没有任何
+            // 已验证的依据。改成在后台再取一次 `PlaybackInfo`：它给的标识与正常起播
+            // 路径同源，拿到之后才恢复上报（`awaiting_session_id`）；在那之前一条
+            // 实时进度都不发，退出时也不发 `Progress` / `Stopped`。
             // 直链（`stream_target`）只按已有资源拼地址、不再取 `PlaybackInfo`，所以
-            // 后续拿到直链也补不回来；要补只能再取一次 `PlaybackInfo`，而服务端会给
-            // 一个**新**会话标识，补记反而多出一个会话，不做。
-            None => (item, sources, None),
+            // 这条补取是拿标识的唯一机会。
+            None => {
+                self.spawn_session_id_refresh(provider, item_id);
+                (item, sources, None)
+            }
+        }
+    }
+
+    /// 起播前刷新没拿到会话标识：在后台补取一次 `PlaybackInfo`。
+    ///
+    /// 结果由 [`Player::adopt_refreshed_session_id`] 在心跳里落地。失败（或服务端
+    /// 没给标识）时本会话一直停在“不知道”：不上报，也不拿旧标识顶替。
+    fn spawn_session_id_refresh(
+        &mut self,
+        provider: Arc<dyn nova_provider::MediaProvider>,
+        id: ItemId,
+    ) {
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        self.id_refresh = Some(receiver);
+        self.awaiting_session_id = true;
+        self.runtime.spawn(async move {
+            let session = match provider.sources_with_session(&id).await {
+                Ok(playback) => playback.play_session_id,
+                Err(error) => {
+                    tracing::debug!(
+                        %error,
+                        item = id.as_str(),
+                        "起播刷新超时后的后台 PlaybackInfo 也失败了：本会话不猜会话标识"
+                    );
+                    None
+                }
+            };
+            if sender.send(session).is_err() {
+                tracing::debug!("后台补取的会话标识无人接收（会话已经换掉）");
+            }
+        });
+    }
+
+    /// 心跳里落地后台补取的会话标识（一次）。
+    fn adopt_refreshed_session_id(&mut self) {
+        let Some(mut receiver) = self.id_refresh.take() else {
+            return;
+        };
+        match receiver.try_recv() {
+            Ok(Some(session)) => {
+                self.play_session_id = Some(session);
+                self.awaiting_session_id = false;
+                tracing::info!(
+                    item = self.target.as_ref().map(|target| target.item_id.as_str()),
+                    "起播刷新超时：后台补取的会话标识已经拿到，本会话从这里开始上报进度"
+                );
+            }
+            Ok(None) => {
+                // 服务端这次没给标识：保持“不知道”，整个会话都不上报。
+                tracing::debug!("后台补取的 PlaybackInfo 没有会话标识：本会话不上报进度");
+            }
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
+                self.id_refresh = Some(receiver);
+            }
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                tracing::debug!("后台补取的会话标识任务已结束但没有结果：本会话不上报进度");
+            }
         }
     }
 
@@ -1937,9 +2027,25 @@ impl Player {
     }
 
     fn report(&mut self, trigger: ProgressTrigger) {
+        if !self.progress_reportable() {
+            tracing::debug!(
+                ?trigger,
+                "本会话还没有服务端会话标识：这次进度不上报（等后台补取的标识）"
+            );
+            return;
+        }
         if let Some(progress) = self.build_progress() {
             self.progress.submit(trigger, progress);
         }
+    }
+
+    /// 这次会话能不能上报实时进度。
+    ///
+    /// 只挡“起播前刷新没拿到会话标识、后台补取还没回来”的那一段：没有标识的上报
+    /// 服务端会当成“没有媒体信息的会话”丢掉（实测），带一个上一会话的旧标识则是
+    /// 碰运气（服务端行为未验证）。两者都不做：等 `id_refresh` 把新标识带回来。
+    fn progress_reportable(&self) -> bool {
+        !self.awaiting_session_id
     }
 
     /// 把用户刚选的轨道语言提到偏好列表最前面（下次自动选同一条）。
@@ -2883,6 +2989,7 @@ mod tests {
 
         let post: Post = Arc::new(|_| {});
         player.begin("a", None, None, &post);
+        assume_session_id(&mut player);
         player.target = player.pending.take();
         player.request = Some(OpenRequest::new("http://127.0.0.1:1/Videos/a/stream"));
         player.session.handle(EngineEvent::FirstFrame);
@@ -2928,6 +3035,7 @@ mod tests {
         // 起播并出首帧：`build_progress` 只有本次打开真的出过画面后才给进度。
         let post: Post = Arc::new(|_| {});
         player.begin("a", None, None, &post);
+        assume_session_id(&mut player);
         player.target = player.pending.take();
         player.request = Some(OpenRequest::new("http://127.0.0.1:1/Videos/a/stream"));
         player.session.handle(EngineEvent::FirstFrame);
@@ -2976,6 +3084,7 @@ mod tests {
 
         let post: Post = Arc::new(|_| {});
         player.begin("a", None, None, &post);
+        assume_session_id(&mut player);
         player.target = player.pending.take();
         player.request = Some(OpenRequest::new("http://127.0.0.1:1/Videos/a/stream"));
         player.session.handle(EngineEvent::FirstFrame);
@@ -3038,6 +3147,7 @@ mod tests {
 
         let post: Post = Arc::new(|_| {});
         player.begin("a", None, None, &post);
+        assume_session_id(&mut player);
         player.target = player.pending.take();
         player.request = Some(OpenRequest::new("http://127.0.0.1:1/Videos/a/stream"));
 
@@ -3351,6 +3461,7 @@ mod tests {
 
         let post: Post = Arc::new(|_| {});
         player.begin("a", None, None, &post);
+        assume_session_id(&mut player);
         // A 真的播起来了：首帧到了，看到了 10:00。
         player.target = player.pending.take();
         player.session.handle(EngineEvent::FirstFrame);
@@ -3403,6 +3514,7 @@ mod tests {
 
         let post: Post = Arc::new(|_| {});
         player.begin("a", None, None, &post);
+        assume_session_id(&mut player);
         player.target = player.pending.take();
         player.session.handle(EngineEvent::FirstFrame);
         player.session.advance_position(Duration::from_secs(600));
@@ -3867,17 +3979,19 @@ mod tests {
         );
     }
 
-    /// 起播前刷新超时（400ms 上限）→ 本会话没有标识 → 入队时 `stamp` 退回条目上的
-    /// "最近一次"（那里可能是**上一次会话**的旧标识，所以只当兜底）。
+    /// 起播前刷新超时（400ms 上限）→ 本会话的会话标识**不知道**：不拿条目上的旧标识
+    /// 顶替，也不上报实时进度；后台补取一次 `PlaybackInfo`，拿到新标识之后才上报。
     ///
-    /// 这条降级路径以前没有用例：改动取标识的方式（`sources_with_session`）后，
-    /// 超时分支必须还能把 `None` 交给调用方，而不是把旧标识当成新会话的。
+    /// 修复前的行为是入队时 `stamp` 退回条目上的“最近一次”（上一次 `PlaybackInfo` 的
+    /// 旧标识），靠“服务端大概会把它当无效会话丢掉”这个未验证的预期。那条降级路径
+    /// 现在没了：本用例断言旧标识一条都发不出去。
     #[test]
-    fn startup_refresh_timeout_leaves_the_session_id_empty_and_stamp_falls_back() {
+    fn startup_refresh_timeout_waits_for_a_fresh_playback_info_before_reporting() {
         let (_dir, local, mut player, runtime) = switch_fixture();
-        // `item()` 挂住：起播前刷新必然撞上 400ms 上限；条目上留着旧会话的标识。
+        // `item()` 挂住：起播前刷新必然撞上 400ms 上限；条目上留着旧会话的标识，
+        // 后台补取的那次 `PlaybackInfo` 给 `sess-fresh`。
         let provider = Arc::new(
-            SessionProvider::new(&[])
+            SessionProvider::new(&["sess-fresh"])
                 .with_latest("sess-stale")
                 .stalling(),
         );
@@ -3909,8 +4023,8 @@ mod tests {
             "起播前刷新超时：本会话的标识必须是 None，不能拿旧标识顶替"
         );
         assert!(
-            provider.served().is_empty(),
-            "用例前提：超时发生在 `PlaybackInfo` 之前，没有取到新标识"
+            player.awaiting_session_id,
+            "标识还没拿到：本会话处于“等后台补取”的状态"
         );
 
         player.target = player.pending.take();
@@ -3921,17 +4035,87 @@ mod tests {
             progress.play_session_id.is_none(),
             "player 不能自己编标识出来"
         );
+        // 等待期间一条实时进度都不发（拿旧标识发是碰运气，不带标识发服务端会丢）。
         player.report(ProgressTrigger::Seek);
+        player.session_ticks();
+        assert!(
+            recorder.reports().is_empty(),
+            "标识还不知道时不能上报（尤其是不能带条目上的旧标识）: {:?}",
+            recorder.report_sessions()
+        );
 
+        // 后台补取的结果在心跳里落地：之后的上报带**新**标识。
+        assert!(
+            wait_until(|| {
+                player.adopt_refreshed_session_id();
+                player.play_session_id.is_some()
+            }),
+            "后台补取的会话标识必须在期限内落地"
+        );
+        assert_eq!(player.play_session_id.as_deref(), Some("sess-fresh"));
+        assert_eq!(
+            provider.served(),
+            ["sess-fresh"],
+            "后台必须真的再取了一次 `PlaybackInfo`"
+        );
+        assert!(!player.awaiting_session_id);
+        player.report(ProgressTrigger::Seek);
         assert!(
             wait_until(|| recorder.report_sessions().len() == 1),
-            "上报应当到达假 sink: {:?}",
+            "拿到新标识之后应当照常上报: {:?}",
             recorder.report_sessions()
         );
         assert_eq!(
             recorder.report_sessions(),
-            [Some("sess-stale".to_owned())],
-            "没有标识时由 `stamp` 退回条目上的“最近一次”（旧会话）"
+            [Some("sess-fresh".to_owned())],
+            "上报带的是补取到的新标识，而不是条目上的旧标识（sess-stale）"
+        );
+    }
+
+    /// 后台补取也失败 / 服务端没给标识：本会话一直不上报，**绝不**回头用旧标识。
+    #[test]
+    fn a_session_without_a_session_id_never_reports() {
+        let (_dir, local, mut player, runtime) = switch_fixture();
+        let provider = Arc::new(
+            SessionProvider::new(&[])
+                .with_latest("sess-stale")
+                .stalling(),
+        );
+        player.provider = Some(Arc::clone(&provider) as Arc<dyn nova_provider::MediaProvider>);
+        let recorder = Arc::new(RecordingSink::default());
+        player.progress = sink::Progress::for_test_with_provider(
+            &local,
+            runtime.handle(),
+            Arc::clone(&recorder) as Arc<dyn ProgressSink>,
+            Arc::clone(&provider) as Arc<dyn nova_provider::MediaProvider>,
+        );
+
+        let post: Post = Arc::new(|_| {});
+        player.begin("a", None, None, &post);
+        player.target = player.pending.take();
+        player.session.handle(EngineEvent::FirstFrame);
+        player.session.advance_position(Duration::from_secs(600));
+
+        // 后台补取回来了，但没给标识（`sessions` 为空 → `None`）。
+        assert!(
+            wait_until(|| {
+                player.adopt_refreshed_session_id();
+                player.id_refresh.is_none()
+            }),
+            "后台补取的结果必须回来（哪怕是没有标识）"
+        );
+        assert!(player.play_session_id.is_none());
+        assert!(
+            player.awaiting_session_id,
+            "不知道标识的会话一直处于“不上报”状态"
+        );
+
+        player.report(ProgressTrigger::Seek);
+        player.session_ticks();
+        assert!(
+            recorder.reports().is_empty(),
+            "一个没有标识的会话不能上报任何进度（旧标识也不能用）: {:?}",
+            recorder.report_sessions()
         );
     }
 
@@ -4285,6 +4469,7 @@ mod tests {
         );
         let post: Post = Arc::new(|_| {});
         player.begin("item-1", None, None, &post);
+        assume_session_id(&mut player);
         player.target = player.pending.take();
         player.session.handle(EngineEvent::FirstFrame);
         player.session.handle(EngineEvent::Ended);
@@ -4326,6 +4511,16 @@ mod tests {
     ///
     /// 换片路径不再阻塞等补发，界面线程只管把 `Exit` 排进 channel；上报与 `stop`
     /// 是 worker 异步做的，测试只能轮询。
+    /// 用例不断言会话标识时给一个占位：`switch_fixture` 没有令牌，起播前刷新必然
+    /// 失败，player 会等后台补取的那次 `PlaybackInfo`（`Player::awaiting_session_id`），
+    /// 这期间实时进度一条都不报。这些用例验的是上报节奏 / 顺序，不是标识的来源，
+    /// 所以直接当“标识已经知道”处理（生产路径里标识只来自 `PlaybackInfo`）。
+    fn assume_session_id(player: &mut Player) {
+        player.play_session_id = Some("sess-test".to_owned());
+        player.awaiting_session_id = false;
+        player.id_refresh = None;
+    }
+
     fn wait_until(mut done: impl FnMut() -> bool) -> bool {
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         while std::time::Instant::now() < deadline {
@@ -4356,6 +4551,7 @@ mod tests {
 
         let post: Post = Arc::new(|_| {});
         player.begin("a", None, None, &post);
+        assume_session_id(&mut player);
         player.target = player.pending.take();
         player.session.handle(EngineEvent::FirstFrame);
         player.session.advance_position(Duration::from_secs(600));

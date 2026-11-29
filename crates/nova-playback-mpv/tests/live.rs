@@ -938,6 +938,99 @@ fn live_short_clip_reports_ended_with_eof_position_and_survives_seeks() {
     let _ = block_on(engine.close());
 }
 
+/// 轮询兜底（`apply_polled_eof`）在真机 mpv 上只在自己该出手时出手。
+///
+/// 真机 mpv 会按时送 `eof-reached` 属性通知，所以“通知丢失、只有轮询看得见”那个场景
+/// 在这里复现不出来（见 `docs/testing.md`）；这条用例锁的是另一半：轮询每 250ms 读一次
+/// `eof-reached` + 同一拍实时读的 `time-pos` / `duration`，在“片尾前 1 秒暂停”与
+/// “片尾之后拖回中段”这两处都**不**许报 `Ended`，而真到片尾仍然要报（顺序跟用户操作一致）。
+#[test]
+#[ignore]
+fn live_polled_eof_guard_ignores_stale_true_and_still_reports_the_end() {
+    let dir = tempfile::Builder::new()
+        .prefix("nova-poll-eof-")
+        .tempdir()
+        .expect("建临时目录失败");
+    // 6s：留出“片尾前 1 秒暂停”与“拖回中段”两段。
+    let Some(clip) = testsrc_clip(dir.path(), "clip.mp4", "6") else {
+        eprintln!("跳过：没有可用的 ffmpeg，无法生成测试素材");
+        return;
+    };
+
+    let (functions, _gl) = gl_functions();
+    let mut engine = MpvEngine::new(EngineOptions::new().audio_output("null")).expect("建引擎失败");
+    engine.attach_gl(functions).expect("attach_gl 失败");
+
+    block_on(engine.open(OpenRequest::new(clip.to_string_lossy().into_owned())))
+        .expect("open 失败");
+    let mut started = Pumped::default();
+    pump(
+        &mut engine,
+        &mut started,
+        Duration::from_secs(10),
+        |state| state.max_position >= Duration::from_secs(1),
+    );
+    eprintln!("起播：{started:?}");
+    assert!(started.errors.is_empty(), "起播报错：{started:?}");
+
+    // 片尾前 1 秒暂停：跨过好几次 250ms 轮询拍，一次 `Ended` 都不许有。
+    block_on(engine.seek(Duration::from_secs(5))).expect("seek 到 5s 失败");
+    block_on(engine.pause()).expect("暂停失败");
+    let mut near_end = Pumped::default();
+    pump(&mut engine, &mut near_end, Duration::from_secs(1), |_| {
+        false
+    });
+    eprintln!(
+        "暂停在片尾前 1 秒：{near_end:?} eof={}",
+        engine.eof_reached()
+    );
+    assert!(near_end.errors.is_empty(), "暂停在片尾前报错：{near_end:?}");
+    assert_eq!(
+        near_end.ends, 0,
+        "片尾前 1 秒的暂停不能报 Ended（轮询的位置守卫）: {near_end:?}"
+    );
+
+    // 拖到 100%：仍然要报一次（先恢复播放：mpv 暂停时 seek 到时长不会把
+    // `eof-reached` 翻成 true，也就没有片尾可报——“停在片尾”由宿主按 `duration` 判）。
+    block_on(engine.play()).expect("继续播放失败");
+    block_on(engine.seek(Duration::from_secs(6))).expect("seek 到 100% 失败");
+    let mut at_end = Pumped::default();
+    pump(&mut engine, &mut at_end, Duration::from_secs(10), |state| {
+        state.ends > 0
+    });
+    eprintln!("拖到 100%：{at_end:?}");
+    assert_eq!(at_end.ends, 1, "拖到 100% 必须报 Ended：{at_end:?}");
+    assert!(
+        engine.eof_reached(),
+        "拖到 100% 之后 eof-reached 必须是 true"
+    );
+
+    // 片尾之后拖回中段：位置离 `duration` 很远，轮询读到（可能还停在 true 的）
+    // `eof-reached` 也不许报 Ended。
+    block_on(engine.seek(Duration::from_secs(1))).expect("拖回中段失败");
+    block_on(engine.play()).expect("seek 之后补一次 play 失败");
+    let mut back = Pumped::default();
+    pump(&mut engine, &mut back, Duration::from_secs(5), |state| {
+        state.max_position >= Duration::from_millis(1500)
+    });
+    eprintln!("拖回中段：{back:?}");
+    assert!(back.errors.is_empty(), "拖回中段后报错：{back:?}");
+    assert_eq!(back.ends, 0, "拖回中段不能算片尾：{back:?}");
+
+    // 接着真的播到片尾：必须再报一次。
+    let mut second = Pumped::default();
+    pump(&mut engine, &mut second, Duration::from_secs(20), |state| {
+        state.ends > 0
+    });
+    eprintln!("第二次到片尾：{second:?}");
+    assert_eq!(
+        second.ends, 1,
+        "拖回中段后真的播到片尾必须再报一次 Ended：{second:?}"
+    );
+
+    let _ = block_on(engine.close());
+}
+
 /// 用 ffmpeg 生成一段 lavfi `testsrc` 短片；没有 ffmpeg 时返回 `None`（用例跳过）。
 fn testsrc_clip(dir: &std::path::Path, name: &str, seconds: &str) -> Option<std::path::PathBuf> {
     let path = dir.join(name);

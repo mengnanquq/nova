@@ -962,10 +962,11 @@ Idle → Opening（黑底 + 标题 + 转圈，超过 400ms 才显示转圈，避
      观察属于上一部片子，一律丢弃；`file-loaded` 之后 worker 会实时读一次
      `eof-reached` 作为初值（极短文件的事件顺序可能颠倒），过期的观察既不会再报一次
      `Ended`、也不会写回引擎侧的 `eof`。**轮询兜底**：实时采样（`poll_properties`：
-     250ms 定时一拍，另加 `FileLoaded` 与 `PlaybackRestart` 各一次）也会读一次
-     `eof-reached`，但它**只用来清 `false`**（属性通知丢失时清掉 `stale_eof`）；
-     `true` 仍然只走属性观察 / `end-file` / `FileLoaded` 播种之后这三条路径
-     （细节与理由见下面「播完之后」的第 3 条）。
+     250ms 定时一拍，另加 `FileLoaded` 与 `PlaybackRestart` 各一次）会读一次
+     `eof-reached`：`false` 直接落地（属性通知丢失时清掉 `stale_eof`），`true` 只在同一拍
+     实时读到的 `time-pos` 贴着 `duration`（`time_pos + 40ms >= duration`）时才落地——
+     `keep-open` 下片尾没有 `end-file`，这是属性通知丢失时唯一还能补 `Ended` 的路
+     （细节与两条不误报的保证见下面「播完之后」的第 3 条）。
   这一条在宿主侧判断，**不依赖界面视图**：`view.player` 是节流推送的，控制层隐藏 /
   那一拍刚好没推时，靠界面的 `player_finished` 判断会漏掉。
 - 错误卡（`PlayerView::error` 非空）上的 `Enter` / `Space` / 控制层播放键 = 卡上的「重试」，
@@ -1029,20 +1030,24 @@ Idle → Opening（黑底 + 标题 + 转圈，超过 400ms 才显示转圈，避
    没法在真机上稳定复现），`stale_eof` 就永远为真，之后真的播到片尾时 `Ended` 会被当成
    旧观察吞掉，界面停在「播放中」。所以 `poll_properties` 也实时读一次
    `eof-reached`：它除了 250ms 定时一拍，还会被 `FileLoaded` 与 `PlaybackRestart`
-   调用。轮询**只处理 `false`**（清掉 `stale_eof` / `reported`，同
-   `apply_eof_observation` 的 `false` 路径）；`true` **不走轮询**，原因两条：
-   1. 轮询读的是“此刻”的实时值，却只能配着一拍的 `last_time_pos`。拖到 100% 时那条
-      `time-pos` 事件可能还没处理到，`eof_position` 会被写成 seek **之前**的位置
-      （偏低），“拖回中段”于是被位置守卫误判成片尾；
-   2. `FileLoaded` 里 `poll_properties` 排在播种 `time-pos` 之前，极短文件会在这里就读到
-      `true`，那时 `last_time_pos` 还是 `None`：`eof_position` 永久是 `None`，位置守卫
-      也就永久失效（`reported` 已经置位，后面播种完再读只会被当成重复观察）。
-   所以 `eof-reached=true` 仍然只走三条路：属性观察、`end-file`、`FileLoaded` 播种
-   `time-pos` 之后的 `handle_eof`（`worker::handle_file_loaded_eof` 把这三步的顺序钉住：
-   先用播种好的位置落地这一次读数，再让轮询看同一个读数）。读不到属性（三态里的
-   `None`）时轮询什么都不做——不能拿一份未知读数当成 `false` 去清标记。
-   代价：`keep-open` 下片尾没有 `end-file`，若 mpv 漏发 `eof-reached=true` 的通知，轮询
-   不会补报这次 `Ended`（位置正确优先）；这时按播放仍可由基于 `duration` 的判据兜住。
+   调用。轮询的两种读数：
+   - `false`：直接落地（清掉 `stale_eof` / `reported`，同 `apply_eof_observation`
+     的 `false` 路径）；
+   - `true`：**带位置守卫**才落地。轮询在**同一拍**把 `time-pos` 与 `duration` 一起
+     实时读出来（不读上一拍的 `last_time_pos`），只有 `time_pos + 40ms >= duration`
+     时才当成片尾：于是 `eof_position` 写的是这一拍的位置，不是 seek 之前的旧位置；
+     「拖回中段」时位置离 `duration` 很远，不会误报；暂停在片尾前 1 秒同样不报。
+     读不到 `time-pos` / `duration`（含 `duration` 未知或 0）时什么都不做。
+   这条是 `keep-open` 下片尾**唯一**还能补 `Ended` 的兜底：片尾没有 `end-file` 事件，
+   mpv 一旦漏发 `eof-reached=true` 的属性通知，就只有轮询看得见（真机上 matroska
+   定时送，所以这个场景复现不了，由 `worker::tests::polled_eof_*` 锁住）。
+   `FileLoaded` 里的顺序仍然是「播种 `time-pos` → `handle_eof` → `poll_properties`」
+   （`worker::handle_file_loaded_eof`）：先用播种好的位置落地这一次读数，再让轮询看同一个
+   读数，极短文件的 `eof_position` 才不会是 `None`。读不到属性（三态里的 `None`）时
+   轮询什么都不做——不能拿一份未知读数当成 `false` 去清标记。
+   注意：暂停状态下 seek 到 100% 时 mpv **不会**把 `eof-reached` 翻成 `true`（实测），
+   所以这种情况没有 `Ended`；“停在片尾”由宿主按 `duration` 判（`Player::at_end_of_media`）；
+   这一条与轮询无关。
    用**累积**是因为片尾后可能连着拖两次：第二次拖时 `reported` 已经是 `false`，覆盖赋值会把
    第一次设下的“吞掉旧观察”清掉，队列里更早的 `eof-reached=true` 又被当成新片尾误报。
    已经停在 `Ended` 时重复收到的 `Ended` 也不再补报一条 `Pause` 进度（`Player::pump_events`）。
@@ -1052,7 +1057,10 @@ Idle → Opening（黑底 + 标题 + 转圈，超过 400ms 才显示转圈，避
    `seek_keeps_the_shared_eof_so_the_position_guard_still_works` /
    `stale_eof_observation_does_not_rewrite_the_shared_state` /
    `polled_eof_false_clears_the_stale_flag_so_the_next_end_reports` /
-   `polled_eof_true_neither_reports_nor_writes_the_shared_state` /
+   `polled_eof_true_at_the_end_reports_the_missed_end` /
+   `polled_eof_true_away_from_the_end_does_not_report` /
+   `polled_eof_true_paused_one_second_before_the_end_does_not_report` /
+   `polled_eof_true_without_a_position_reading_does_nothing` /
    `file_loaded_order_keeps_the_eof_position` /
    `polled_eof_read_failure_keeps_the_stale_flag` /
    `late_eof_observation_from_the_previous_file_does_not_mark_the_new_one` /
@@ -1190,16 +1198,26 @@ hero 上那种深色圆钮（`rgba(22,22,22,.7)` + 描边）**不用于播放器
   （同一部片重播时，新会话的 `PlaybackInfo` 会在旧会话异步发出的 `Exit`/`stop` 之前就把条目上的
   记录覆盖掉），也不能在入队时去查：同一部片重播（或任何一次再取 `PlaybackInfo`）同样会覆盖条目上的
   记录，入队时查到的是第三个标识，`Exit` 照样关错会话。
-  `sink::Progress::stamp` 只给**没带**标识的进度兜底（旧版本落盘的待发项等）：这时退回
-  "按条目查最近一次"（`MediaProvider::latest_play_session_id`）的老行为。
-- 起播前那次刷新有 400ms 上限（`refresh_before_play`）：超时 / 失败时拿不到本会话的标识，
-  这条会话的进度 `play_session_id` 就是 `None`，兜底查到的可能是**上一次会话**的旧标识——
-  预期服务端会把这条上报当作无效会话丢弃（这次续播点不准；**推测，未在服务端验证**）。取直链（`stream_target`）只按
-  已有资源拼地址、**不再取** `PlaybackInfo`，所以后续拿到直链也补不回标识；要补只能再取一次
-  `PlaybackInfo`，而服务端会给一个**新**标识、多出一个会话，所以不补。
+  `sink::Progress::stamp` 只给**旧版本落盘的**（会话代号 `0`）进度兜底：它没有别的来源，
+  只能退回“按条目查最近一次”（`MediaProvider::latest_play_session_id`）。本进程的会话
+  （代号 `> 0`）绝不走这条路（见下一条）。
+- 起播前那次刷新有 400ms 上限（`refresh_before_play`）：超时 / 失败时**不猜标识**。
+  条目上的“最近一次”属于上一次 `PlaybackInfo`，服务端还认不认它没有任何已验证的依据，
+  所以不用它上报。改为在后台再取一次 `PlaybackInfo`（`Player::spawn_session_id_refresh`）：
+  它给的标识与正常起播路径同源，结果在心跳里落地（`Player::adopt_refreshed_session_id`）。
+  在标识到达之前（`Player::awaiting_session_id`）：
+  1. **实时进度一条都不发**（没有标识的上报服务端会当成“无媒体信息的会话”丢掉，Jellyfin
+     实测）；标识到达后的第一条定时上报会把位置补齐，续播点只关心最终位置；
+  2. 换片 / 进程退出也不发这次会话的 `Progress` / `Stopped`；
+  3. **退出播放**仍要走完退出流程：`sink::Progress::submit_exit` 发 `Command::ExitWithoutReport`
+     （不猜标识，只补发旧队列），结果同样是 `ExitOutcome::Sent`，所以退出后照常回拉服务端
+     续播点。服务端没收到这次的进度，它的续播点就是旧值（事实）。
+  代价：后台补取也没拿到（或还没拿到）标识的那次播放，服务端续播点不更新。取直链
+  （`stream_target`）只按已有资源拼地址、不取 `PlaybackInfo`，所以这条补取是唯一机会。
   这条降级路径有单测（`player::tests::startup_refresh_timeout_*` 证明走的是 400ms
-  超时分支，`player::tests::startup_refresh_failure_*` 证明立即报错分支不会跟着等满
-  400ms）。
+  超时分支且等待期间零上报、拿到新标识后才上报；`a_session_without_a_session_id_never_reports`
+  证明补取没给标识就整场都不上报；`player::tests::startup_refresh_failure_*` 证明立即报错
+  分支不会跟着等满 400ms）。
 - **起播前刷新成功时把 `item` + `sources` 写回缓存**（`Player::cache_refreshed` →
   `Local::cache_item_and_sources`）：**只写缓存，不碰界面模型**（`state.detail/series`、
   焦点都不动）。从首页 hero、继续观看、搜索、`--play` 直接起播的条目因此也能把播放源
