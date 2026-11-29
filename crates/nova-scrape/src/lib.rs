@@ -100,10 +100,12 @@ impl Scraper {
     ///
     /// 分发规则：
     ///
-    /// - 电影：有 key 且有 TMDB id 时先问 TMDB，`NotFound` 回退 Wikidata→Wikipedia；
-    ///   没有 TMDB 就直接走维基；
-    /// - 剧集 / 季 / 集：先问 TVmaze（免 key，且只有它有单集剧照），找不到再走
-    ///   TMDB（可用时）→ Wikidata→Wikipedia；
+    /// - 电影：有 key 且给了 TMDB id 或 IMDb id 时先问 TMDB（有 TMDB id 就直接查
+    ///   `/movie/{id}`，只有 IMDb id 时用 `/find` 兜底）；TMDB 报 `NotFound` 就回退
+    ///   Wikidata→Wikipedia。没有 key 直接走维基。
+    /// - 剧集：先问 TVmaze（免 key，且只有它有单集剧照），找不到再走 TMDB（可用时），
+    ///   最后 Wikidata→Wikipedia；
+    /// - 季 / 集：只能靠所在剧集的 TVmaze id（`tvmaze_show_id`），不走 TMDB / 维基；
     /// - 没有可用外部 id：返回 [`ScrapeError::NoMatch`]，不发任何请求。
     pub async fn scrape(&self, target: &ScrapeTarget) -> Result<ScrapeResult, ScrapeError> {
         if !target.has_external_id() {

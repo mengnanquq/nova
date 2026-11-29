@@ -197,26 +197,28 @@ impl ScrapeTarget {
         }
     }
 
-    /// 可信的 IMDb id（只接受 `tt` + 数字：其余形状拼进 URL 没有意义）。
+    /// 可信的 IMDb id（`tt` + 7–10 位数字：其余形状拼进 URL 没有意义）。
     pub fn imdb(&self) -> Option<&str> {
         let value = self.provider_ids.imdb.as_deref()?;
         let digits = value.strip_prefix("tt")?;
-        (digits.len() >= 7 && digits.bytes().all(|byte| byte.is_ascii_digit())).then_some(value)
+        ((7..=10).contains(&digits.len()) && digits.bytes().all(|byte| byte.is_ascii_digit()))
+            .then_some(value)
     }
 
-    /// 可信的 TVDB id（只接受纯数字）。
+    /// 可信的 TVDB id（只接受 1–10 位纯数字）。
     pub fn tvdb(&self) -> Option<&str> {
         numeric(self.provider_ids.tvdb.as_deref()?)
     }
 
-    /// 可信的 TMDB id（只接受纯数字，URL 里出现别的东西没有意义）。
+    /// 可信的 TMDB id（只接受 1–10 位纯数字：URL 里出现别的东西没有意义）。
     pub fn tmdb(&self) -> Option<&str> {
         numeric(self.provider_ids.tmdb.as_deref()?)
     }
 }
 
 fn numeric(value: &str) -> Option<&str> {
-    (!value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit())).then_some(value)
+    ((1..=10).contains(&value.len()) && value.bytes().all(|byte| byte.is_ascii_digit()))
+        .then_some(value)
 }
 
 #[cfg(test)]
@@ -241,6 +243,34 @@ mod tests {
         let movie = ScrapeTarget::movie(ids(Some("tt0460681"), None, None));
         assert!(movie.has_external_id());
         assert_eq!(movie.imdb(), Some("tt0460681"));
+    }
+
+    #[test]
+    fn id_lengths_are_bounded() {
+        // IMDb：tt + 7–10 位数字。
+        for (value, ok) in [
+            ("tt0000001", true),
+            ("tt0460681", true),
+            ("tt1234567890", true),
+            ("tt123456", false),
+            ("tt12345678901", false),
+        ] {
+            let target = ScrapeTarget::movie(ids(Some(value), None, None));
+            assert_eq!(target.imdb().is_some(), ok, "{value}");
+        }
+
+        // 纯数字 id 不超过 10 位。
+        for (value, ok) in [
+            ("1", true),
+            ("1234567890", true),
+            ("12345678901", false),
+            ("", false),
+            ("12a", false),
+        ] {
+            let target = ScrapeTarget::movie(ids(None, Some(value), Some(value)));
+            assert_eq!(target.tvdb().is_some(), ok, "tvdb {value:?}");
+            assert_eq!(target.tmdb().is_some(), ok, "tmdb {value:?}");
+        }
     }
 
     #[test]

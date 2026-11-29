@@ -15,11 +15,22 @@ pub(crate) fn strip_html(input: &str) -> String {
     let mut in_tag = false;
     let mut tag = String::new();
 
-    for ch in without_comments.chars() {
+    let mut chars = without_comments.chars().peekable();
+
+    while let Some(ch) = chars.next() {
         match ch {
             '<' if !in_tag => {
-                in_tag = true;
-                tag.clear();
+                // 只有像标签的 `<` 才开始一个标签（`<p>`、`</p>`、`<a href=…>`）；
+                // 裸 `<`（后面不是字母也不是 `/`）是普通字符，原样留着。
+                let starts_tag = chars
+                    .peek()
+                    .is_some_and(|next| next.is_ascii_alphabetic() || *next == '/');
+                if starts_tag {
+                    in_tag = true;
+                    tag.clear();
+                } else {
+                    text.push('<');
+                }
             }
             '>' if in_tag => {
                 in_tag = false;
@@ -193,6 +204,15 @@ mod tests {
             strip_html("<a href=\"//commons.wikimedia.org/wiki/User:X\">Some&nbsp;User</a>"),
             "Some User"
         );
+    }
+
+    #[test]
+    fn bare_angle_brackets_are_kept() {
+        // `<` 后面不是字母也不是 `/`：普通字符，不是标签。
+        assert_eq!(strip_html("1 < 2 and 3 > 2"), "1 < 2 and 3 > 2");
+        assert_eq!(strip_html("a<2 b"), "a<2 b");
+        // 仍然认正常的标签。
+        assert_eq!(strip_html("<p>a &lt; b</p>"), "a < b");
     }
 
     #[test]

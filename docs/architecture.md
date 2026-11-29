@@ -160,7 +160,8 @@ TLS：`reqwest` 使用 `rustls-tls-native-roots`，默认校验证书与主机�
 | 剧集兜底 | Wikidata → Wikipedia | TVmaze 查不到时同上，TMDB 属性用 `P4983` |
 | 可选 | TMDB（调用方传 key） | `/movie/{id}` / `/tv/{id}` / `/find/{imdb}`，`language=zh-CN`，简介空回退 `en-US`；图片用 `/configuration` 的 `secure_base_url`，尺寸优先 w500 / w1280 |
 
-**只按外部 id 匹配，不按片名搜索。** 没有可用 id（或 id 形状不对，如非 `tt` + 数字）时返回
+**只按外部 id 匹配，不按片名搜索。** 没有可用 id（或 id 形状不对：IMDb 必须是 `tt` +
+7–10 位数字，TMDB / TVDB 必须是 1–10 位纯数字）时返回
 `ScrapeError::NoMatch`，且**一个请求都不发**（wiremock 用例断言 `received_requests` 为空）。
 好处是不会误配，也不需要打分器。
 

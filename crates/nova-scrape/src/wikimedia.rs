@@ -135,6 +135,11 @@ pub(crate) async fn lookup(
             result
         }
     };
+    // 简介与图片都空的「结果」等于没有结果：返回 None 让上层按 NotFound 处理，
+    // 而不是拿一个只有 URL 的空 Some 去写缓存。
+    if result.overview.is_none() && result.poster.is_none() {
+        return Ok(None);
+    }
     Ok(Some(result))
 }
 

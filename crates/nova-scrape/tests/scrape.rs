@@ -551,6 +551,24 @@ async fn wikipedia_drops_image_without_author() {
 }
 
 #[tokio::test]
+async fn wikipedia_without_overview_and_image_is_not_found() {
+    let server = MockServer::start().await;
+    mount_wikidata(&server, true, false).await;
+    // 中文条目存在，但简介为空、也没有自由图片。
+    mount_zh_wikipedia(&server, "", false, true).await;
+
+    // 以前会返回一个 overview / poster 都为空的 Some。
+    let error = scraper(&server)
+        .scrape(&ScrapeTarget::movie(ids(Some("tt2271315"), None, None)))
+        .await
+        .expect_err("简介和图片都没有就该 NotFound");
+    assert!(
+        matches!(error, ScrapeError::NotFound { .. }),
+        "实际 {error:?}"
+    );
+}
+
+#[tokio::test]
 async fn wikimedia_read_requests_do_not_send_maxlag() {
     let server = MockServer::start().await;
     mount_wikidata(&server, true, true).await;
