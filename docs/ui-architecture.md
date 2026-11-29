@@ -199,8 +199,8 @@ item id 记下）。只有**真的离开搜索**（Esc 回首页 / 切换标签�
   `can_submit()` 拦下；
 - **用户名为空**：「连接」仍可点，但 `on_add_server_submit` 在本地
   就返回，**不发任何网络请求**，错误区给出「请填写用户名」
-  （`AddServerErrorKind::MissingUser`）。空用户名不发登录请求，
-  服务端回 401，用户只看到「用户名或密码不对」。
+  （`AddServerErrorKind::MissingUser`）。空用户名不能真去发登录请求：服务端回 401，
+  用户只看到「用户名或密码不对」，看不出是名字没填。
   这条提示是**实时**的：用户名一变且**不是空的 / 全空格**（`add-server-user-edited`）
   就清掉自己那条 `MissingUser`，不用再点一次「连接」；把名字删空或只剩空格时提示
   必须留着（否则看起来像本地校验已经通过）；认证 / 网络错误不随输入消失（它们描述
@@ -247,8 +247,8 @@ export struct Target {
 `WindowInner::ensure_tree_instantiated()` 把重复元素实例化，再推进代次；
 否则“刚切过去、还没渲染过一帧的页面”里一张卡都不存在，清单会是空的
 （调试通道按 id 点击报 `unknown target`，而窗口一旦出帧/收到指针事件又“自己好了”）。
-旧版 `PosterCard` 还额外用 `width > 0 && height > 0` 门控登记，那层重复过滤会在
-“实例化完成但布局还没算”的那一拍把合法卡片挡掉，已删除（零尺寸/窗口外的项由
+`PosterCard` 不能用 `width > 0 && height > 0` 门控登记：那层重复过滤会在
+“实例化完成但布局还没算”的那一拍把合法卡片挡掉（零尺寸/窗口外的项由
 `TargetInfo::is_clickable()` / `center_in_window()` 统一过滤）。
 
 为什么用 `absolute-position` 而不是手写偏移：坐标永远跟着布局/滚动走，改布局不会让清单失准。
@@ -340,7 +340,7 @@ export struct Target {
   hero（hero）     首页 billboard 的「▶ 播放」/「更多信息」，← / → 切换，Enter 激活
                   （剧集 hero 算不出下一集时没有播放入口，只剩「更多信息」）
       ↑↓
-  内容（content）  卡片 / 网格（原来的扁平焦点）
+  内容（content）  卡片 / 网格（扁平焦点）
 ```
 
 | 键 | 行为 |
@@ -429,7 +429,7 @@ TMDB logo（`Theme.attribution-logo-width` / `-height`，原样嵌入 `ui/assets
 生效 key = 内置 key（`nova_app::tmdb_key::builtin_tmdb_key`，`pub(crate)`，只给
 `Local::open` 用），**不读、不用、也不删**
 密钥环里的用户 key；设置页没有 key 区（槽 `1..=3` 不存在），状态行只说「已内置于本构建」。
-没有内置 key 时界面与原来的开发构建完全一致。内置 key 变化不 purge；用户删 / 换自己的
+没有内置 key 时界面与开发构建完全一致。内置 key 变化不 purge；用户删 / 换自己的
 key 照旧 purge（上面第 3 条）。内置构建里「保存 / 删除 key」的两个回调**照样注册着**
 （Slint 那边没有控件，但回调是 Rust 侧注册的），所以它们在入口处直接拒绝：不改 key、
 不写密钥环、不 purge、连写序号都不取；`Local::apply_key_result` 是最后一道闸，内置构建
@@ -506,8 +506,8 @@ hero 的槽位在**数据刷新**时（`App::set_home`，与悬停规则同一�
   `focus_tab_left - focus-offset >= 0 && focus_tab_right + focus-offset <=
   tabs_viewport_w`（`focus-offset` / `focus-width` 都从 `Theme` 取）；800px 下滚到底时
   标签本体右沿是 `tabs_viewport_w - focus-offset`，环的外沿才贴住视口右沿；
-- 搜索页的顶栏**不画**胶囊搜索框（页内已有大搜索框），那个控件也就不能占标签区的
-  宽度（`visible: false` 照样占位，800px 下标签区从 587 掉到 383）。
+- 搜索页的顶栏**不画**胶囊搜索框（页内已有大搜索框），也不能只把它 `visible: false`：
+  那个控件照样占位，800px 下标签区会从 587 掉到 383。
   搜索页仍保留右侧的「设置」入口（Netflix 惯例：搜索时 header 仍有账户入口，**推导**），
   所以搜索槽不存在、设置槽就是 `标签数`；
 - 右侧入口（搜索 + 设置）收在同一个容器里并锚定顶栏右边，不参与标签区的
@@ -624,8 +624,7 @@ model，库行按 `library_id` 匹配，所以行内 `PosterCard` 实例不会�
   `scroll-detail-to-season`。季选择器展开时方向键只在季菜单里移动光标
   （`handle_season_menu_key`），`Enter` 确认、`Esc` 只收起菜单不返回上一页。
 - **起播**：点击某一行 / 焦点在这一行按 `Enter` → `play_episode`。它**不做**路由 target
-  纠正，并要
-  求点到的集在**当前路由剧集已经渲染出来的集列表**里——迟到的详情（路由换成 A、界面
+  纠正，并要求点到的集在**当前路由剧集已经渲染出来的集列表**里——迟到的详情（路由换成 A、界面
   还贴着 B）直接拒绝。hero 的播放入口走同一个回调，但判据放宽为「等于
   `nova-app` 算好的 `play_target`」（它可能属于还没加载的那一季，见「剧集 hero 的播放
   按钮」）；别的剧的集两条都不满足。播放页的返回仍回到剧集详情（栈里压的是
@@ -633,8 +632,8 @@ model，库行按 `library_id` 匹配，所以行内 `PosterCard` 实例不会�
 - **切季**：季选择器选中 → `season-selected(季 id)` → `nova-app` 的
   `Shell::select_season` → `Shell::load_season`（缓存立即生效，联网再拉这一季）。
   **选中季的那一刻就按缓存重贴集列表**：缓存里有这一季的集就立刻贴上，没有就**清空**
-  集列表（面板给空态 /「正在加载…」），等拉取结果落地再贴——只改 `state.series`、
-  不重贴详情，界面会带着「第 2 季」的标签继续显示第 1 季的集好几秒（QA 观察），这期间
+  集列表（面板给空态 /「正在加载…」），等拉取结果落地再贴。不能只改 `state.series`
+  而不重贴详情：界面会带着「第 2 季」的标签继续显示第 1 季的集好几秒，这期间
   按 `Enter` 还能播到旧季的集（集行的归属校验看的就是这份渲染列表，列表清了自然拒绝）。
   结果落地时 `apply_series` 同时更新 `state.series` 与详情视图的季 / 集、重贴界面、
   请求新一季可见窗口内的缩略图（hero 不受影响：它按整部剧算）。**切季后焦点停在季选择器上**（键盘确认与鼠标点选都一样），
@@ -690,8 +689,7 @@ hero 按钮行只剩「更多信息」；`pages::app` 的 `hero_slots` 随之变
 还会**清掉**这部剧上一份内存结论（否则 hero 一直指着服务端已经不推荐的那一集）。
 
 **hero 与详情页选中的季无关**：`hero_play` 的输入是默认季的集与内存里的 NextUp 结论，
-所以在选集面板切季**不会**改变 hero（hero 不跟随选中季，切季不会换成「播放 第2季第1集」，
-这条行为已删除）。
+所以在选集面板切季**不会**改变 hero：hero 不跟随选中季。
 
 **NextUp 在什么时候查、结果记在哪**：打开剧集详情时，`fetch_detail_data` 把
 `children(剧集)` / `children(默认季)` 与 `next_up(剧集)` **并行**发出（最多多一个请求）；
@@ -786,18 +784,17 @@ hero 按钮行只剩「更多信息」；`pages::app` 的 `hero_slots` 随之变
   上报队列照样会补发。唯一例外是 `NotReported`：它写入了**新的本地续播点**，所以
   要再发一次 `PlaybackSettled`（见上一条）。
 - **详情结果不能写播放页**：`accept_detail` 对 `Route::Player` 一律返回 `false`。
-  `Shell::play` 末尾不 `spawn_detail(正在播的条目)`，剧集播单集时这条晚到的单集
-  详情会把 `state.detail/series` 换成单集（没有季），退出后季选择回默认季、焦点归 0
-  （真机 QA R-S4-1/R-S4-2）。现在起播只推进详情代次（让在飞的旧刷新作废），不从
-  播放页刷详情；播放页的标题 / 进度由 `Player` 自己的视图负责。电影走同一条路，
-  与代次守卫不变。
+  `Shell::play` 末尾**不能** `spawn_detail(正在播的条目)`：剧集播单集时这条晚到的
+  单集详情会把 `state.detail/series` 换成单集（没有季），退出后季选择回默认季、
+  焦点归 0。起播只推进详情代次（让在飞的旧刷新作废），不从播放页刷详情；播放页的
+  标题 / 进度由 `Player` 自己的视图负责。电影走同一条路，与代次守卫不变。
 - **退出恢复进入播放时的现场**：`Shell::play` 在栈顶是 `Player`、下面一层是同一个
   `Detail` 时记下 `PlaybackReturn { detail_id, season, focus }`（季选择来自选集面板，
   焦点来自 `detail-focus`）。退出后的第一次重建（`finish_playback_refresh`）用这份现场
   恢复选中季与焦点；后台回拉的第二次重建跟随**当前** `state.series.selected`、不抢
   焦点。栈是 `[Home, Player]`（首页 hero 起播）时同时重建首页 hero / 「继续观看」。
 - **防误播兜底**：现场丢失 / 行号越界时，剧集详情**不**停在 hero「播放」（Enter 会播
-  `play_target`，即 QA 那次误播）：多季回退到季选择器（第 1 行），否则回退到第一集行。
+  `play_target`，不是用户以为的那一集）：多季回退到季选择器（第 1 行），否则回退到第一集行。
   「我的列表」与「播放」在剧集页共用第 0 行，无法单独选中，所以不作为回退。
 - 真机 / 测试按 4 秒试播核对：服务端把续播点裁成 0，本地回拉后也是 0（与服务端一致）。
 
@@ -1054,7 +1051,7 @@ Idle → Opening（黑底 + 标题 + 转圈，超过 400ms 才显示转圈，避
    `stale_eof`（`worker::EndedGuard::after_seek`：`stale_eof |= reported`，**累积**而不是覆盖），
    不依赖 mpv 的具体时序（实测 mpv 0.42 + `keep-open=yes`：片尾**只有** `eof-reached=true`
    属性、没有 `end-file` 事件；seek 之后才送 `eof-reached=false` + `playback-restart`）。
-   旧实现只靠 `eof-reached` 回到 `false` 来清，第二次播完就可能不产生 `Ended`。
+   只靠 `eof-reached` 回到 `false` 来清不够：第二次播完就可能不产生 `Ended`。
    同一个 `Command::Seek` **不清理**共享的 `eof` / `eof_position`：mpv 到片尾后
    `eof-reached` 一直是 `true`，seek 到时长不会让它翻转、也就不会再发属性通知，清了就再也
    补不回来。“拖回中段”交给位置守卫（`position + 40ms >= eof_position` 不成立就不算片尾），
@@ -1074,8 +1071,8 @@ Idle → Opening（黑底 + 标题 + 转圈，超过 400ms 才显示转圈，避
    `false`（`EndedGuard::on_playback_restart(Some(false))`，读不到属性按“还不知道”处理）、
    `eof-reached=false`（含下面轮询兜底读到的 `false`）、新的 `end-file`。`playback-restart` **本身**不是无条件证据：
    `keep-open` 下它与 `eof-reached=false` 的先后由 mpv 决定，restart 之后仍可能排着一条
-   seek 之前产生的 `eof-reached=true`，在这里无条件清 `stale_eof` 会把它当成新片尾
-   误报第二次 `Ended`（理论风险，事件乱序）。
+   seek 之前产生的 `eof-reached=true`，不能在这里无条件清 `stale_eof`：那会把它当成
+   新片尾误报第二次 `Ended`（理论风险，事件乱序）。
    **轮询兜底**（`worker::apply_polled_eof`）：上面这些清除路径全靠 mpv 把
    `eof-reached=false`（或新的 `end-file`）送出来。一旦那条属性通知丢失（理论上可能，
    没法在真机上稳定复现），`stale_eof` 就永远为真，之后真的播到片尾时 `Ended` 会被当成
@@ -1150,7 +1147,7 @@ Idle → Opening（黑底 + 标题 + 转圈，超过 400ms 才显示转圈，避
 → `Player::tick`）里可能正被 `take_snapshot()` 驱动的布局求值触发——`self.player` 还在
 借用中。所以 `Shell` 里所有播放器动作都走 `run_player_action`：借用冲突时**排队延后**，
 借用放掉后（`after_player_borrow`）按顺序补跑，动作不会丢，也不允许退回 `borrow_mut()`
-硬来。
+硬来：全屏后 1–2 秒内就会撞上 `RefCell already borrowed`。
 
 补跑有两道闸：
 
@@ -1238,18 +1235,18 @@ hero 上那种深色圆钮（`rgba(22,22,22,.7)` + 描边）**不用于播放器
 ## 进度与"继续观看"
 
 - 会话身份是 `(会话代号 + 条目 + 资源)`：`PlaybackProgress::session_seq` 由 player 每次起播
-  （`begin`）递增，所以同一部片**重播也是新会话**；`0` 表示"不知道"（落盘的待发文件、
-  测试构造的进度），sink 不会为它补发 `Started`。
+  （`begin`）递增，所以同一部片**重播也是新会话**；`0` 表示"不知道"（缺会话代号字段的
+  待发文件、测试构造的进度），sink 不会为它补发 `Started`。
 - 服务端的 `PlaySessionId` 绑在**会话**上，不是绑在条目上：`PlaybackInfo` 每取一次都会给一个
   新标识。player 在起播前那次刷新成功的那一刻就把它记进**本会话**
   （`Player::play_session_id`），`build_progress_at` 写进每条 `PlaybackProgress::play_session_id`，
   上报时原样带回。标识与资源出自**同一个响应**（`MediaProvider::sources_with_session` 返回
-  `PlaybackSources`）：「先 `sources()`、再查 `latest_play_session_id()`」，两次调用之间
-  能插进一次详情页刷新，本会话就会拿到那次刷新的标识。既不能等到发送时按条目查“最近一次”
+  `PlaybackSources`）：不能「先 `sources()`、再查 `latest_play_session_id()`」——两次调用
+  之间能插进一次详情页刷新，本会话就会拿到那次刷新的标识。既不能等到发送时按条目查“最近一次”
   （同一部片重播时，新会话的 `PlaybackInfo` 会在旧会话异步发出的 `Exit`/`stop` 之前就把条目上的
   记录覆盖掉），也不能在入队时去查：同一部片重播（或任何一次再取 `PlaybackInfo`）同样会覆盖条目上的
   记录，入队时查到的是第三个标识，`Exit` 照样关错会话。
-  `sink::Progress::stamp` 只给**落盘的**（会话代号 `0`）进度兜底：它没有别的来源，
+  `sink::Progress::stamp` 只给**代号 `0` 的落盘进度**（缺会话代号字段的待发文件）兜底：它没有别的来源，
   只能退回“按条目查最近一次”（`MediaProvider::latest_play_session_id`）。本进程的会话
   （代号 `> 0`）绝不走这条路（见下一条）。provider 的上报路径**自己不查**这一份
   “最近一次”：连它也查不到时直接打一条 `warn`、不发这条上报，按不可发报错
@@ -1306,7 +1303,7 @@ hero 上那种深色圆钮（`rgba(22,22,22,.7)` + 描边）**不用于播放器
   换片 / 重播是新会话，门控按会话代号立刻放行第一条。
   恢复播放（`Paused` / `Buffering` → `Playing`）的边沿也放行：player 调
   `Progress::release_tick`，界面侧门控与上报器各放行一条，恢复后的下一拍（约 8ms）就上报，
-  不等满一个间隔（修前暂停 / 缓冲被去重的 Tick 会把门控顺延掉）。放行只作用于一条
+  不等满一个间隔（否则暂停 / 缓冲被去重的 Tick 会把门控顺延掉）。放行只作用于一条
   （反复暂停 / 恢复不刷屏）；缓冲恢复但本次打开还没出画面时位置不可上报，这一拍不提交，
   放行留到出画之后（不会发出 `Progress@0`）。间隔与去重的判据仍然只在 `ProgressReporter` 一份。
 - 上报失败不能阻塞播放：进队列，退避重试，退出时若仍失败要本地落盘并在下次启动补发。
@@ -1323,7 +1320,7 @@ hero 上那种深色圆钮（`rgba(22,22,22,.7)` + 描边）**不用于播放器
   还有重试次数没用完（sink 记一个"已结束代号"的水位，代号相等的也一并拦住）；否则服务端
   会把那个会话一直记成在播，而之后再也没人 `stop`。`Started` 遇到 transient 失败在本会话
   后续的上报里重试，最多 3 次（不阻塞播放）。
-- 待发文件里的会话代号字段带默认值：写下的（没有代号）仍能读回并补发。**读回时一律
+- 待发文件里的会话代号字段带默认值：缺这个字段的文件仍能读回并补发。**读回时一律
   清零代号**（上个进程的会话都已结束），所以补发只发 `Progress`、不发 `Started`——否则服务端
   会把已结束的会话记成在播，而之后再也没人 `stop`。服务端会话标识（`play_session_id`）相反是
   **保留**的：它标识"这条进度属于哪个会话"，带着已死会话的标识补发最多被服务端忽略；清掉就会

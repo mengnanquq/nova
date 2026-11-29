@@ -32,7 +32,7 @@ printf '{"cmd":"view"}\n' | socat - UNIX-CONNECT:/tmp/nova.sock
 | `{"cmd":"open","item":"<id>"}` | 打开条目详情（走界面导航，会切页并拉数据） |
 | `{"cmd":"route","value":"home"\|"library"}` | 切到首页 / 第一个媒体库 |
 | `{"cmd":"route","value":"detail","item":"<id>"}` | 同上，直达详情 |
-| `{"cmd":"tab","library":"<id>"}` | 切媒体库标签；`"library":"@home"` = 首页，空串 / 缺省也按首页处理 |
+| `{"cmd":"tab","library":"<id>"}` | 切媒体库标签；`"library":"@home"` = 首页，空串 / 缺省也按首页处理（合成「全部」库不能从这条命令直达） |
 | `{"cmd":"search","term":"..."}` | 用本地缓存过滤首页（旧行为，兼容保留） |
 | `{"cmd":"search","term":"...","page":true}` | 进搜索页并把查询词填好（本地缓存立即出结果，同时打一次服务端搜索） |
 | `{"cmd":"scrape","enable":true}` | 打开 / 关闭客户端刮削（`enable` 必填）。**只写内存**：不动 `preferences`、不碰密钥环、不产生文件，所以可以在真实数据目录上开。界面上的开关入口已经存在（首页 / 媒体库顶栏右侧「设置」→ 客户端刮削），这条命令保留作**只读调试路径**：它不写偏好，进程退出就回到偏好里的值。回包 `{"ok":true,"enabled":…,"override":…}`；开关真的变了时按当前路由从缓存重贴一次（关掉立刻回到纯服务端数据）。**release 构建直接返回 `{"ok":false,"error":"release 不支持"}`**，不会静默生效 |
@@ -117,7 +117,8 @@ printf '{"cmd":"scroll","x":400,"y":300,"dy":360}\n' | socat - UNIX-CONNECT:/tmp
 
 `scroll_y` / `row_scroll_x` 仍然报滚动偏移本身（向下 / 向右为负），只用来看"滚没滚、
 滚了多少"。注意首页的「最近添加」是**一整条很长的横向行**（不是嵌套网格）：行内滚动
-只体现在 `row_scroll_x` / `focus_left/right` 上，`scroll_y` 可以一直不变。内容坐标会使行内滚出一屏后焦点矩形看起来仍在视口里，很容易误判成"不滚动"。
+只体现在 `row_scroll_x` / `focus_left/right` 上，`scroll_y` 可以一直不变。不能用内容坐标：
+行内滚出一屏后焦点矩形看起来仍在视口里，很容易误判成"不滚动"。
 
 快速连按方向键时，键盘跟随（`scroll-to-index`）是**直接写** `content-y` / `content-x`，
 没有平滑动画；但一次注入多个按键时渲染帧可能还没跟上（`targets` 里的坐标会短暂落后）。
@@ -268,7 +269,7 @@ player 的每拍（8ms）先问 `Progress::tick_due`，不到上报间隔（默�
 界面侧门控（`TickGate::release`）与上报 worker 里的 `ProgressReporter::release_once` 各放行一条。
 恢复后的第一条定时上报就在下一拍（约 8ms，远小于 1 秒）发出，不等满一个间隔
 （若那一拍的进度与上一条完全相同会被去重，放行随之作废——服务端已有这个位置）；
-所以“恢复播放后、下一次上报前进程被强杀”丢掉的不是一个间隔的播放进度。
+所以“恢复播放后、下一次上报前进程被强杀”只会丢掉不足一个间隔的播放进度。
 放行只作用于一条：一次暂停 + 恢复是 `Pause` 一条加恢复后 `Tick` 一条，反复暂停 / 恢复时请求数随轮次线性增加、但不会每拍一条；恢复后本次打开还没出过画面时
 （`Session::reportable_position()` 为 `None`）那一拍一条都不发、放行留到出画之后——
 不会为了补这一条发出 `Progress@0`。间隔与去重的判据仍然只在 `ProgressReporter` 一份。
@@ -326,7 +327,7 @@ player 的每拍（8ms）先问 `Progress::tick_due`，不到上报间隔（默�
    - `no_op:true`：点了、状态也没变，但是**预期内的空操作**——重建的是同一份视图，不该记成 dead。它只在**状态确实没变**时才标
      （真的改了状态就是有行为）；
    - 恢复器除了路由 / 页面 / 对话框，还会把**视图模型**放回扫描前的那一份：点顶栏标签
-     会换库（栈顶被替换）、点 `search.clear` 会清空查询词并回首页，这两类点击现在都能
+     会换库（栈顶被替换）、点 `search.clear` 会清空查询词并回首页，这两类点击都能
      回到被扫描的页面。视图模型**只在真的变了时**才写回：
      否则每个目标都会重建一次网格、清掉图片窗口、换库时还会把滚动归零。恢复完会把
      本层的搜索结果镜像用 `App::search_view()` 同步回填，否则点过 `search.clear` 之后
@@ -442,7 +443,7 @@ player 的每拍（8ms）先问 `Progress::tick_due`，不到上报间隔（默�
 结果里它们照样出现，带 `skipped:true`、`changed:false`，不算 dead、也不进 `dead` 命令的
 `results`。要验证行为，请手动 `click {"target":"..."}`（或者直接用人点）。
 
-**错误卡状态下，会触发重试的目标一律跳过**。播放页处于错误卡（`player.error` 非空）时，`player.play-pause` 与
+**错误卡状态下，会触发重试的目标一律跳过**（`SWEEP_SKIP_ON_PLAYER_ERROR`）。播放页处于错误卡（`player.error` 非空）时，`player.play-pause` 与
 `player.center-play` 都走 `player_play_pause`，而它在错误态下**直接转
 `player_retry`**：`Player::retry` 在 `request == None` 时先 `end_session(Switch)`、
 `session_seq+1`，再重新上报 Started——点一下「播放」就是「结束会话 + 重开会话」，
@@ -460,12 +461,12 @@ player 的每拍（8ms）先问 `Progress::tick_due`，不到上报间隔（默�
 
 **对话框开关状态保证一致，字段在每轮恢复时复位**：扫描前开着就扫完还开着
 （每轮恢复都按快照重开，字段 / 焦点 / 状态机复位），扫描前没开就扫完仍然关着——提前
-收尾 / 点击失败的路径跳过了某一轮恢复时，`sweep` 收尾会再对齐一次。sweep 结束时可能
-留下一个“没人打开却开着、带预填与上次错误文案”的对话框：它点了 `dialog.connect` 发起
-真实登录，失败结果在扫描**结束之后**落地，`set_add_server_error` 把错误写进恢复出来的
-那个开着的对话框（`AddServerView::fail` 不改 `open`）——于是下一次 `sweep` 扫到的全是
-`dialog.*`，还会再点一次「连接」。现在这两条都断了：不点 connect（不产生登录）+ 收尾
-对齐开关状态；**对话框关着时收到的连接失败会被静默丢弃，只记日志**，
+收尾 / 点击失败的路径跳过了某一轮恢复时，`sweep` 收尾会再对齐一次。**不能点
+`dialog.connect`**：它发起真实登录，失败结果在扫描**结束之后**落地，
+`set_add_server_error` 把错误写进恢复出来的那个开着的对话框（`AddServerView::fail`
+不改 `open`）——于是下一次 `sweep` 扫到的全是 `dialog.*`，还会再点一次「连接」。
+两条闸合起来才挡得住：不点 connect（不产生登录）+ 收尾对齐开关状态；
+**对话框关着时收到的连接失败会被静默丢弃，只记日志**，
 不会点亮一个没人打开的框，也不会把错误留给下一次扫描。
 
 **`sweep` 还是会点「播放」「全屏」这类有副作用的按钮**（播放页的 `player.back` /
@@ -524,7 +525,7 @@ printf '{"cmd":"key","key":"Down"}\n{"cmd":"hover","target":"player.mute"}\n{"cm
 
 ### 判断"有没有生效"要用即时状态，不要读 `state.player`
 
-`view` 里的 `player` 字段现在读的是**即时视图**（`Player::live_view`）。
+`view` 里的 `player` 字段读的是**即时视图**（`Player::live_view`）。
 `UiState.player` 受 `VIEW_INTERVAL` 节流、只在
 `set_player` 时更新——播放中读它会得到 `playing: false`，据此下结论会得到
 **完全相反**的判断（我就因此误判过"播放器所有按钮点不动"）。

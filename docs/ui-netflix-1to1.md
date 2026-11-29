@@ -31,8 +31,8 @@
 | 行内卡 | 横版图区 327×184（≥1280）；竖版图区按断点 150×210（≥960）/ 184×257.6（≥1280）/ 240×336（≥1920）；间距 `Theme.card-gap` 12px。**卡片总高 = 图区高 + 卡下标题块**（见下行） |
 | 卡下标题 | 官方卡片结构是「海报在上、一行标题在**卡片下方**」：`p{color:#fff;font-weight:400;text-align:center}`，`margin-top` 4px（1280–1919）/ 8px（≥1920）、`line-height` 21px / 24px、字号 14px / 16px → 标题块高 25px / **32px**。竖向合计（≥1920）= 10.4 + 336 + 32 + 10.4 = **388.8** = 官方 `li` 实测高（`Theme.card-caption-*`） |
 | 卡片圆角 | 竖版卡按官方三档：<960 → 8px、960–1919 → 12px、≥1920 → 16px；放大卡沿用同一圆角（不改成 6px：官方放大只是 `scale`，不改圆角） |
-| 卡片放大 | **官方 `scale(1.05)`**（原为 1.35），延迟 400ms 触发，过渡 `Theme.motion-zoom`（200ms）`ease-in-out`，**无位移**、**无悬停信息面板**；放大镜像 = 图区宽 ×1.05、卡片总高 ×1.05 |
-| 放大余量 | 1.05 在官方 240×336 上多 12×16.8px；官方兜住它的就是 `li` 的 padding（左右 6px、上下 10.4px）。我们落成 `zoom-allowance-x: 12px` / `zoom-allowance-y: 20px`（原 1.35 面板时代是 `zoom-allowance: 96px`），并当成行距 / 卡间距的下限：放大卡每边只溢出 6px / 10px，12px 的间距够用 |
+| 卡片放大 | **官方 `scale(1.05)`**，延迟 400ms 触发，过渡 `Theme.motion-zoom`（200ms）`ease-in-out`，**无位移**、**无悬停信息面板**；放大镜像 = 图区宽 ×1.05、卡片总高 ×1.05 |
+| 放大余量 | 1.05 在官方 240×336 上多 12×16.8px；官方兜住它的就是 `li` 的 padding（左右 6px、上下 10.4px）。我们落成 `zoom-allowance-x: 12px` / `zoom-allowance-y: 20px`，并当成行距 / 卡间距的下限：放大卡每边只溢出 6px / 10px，12px 的间距够用 |
 | 进度条 | 高 3px，`#E50914`，距卡底 6px，左右各 6px |
 | 行左右箭头 | 官方 24×80 胶囊（`width:1.5rem;height:5rem;border-radius:16rem`）、底色 `rgba(128,128,128,.4)`，垂直居中于卡区；行被点亮（悬停放大 / 悬停在箭头上 / 键盘焦点行）**且该方向还能滚**时出现 |
 
@@ -53,7 +53,7 @@
      `2px rgba(255,255,255,.04)` 描边 → 缩略图 307×173 → `framed: true`。
    一开始把集数卡的外框套到所有卡上，导致 240 宽的竖版卡里图只剩 220×316，已改掉。
 2. 悬停/聚焦 400ms 后放大到 **1.05**（官方 `transform:scale(1.05)`），**不上移、不展开信息面板**——官方 `li` 里只有海报 + 一行标题。
-3. 放大卡要在**相邻卡之上**绘制（覆盖层），且不参与行布局（零跳动）；覆盖卡每边只溢出 6px / 10px，而卡间距与标题下距都是 12px，所以**永远不会盖住行标题**（旧 1.35 + 56px 面板会，已修）。
+3. 放大卡要在**相邻卡之上**绘制（覆盖层），且不参与行布局（零跳动）；覆盖卡每边只溢出 6px / 10px，而卡间距与标题下距都是 12px，所以**永远不会盖住行标题**（1.35 + 56px 面板时代会盖住）。
 4. 行两端各留 `4vw`，滚动时卡片可以从留白区穿出（`clip: false` 的行容器 + 行级遮罩）。
 5. 滚轮横向滚动；拖拽不启用（Netflix 桌面端是滚轮/触控板）。
 
@@ -88,13 +88,13 @@
 > **「播放」/「更多信息」双按钮因未登录无法实测**（该区域被登录引导替代），
 > 所以按钮尺寸**沿用我们现有值**（高 44px、白底/半透明白底）。
 > 播放器的**控件布局与像素也无法实测**，但播放器**样式表（CSSOM）原文**可以拿到 ——
-> 播放器控件本轮已按官方 em 比例重做（基数由我们选定），见 **§11 播放器**；
-> 本节只保留 hero 内圆钮与旧口径的历史记录。
+> 播放器控件已按官方 em 比例（基数由我们选定），见 **§11 播放器**；
+> 本节只保留 hero 内圆钮与旧口径的实测记录。
 
 | 项 | 实测值 | 落在代码哪里 |
 |---|---|---|
 | 顶栏 | `height: 72px` / `z-index: 20` / `background-image: linear-gradient(to top, rgba(0,0,0,0) 0%, rgb(0,0,0) 100%)` | `Theme.navbar-height: 72px`；未滚动态用 `Theme.navbar-scroll-gradient`（`180deg` + `#000000 → #00000000`，即 CSS `to top` 的反写）再向下延伸 `Theme.navbar-gradient-extend: 56px`；滚动后仍是 `Theme.surface` 实底 |
-| 播放器圆钮（hero 内视频控制钮实测，**旧口径**） | 40×40 / `border-radius: 20px`（正圆）/ `background: rgba(22,22,22,.7)` / `border: 1px solid rgba(128,128,128,.7)` / 内图标 24×24 / 两钮间距 12px | **已按 §11 改掉**：同一组 token 现在装的是官方全屏播放器的值（`Theme.player-control-size` = 3.2222em、`Theme.player-icon-bg: #414141D9`、`Theme.player-icon-border` = 3px transparent、图标改 em 比例，`player-icon-glyph` 已删除）。hero 里若还要 40×40 圆钮请另开 token |
+| 播放器圆钮（hero 内视频控制钮实测） | 40×40 / `border-radius: 20px`（正圆）/ `background: rgba(22,22,22,.7)` / `border: 1px solid rgba(128,128,128,.7)` / 内图标 24×24 / 两钮间距 12px | 同一组 token 装的是官方全屏播放器的值（`Theme.player-control-size` = 3.2222em、`Theme.player-icon-bg: #414141D9`、`Theme.player-icon-border` = 3px transparent、图标用 em 比例，没有 `player-icon-glyph` token）。hero 里若还要 40×40 圆钮请另开 token |
 | 进度条交互（播放器样式表 CSSOM 原文，未渲染验证） | `.nfp .scrubber-container{height:3.3em}`；`.track{background:#5b5b5b;height:.5em;transition:height .2s ease}`；`.scrubber-head{2.3em×2.3em;background:#e50914;border-radius:50%;opacity:1}`；`:hover .track / .is-scrubbing .track{height:1em}`；`.scrubber-head:hover,.is-scrubbing .scrubber-head{transform:scale(1.2)}` | **已按官方重做**：`Theme.player-hit-height`＝3.3em（52.8px）、`player-bar-height`＝8px → `player-bar-height-hover`＝16px、`player-bar-knob`＝36.8px × `player-bar-knob-scale` 1.2、轨道 `#5B5B5B` / 缓冲 `#FFFFFF33` / 已播 `#E50914`；过渡 `Theme.motion-zoom`(200ms)。详见 §11.3 / §11.5 |
 | 页面底色 | `background-color: rgb(15,15,15)` | `Theme.detail-bg`（**不动** `Theme.bg`，其它页仍然纯黑） |
 | hero 高度 | 845px / 视口 1080px = 0.782 | `Theme.detail-backdrop-ratio: 0.78` |
@@ -130,12 +130,12 @@
    单串里，不碰 Rust 逻辑就无法逐项生效——需要后续把元信息拆成分段字段。
 4. 集数卡外框对 `PosterCard` 是全局改动，放大覆盖层（`CardZoom`）保持原样式（它是一张
    独立的放大卡，本次未纳入实测范围）。
-5. **内容块已叠在 hero 下半部**（2026 本轮修完，之前是「落在 hero 下方」的未完成项）：
+5. **内容块叠在 hero 下半部**（不是落在 hero 下方）：
    标题 / 原文名 / 元信息 / 简介 / 按钮行 / 版本行合并成**一个** `body := VerticalLayout`，
    子项**一律不写 `y`**，位置只由顺序 + `spacing`（`Theme.space-4`）决定；容器顶端由
    「底端锚定 112px + 自身高度反推」得到。
 
-   **踩过的坑（不要再犯）**：旧实现是标题块与简介块**各自绝对定位**——标题块
+   **坑（不要这样写）**：标题块与简介块**各自绝对定位**——标题块
    `alignment: end` 贴在 `backdrop-height` 处、简介块 `y: backdrop-height + space-5`。
    两块互不知情，所以「只把简介块上移」的结果是**标题压住简介**：看起来像布局算错，
    实际是两个独立 y 绑定的必然结果。合并成一个纵向布局后，任何一块的高度变化都会把
@@ -275,8 +275,8 @@ Button-BorderRadius: 0.25rem;             Button-TextFontWeight: 500;
 ```
 
 口径提示：卡片放大就是官方 `scale(1.05)`（`Theme.zoom-factor: 1.05`），**没有**悬停信息面板：
-官方 `li` 的结构是「海报 + 一行卡下标题」，我们的 `PosterCard` 已改成同一结构（`zoom-allowance-*`
-与行高/网格行距也按 1.05 重算，原来的 96px 面板预留已删）。
+官方 `li` 的结构是「海报 + 一行卡下标题」，我们的 `PosterCard` 是同一结构（`zoom-allowance-*`
+与行高/网格行距也按 1.05 重算，不留 96px 面板预留）。
 另外官方确认的布局事实：行标题 ≥1280 是 32px/700（960–1279 是 24px/500，
 <960 是 20px/500）；海报 ≥1920 是 240×336（radius 16px），≥1280 是 184×257.6（radius 12px）。
 
@@ -324,11 +324,11 @@ Button-BorderRadius: 0.25rem;             Button-TextFontWeight: 500;
 
 | 快照 | 差异区域 | 原因 |
 |---|---|---|
-| `library.png` / `netflix-library.png` | 第 6 列第 2 行的"无海报占位卡"（x 1053–1218, y 473–713） | 骨架底色改为官方 `#232323` + 0.75 不透明度（原来是 `surface-raised` 100%） |
+| `library.png` / `netflix-library.png` | 第 6 列第 2 行的"无海报占位卡"（x 1053–1218, y 473–713） | 骨架底色是官方 `#232323` + 0.75 不透明度（不用 `surface-raised` 100%） |
 | `search-results.png` | 同上区域（y 232–472） | 同上 |
-| `search-active.png` | 顶栏搜索框（x 933–1165, y 18–53） | 之前搜索框宽度动画冻在起始帧（窄），现在结算到展开的 240px |
-| `home-scrolled.png` | 顶部 0–127px 全宽 | 之前顶栏实底过渡冻在起始帧（透明），现在结算到 `Theme.surface` 实底 |
-| `add-server-empty.png` / `add-server-error.png` | 禁用态的"连接"按钮（x 646–753, y 549–592）+ 光标列（x 472） | 禁用按钮底色改为官方 `Button-SurfaceDisabled`（不用 opacity 0.5）；光标闪烁相位随推时变化 |
+| `search-active.png` | 顶栏搜索框（x 933–1165, y 18–53） | 搜索框宽度动画结算到展开的 240px（不冻在起始帧的窄宽） |
+| `home-scrolled.png` | 顶部 0–127px 全宽 | 顶栏实底过渡结算到 `Theme.surface` 实底（不冻在透明的起始帧） |
+| `add-server-empty.png` / `add-server-error.png` | 禁用态的"连接"按钮（x 646–753, y 549–592）+ 光标列（x 472） | 禁用按钮底色是官方 `Button-SurfaceDisabled`（不用 opacity 0.5）；光标闪烁相位随推时变化 |
 | `add-server-plaintext-warning.png` | 光标列（x 472，16 个像素） | 同上，纯光标相位 |
 
 ### 9.8 真机验证（`--screenshot`）
@@ -397,7 +397,7 @@ WAYLAND_DISPLAY=wayland-1 XDG_RUNTIME_DIR=/run/user/1000 NOVA_DATA_DIR=$HOME/.lo
 | `Text-TextLineHeight: 125%` | `Theme.text-line-height: 1.25` → 行标题 `line-height-factor` | 行标题行高 125% |
 
 - 解析值 `Theme.row-title-size/weight` 按断点选一档；`home.slint` 的 `CardRow` 标题与
-  搜索结果头都用它（原来是写死的 `font-22` + bold）。
+  搜索结果头都用它（不写死 `font-22` + bold）。
 - `Theme.section-title-height`（行标题区高度）= `row-title-size + 14px` → 32px 档 **46px**
   （官方实测值），24px 档 38px、20px 档 34px（= 改动前的值）。标题下方 `space-3` 12px，
   即官方"h2 与 `ul` 之间 12px"。
@@ -535,7 +535,7 @@ hero = 88vh  (1280) = 704 → 行块起点 = 688 + 40 = 728 → 标题 728…774
 
 | 项 | 官方 | 我们 | 理由 |
 |---|---|---|---|
-| 卡片结构 | `li` = 海报 + 一行卡下标题（`p`，`text-align:center`），标题常驻 | `PosterCard` 同构：海报 + 卡下标题（`Theme.card-caption-*`） | 已改成官方结构：原来的「1.35 + 悬停信息面板」为保证标题/元信息可见而存在，现在标题常驻卡下，**面板整块删掉**，放大收敛到官方 1.05 |
+| 卡片结构 | `li` = 海报 + 一行卡下标题（`p`，`text-align:center`），标题常驻 | `PosterCard` 同构：海报 + 卡下标题（`Theme.card-caption-*`） | 按官方结构：标题常驻卡下，**悬停信息面板整块不存在**，放大收敛到官方 1.05（那个面板只为在 1.35 放大时显示标题 / 元信息） |
 | 卡下标题的换行 | 官方 `-webkit-line-clamp:3` + `overflow:hidden`（但 ≥1920 块高 32 = 8 + 24，实际只放得下一行） | 单行 + `overflow: elide` | Slint 没有 line-clamp；标题块高严格按官方（25 / 32px），所以单行就是官方在各断点下的可见结果 |
 | 放大时哪些东西缩放 | 官方 `transform:scale(1.05)` 加在海报的 anchor 上（卡下标题是它之外的元素，字不缩、位置不动） | 覆盖层把整张卡（海报 + 标题）等比缩 1.05 | Slint 1.19 的 `Transform` 是 internal，只能靠"重算尺寸的覆盖层"模拟；好处是遮罩干净（不会出现两份标题）、代价是标题也跟着缩 5% 并下移 ≤9px |
 | billboard 高度 | `56.25vw` + `billboard-row{padding-bottom:40%}` | `min(56.25vw, 88vh)` | 见 10.5 的算术；内容流里放不下 100vh hero |
@@ -545,7 +545,7 @@ hero = 88vh  (1280) = 704 → 行块起点 = 688 + 40 = 728 → 标题 728…774
 | `<960` 竖版卡宽 | 8.25rem = 132px | `min(vw×0.16, 130px)` | 保留原值（本轮只按任务书改三档 + 圆角）；圆角已按官方 8px |
 | 箭头 hover | 换底色 `rgba(128,128,128,.2)` | `opacity → 0.85` | 动效层上一轮刚定稿，不动 |
 | 详情页内容块顶端位置（占 hero 百分比） | 顶端在 hero 的 34.7%（内容块高 440） | 底端锚定 112px，顶端占 hero 33.8%（1280）/ 51%（1920，有简介） | 我们内容块只有 282–301px 高（没有徽章 / 匹配度等区），底端对齐后顶端就偏低；要改就补内容，不是调 y（见 10.12） |
-| 详情页标题 / 原文名 / 元信息之间的间距 | 官方各块 gap 未逐项实测 | 都是 `Theme.space-4` 16px（旧实现标题块内是 4px） | 单一纵向布局只有一个 `spacing`；分别为标题 / 元信息单独调间距必须写 `y` 或嵌子布局，会重新引入“分块定位”的坑（见 §7 备注 5） |
+| 详情页标题 / 原文名 / 元信息之间的间距 | 官方各块 gap 未逐项实测 | 都是 `Theme.space-4` 16px（标题块内不另外设 4px） | 单一纵向布局只有一个 `spacing`；分别为标题 / 元信息单独调间距必须写 `y` 或嵌子布局，会重新引入“分块定位”的坑（见 §7 备注 5） |
 
 > **已修**：旧版「行标题被放大卡遮住」的偏差（1.35 倍 + 上移 12px 会压进行标题 32px）
 > 在改成官方 1.05 + 无位移后自然消失：放大卡上沿距行标题下沿实测仍有 6.8px（1280）/ 6.6px（1920），
@@ -634,7 +634,7 @@ magick identify /tmp/bp-1280.png /tmp/bp-1600.png /tmp/bp-1920.png
 | 内容块底端 | 距 hero 下缘 111.9px | `Theme.detail-body-bottom-gap: 112px` | 新增 token |
 | 内容列左边距 | 200（`main 48` + `padding 152`） | `Theme.content-gutter` | 已有 |
 | 子项顺序 | 标题 → 原文名 → 元信息 → 简介 → 按钮 → 版本 | 同（**子项一律不写 `y`**） | 位置只由顺序 + `spacing` 决定 |
-| 子项间距 | 各块之间未逐项实测 | `Theme.space-4`（16px，沿用旧 `lower` 的 spacing） | 标题 / 原文名 / 元信息原来是 4px，现在同为 16px |
+| 子项间距 | 各块之间未逐项实测 | `Theme.space-4`（16px，沿用旧 `lower` 的 spacing） | 标题 / 原文名 / 元信息同为 16px（不各自 4px） |
 
 做法（`crates/nova-ui/ui/detail.slint`）：
 
@@ -938,24 +938,24 @@ loading 层（顶部渐变 / 标题 / 返回，本轮照它取的值）：
 
 | # | 官方原文 | 落地 |
 |---|---|---|
-| 1 | `.scrubber-container{height:3.3em}` | `PlayerProgress` 整体高 = `player-hit-height`＝52.8px（旧 28px），命中区就是这一整条 |
-| 2 | `.track{background:#5b5b5b;height:.5em}` | 轨道**整条铺满**、不透明 `#5B5B5B`、高 8px、**方头**（官方三条都没有 `border-radius`）；旧实现是半透明白 + 胶囊 |
-| 3 | `.buffered{background:hsla(0,0%,100%,.2)}` | 缓冲段改成**叠在轨道上**的半透明层（旧实现把缓冲段的轨道挖空了，缓冲段会比官方暗） |
+| 1 | `.scrubber-container{height:3.3em}` | `PlayerProgress` 整体高 = `player-hit-height`＝52.8px，命中区就是这一整条 |
+| 2 | `.track{background:#5b5b5b;height:.5em}` | 轨道**整条铺满**、不透明 `#5B5B5B`、高 8px、**方头**（官方三条都没有 `border-radius`） |
+| 3 | `.buffered{background:hsla(0,0%,100%,.2)}` | 缓冲段**叠在轨道上**的半透明层（不挖空缓冲段的轨道，否则缓冲段会比官方暗） |
 | 4 | `.current-progress{background:#e50914}` | 已播段 `Theme.player-progress` = `#E50914` |
-| 5 | `.scrubber-head{height:2.3em;width:2.3em;margin:-1.15em;background:#e50914;border-radius:50%;opacity:1}` | 红色圆点、直径 36.8px，**常驻**（旧实现只在 hover 时出现） |
+| 5 | `.scrubber-head{height:2.3em;width:2.3em;margin:-1.15em;background:#e50914;border-radius:50%;opacity:1}` | 红色圆点、直径 36.8px，**常驻**（不只在 hover 时出现） |
 | 6 | `.scrubber-head:hover{transform:scale(1.2)}`、`.is-scrubbing .scrubber-head{transform:scale(1.2)}` | `player-bar-knob-scale: 1.2`，hover 与拖动都放大 |
 | 7 | `.track{transition:height .2s ease}` | `animate bar-height { duration: Theme.motion-zoom; easing: cubic-bezier(.25,.1,.25,1) }`（CSS `ease` 的原值），knob 同步 |
 | 8 | `.top-left-controls{margin:4.5em}` | 左上返回 / 底栏左右 / 菜单右边距统一 `player-gutter` = 72px |
 | 9 | `.player-exit{width:1.4em;height:1.4em;opacity:.5;transition:opacity .2s ease-out}` + `:hover{opacity:1}` | 左上返回去掉 44px 圆钮底，改成 22.4px 图标、opacity .5 → 1、`motion-zoom`(200ms) + `ease-out` |
-| 10 | `.player-loading .gradient{…rgba(0,0,0,.651)…;height:11.11111111em}` | 新增顶部渐变层（旧实现根本没有），高 177.8px |
-| 11 | `.title{font-size:2em;font-weight:500}`、`.subtitle{1.33em}`、`video-title span{color:#adadad}` | 底部标题 32px/500、副标题 21.3px `#ADADAD`（旧 22px/600 + 14px muted） |
-| 12 | `.PlayerControlsNeo__gradient-bottom{linear-gradient(0deg,rgba(0,0,0,.7) 0,transparent);height:20%;opacity:.75}` + `bottom-controls-container-scrim{…rgba(0,0,0,.3)…}` | 底部渐变从“两段式 0.94 平台”换成官方**两层**梯度（0.525 + 0.3），高度 = `max(视口×0.2, 控制块 + 两倍留白)` |
+| 10 | `.player-loading .gradient{…rgba(0,0,0,.651)…;height:11.11111111em}` | 顶部渐变层，高 177.8px |
+| 11 | `.title{font-size:2em;font-weight:500}`、`.subtitle{1.33em}`、`video-title span{color:#adadad}` | 底部标题 32px/500、副标题 21.3px `#ADADAD` |
+| 12 | `.PlayerControlsNeo__gradient-bottom{linear-gradient(0deg,rgba(0,0,0,.7) 0,transparent);height:20%;opacity:.75}` + `bottom-controls-container-scrim{…rgba(0,0,0,.3)…}` | 底部渐变是官方**两层**梯度（0.525 + 0.3），高度 = `max(视口×0.2, 控制块 + 两倍留白)` |
 | 13 | `.nfp-button-control{height:3.22222222em;padding:0 .83333333em}`、`border:3px solid transparent` | 传输按钮 51.6px 高、左右内边距 13.3px、3px 透明边框（聚焦/选中时换白） |
-| 14 | `.nfp-button-control{background:transparent}`（底栏按钮**无底色、无描边**） | **控制行统一成一套图标/文字按钮**：播放/暂停、音量、±15s、字幕、音轨、倍速、全屏全部 `background:transparent` + `3px solid transparent`、白色图标/文字、hover 只有极淡高亮（`player-control-hover`）。旧的深色圆底 + 描边（hero 视频圆钮那套）**整块删除** |
+| 14 | `.nfp-button-control{background:transparent}`（底栏按钮**无底色、无描边**） | **控制行统一成一套图标/文字按钮**：播放/暂停、音量、±15s、字幕、音轨、倍速、全屏全部 `background:transparent` + `3px solid transparent`、白色图标/文字、hover 只有极淡高亮（`player-control-hover`），不用深色圆底 + 描边（hero 视频圆钮那套） |
 | 15 | `:focus{outline:3px solid #fff}` | `player-focus-width: 3px` + `player-focus-color: #fff`，画在“菜单已打开”的按钮上（见 11.6） |
-| 16 | `.popup-content{background:#262626}`、`li{color:#b3b3b3}`、`.selected{color:#fff;font-weight:500}` | 弹出层底色 `#262626`；行高跟控制层一致（51.6px）；行内文字色沿用原来的 accent/muted（**没改**，见 11.6） |
-| 17 | `.time-remaining__time{font-size:1.8em}` | 时间码 28.8px 等宽（旧 14px） |
-| 18 | 图标比例表（11.4） | 播放/暂停/音量/返回四个图形按 `player-unit × 比例` 重画；`player-icon-glyph: 24px` 这个绝对值 token **已删除** |
+| 16 | `.popup-content{background:#262626}`、`li{color:#b3b3b3}`、`.selected{color:#fff;font-weight:500}` | 弹出层底色 `#262626`；行高跟控制层一致（51.6px）；行内文字色用 accent/muted（见 11.6） |
+| 17 | `.time-remaining__time{font-size:1.8em}` | 时间码 28.8px 等宽 |
+| 18 | 图标比例表（11.4） | 播放/暂停/音量/返回四个图形按 `player-unit × 比例` 重画；没有 `player-icon-glyph: 24px` 这个绝对值 token |
 | 19 | 官方播放器画面上**没有任何**常驻/可展开的诊断文字 | 删掉常驻的 `直连 / 转码` 短标签、硬解提示、`Ctrl+D` 展开的引擎行；数据仍在 `PlayerData`（`transport-mode` / `engine-line` / `hwdec-notice` / `show-engine-detail`），交给 `--debug-socket` 的 `view` 读。`Ctrl+D` 从播放页快捷键表整条移除（不留“按了没反应”的键） |
 | 20 | `.nf-big-play-pause button .svg-icon{opacity:.7}`（中央大钮 = 半透明大图标，无底色无描边） | 中央暂停钮去掉 88px 深色圆底 + 描边，改成 3em 的半透明播放图标（`opacity: .7`） |
 | 21 | `.time-remaining__time`（时间位 = **剩余**时长） + 底栏按钮分组 | 时间默认显示 `-2:05:26`（`TimeMode` 默认改成 `Remaining`），放在控制行**最右**；左侧一组 = 播放/暂停、音量、-15s、+15s，右侧一组 = 字幕、音轨、倍速、全屏，组间只有**一个** `horizontal-stretch: 1` |

@@ -278,7 +278,8 @@ overlay 立刻消失、**不清缓存**），再在后台把 `prefs.scrape_enabl
 - **后台慢补**：一次视图落地后 1 秒（去抖）取图片服务的**可见窗口并集**，挑服务端缺图的
   条目，每轮最多 4 条（`MAX_SLOWFILL_PER_PASS`）、并发 2（`SLOWFILL_CONCURRENCY`）。
 - **按来源记账**：`Scraper::scrape_with_attempts` 返回每个真正访问过的站点的
-  `ScrapeReport`（`Vec<ScrapeAttempt>`）。TVmaze 404、Wikipedia 成功时两行都写。
+  `ScrapeReport`（`Vec<ScrapeAttempt>`）。TVmaze 404、Wikipedia 成功时两行都写：
+  只取最终结果会把 TVmaze 的失败盖掉，它就没有退避行、每次打开都重来。
 - **失败只写退避行，不推消息**：`NotFound` / `NoMatch` → `no_match`（30 天），其余
   （含 `RateLimited`）→ `error`（1h → 6h → 24h → 7d）。429 带 `Retry-After` 时
   `next_retry_at = max(退避表, now + min(Retry-After, 30 天))`（存储层
@@ -295,7 +296,7 @@ overlay 立刻消失、**不清缓存**），再在后台把 `prefs.scrape_enabl
 `Database::scrape_rows_summary_for`（该列固定成 NULL），详情页才用 `scrape_rows_for` 读全行。
 详情页的 `Overlay` 在装载时把每行 JSON **解析一次**成 `(季, 集) → 条目` 的内存索引
 （`CachedRow.episodes`）；`still` / `episode_overview` 直接查表，不逐集反序列化
-（327 集 × 每集一次 = O(n²) 已修）。
+（327 集 × 每集一次就是 O(n²)）。
 
 **清理时机。** TMDB 条款要求缓存不超过 6 个月：
 
@@ -464,7 +465,7 @@ TMDB 条款要求缓存不得超过 6 个月、用户删掉 key 后要把缓存�
 不需要改。同一台服务器上整库刷新的耗时：约 19 s（同一台机器、
 同一天、同一命令行，单次采样）。
 
-修复后仍为空的部分是**服务端真的没有数据**，不是同步漏字段：6 部电影没有简介、
+仍为空的部分是**服务端真的没有数据**，不是同步漏字段：6 部电影没有简介、
 4 部电影一个外部 id 都没有、96 部电影 + 1 部剧集没有海报也没有背景图。
 
 `provider_ids` 在 `MediaItem` 上是 `#[serde(default)]`：`items.payload` 存整个结构，

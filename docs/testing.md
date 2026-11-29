@@ -150,7 +150,7 @@ cargo test -p nova-app --lib library_overview_timing -- --ignored --nocapture
 `library_view` 29 ms、`card_view` ≈0.5 ms、Slint 装配 2.8–3.9 ms，结论一致
 （那次的量法未写进仓库，能复现的是上表这条命令；两个口径的**量级**一致）。
 
-依赖方向变了：`nova-app` 现在直接依赖 `nova-scrape`（转换行结构、按目标抓）与 `reqwest`
+依赖方向：`nova-app` 直接依赖 `nova-scrape`（转换行结构、按目标抓）与 `reqwest`
 （第三方图片的独立客户端）。`nova-storage` 仍然不依赖 `nova-scrape`。
 
 编排入口的零请求测试用 `#[cfg(test)] Local::set_scrape_bases` 把来源地址指向 wiremock
@@ -240,7 +240,7 @@ cargo test -p nova-app --lib library_overview_timing -- --ignored --nocapture
   失败信息写清“等的是什么条件”。例如 `images::tests::leaving_home_discards_queued_prefetch`、
   `player::tests::wait_for_open`。
 - 必须验证“超时 / 慢响应”的用例（如 `timeouts_are_retried`），让客户端超时与
-  服务端延迟保持悬殊倍数（现在 1s 对 10s），别用 120ms 这种贴近调度抖动的判据。
+  服务端延迟保持悬殊倍数（1s 对 10s），别用 120ms 这种贴近调度抖动的判据。
 - 断言语义不能为了稳定而放宽：原来测“排队中的预取被丢弃”，改完仍然要证明
   只有已开始的那一张发过请求，而不是“最终没报错”。
 
@@ -262,7 +262,7 @@ cargo test -p nova-app --lib library_overview_timing -- --ignored --nocapture
 
 这两组测试对应一个真实事故：媒体库的「排序：最近添加 ▼」**点了没反应**——回调注册了，
 实现是空的（`tracing::debug!("…阶段 3 不提供切换")`），而当时没有任何测试能发现它。
-现在"界面能点哪些东西"是可断言的：
+"界面能点哪些东西"是可断言的：
 
 | 文件 | 作用 |
 |---|---|
