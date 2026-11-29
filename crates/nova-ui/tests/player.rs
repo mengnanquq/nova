@@ -254,11 +254,14 @@ fn space_toggles_playback_and_volume_keys_step_by_five_percent() {
     assert_eq!(app.ui().get_player().volume_text.as_str(), "静音");
 }
 
-/// 回归（R6-11）：暂停在中途、菜单展开、控制层隐藏这三种状态下按 `Space` 都只切换
-/// 暂停，绝不走起播路径（`on_play` 一次都不能响）。
+/// UI 层 Space 三态只切暂停的覆盖：暂停在中途、菜单展开、控制层隐藏，这三种状态下按
+/// `Space` 都只走暂停回调，绝不走起播路径（`on_play` 一次都不能响）。
 ///
-/// 界面这一层的证据就是串口回调：旧行为里宿主把“引擎残留 `eof-reached`”当成播完，
-/// 于是界面的每次暂停都变成一次重播（新会话 + 位置 0），表现为 `on_play` 被调。
+/// 界面这一层的证据就是回调次数。“引擎残留 `eof-reached` 被当成播完”的回归证据在
+/// **宿主侧**（`nova-app` 的 `player::tests`），不在这里：
+/// `paused_midway_with_an_unlocated_engine_eof_keeps_its_position`（中途暂停不重播/
+/// `unlocated_engine_eof_at_the_real_end_still_replays`（真到片尾要重播）。界面视图
+/// 本来也不参与“是不是播完”的判定（`at_end_of_media` 在宿主算，不读 `view.player`）。
 #[test]
 fn space_only_toggles_pause_in_every_control_state() {
     let app = player_app();
