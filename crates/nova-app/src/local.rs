@@ -816,6 +816,15 @@ impl Local {
         previous != enable
     }
 
+    /// 测试专用：把刮削来源地址指向 wiremock。
+    ///
+    /// 生产路径永远是 [`nova_scrape::BaseUrls::default`]；只在测试里、在 `Arc` 包起来
+    /// 之前调用，用来覆盖「关闭开关时编排入口一个请求都不发」。
+    #[cfg(test)]
+    pub fn set_scrape_bases(&mut self, bases: nova_scrape::BaseUrls) {
+        self.scrape_bases = bases;
+    }
+
     /// 当前生效的刮削配置（开关 + key + 来源地址）。
     pub fn scrape_settings(&self) -> ScrapeSettings {
         ScrapeSettings {

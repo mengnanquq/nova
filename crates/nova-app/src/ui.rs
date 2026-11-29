@@ -2326,7 +2326,51 @@ impl Shell {
         if !self.local.scrape_enabled() {
             return;
         }
-        let mut keys: Vec<ImageKey> = self.images.visible_keys().into_iter().collect();
+        let candidates = Self::slowfill_candidates(
+            self.images.visible_keys(),
+            |key| self.local.image_spec(key).is_some(),
+            |id| self.local.cached_item(id),
+            |item| {
+                let needs_stills = self.needs_stills_for(item);
+                self.local.scrape_plan(item, needs_stills).is_some()
+            },
+        );
+        if candidates.is_empty() {
+            return;
+        }
+        tracing::debug!(count = candidates.len(), "开始一轮刮削慢补");
+        let generation = *self.detail_generation.borrow();
+        for item in candidates {
+            spawn_scrape_task(
+                &self.runtime,
+                &self.local,
+                &self.channel,
+                Arc::clone(&self.slowfill_permits),
+                Arc::clone(&self.scrape_inflight),
+                item,
+                generation,
+                false,
+            );
+        }
+    }
+
+    /// 从可见图片窗口里挑这一轮要慢补的条目：每轮 ≤ [`MAX_SLOWFILL_PER_PASS`]、
+    /// 同一条目只出现一次、顺序固定（便于复现与测试）。
+    ///
+    /// 抽成独立的关联函数是为了在不起 runtime / 网络的前提下测「上限 + 去重」这两条规则。
+    fn slowfill_candidates<K, S, C, P>(
+        keys: K,
+        has_server_image: S,
+        cached_item: C,
+        should_scrape: P,
+    ) -> Vec<MediaItem>
+    where
+        K: IntoIterator<Item = ImageKey>,
+        S: Fn(&ImageKey) -> bool,
+        C: Fn(&ItemId) -> Option<MediaItem>,
+        P: Fn(&MediaItem) -> bool,
+    {
+        let mut keys: Vec<ImageKey> = keys.into_iter().collect();
         // 顺序固定，便于复现与测试（HashSet 的迭代顺序不保证）。
         keys.sort_by(|left, right| {
             left.item_id
@@ -2348,18 +2392,17 @@ impl Shell {
                 continue;
             }
             // 服务端还有这张图（或者条目已不在缓存里）：不用补。
-            if self.local.image_spec(&key).is_some() {
+            if has_server_image(&key) {
                 continue;
             }
-            let Some(item) = self.local.cached_item(&id) else {
+            let Some(item) = cached_item(&id) else {
                 continue;
             };
             // 季 / 集在慢补里不单独请求（它们的剧照随剧集一起回来）。
             if matches!(item.kind, MediaKind::Season | MediaKind::Episode) {
                 continue;
             }
-            let needs_stills = self.needs_stills_for(&item);
-            if self.local.scrape_plan(&item, needs_stills).is_none() {
+            if !should_scrape(&item) {
                 continue;
             }
             candidates.push(item);
@@ -2367,23 +2410,7 @@ impl Shell {
                 break;
             }
         }
-        if candidates.is_empty() {
-            return;
-        }
-        tracing::debug!(count = candidates.len(), "开始一轮刮削慢补");
-        let generation = *self.detail_generation.borrow();
-        for item in candidates {
-            spawn_scrape_task(
-                &self.runtime,
-                &self.local,
-                &self.channel,
-                Arc::clone(&self.slowfill_permits),
-                Arc::clone(&self.scrape_inflight),
-                item,
-                generation,
-                false,
-            );
-        }
+        candidates
     }
 
     /// 剧集详情的刮削 overlay（含集剧照映射；关闭刮削时是空的）。
@@ -3898,14 +3925,21 @@ fn runtime_for_scrape_purge(runtime: &Handle, local: Arc<Local>) {
         let mut ticker = tokio::time::interval(std::time::Duration::from_secs(24 * 60 * 60));
         loop {
             ticker.tick().await;
-            let before = nova_storage::unix_now() - MAX_CACHE_AGE_SECONDS;
-            match local.purge_scrape(nova_storage::ScrapeSource::Tmdb, Some(before)) {
-                Ok(0) => {}
-                Ok(deleted) => tracing::info!(deleted, "每日清理了过期的 TMDB 刮削缓存"),
-                Err(error) => tracing::warn!(%error, "每日清理过期刮削缓存失败"),
-            }
+            purge_expired_tmdb_scrape(&local);
         }
     });
+}
+
+/// 清一次超过 180 天的 TMDB 刮削缓存（启动时与每日任务共用）。
+///
+/// 只碰本地库与文件，不发任何第三方请求；抽出来是为了让编排测试能直接调用它。
+fn purge_expired_tmdb_scrape(local: &Local) {
+    let before = nova_storage::unix_now() - MAX_CACHE_AGE_SECONDS;
+    match local.purge_scrape(nova_storage::ScrapeSource::Tmdb, Some(before)) {
+        Ok(0) => {}
+        Ok(deleted) => tracing::info!(deleted, "每日清理了过期的 TMDB 刮削缓存"),
+        Err(error) => tracing::warn!(%error, "每日清理过期刮削缓存失败"),
+    }
 }
 
 /// 调试通道的刮削开关（`{"cmd":"scrape","enable":true}`）。
@@ -4647,6 +4681,129 @@ mod tests {
         let counter = AtomicU64::new(3);
         assert!(debounce_still_current(&counter, 3));
         assert!(!debounce_still_current(&counter, 2));
+    }
+
+    /// 慢补一轮最多 4 条，同一条目（同一张图的海报 / 背景图、重复上报）只出现一次。
+    #[test]
+    fn slowfill_batch_is_capped_and_deduplicated() {
+        let mut keys = Vec::new();
+        for round in 0..3 {
+            for index in 0..6 {
+                keys.push(nova_ui::ImageKey::poster(format!("m{index}")));
+                keys.push(nova_ui::ImageKey::backdrop(format!("m{index}")));
+            }
+            let _ = round;
+        }
+        let candidates = super::Shell::slowfill_candidates(
+            keys,
+            |_key| false,
+            |id| Some(item(id.as_str(), "片子", "lib")),
+            |_item| true,
+        );
+        assert_eq!(
+            candidates.len(),
+            super::MAX_SLOWFILL_PER_PASS,
+            "一轮最多 4 条"
+        );
+        let ids: std::collections::HashSet<&str> =
+            candidates.iter().map(|item| item.id.as_str()).collect();
+        assert_eq!(ids.len(), candidates.len(), "同一条目不能重复进入一轮");
+    }
+
+    /// 关闭刮削时，按需 / 慢补 / 每日清理三个编排入口都不能发出第三方请求。
+    ///
+    /// 测试专用注入 base URL（`Local::set_scrape_bases`）把来源指向 wiremock；
+    /// 关闭状态下 `received_requests` 必须为空，打开后再走一遍同一入口证明 mock 接得住。
+    #[tokio::test]
+    async fn disabled_scrape_orchestration_makes_zero_requests() {
+        use crate::env::{CredentialMode, Env};
+        use crate::images::ImageScope;
+        use crate::local::Local;
+        use nova_storage::Database;
+        use wiremock::MockServer;
+
+        init_test_backend();
+        let mock = MockServer::start().await;
+        let dir = tempfile::tempdir().expect("临时目录");
+        let server_id = ServerId::new("srv-orchestration");
+        {
+            let db = Database::open(dir.path().join("nova.db")).expect("建库");
+            let mut server = server_info();
+            server.id = server_id.clone();
+            db.upsert_server(&server, 1).expect("写服务器");
+            let mut items = Vec::new();
+            for index in 0..6 {
+                let mut movie = item(&format!("m{index}"), "片子", "lib");
+                movie.provider_ids.imdb = Some(format!("tt000000{index}"));
+                items.push(movie);
+            }
+            db.upsert_items(&server_id, &items, 1).expect("写条目");
+        }
+        let env = Env {
+            data_dir: dir.path().to_path_buf(),
+            credentials: CredentialMode::Memory,
+        };
+        let mut local = Local::open(&env, None).expect("打开状态目录");
+        local.set_scrape_bases(nova_scrape::BaseUrls::all(&mock.uri()));
+        let local = Arc::new(local);
+        assert!(!local.scrape_enabled(), "默认关闭");
+
+        let app = Rc::new(App::new_with(AppWindow::new().expect("窗口")));
+        let shell = Rc::new(super::Shell::for_test(
+            Rc::clone(&app),
+            Arc::clone(&local),
+            tokio::runtime::Handle::current(),
+        ));
+
+        // 让 6 个条目进入可见窗口（图片任务拿不到服务端图，不会联网）。
+        let keys: Vec<nova_ui::ImageKey> = (0..6)
+            .flat_map(|index| {
+                [
+                    nova_ui::ImageKey::poster(format!("m{index}")),
+                    nova_ui::ImageKey::backdrop(format!("m{index}")),
+                ]
+            })
+            .collect();
+        shell.images.request_window(
+            &local,
+            ImageScope::HomeRow(1),
+            &keys,
+            &tokio::runtime::Handle::current(),
+            |_, _| {},
+        );
+
+        shell.open_detail("m0");
+        shell.slowfill_visible();
+        super::purge_expired_tmdb_scrape(&local);
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(
+            mock.received_requests()
+                .await
+                .unwrap_or_default()
+                .is_empty(),
+            "scrape_enabled=false 的任何编排入口都必须零请求"
+        );
+
+        // 打开开关再走同一个入口：必须真的请求 wiremock（证明上面为空不是假象）。
+        #[cfg(debug_assertions)]
+        local.set_scrape_override(true);
+        shell.open_detail("m0");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            if !mock
+                .received_requests()
+                .await
+                .unwrap_or_default()
+                .is_empty()
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "打开刮削后同一个入口应当真的请求来源"
+            );
+        }
     }
 
     /// 体检 R7-D3：路由已经是 B 时，迟到的 A 详情必须被丢掉。

@@ -71,6 +71,14 @@ CI 的 `tmdb-live` job 只在 master 的 push 上运行，从 GitHub environment
 | `stale_result_is_dropped` | 详情代次 / 路由不匹配的刮削结果丢弃（`ui::accept_detail`） |
 | `episode_stills_come_from_the_series_row` | 一次剧集请求写完整部剧的剧照；读回不再发请求 |
 | `purge_runs_at_startup_and_keeps_fresh_rows` | 过期 TMDB 行与**图片文件**一起删，新鲜行留着 |
+| `purge_removes_images_written_by_the_image_service` | 走 `ImageService` 真实落盘路径种图，purge 后文件与索引都不在 |
+| `tvmaze_failure_is_recorded_alongside_wikipedia_success` | TVmaze 404 + Wikipedia 成功时两行都落库，第二次 plan 不再请求 |
+| `tvmaze_backoff_stops_repeated_requests_after_total_failure` | 两来源都失败后 TVmaze 进入退避，第二次一个请求都不发 |
+| `rate_limited_retry_after_extends_the_backoff` | 429 的 `Retry-After` 覆盖退避表 |
+| `overview_credit_follows_the_source_that_actually_displayed` | 正文来自 TMDB 时署名 TMDB 并带 notice |
+| `overlay_parses_the_episode_json_once` | 327 集 JSON 每个来源只解析一次 |
+| `slowfill_batch_is_capped_and_deduplicated` | 慢补每轮 ≤4、同一条目不重复 |
+| `disabled_scrape_orchestration_makes_zero_requests` | `scrape_enabled=false` 时按需 / 慢补 / 每日清理入口零请求 |
 | `debug_override_does_not_write_prefs` | `{"cmd":"scrape"}` 只写内存，prefs 仍是关 |
 | `debug_json_reports_sources_fields_and_credits` | `view.detail.scrape` 的字段与署名行 |
 | `episode_numbers_walk_up_to_the_series` | 集 → 季 → 剧集的季号 / 集号解析 |
@@ -82,6 +90,11 @@ CI 的 `tmdb-live` job 只在 master 的 push 上运行，从 GitHub environment
 
 依赖方向变了：`nova-app` 现在直接依赖 `nova-scrape`（转换行结构、按目标抓）与 `reqwest`
 （第三方图片的独立客户端）。`nova-storage` 仍然不依赖 `nova-scrape`。
+
+编排入口的零请求测试用 `#[cfg(test)] Local::set_scrape_bases` 把来源地址指向 wiremock
+（生产路径仍是 `BaseUrls::default`），覆盖 `Shell::open_detail` 的按需刮削、
+`Shell::slowfill_visible` 与 `purge_expired_tmdb_scrape`；打开调试开关后同一个入口必须
+真的打到 mock，证明「空」不是因为地址没接上。
 
 ## 异步等待：轮询条件，不睡固定时长
 
