@@ -77,7 +77,12 @@ fn rects_intersect(left: &TargetInfo, right: &TargetInfo) -> bool {
 fn navbar_tabs_never_overlap_the_search_control() {
     let app = setup();
 
-    for (width, height) in [(800.0, 600.0), (1024.0, 576.0), (1280.0, 720.0)] {
+    for (width, height) in [
+        (800.0, 600.0),
+        (1024.0, 576.0),
+        (1280.0, 720.0),
+        (1280.0, 800.0),
+    ] {
         app.ui()
             .window()
             .set_size(slint::LogicalSize::new(width, height));
@@ -95,10 +100,19 @@ fn navbar_tabs_never_overlap_the_search_control() {
             .iter()
             .filter(|target| target.id.contains(".nav.search"))
             .collect();
+        // 右侧的「设置」入口同样不能压到标签上（800px 下标签区最紧）。
+        let settings: Vec<&TargetInfo> = targets
+            .iter()
+            .filter(|target| target.id.contains(".nav.settings"))
+            .collect();
 
         assert!(
             !search.is_empty(),
             "{width}x{height}: 顶栏搜索入口必须出现在清单里"
+        );
+        assert!(
+            !settings.is_empty(),
+            "{width}x{height}: 顶栏「设置」入口必须出现在清单里"
         );
         assert!(
             !tabs.is_empty(),
@@ -107,7 +121,7 @@ fn navbar_tabs_never_overlap_the_search_control() {
         );
 
         for tab in &tabs {
-            for control in &search {
+            for control in search.iter().chain(settings.iter()) {
                 assert!(
                     !rects_intersect(tab, control),
                     "{width}x{height}: 标签 {} 「{}」({}..{}, {}..{}) 与 {} ({:?}) ({}..{}, {}..{}) 重叠",

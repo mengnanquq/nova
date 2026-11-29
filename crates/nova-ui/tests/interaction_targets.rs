@@ -63,6 +63,21 @@ struct Case {
 
 /// 所有 `TouchArea` 的登记表。新增控件必须在这里留一行。
 const TOUCH_AREAS: &[Case] = &[
+    // ---- 设置页（S4a）----
+    Case {
+        file: "settings.slint",
+        component: "SettingsPage",
+        entry: "toggle-area",
+        pages: &["settings"],
+        coverage: Coverage::Targets(&["settings.scrape.toggle"]),
+    },
+    Case {
+        file: "settings.slint",
+        component: "SettingsPage",
+        entry: "back-area",
+        pages: &["settings"],
+        coverage: Coverage::Targets(&["settings.back"]),
+    },
     // ---- 空态 ----
     Case {
         file: "empty_state.slint",
@@ -145,6 +160,16 @@ const TOUCH_AREAS: &[Case] = &[
         entry: "search-area",
         pages: &["home", "library"],
         coverage: Coverage::AnyPrefix(&["home.nav.search", "library.nav.search"]),
+    },
+    // 「设置」入口：纯文字按钮，顶栏右侧（首页 / 媒体库有，搜索页与设置页藏起来）。
+    Case {
+        file: "navbar.slint",
+        component: "Navbar",
+        entry: "settings-area",
+        // 搜索页也实例化这个 `TouchArea`，但 `show-settings: false` 时它隐藏、不登记
+        // 目标（那个页面不该多出一个按 Enter 没反应的槽），所以只在这两个场景断言。
+        pages: &["home", "library"],
+        coverage: Coverage::AnyPrefix(&["home.nav.settings", "library.nav.settings"]),
     },
     // ---- 媒体库 ----
     Case {
@@ -1628,5 +1653,32 @@ fn a_vanished_conditional_target_is_gone_after_one_refresh() {
     assert!(
         !ids.iter().any(|id| id == "player.center-play"),
         "恢复播放后一次刷新就不该再有中央大图标：{ids:?}"
+    );
+}
+
+/// 设置页（S4a）：目标清单可点、`TouchArea` 登记完整；设置页不给自己挂入口，
+/// 也没有 S4b 才有的 key 输入框（界面上不能有没有功能的控件）。
+#[test]
+fn settings_page_has_its_controls_registered() {
+    let app = window();
+    app.set_home(&home_filled());
+    app.show_home();
+    app.open_settings();
+    app.ui().show().expect("显示窗口");
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(1200));
+
+    let targets = settle(&app, 80);
+    assert_invariants("settings", &targets);
+    assert_coverage("settings", &targets);
+    let ids: BTreeSet<&str> = targets.iter().map(|target| target.id.as_str()).collect();
+    assert!(ids.contains("settings.scrape.toggle"), "缺少刮削开关");
+    assert!(ids.contains("settings.back"), "缺少返回按钮");
+    assert!(
+        !ids.contains("settings.nav.settings"),
+        "设置页顶栏不该有「设置」入口（清单：{ids:?}）"
+    );
+    assert!(
+        !ids.iter().any(|id| id.starts_with("settings.key.")),
+        "S4a 不放 key 控件（清单：{ids:?}）"
     );
 }

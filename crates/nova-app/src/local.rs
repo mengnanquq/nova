@@ -34,6 +34,7 @@ type HeroPlayCache = Option<(String, u64, u64, Option<views::HeroPlay>)>;
 use nova_storage::{Database, StoredServer};
 use nova_ui::{
     DetailView, HomeView, ImageKey, LibraryTab, LibraryView, PlayerShellView, SearchView,
+    SettingsView,
 };
 
 use crate::env::Env;
@@ -88,6 +89,13 @@ pub struct Local {
     next_up_requests: Mutex<std::collections::HashMap<String, u64>>,
     /// NextUp 请求序号的发号器。
     next_up_seq: std::sync::atomic::AtomicU64,
+    /// 刮削偏好（`prefs.scrape_enabled`）的**即时值**。
+    ///
+    /// `preferences` 仍是启动时读一次的普通字段（播放 / 字幕等偏好读它，见
+    /// `docs/ui-architecture.md`）；刮削开关会在运行中改，所以单独用一个原子值：
+    /// `scrape_enabled()` 是唯一即时读点，写库在后台、由 UI 线程先在
+    /// [`Local::set_scrape_pref`] 里更新它（失败时回滚）。
+    scrape_enabled: AtomicBool,
     /// 调试通道的刮削开关（`{"cmd":"scrape","enable":true}`）。
     ///
     /// **只在 debug 构建里生效**，只写内存：不写 `preferences`、不写密钥环、不产生
@@ -111,6 +119,7 @@ impl Local {
         let db_path = env.data_dir.join("nova.db");
         let db = Arc::new(Database::open(&db_path)?);
         let preferences = db.preferences()?;
+        let scrape_enabled = AtomicBool::new(preferences.scrape_enabled);
 
         let credentials = crate::env::open_credentials(env.credentials);
         if let Some(note) = &credentials.note {
@@ -215,6 +224,7 @@ impl Local {
             next_up_generation: std::sync::atomic::AtomicU64::new(0),
             next_up_requests: Mutex::new(std::collections::HashMap::new()),
             next_up_seq: std::sync::atomic::AtomicU64::new(0),
+            scrape_enabled,
             scrape_override: AtomicBool::new(false),
             scrape_bases: nova_scrape::BaseUrls::default(),
         })
@@ -794,8 +804,46 @@ impl Local {
     /// 刮削是否生效：偏好里的开关，或（仅 debug 构建）调试通道的覆盖开关。
     ///
     /// 这是**唯一**的开关读取点：所有网络入口先过它，关闭时一个请求都不发。
+    /// 生效值 = `pref_scrape_enabled() || scrape_override()`。
     pub fn scrape_enabled(&self) -> bool {
-        self.preferences.scrape_enabled || self.scrape_override.load(Ordering::SeqCst)
+        self.pref_scrape_enabled() || self.scrape_override.load(Ordering::SeqCst)
+    }
+
+    /// 落库真值（用户偏好里的开关，也是设置页开关显示的值）。
+    pub fn pref_scrape_enabled(&self) -> bool {
+        self.scrape_enabled.load(Ordering::SeqCst)
+    }
+
+    /// 立刻改运行时生效值（**不写库**），返回是否真的变了。
+    ///
+    /// 设置页的开关是乐观更新：界面先按新值重贴（关掉时 overlay 立刻消失），
+    /// 写库在后台做；写失败再由 [`Local::set_scrape_pref`] 回滚到真实值。
+    pub fn set_scrape_pref(&self, enabled: bool) -> bool {
+        self.scrape_enabled.swap(enabled, Ordering::SeqCst) != enabled
+    }
+
+    /// 把刮削偏好写进本地库（后台线程调用；不碰 `Local.preferences` 启动快照）。
+    pub fn persist_scrape_enabled(&self, enabled: bool) -> Result<(), AppError> {
+        let mut preferences = self.db.preferences()?;
+        if preferences.scrape_enabled == enabled {
+            return Ok(());
+        }
+        preferences.scrape_enabled = enabled;
+        self.db.set_preferences(&preferences)?;
+        Ok(())
+    }
+
+    /// 设置页视图（S4a：只有开关；`tmdb_key_set` 固定 `false` 占位，S4b 接密钥环）。
+    ///
+    /// 不碰 `server()`：离线也能打开设置页。
+    pub fn settings_view(&self) -> SettingsView {
+        SettingsView {
+            scrape_enabled: self.scrape_enabled(),
+            pref_scrape_enabled: self.pref_scrape_enabled(),
+            override_enabled: self.scrape_override(),
+            tmdb_key_set: false,
+            error: None,
+        }
     }
 
     /// 调试开关当前是否打开（`view.detail.scrape.override` 用）。
@@ -2124,5 +2172,218 @@ mod tests {
             "首页 hero 用缓存里的 NextUp 结论"
         );
         assert_eq!(hero.play_label.as_deref(), Some("继续 第1季第1集"));
+    }
+}
+
+/// 设置页开关（S4a）的持久化 / 运行时语义。
+///
+/// 单独成模块：这几条要同时碰 `Local`、SQLite 与 wiremock，与上面的纯视图测试分开。
+#[cfg(test)]
+mod settings_toggle_tests {
+    use std::path::Path;
+    use std::sync::Arc;
+
+    use nova_core::{
+        AuthState, ImageSet, ItemId, Language, MediaKind, ProviderIds, ServerId, ServerInfo,
+        ServerKind,
+    };
+    use nova_scrape::{BaseUrls, ScrapeTarget};
+    use nova_storage::{Database, ScrapeRow, ScrapeSource, ScrapeStatus};
+    use wiremock::MockServer;
+
+    use super::*;
+    use crate::env::CredentialMode;
+
+    const SERVER: &str = "srv-settings";
+
+    fn server_info() -> ServerInfo {
+        ServerInfo {
+            id: ServerId::new(SERVER),
+            kind: ServerKind::Jellyfin,
+            name: "设置测试".to_owned(),
+            base_url: "http://127.0.0.1:8096".to_owned(),
+            version: None,
+            user_id: None,
+            auth: AuthState::Unauthorized,
+            metadata_language: Language::undetermined(),
+        }
+    }
+
+    /// 一部带 IMDb id 的剧集（有外部 id = 打开开关后“本来会发请求”的条目）。
+    fn series() -> MediaItem {
+        MediaItem {
+            parent_index_number: None,
+            id: ItemId::new("s1"),
+            kind: MediaKind::Series,
+            title: "测试剧".to_owned(),
+            sort_title: "测试剧".to_owned(),
+            original_title: None,
+            year: Some(2020),
+            overview: None,
+            genres: Vec::new(),
+            runtime: None,
+            parent_id: None,
+            index_number: None,
+            index_number_end: None,
+            child_count: None,
+            images: ImageSet::default(),
+            user_data: Default::default(),
+            provider_ids: ProviderIds {
+                imdb: Some("tt1234567".to_owned()),
+                ..ProviderIds::default()
+            },
+        }
+    }
+
+    /// 预置：一台服务器 + 一部剧 + 一条 TVmaze 刮削行（有海报 = overlay 里看得见）。
+    fn seeded_dir(dir: &Path) {
+        let db = Database::open(dir.join("nova.db")).expect("建库");
+        db.upsert_server(&server_info(), 1).expect("写服务器");
+        db.upsert_items(&ServerId::new(SERVER), &[series()], 1)
+            .expect("写条目");
+        let row = ScrapeRow {
+            source: ScrapeSource::TvMaze,
+            external_id: Some("42".to_owned()),
+            status: ScrapeStatus::Ok,
+            overview: Some("刮削简介".to_owned()),
+            overview_lang: Some("zh".to_owned()),
+            poster_url: Some("https://example.invalid/poster.jpg".to_owned()),
+            poster_credit: None,
+            backdrop_url: None,
+            backdrop_credit: None,
+            page_url: None,
+            episodes: None,
+            fetched_at: nova_storage::unix_now(),
+            fail_count: 0,
+            next_retry_at: None,
+        };
+        assert!(
+            db.upsert_scrape_row(&ServerId::new(SERVER), &ItemId::new("s1"), &row)
+                .expect("写刮削行"),
+            "写刮削行不该被跳过"
+        );
+    }
+
+    fn env(dir: &Path) -> Env {
+        Env {
+            data_dir: dir.to_path_buf(),
+            credentials: CredentialMode::Memory,
+        }
+    }
+
+    /// §9-6：开关写进偏好、运行时值立刻生效、重启后仍为开。
+    #[test]
+    fn scrape_toggle_persists_to_prefs_and_updates_local() {
+        let dir = tempfile::tempdir().expect("临时目录");
+        {
+            let local = Local::open(&env(dir.path()), None).expect("打开状态目录");
+            assert!(!local.scrape_enabled(), "默认关");
+            assert!(!local.pref_scrape_enabled());
+            assert!(!local.settings_view().tmdb_key_set, "S4a 固定 false 占位");
+
+            assert!(local.set_scrape_pref(true), "运行时值应当变了");
+            local.persist_scrape_enabled(true).expect("写偏好");
+            assert!(local.pref_scrape_enabled(), "落库真值 = 开");
+            assert!(local.scrape_enabled(), "实际生效 = 开");
+            assert!(
+                local.db.preferences().expect("读回偏好").scrape_enabled,
+                "偏好必须真的写进库"
+            );
+        }
+        // 重启：从库里读回来。
+        let reopened = Local::open(&env(dir.path()), None).expect("重开");
+        assert!(reopened.pref_scrape_enabled(), "重启后开关仍是开");
+        assert!(reopened.scrape_enabled());
+    }
+
+    /// 测试辅助：装好 mock + Local（bases 指向 wiremock），返回 `（Local, 条目 id）`。
+    async fn local_with_mock(dir: &Path, mock: &MockServer, enabled: bool) -> (Arc<Local>, ItemId) {
+        seeded_dir(dir);
+        let mut local = Local::open(&env(dir), None).expect("打开状态目录");
+        local.set_scrape_bases(BaseUrls::all(&mock.uri()));
+        local.set_scrape_pref(enabled);
+        (Arc::new(local), ItemId::new("s1"))
+    }
+
+    /// 关开关时“本来会发请求”的入口一个请求都不发（证明下面的零请求不是空断言）。
+    async fn assert_disabled_makes_no_requests(local: &Local, mock: &MockServer) {
+        let settings = local.scrape_settings();
+        assert!(!settings.enabled, "前提：开关是关的");
+        let target = ScrapeTarget::movie(series().provider_ids);
+        assert!(
+            scrape::scrape_target(&settings, &target).await.is_err(),
+            "关闭时 scrape_target 必须直接拒绝"
+        );
+        assert!(
+            local.scrape_plan(&series(), false).is_none(),
+            "关闭时连计划都不该排"
+        );
+        assert!(
+            mock.received_requests()
+                .await
+                .unwrap_or_default()
+                .is_empty(),
+            "关闭时一个第三方请求都不该发"
+        );
+    }
+
+    /// §9-7：关开关不清缓存、关掉就不显示、零请求。
+    #[tokio::test]
+    async fn toggle_off_keeps_cache_and_sends_no_requests() {
+        let mock = MockServer::start().await;
+        let dir = tempfile::tempdir().expect("临时目录");
+        let (local, id) = local_with_mock(dir.path(), &mock, false).await;
+
+        let overlay = local.overlay(std::slice::from_ref(&id));
+        assert!(!overlay.has_rows(&id), "关闭时 overlay 必须是空的");
+        assert_disabled_makes_no_requests(&local, &mock).await;
+
+        // 打开：缓存**还在**，立刻就能显示（关闭没有清缓存）。
+        local.set_scrape_pref(true);
+        let overlay = local.overlay(std::slice::from_ref(&id));
+        assert!(
+            overlay.has_rows(&id),
+            "重开开关应当立刻恢复原来的刮削结果（关闭不清缓存）"
+        );
+        assert!(
+            mock.received_requests()
+                .await
+                .unwrap_or_default()
+                .is_empty(),
+            "只读缓存，不该发任何请求"
+        );
+    }
+
+    /// 关 → 开 → 关：每一步的 overlay 都正确，全程零请求（wiremock）。
+    #[tokio::test]
+    async fn toggle_off_on_off_keeps_the_overlay_correct_with_zero_requests() {
+        let mock = MockServer::start().await;
+        let dir = tempfile::tempdir().expect("临时目录");
+        let (local, id) = local_with_mock(dir.path(), &mock, false).await;
+
+        for round in 0..2 {
+            assert!(
+                !local.overlay(std::slice::from_ref(&id)).has_rows(&id),
+                "第 {round} 轮：关闭时不该显示刮削内容"
+            );
+            local.set_scrape_pref(true);
+            assert!(
+                local.overlay(std::slice::from_ref(&id)).has_rows(&id),
+                "第 {round} 轮：打开后缓存里的刮削内容必须回来"
+            );
+            local.set_scrape_pref(false);
+            assert!(
+                !local.overlay(std::slice::from_ref(&id)).has_rows(&id),
+                "第 {round} 轮：再次关闭后 overlay 立刻消失"
+            );
+            assert_disabled_makes_no_requests(&local, &mock).await;
+        }
+        assert!(
+            mock.received_requests()
+                .await
+                .unwrap_or_default()
+                .is_empty(),
+            "整个过程一个请求都不该发"
+        );
     }
 }

@@ -14,11 +14,13 @@ use std::time::Duration;
 use i_slint_core::window::WindowInner;
 use slint::{ComponentHandle, Model};
 
-use crate::pages::{add_server, assets::ImageStore, banner, detail, home, library, player, search};
+use crate::pages::{
+    add_server, assets::ImageStore, banner, detail, home, library, player, search, settings,
+};
 use crate::viewmodel::{
     AddServerError, AddServerErrorKind, AddServerView, BannerData, DetailView, HomeView, ImageKey,
-    LibraryView, Navigator, PlayerView, Route, SearchView, TargetInfo, grid_window, move_focus,
-    rebase_focus, rebase_home_focus,
+    LibraryView, Navigator, PlayerView, Route, SearchView, SettingsView, TargetInfo, grid_window,
+    move_focus, rebase_focus, rebase_home_focus,
 };
 use crate::{AppWindow, Target, TargetBus};
 
@@ -35,6 +37,8 @@ pub enum Page {
     Player = 3,
     /// 搜索页（独立结果页）。
     Search = 4,
+    /// 设置页（客户端刮削开关；S4b 再接 TMDB key 与来源许可）。
+    Settings = 5,
 }
 
 impl Page {
@@ -50,6 +54,7 @@ impl Page {
             2 => Self::Detail,
             3 => Self::Player,
             4 => Self::Search,
+            5 => Self::Settings,
             _ => Self::Home,
         }
     }
@@ -263,6 +268,10 @@ struct Callbacks {
     /// 页面切换（上层据此释放离开页面的图片可见窗口）。
     page_changed: Option<PageHandler>,
     connect_server: Option<VoidHandler>,
+    /// 顶栏「设置」入口：nova-ui 已经压好路由并切页，上层只需贴上设置页视图。
+    settings_open: Option<VoidHandler>,
+    /// 设置页的刮削开关：写库在后台，结果经上层消息回主线程。
+    settings_toggle: Option<VoidHandler>,
     // 添加服务器：参数是（地址，用户名，密码明文）——密码只在这一次函数调用里存在。
     add_server_submit: Option<SubmitHandler>,
     add_server_close: Option<VoidHandler>,
@@ -274,6 +283,7 @@ struct FocusState {
     library: usize,
     detail: usize,
     search: usize,
+    settings: usize,
 }
 
 impl FocusState {
@@ -283,6 +293,7 @@ impl FocusState {
             Page::Library => self.library,
             Page::Detail => self.detail,
             Page::Search => self.search,
+            Page::Settings => self.settings,
             Page::Player => 0,
         }
     }
@@ -293,9 +304,21 @@ impl FocusState {
             Page::Library => self.library = index,
             Page::Detail => self.detail = index,
             Page::Search => self.search = index,
+            Page::Settings => self.settings = index,
             Page::Player => {}
         }
     }
+}
+
+/// 进入设置页之前的现场：返回时把路由与键盘焦点放回去。
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SettingsReturn {
+    /// 打开设置页之前的路由（返回目标）。
+    route: Route,
+    /// 当时的键盘焦点层。
+    layer: FocusLayer,
+    /// 当时的顶栏焦点槽位（`layer != Navbar` 时无意义）。
+    nav_focus: usize,
 }
 
 struct State {
@@ -322,6 +345,9 @@ struct State {
     detail: DetailView,
     player: PlayerView,
     search: SearchView,
+    settings: SettingsView,
+    /// 进入设置页之前的现场（路由 + 键盘焦点层 + 顶栏槽位），返回时用它还原焦点。
+    settings_return: Option<SettingsReturn>,
 
     player_fullscreen: bool,
     // 当前顶部横幅；`None` 表示隐藏。
@@ -364,6 +390,8 @@ impl Default for State {
             detail: DetailView::default(),
             player: PlayerView::default(),
             search: SearchView::default(),
+            settings: SettingsView::default(),
+            settings_return: None,
             player_fullscreen: false,
             banner: None,
             subtitle_margin: None,
@@ -387,6 +415,7 @@ pub(crate) fn target_prefix(page: Page) -> &'static str {
         Page::Library => "library.",
         Page::Detail => "detail.",
         Page::Search => "search.",
+        Page::Settings => "settings.",
         Page::Player => "player.",
     }
 }
@@ -543,6 +572,9 @@ const SWEEP_NEVER_CLICK: &[&str] = &[
     "player.retry",
     "detail.scrape.unmatch",
     "detail.scrape.rematch",
+    // 设置页的刮削开关会**写用户偏好**（`prefs.scrape_enabled`）：恢复器撤不回来，
+    // 而扫描不该替用户改设置。手动 `click` 与真机验收照常可用。
+    "settings.scrape.toggle",
 ];
 
 /// [`SWEEP_NEVER_CLICK`] 里按**前缀**匹配的部分：播放页菜单行带轨道下标
@@ -894,6 +926,18 @@ impl App {
             state.search.state,
             state.search.cards.len()
         );
+        // 设置页：开关的两个口径 + 调试覆盖 + key 占位 + 焦点 + 错误。
+        // 开关切换后 `enabled` / `pref` 至少一项会变，`sweep` 不会把开关误判成 dead；
+        // 点开关本身在 `SWEEP_NEVER_CLICK` 里（会写库），这里只给手动 click 与真机用。
+        let settings_line = format!(
+            "enabled={};pref={};override={};key_set={};focus={};error={}",
+            state.settings.scrape_enabled,
+            state.settings.pref_scrape_enabled,
+            state.settings.override_enabled,
+            state.settings.tmdb_key_set,
+            ui.get_settings_focus(),
+            state.settings.error.as_deref().unwrap_or("")
+        );
         let player = &state.player;
         let player_line = format!(
             "playing={};volume={:.3};muted={};rate={:.2};audio={};subs={};controls={};error={}",
@@ -920,13 +964,14 @@ impl App {
             ui.get_add_server_focus(),
         );
         format!(
-            "page={};route={:?};focus={},{},{},{};nav_active={};search_focused={};             search_text={};banner={}/{};dialog=[{}];library=[{}];detail=[{}];             search=[{}];player=[{}]",
+            "page={};route={:?};focus={},{},{},{},{};nav_active={};search_focused={};             search_text={};banner={}/{};dialog=[{}];library=[{}];detail=[{}];             search=[{}];settings=[{}];player=[{}]",
             self.page().index(),
             self.current_route(),
             ui.get_home_focus(),
             ui.get_library_focus(),
             ui.get_detail_focus(),
             ui.get_search_focus(),
+            ui.get_settings_focus(),
             ui.get_nav_active(),
             ui.get_search_focused(),
             self.search_text(),
@@ -936,6 +981,7 @@ impl App {
             library,
             detail,
             search,
+            settings_line,
             player_line
         )
     }
@@ -1108,7 +1154,7 @@ impl App {
         }
     }
 
-    /// 顶栏标签 `library.nav.tab.N` 是不是**当前所在库**的标签（体检 R9-C6）。
+    /// 顶栏标签 `library.nav.tab.N` / `home.nav.tab.0` 是不是**当前所在**的标签（体检 R9-C6）。
     ///
     /// 点它只是把同一份库视图重建一遍：路由、页面、焦点、数据都不变，摘要自然不变。
     /// 这不是死按钮，而是与 `KNOWN_DEAD` 里"已聚焦的输入框"同一性质的预期空操作；
@@ -1121,6 +1167,13 @@ impl App {
     /// 标签表里反查唯一的库，再和路由里的库 id 比。重名（理论上不该有）时宁可不
     /// 豁免——多报一条 dead 可以人工确认，误豁免会掩盖真死按钮。
     fn is_current_library_tab(&self, target: &TargetInfo) -> bool {
+        // 首页的「首页」标签：`nav_current_tab(Home)` 写死 0、页面 `current-index` 也是 0，
+        // 所以当前路由是首页时条目 0 就是当前项。点它只重建同一份首页，是预期空操作。
+        if target.id == "home.nav.tab.0"
+            && matches!(self.state.borrow().nav.current(), Some(Route::Home) | None)
+        {
+            return true;
+        }
         if !target.id.starts_with("library.nav.tab.") {
             return false;
         }
@@ -1224,6 +1277,10 @@ impl App {
                     let _ = self.open_search(&views.search);
                 }
                 Some(Route::Home) => self.show_home(),
+                // 设置页：点返回会把它弹掉，恢复时重新压回去（焦点现场一并重建）。
+                Some(Route::Settings) => {
+                    self.open_settings();
+                }
                 // 播放页没有重建路径（体检 R9-C9）：`player.back` 已经在
                 // [`SWEEP_NEVER_CLICK`] 里跳过不点，路由本该一直停在 `Player`。
                 // 走到这里说明某个目标把路由带走了，而“恢复”只能是重新 `play`：
@@ -1587,6 +1644,36 @@ impl App {
     /// 当前搜索页视图模型的快照（测试与上层读取用）。
     pub fn search_view(&self) -> SearchView {
         self.state.borrow().search.clone()
+    }
+
+    /// 设置设置页视图并刷新界面。
+    pub fn set_settings(&self, view: &SettingsView) {
+        settings::apply(&self.ui, view);
+        self.state.borrow_mut().settings = view.clone();
+    }
+
+    /// 当前设置页视图模型的快照。
+    pub fn settings_view(&self) -> SettingsView {
+        self.state.borrow().settings.clone()
+    }
+
+    /// 进入设置页之前的路由（上层据此重贴“当前和之前路由”的数据）。
+    ///
+    /// 只在设置页期间有值；`go_back` 离开设置页时消费掉它。
+    pub fn settings_return_route(&self) -> Option<Route> {
+        self.state
+            .borrow()
+            .settings_return
+            .as_ref()
+            .map(|saved| saved.route.clone())
+    }
+
+    /// 打开设置页（顶栏「设置」入口 / 调试通道走同一条路径）。
+    ///
+    /// 压栈、切页、通知上层贴视图；`Enter` 与鼠标点击走的是同一个回调。
+    pub fn open_settings(&self) {
+        leave_player_before_navigating(&self.ui, &self.state);
+        open_settings(&self.ui, &self.state);
     }
 
     /// 设置详情页视图并刷新界面。换条目时把焦点收回播放按钮；同一部剧重贴时
@@ -2059,6 +2146,16 @@ impl App {
         self.state.borrow_mut().callbacks.home_images = Some(Rc::new(handler));
     }
 
+    /// 顶栏「设置」入口回调（nova-ui 已经压好路由并切页，上层只需贴视图）。
+    pub fn on_settings_open(&self, handler: impl Fn() + 'static) {
+        self.state.borrow_mut().callbacks.settings_open = Some(Rc::new(handler));
+    }
+
+    /// 设置页的刮削开关回调（写库由上层在后台做，失败要回滚开关）。
+    pub fn on_settings_toggle(&self, handler: impl Fn() + 'static) {
+        self.state.borrow_mut().callbacks.settings_toggle = Some(Rc::new(handler));
+    }
+
     /// 页面切换回调：`set_page` 真正换页后调用，参数是**新页面**。
     ///
     /// 上层用它释放离开页面的图片可见窗口（否则 `ImageScope::HomeRow(n)` 的
@@ -2075,6 +2172,7 @@ fn page_of_route(route: Option<&Route>) -> Page {
         Some(Route::Detail { .. }) => Page::Detail,
         Some(Route::Player { .. }) => Page::Player,
         Some(Route::Search { .. }) => Page::Search,
+        Some(Route::Settings) => Page::Settings,
     }
 }
 
@@ -2204,6 +2302,25 @@ fn wire(ui: &AppWindow, state: &Rc<RefCell<State>>) {
         ui.on_back(move || {
             if let Some(ui) = weak.upgrade() {
                 go_back(&ui, &state);
+            }
+        });
+    }
+    {
+        // 顶栏「设置」：nova-ui 负责压路由 / 切页，上层在回调里贴设置页视图。
+        let weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_settings_open(move || {
+            if let Some(ui) = weak.upgrade() {
+                open_settings(&ui, &state);
+            }
+        });
+    }
+    {
+        let state = state.clone();
+        ui.on_settings_toggle(move || {
+            let handler = state.borrow().callbacks.settings_toggle.clone();
+            if let Some(handler) = handler {
+                handler();
             }
         });
     }
@@ -2719,6 +2836,7 @@ fn focus_rows(ui: &AppWindow, state: &Rc<RefCell<State>>, page: Page) -> Vec<usi
         Page::Library => library::focus_rows(&state.library, columns),
         Page::Detail => detail::focus_rows(&state.detail),
         Page::Search => search::focus_rows(&state.search, columns),
+        Page::Settings => state.settings.focus_rows(state.nav.len() > 1),
         Page::Player => Vec::new(),
     }
 }
@@ -2730,6 +2848,7 @@ fn set_focus(ui: &AppWindow, state: &Rc<RefCell<State>>, page: Page, index: usiz
         Page::Library => ui.set_library_focus(index as i32),
         Page::Detail => ui.set_detail_focus(index as i32),
         Page::Search => ui.set_search_focus(index as i32),
+        Page::Settings => ui.set_settings_focus(index as i32),
         Page::Player => {}
     }
 }
@@ -2772,7 +2891,7 @@ fn sync_grid_window(ui: &AppWindow, state: &Rc<RefCell<State>>, page: Page) {
             AppWindow::set_search_window_start as fn(&AppWindow, i32),
             AppWindow::set_search_window_count as fn(&AppWindow, i32),
         ),
-        Page::Home | Page::Detail | Page::Player => return,
+        Page::Home | Page::Detail | Page::Settings | Page::Player => return,
     };
     let window = grid_window(scroll_y, viewport_h, grid_top, row_height, columns, total);
     set_start(ui, window.start as i32);
@@ -2798,7 +2917,7 @@ fn sync_grid_window(ui: &AppWindow, state: &Rc<RefCell<State>>, page: Page) {
                 }
                 (keys, changed, state.callbacks.search_images.clone())
             }
-            Page::Home | Page::Detail | Page::Player => return,
+            Page::Home | Page::Detail | Page::Settings | Page::Player => return,
         }
     };
     if !changed {
@@ -2915,6 +3034,7 @@ fn current_focus(ui: &AppWindow, state: &Rc<RefCell<State>>, page: Page) -> usiz
         Page::Library => ui.get_library_focus(),
         Page::Detail => ui.get_detail_focus(),
         Page::Search => ui.get_search_focus(),
+        Page::Settings => ui.get_settings_focus(),
         Page::Player => 0,
     }
     .max(0) as usize;
@@ -2979,7 +3099,8 @@ fn scroll_focus_into_view(ui: &AppWindow, state: &Rc<RefCell<State>>, page: Page
                 ui.invoke_scroll_detail_to_season();
             }
         }
-        Page::Player => {}
+        // 设置页只有两行，全部在一屏内：不需要滚动。
+        Page::Settings | Page::Player => {}
     }
 }
 
@@ -2996,13 +3117,17 @@ fn nav_tabs(state: &State, page: Page) -> &[crate::viewmodel::LibraryTab] {
     }
 }
 
-/// 顶栏可聚焦槽位数：标签 `0..N-1` + 搜索按钮（下标 `N`）。
+/// 顶栏可聚焦槽位数：标签 `0..N-1` + 搜索按钮（下标 `N`）+ 设置按钮（下标 `N+1`）。
 ///
 /// 搜索页的顶栏把胶囊搜索框藏起来了（`show-search: false`，页内已经有更大的输入框），
-/// 那个页面只有标签可聚焦——否则会多出一个“按 Enter 没反应”的空槽。
+/// 设置页把搜索框与「设置」入口都藏起来（`show-search` / `show-settings` 都为假），
+/// 这两页只有标签可聚焦——否则会多出一个“按 Enter 没反应”的空槽。
 fn nav_slots(state: &State, page: Page) -> usize {
     let tabs = nav_tabs(state, page).len();
-    if page == Page::Search { tabs } else { tabs + 1 }
+    match page {
+        Page::Search | Page::Settings => tabs,
+        _ => tabs + 2,
+    }
 }
 
 /// 首页的**行几何**是否变了：hero 有无、「继续观看」/「最近添加」的卡片数、
@@ -3087,7 +3212,7 @@ fn nav_current_tab(state: &State, page: Page) -> usize {
     match page {
         Page::Home => 0,
         Page::Library => state.library.current_tab,
-        Page::Search | Page::Detail | Page::Player => 0,
+        Page::Search | Page::Settings | Page::Detail | Page::Player => 0,
     }
 }
 
@@ -3275,21 +3400,30 @@ fn activate_navbar(ui: &AppWindow, state: &Rc<RefCell<State>>, page: Page) -> bo
         return false;
     }
     let index = state.borrow().nav_focus.min(slots - 1);
-    let tab = {
+    let (tab, tab_count) = {
         let state = state.borrow();
-        nav_tabs(&state, page).get(index).cloned()
+        (
+            nav_tabs(&state, page).get(index).cloned(),
+            nav_tabs(&state, page).len(),
+        )
     };
     // 选完就回内容层：顶栏是一层“选完就走”的 chrome（鼠标点标签时焦点环从来不亮）。
-    leave_chrome_layer(ui, state);
+    //
+    // 「设置」入口例外：**先**开设置页（它要记下离开前的焦点层 / 槽位，返回时放
+    // 回去），`set_page` 自己会把焦点层复位成内容层。
     match tab {
         Some(tab) => {
+            leave_chrome_layer(ui, state);
             ui.invoke_tab_activated(tab.id.as_str().into());
             true
         }
-        None => {
+        // 下标 == 标签数 = 搜索槽；再往后一格是「设置」入口。
+        None if index == tab_count => {
+            leave_chrome_layer(ui, state);
             focus_search(ui, state);
             true
         }
+        None => open_settings(ui, state),
     }
 }
 
@@ -3351,6 +3485,9 @@ fn handle_chrome_key(
 
 fn activate(ui: &AppWindow, state: &Rc<RefCell<State>>) -> bool {
     let page = Page::from_index(ui.get_page());
+    if page == Page::Settings {
+        return activate_settings(ui, state);
+    }
     // 与方向键同一口径：悬停过的卡就是 Enter 要打开的那张（R2-3）。
     let index = current_focus(ui, state, page);
     let item_id = {
@@ -3362,7 +3499,8 @@ fn activate(ui: &AppWindow, state: &Rc<RefCell<State>>) -> bool {
                 .card_at(index)
                 .map(|card| card.item_id.clone()),
             Page::Search => state.search.card_at(index).map(|card| card.item_id.clone()),
-            Page::Detail | Page::Player => None,
+            // 设置页在函数开头就分派走了（`activate_settings`）。
+            Page::Settings | Page::Detail | Page::Player => None,
         }
     };
     if let Some(item_id) = item_id {
@@ -3372,6 +3510,51 @@ fn activate(ui: &AppWindow, state: &Rc<RefCell<State>>) -> bool {
         return play_current(ui, state);
     }
     false
+}
+
+/// 设置页 Enter：开关 / 返回（与鼠标点击同一条回调链）。
+///
+/// 开关走 `AppWindow.settings-toggle`（上层写库在后台），返回就是 `go_back`
+/// （页面上的返回按钮也在 `app.slint` 里接到同一个 `back` 回调）。
+fn activate_settings(ui: &AppWindow, state: &Rc<RefCell<State>>) -> bool {
+    let focus = current_focus(ui, state, Page::Settings);
+    match focus {
+        crate::viewmodel::SLOT_SCRAPE_TOGGLE => {
+            ui.invoke_settings_toggle();
+            true
+        }
+        crate::viewmodel::SLOT_BACK => go_back(ui, state),
+        _ => false,
+    }
+}
+
+fn open_settings(ui: &AppWindow, state: &Rc<RefCell<State>>) -> bool {
+    let handler = {
+        let mut state = state.borrow_mut();
+        // 已经在设置页：不重复压栈（重复调用只会让返回多按一次）。
+        if matches!(state.nav.current(), Some(Route::Settings)) {
+            return true;
+        }
+        let route = state.nav.current().cloned().unwrap_or(Route::Home);
+        let (layer, nav_focus) = (state.layer, state.nav_focus);
+        state.settings_return = Some(SettingsReturn {
+            route,
+            layer,
+            nav_focus,
+        });
+        state.nav.push(Route::Settings);
+        state.focus.settings = 0;
+        state.callbacks.settings_open.clone()
+    };
+    // 返回按钮只在栈不止一层时存在（否则点了没反应，焦点行也会多一个空槽）。
+    let back_available = state.borrow().nav.len() > 1;
+    ui.set_settings_back_available(back_available);
+    set_focus(ui, state, Page::Settings, 0);
+    set_page(ui, state, Page::Settings);
+    if let Some(handler) = handler {
+        handler();
+    }
+    true
 }
 
 fn open_detail(ui: &AppWindow, state: &Rc<RefCell<State>>, item_id: &str) -> bool {
@@ -3710,15 +3893,43 @@ fn start_playback(
 }
 
 fn go_back(ui: &AppWindow, state: &Rc<RefCell<State>>) -> bool {
-    let (page, handler) = {
+    let (page, handler, restore) = {
         let mut state = state.borrow_mut();
+        let leaving_settings = matches!(state.nav.current(), Some(Route::Settings));
         let route = match state.nav.back() {
             Some(route) => route.clone(),
             None => return false,
         };
-        (page_of_route(Some(&route)), state.callbacks.back.clone())
+        // 从设置页返回：把进入前的键盘焦点层 / 顶栏槽位放回去（内容层的焦点索引
+        // 本来就按页保存，不需要额外处理）。现场只在路由真的对上时才算数。
+        let restore = if leaving_settings {
+            state
+                .settings_return
+                .take()
+                .filter(|saved| saved.route == route)
+                .map(|saved| (saved.layer, saved.nav_focus))
+        } else {
+            None
+        };
+        (
+            page_of_route(Some(&route)),
+            state.callbacks.back.clone(),
+            restore,
+        )
     };
     set_page(ui, state, page);
+    if let Some((layer, nav_focus)) = restore {
+        if layer == FocusLayer::Navbar {
+            let slots = nav_slots(&state.borrow(), page);
+            if slots > 0 {
+                // `changed page` 的处理器会清 `nav-active`；先置旗标让它保留键盘导航态，
+                // 否则焦点环画不出来（下一帧内处理器会把它复位）。
+                ui.set_restore_chrome_focus(true);
+                set_nav_focus_index(ui, state, nav_focus.min(slots - 1));
+                set_focus_layer(ui, state, layer);
+            }
+        }
+    }
     if let Some(handler) = handler {
         handler();
     }
@@ -3776,7 +3987,7 @@ fn set_page(ui: &AppWindow, state: &Rc<RefCell<State>>, page: Page) {
                 set_focus(ui, state, Page::Search, index);
                 scroll_focus_into_view(ui, state, Page::Search);
             }
-            Page::Home | Page::Detail | Page::Player => {}
+            Page::Home | Page::Detail | Page::Settings | Page::Player => {}
         }
         let handler = state.borrow().callbacks.page_changed.clone();
         if let Some(handler) = handler {
@@ -3797,6 +4008,7 @@ fn reapply_page(ui: &AppWindow, state: &Rc<RefCell<State>>, page: Page) {
         Page::Detail => detail::apply(ui, &state.detail, &images),
         // 搜索页不属于任何库标签（`-1` = 顶栏无高亮），与 `App::set_search` 同口径。
         Page::Search => search::apply(ui, &state.search, &state.home.library_tabs, -1, &images),
+        Page::Settings => settings::apply(ui, &state.settings),
         Page::Player => {}
     }
 }
@@ -3806,7 +4018,8 @@ fn focus_search(ui: &AppWindow, state: &Rc<RefCell<State>>) {
     // 没有任何输入框可聚焦——只把 `search-focused` 置真会让焦点落空，随后字符被
     // 全局按键处理器复位（体检 R5-4）。这两页直接打开搜索页并聚焦页内大输入框。
     match Page::from_index(ui.get_page()) {
-        Page::Detail => open_empty_search(ui, state),
+        // 设置页的顶栏没有搜索框（`show-search: false`）：与详情页同一支。
+        Page::Detail | Page::Settings => open_empty_search(ui, state),
         // 播放页先走正常出口：提交进度、收尾会话，再进搜索（体检 R5-3）。
         Page::Player => {
             leave_player_before_navigating(ui, state);

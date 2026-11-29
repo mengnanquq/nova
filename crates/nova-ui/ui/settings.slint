@@ -1,0 +1,301 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Nova contributors
+
+//! 设置页（S4a：骨架 + 客户端刮削开关）。
+//!
+//! 这一片只放**真的有作用**的控件：返回、刮削开关、说明文字与错误区。
+//! TMDB key 输入与来源许可（含 logo / 条款原文）属于 S4b，这里不留占位控件。
+
+import { Theme } from "theme.slint";
+import { TabData, Target, TargetBus } from "models.slint";
+import { Navbar } from "navbar.slint";
+import { FocusRing } from "focus_ring.slint";
+
+export component SettingsPage inherits Rectangle {
+    // 顶栏标签（与首页共用同一份数据；本页的顶栏没有搜索框，也没有「设置」入口）。
+    in property <[TabData]> tabs;
+    // 开关显示的是**落库真值**（`SettingsView::pref_scrape_enabled`）。
+    in property <bool> scrape-enabled: false;
+    // 调试通道的覆盖开关（只写内存、仅本次运行）：打开时显示一行只读说明。
+    in property <bool> override-enabled: false;
+    // 内联错误（写库失败时开关回滚到真实值，并把原因写在这里）。
+    in property <string> error: "";
+    // 返回按钮只在导航栈不止一层时实例化。
+    in property <bool> back-available: false;
+    // 键盘焦点（0 = 开关、1 = 返回）与 chrome 层状态。
+    in property <bool> nav-active: false;
+    in property <bool> content-focused: true;
+    in property <int> nav-focus: -1;
+    in-out property <int> focus-index: 0;
+
+    callback back();
+    callback toggle();
+    callback tab-activated(string);
+
+    // ---- 调试通道：可交互目标（见 docs/ui-architecture.md）----
+    // 开关是常驻的直接子控件 → 声明式列出；返回按钮是条件子树 → `TargetBus` 登记。
+    out property <[Target]> targets: [
+        {
+            id: "settings.scrape.toggle",
+            kind: "toggle",
+            label: "客户端刮削",
+            x: toggle-area.absolute-position.x,
+            y: toggle-area.absolute-position.y,
+            width: toggle-area.width,
+            height: toggle-area.height,
+        },
+    ];
+
+    for target in root.targets : Rectangle {
+        width: 0px;
+        height: 0px;
+        visible: false;
+        property <int> target-gen: TargetBus.gen;
+        changed target-gen => {
+            if (root.visible) {
+                TargetBus.register(target);
+            }
+        }
+    }
+
+    background: Theme.bg;
+
+    // 内容从顶栏下 `space-6` 开始，左右用正文列留白。
+    property <length> body-y: Theme.navbar-height + Theme.space-6;
+
+    Flickable {
+        x: Theme.content-gutter;
+        y: root.body-y;
+        width: parent.width - Theme.content-gutter * 2;
+        height: parent.height - root.body-y - Theme.space-6;
+        interactive: body.preferred-height > self.height;
+        content-width: self.width;
+        content-height: max(self.height, body.preferred-height);
+
+        body := VerticalLayout {
+            width: parent.width;
+            spacing: Theme.space-5;
+            // 内容不满一屏时固定贴在顶部；不加这行布局会把剩余高度摊到各项之间，
+            // 标题与「客户端刮削」之间出现一大段空白。
+            alignment: start;
+
+            // ---- 返回 ----
+            if (root.back-available) :
+                Rectangle {
+                    width: back-label.preferred-width + Theme.space-5;
+                    height: 36px;
+                    border-radius: Theme.radius-button;
+                    background: back-area.has-hover ? Theme.wash : transparent;
+
+                    back-label := Text {
+                        x: Theme.space-3;
+                        height: parent.height;
+                        text: "← 返回";
+                        color: Theme.text-muted;
+                        font-family: Theme.font-family;
+                        font-size: Theme.font-14;
+                        vertical-alignment: center;
+                    }
+
+                    back-area := TouchArea {
+                        clicked => {
+                            // 鼠标点击也算焦点到了这个按钮（与详情页的返回同一口径）。
+                            root.focus-index = 1;
+                            root.back();
+                        }
+                    }
+
+                    FocusRing {
+                        x: -Theme.focus-offset;
+                        y: -Theme.focus-offset;
+                        width: parent.width + Theme.focus-offset * 2;
+                        height: parent.height + Theme.focus-offset * 2;
+                        ring-radius: Theme.radius-button + Theme.focus-offset;
+                        active: root.nav-active && root.content-focused
+                            && root.focus-index == 1;
+                    }
+
+                    // 条件子树，自己登记目标（父作用域看不到未实例化的元素名）。
+                    property <int> target-gen: TargetBus.gen;
+                    changed target-gen => {
+                        if (root.visible) {
+                            TargetBus.register({
+                                id: "settings.back",
+                                kind: "button",
+                                label: "返回",
+                                x: back-area.absolute-position.x,
+                                y: back-area.absolute-position.y,
+                                width: back-area.width,
+                                height: back-area.height,
+                            });
+                        }
+                    }
+                }
+
+            // ---- 标题 ----
+            Text {
+                text: "设置";
+                color: Theme.text;
+                font-family: Theme.font-family;
+                font-size: Theme.font-34;
+                font-weight: Theme.weight-bold;
+            }
+
+            // ---- 客户端刮削 ----
+            Rectangle {
+                width: parent.width;
+                height: section.preferred-height;
+                background: transparent;
+
+                section := VerticalLayout {
+                    width: parent.width;
+                    spacing: Theme.space-3;
+
+                    HorizontalLayout {
+                        spacing: Theme.space-4;
+
+                        Text {
+                            text: "客户端刮削";
+                            color: Theme.text;
+                            font-family: Theme.font-family;
+                            font-size: Theme.text-h6-size;
+                            font-weight: Theme.text-h6-weight;
+                            vertical-alignment: center;
+                        }
+
+                        Rectangle {
+                            horizontal-stretch: 1;
+                            height: 1px;
+                            background: transparent;
+                        }
+
+                        // 开关：轨道 + 圆钮，键盘焦点环套在轨道外。
+                        Rectangle {
+                            width: 52px;
+                            height: 28px;
+                            border-radius: Theme.radius-pill;
+                            background: root.scrape-enabled
+                                ? Theme.accent : Theme.hairline-strong;
+                            animate background {
+                                duration: Theme.motion-fast;
+                                easing: ease-out;
+                            }
+
+                            Rectangle {
+                                x: root.scrape-enabled
+                                    ? parent.width - self.width - 3px : 3px;
+                                y: 3px;
+                                width: 22px;
+                                height: 22px;
+                                border-radius: Theme.radius-pill;
+                                background: Theme.text;
+                                animate x {
+                                    duration: Theme.motion-fast;
+                                    easing: ease-out;
+                                }
+                            }
+
+                            toggle-area := TouchArea {
+                                clicked => {
+                                    // 鼠标点击把焦点也带到这里（方向键从这一格继续）。
+                                    root.focus-index = 0;
+                                    root.toggle();
+                                }
+                            }
+
+                            FocusRing {
+                                x: -Theme.focus-offset;
+                                y: -Theme.focus-offset;
+                                width: parent.width + Theme.focus-offset * 2;
+                                height: parent.height + Theme.focus-offset * 2;
+                                ring-radius: (parent.height + Theme.focus-offset * 2) / 2;
+                                active: root.nav-active && root.content-focused
+                                    && root.focus-index == 0;
+                            }
+                        }
+                    }
+
+                    Text {
+                        text: root.scrape-enabled ? "当前：已开启" : "当前：已关闭（默认）";
+                        color: Theme.text-muted;
+                        font-family: Theme.font-family;
+                        font-size: Theme.font-12;
+                    }
+
+                    Text {
+                        text: "只在服务端缺海报 / 简介 / 剧照时补空缺，服务端已有的一律优先。默认关闭；关闭时不发任何第三方请求，也不显示之前抓到的内容。";
+                        color: Theme.text-muted;
+                        font-family: Theme.font-family;
+                        font-size: Theme.font-14;
+                        wrap: word-wrap;
+                    }
+
+                    if (root.override-enabled) :
+                        Text {
+                            text: "调试通道的刮削开关已打开：本次运行内实际生效，但不写入偏好。";
+                            color: Theme.text-faint;
+                            font-family: Theme.font-family;
+                            font-size: Theme.font-12;
+                            wrap: word-wrap;
+                        }
+
+                    if (root.error != "") :
+                        Text {
+                            text: root.error;
+                            color: Theme.danger;
+                            font-family: Theme.font-family;
+                            font-size: Theme.font-14;
+                            wrap: word-wrap;
+                        }
+                }
+            }
+
+            // ---- 隐私 ----
+            Rectangle {
+                width: parent.width;
+                height: privacy.preferred-height;
+                background: transparent;
+
+                privacy := VerticalLayout {
+                    width: parent.width;
+                    spacing: Theme.space-3;
+
+                    Text {
+                        text: "隐私";
+                        color: Theme.text;
+                        font-family: Theme.font-family;
+                        font-size: Theme.text-h6-size;
+                        font-weight: Theme.text-h6-weight;
+                    }
+
+                    Text {
+                        text: "只发送外部 id（TMDB id、IMDb id、TVDB id）。不发送片名、简介、服务器地址、访问令牌、观看记录或账号信息。图片从对方的图片 CDN 下载并缓存到本地。";
+                        color: Theme.text-muted;
+                        font-family: Theme.font-family;
+                        font-size: Theme.font-14;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+        }
+    }
+
+    // 顶栏最后绘制：与首页 / 媒体库同一份组件，但藏起搜索框与「设置」入口
+    // （本页不给自已再挂一个入口）。
+    nav := Navbar {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: Theme.navbar-height;
+        tabs: root.tabs;
+        current-index: 0;
+        target-prefix: "settings.";
+        targets-visible: root.visible;
+        focus-index: root.nav-focus;
+        show-search: false;
+        show-settings: false;
+        tab-activated(id) => {
+            root.tab-activated(id);
+        }
+    }
+}

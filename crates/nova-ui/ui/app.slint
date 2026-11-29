@@ -12,6 +12,7 @@ import { LibraryPage } from "library.slint";
 import { DetailPage } from "detail.slint";
 import { PlayerShellPage } from "player_shell.slint";
 import { SearchPage } from "search.slint";
+import { SettingsPage } from "settings.slint";
 import { Banner } from "components/banner.slint";
 import { AddServerDialog } from "components/add_server.slint";
 
@@ -118,12 +119,24 @@ export component AppWindow inherits Window {
     // 注意：不能叫 `search`——那会和下面的 `search()` 回调重名。
     in property <SearchData> search-data;
 
-    // 0 = 首页，1 = 媒体库，2 = 详情，3 = 播放页，4 = 搜索页。
+    // 0 = 首页，1 = 媒体库，2 = 详情，3 = 播放页，4 = 搜索页，5 = 设置页。
     in-out property <int> page: 0;
     in-out property <int> home-focus: 0;
     in-out property <int> library-focus: 0;
     in-out property <int> detail-focus: 0;
     in-out property <int> search-focus: 0;
+    in-out property <int> settings-focus: 0;
+    // ---- 设置页（S4a：骨架 + 客户端刮削开关）----
+    // 开关显示的是**落库真值**（`pref_scrape_enabled`）；`settings-override` 是调试
+    // 通道的覆盖开关（只写内存），打开时页面上只显示一行说明，不冒充用户偏好。
+    in-out property <bool> settings-scrape-enabled: false;
+    in property <bool> settings-override: false;
+    in property <string> settings-error: "";
+    // 返回按钮只在导航栈不止一层时实例化（否则点了没反应）。
+    in property <bool> settings-back-available: false;
+    // 设置页返回时由 Rust 置真：`changed page` 的延迟处理器据此**保留** `nav-active`，
+    // 让焦点环回到进入设置前的顶栏槽位（否则换页会把键盘导航态清掉，环画不出来）。
+    in-out property <bool> restore-chrome-focus: false;
     in-out property <bool> search-focused: false;
     // 用户是否已经真的在导航（按过方向键 / 悬停过卡片）。
     //
@@ -153,7 +166,10 @@ export component AppWindow inherits Window {
     // 首页 hero 按钮行的焦点（0 = 播放、1 = 更多信息，-1 = 不在 hero 层）。
     in-out property <int> hero-focus: -1;
     changed page => {
-        root.nav-active = false;
+        // 从设置页返回时 Rust 会把 `restore-chrome-focus` 置真：焦点要回到进入设置前
+        // 那一层（顶栏槽位），不能把键盘导航态清零。
+        root.nav-active = root.restore-chrome-focus;
+        root.restore-chrome-focus = false;
         // 换页还要把键盘焦点还给全局 `keyboard` FocusScope（R2-1：`keyboard` 是页面
         // 树的兄弟节点，`TextInput` 拿到焦点后按键不会再冒泡到它；输入框随换页隐藏
         // 时 Slint 直接把焦点丢掉，此后方向键 / Enter / Esc 都没有接收者）。
@@ -210,7 +226,8 @@ export component AppWindow inherits Window {
         : root.page == 1 ? lib-page.targets
         : root.page == 2 ? detail-page.targets
         : root.page == 3 ? player-page.targets
-        : search-page.targets;
+        : root.page == 4 ? search-page.targets
+        : settings-page.targets;
     // testing 快照用：压缩首页 billboard，让行区进入首屏。
     in-out property <float> billboard-ratio: 0.88;
     // 首页图片窗口代次：数据真变了时 Rust 推一档，让每个卡片行重新上报可见区间
@@ -249,6 +266,9 @@ export component AppWindow inherits Window {
     // 搜索页输入框 ↓ / ↑：焦点交给结果网格 / 顶栏（R7-D1，见 `search.slint`）。
     callback search-grid-focus();
     callback search-navbar-focus();
+    // 顶栏「设置」入口 / 设置页的刮削开关（业务判断在 Rust）。
+    callback settings-open();
+    callback settings-toggle();
     callback banner-action();
     callback connect-server();
     callback add-server-close();
@@ -512,6 +532,10 @@ export component AppWindow inherits Window {
                     root.focus-global();
                     root.tab-activated(id);
                 }
+                settings => {
+                    root.focus-global();
+                    root.settings-open();
+                }
                 search => {
                     root.search();
                 }
@@ -553,6 +577,10 @@ export component AppWindow inherits Window {
                 tab-activated(id) => {
                     root.focus-global();
                     root.tab-activated(id);
+                }
+                settings => {
+                    root.focus-global();
+                    root.settings-open();
                 }
                 sort => {
                     root.focus-global();
@@ -693,6 +721,33 @@ export component AppWindow inherits Window {
                 }
                 global-shortcut(code) => {
                     root.key-intent(code);
+                }
+            }
+
+            settings-page := SettingsPage {
+                width: parent.width;
+                height: parent.height;
+                visible: root.page == 5;
+                tabs: root.home.tabs;
+                scrape-enabled: root.settings-scrape-enabled;
+                override-enabled: root.settings-override;
+                error: root.settings-error;
+                back-available: root.settings-back-available;
+                focus-index <=> root.settings-focus;
+                nav-active: root.nav-active;
+                content-focused: root.focus-layer == 0;
+                nav-focus: root.nav-active && root.focus-layer == 2 ? root.nav-focus : -1;
+                back => {
+                    root.focus-global();
+                    root.back();
+                }
+                toggle => {
+                    root.focus-global();
+                    root.settings-toggle();
+                }
+                tab-activated(id) => {
+                    root.focus-global();
+                    root.tab-activated(id);
                 }
             }
 

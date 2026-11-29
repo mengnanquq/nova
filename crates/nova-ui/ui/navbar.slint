@@ -5,7 +5,10 @@
 //! 滚动 40px 后渐变为 surface 实底。
 //!
 //! 左：NOVA 字标（红点 + 白字）；中：库标签——纯文字态（当前白、其余 text-secondary），
-//! 无胶囊无下划线；右侧只有搜索图标按钮（聚焦展开 240px 输入框）。
+//! 无胶囊无下划线；右侧是搜索图标按钮（聚焦展开 240px 输入框）与「设置」纯文字按钮。
+//!
+//! 搜索页藏起搜索框、设置页两个都藏（`show-search` / `show-settings`）：藏起来的
+//! 控件不占标签区宽度，也不能成为焦点槽（见 `docs/ui-architecture.md` 的 R7-C1）。
 
 import { Theme } from "theme.slint";
 import { TabData, Target, TargetBus } from "models.slint";
@@ -26,11 +29,15 @@ export component Navbar inherits Rectangle {
     // 搜索页把顶栏的胶囊搜索框藏起来：页内已经有更大的搜索框，
     // 两个输入框同屏会互相抢焦点。
     in property <bool> show-search: true;
+    // 设置页把「设置」入口也藏起来（不给自己再挂一个入口）。
+    in property <bool> show-settings: true;
     // 搜索框文本：与 AppWindow 双向同步（TextInput ⇄ 这里 ⇄ 上层）。
     in-out property <string> search-text;
 
     callback tab-activated(string);
     callback search();
+    // 「设置」入口（顶栏右侧，键盘焦点槽 = `tabs.length + 1`）。
+    callback settings();
     // 输入即时过滤：每次编辑都发。
     callback search-changed(string);
     // Enter 提交。
@@ -62,7 +69,9 @@ export component Navbar inherits Rectangle {
             ? (root.search-text != ""
                 ? [search-input-target, search-clear-target]
                 : [search-input-target])
-            : [search-icon-target];
+            : (root.show-settings
+                ? [search-icon-target, settings-target]
+                : [search-icon-target]);
 
     property <Target> search-icon-target: {
         id: root.target-prefix + "nav.search",
@@ -81,6 +90,15 @@ export component Navbar inherits Rectangle {
         y: search-input.absolute-position.y,
         width: search-input.width,
         height: search-input.height,
+    };
+    property <Target> settings-target: {
+        id: root.target-prefix + "nav.settings",
+        kind: "button",
+        label: "设置",
+        x: settings-area.absolute-position.x,
+        y: settings-area.absolute-position.y,
+        width: settings-area.width,
+        height: settings-area.height,
     };
     property <Target> search-clear-target: {
         id: root.target-prefix + "nav.search-clear",
@@ -528,11 +546,55 @@ export component Navbar inherits Rectangle {
             }
         }
 
+        // 设置：纯文字按钮，与库标签同款（font-14 / text-muted，悬停变白）。
+        //
+        // 宽度**必须**跟 `show-settings` 门控（同 R7-C1 的搜索框）：`visible: false`
+        // 在 `HorizontalLayout` 里照样占位，设置页会凭空少一段标签区。
+        Rectangle {
+            visible: root.show-settings;
+            width: root.show-settings
+                ? settings-label.preferred-width + Theme.space-3 : 0px;
+            height: parent.height;
+            background: transparent;
+
+            settings-label := Text {
+                width: parent.width;
+                height: parent.height;
+                text: "设置";
+                color: settings-area.has-hover ? Theme.text : Theme.text-muted;
+                font-family: Theme.font-family;
+                font-size: Theme.font-14;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                animate color {
+                    duration: Theme.motion-fast;
+                    easing: ease-out;
+                }
+            }
+
+            settings-area := TouchArea {
+                clicked => {
+                    root.settings();
+                }
+            }
+
+            // 键盘焦点落在「设置」槽位（下标 = 标签数 + 1）。
+            FocusRing {
+                x: -Theme.focus-offset;
+                y: (parent.height - self.height) / 2;
+                width: parent.width + Theme.focus-offset * 2;
+                height: Theme.nav-focus-height;
+                ring-radius: Theme.radius-button + Theme.focus-offset;
+                active: root.show-settings
+                    && root.focus-index == root.tabs.length + 1;
+            }
+        }
+
         // 这里原来有一个 32px 的红色圆形"头像"（白色 N）。
         //
-        // 已移除：它没有 TouchArea、也没有账号/设置页可去，却长得像个可点的按钮——
+        // 已移除：它没有 TouchArea、也没有账号页可去，却长得像个可点的按钮——
         // 用户点它什么都不会发生（审计把它记为"连点击入口都没有"）。项目没有账号
-        // 体系，留一个假头头像比没有更糟。将来做多用户/档案时再加回来，
-        // 那时它应该是一个真的下拉菜单。
+        // 体系，留一个假头像比没有更糟。设置入口现在是上面那个真的按钮。将来做
+        // 多用户/档案时再加回来，那时它应该是一个真的下拉菜单。
     }
 }

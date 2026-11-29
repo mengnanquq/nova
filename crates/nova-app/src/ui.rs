@@ -32,7 +32,8 @@ use nova_provider::{ChildrenReport, ItemQuery, MediaProvider};
 use nova_secrets::SecretString;
 use nova_ui::{
     AddServerError, App, AppWindow, BannerData, BannerLevel, DetailView, HomeView, ImageKey,
-    LibraryView, Page, PlayerShellView, PlayerView, Route, SearchView, TargetInfo, TrackItem,
+    LibraryView, Page, PlayerShellView, PlayerView, Route, SearchView, SettingsView, TargetInfo,
+    TrackItem,
 };
 use slint::ComponentHandle;
 use slint::platform::{Key, PointerEventButton, WindowEvent};
@@ -143,6 +144,10 @@ enum UiMessage {
     },
     /// 一次视图落地后延迟 1s 的「慢补」：只针对当时可见、且服务端缺图的条目。
     SlowFill,
+    /// 设置页刮削开关的**写库结果**（后台线程写 `prefs.scrape_enabled`）。
+    ///
+    /// 失败时开关回滚到库里的真值，并把原因写进页面的错误区。
+    Settings(Box<SettingsOutcome>),
     /// 详情页刮削纠错的**写库结果**（`db.dismiss` / `db.clear_scrape` 已在后台线程完成）。
     ///
     /// 回主线程后重贴详情（保留选中季），并在「重新自动匹配 / 恢复匹配」时
@@ -164,6 +169,14 @@ pub enum ScrapeAction {
     Unmatched,
     /// 「重新自动匹配」/「恢复匹配」：已清行（并取消标记），要重新刮一次。
     Rematched,
+}
+
+/// 设置页开关写库的结果（见 [`UiMessage::Settings`]）。
+struct SettingsOutcome {
+    /// 落库后的真值：成功时就是刚写进去的值；失败时是库里实际的值（回滚目标）。
+    pref_scrape_enabled: bool,
+    /// 失败文案；`None` 表示成功。
+    error: Option<String>,
 }
 
 /// 挂起的一次窗口自截。
@@ -308,6 +321,8 @@ pub(crate) struct Shell {
     slowfill_pending: Arc<std::sync::atomic::AtomicBool>,
     /// 正在刮的条目 id：同一轮里慢补与「打开详情」可能同时排同一条，只发一次请求。
     scrape_inflight: Arc<Mutex<HashSet<String>>>,
+    /// 设置页的内联错误（写库失败时回滚开关并显示；下次成功 / 打开设置页时清空）。
+    settings_error: RefCell<Option<String>>,
     /// 测试：替换退出播放后回拉观看状态用的 provider（生产走 `Local` 的 provider）。
     ///
     /// 回拉要求“`Exit` 已确认送达”，顺序与失败分支都要能用假 provider 断言，
@@ -455,6 +470,7 @@ pub fn run_window(
         slowfill_permits: Arc::new(tokio::sync::Semaphore::new(SLOWFILL_CONCURRENCY)),
         slowfill_pending: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         scrape_inflight: Arc::new(Mutex::new(HashSet::new())),
+        settings_error: RefCell::new(None),
         #[cfg(test)]
         refetch_provider: RefCell::new(None),
     });
@@ -1189,6 +1205,9 @@ impl Shell {
                 });
                 serde_json::json!({
                     "ok": true,
+                    // 当前页面名（`home` / `library` / `detail` / `player` / `search` /
+                    // `settings`，与 `targets` 回包的 `page` 同口径）。
+                    "page": page_name(shell.app.page()),
                     "route": format!("{route:?}"),
                     "status": format!("{:?}", state.status),
                     // 当前页焦点索引（键盘导航后在真机上验证焦点落点）。
@@ -1371,6 +1390,20 @@ impl Shell {
                         "audio_track": selected_track_probe(&view.audio_tracks),
                         "subtitle_track": selected_track_probe(&view.subtitle_tracks),
                     })),
+                    // 设置页（S4a）：开关的两个口径 + 调试覆盖 + key 占位 +
+                    // 焦点槽（下标 + 控件 id）+ 错误文案。**永不输出 key 本身**
+                    // （S4b 接密钥环后也只报 `tmdb_key_set`）。
+                    "settings": serde_json::json!({
+                        "scrape_enabled": shell.local.scrape_enabled(),
+                        "pref_scrape_enabled": shell.local.pref_scrape_enabled(),
+                        "override": shell.local.scrape_override(),
+                        "tmdb_key_set": false,
+                        "focus": {
+                            "index": ui.get_settings_focus(),
+                            "target": settings_focus_target(ui.get_settings_focus()),
+                        },
+                        "error": shell.settings_error.borrow().clone(),
+                    }),
                     // 「添加服务器」对话框：密码只给长度，不回显明文。
                     "dialog": dialog_probe(
                         ui.get_add_server_open(),
@@ -1752,6 +1785,7 @@ impl Shell {
             slowfill_permits: Arc::new(tokio::sync::Semaphore::new(SLOWFILL_CONCURRENCY)),
             slowfill_pending: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             scrape_inflight: Arc::new(Mutex::new(HashSet::new())),
+            settings_error: RefCell::new(None),
             #[cfg(test)]
             refetch_provider: RefCell::new(None),
         }
@@ -2654,8 +2688,8 @@ impl Shell {
                 }
             }
             Some(Route::Home) | None => self.apply_search(""),
-            // 播放页 / 添加服务器不需要列表重建：回到详情时会重新贴缓存。
-            Some(Route::Player { .. }) => {}
+            // 播放页 / 设置页 / 添加服务器不需要列表重建：回到详情时会重新贴缓存。
+            Some(Route::Player { .. }) | Some(Route::Settings) => {}
         }
     }
 
@@ -2955,6 +2989,8 @@ impl Shell {
                     self.app.set_search(&search);
                 }
             }
+            // 设置页的视图由 `set_settings` 贴；这里不重贴（开关是即时模型）。
+            Some(Route::Settings) => {}
         }
     }
 
@@ -3255,6 +3291,108 @@ impl Shell {
         });
     }
 
+    /// 设置页视图落地（nova-ui 已经压好路由并切页）。
+    ///
+    /// 进设置页先清掉上一次的错误：它描述的是上一次写库尝试。
+    fn open_settings(&self) {
+        *self.settings_error.borrow_mut() = None;
+        let view = self.settings_view();
+        self.app.set_settings(&view);
+    }
+
+    /// 当前设置页视图（`local` 的开关口径 + 本层持有的错误文案）。
+    fn settings_view(&self) -> SettingsView {
+        let mut view = self.local.settings_view();
+        view.error = self.settings_error.borrow().clone();
+        view
+    }
+
+    /// 设置页的刮削开关：**运行值立刻生效**，写库在后台。
+    ///
+    /// 顺序是硬要求：
+    /// 1. 先改 `Local` 的即时值并重贴数据——关掉时 overlay 立刻消失（缓存不清）；
+    /// 2. 再在后台写 `prefs.scrape_enabled`，结果经 [`UiMessage::Settings`] 回主线程；
+    ///    失败时开关回滚到库里的真值，并在页面上显示错误。
+    fn toggle_scrape_enabled(&self) {
+        let target = !self.local.pref_scrape_enabled();
+        self.local.set_scrape_pref(target);
+        *self.settings_error.borrow_mut() = None;
+        let view = self.settings_view();
+        self.app.set_settings(&view);
+        self.refresh_scrape_views();
+        let local = Arc::clone(&self.local);
+        let channel = Arc::clone(&self.channel);
+        self.runtime.spawn(async move {
+            let result = tokio::task::spawn_blocking(move || {
+                let persisted = local.persist_scrape_enabled(target);
+                // 失败时回滚到**库里的实际值**（不是简单取反：连点两下时真值可能
+                // 已经不是上一次的乐观值）。
+                let actual = local
+                    .db
+                    .preferences()
+                    .map(|prefs| prefs.scrape_enabled)
+                    .unwrap_or(!target);
+                (persisted, actual)
+            })
+            .await;
+            let outcome = match result {
+                Ok((Ok(()), actual)) => SettingsOutcome {
+                    pref_scrape_enabled: actual,
+                    error: None,
+                },
+                Ok((Err(error), actual)) => SettingsOutcome {
+                    pref_scrape_enabled: actual,
+                    error: Some(format!("无法保存刮削开关：{error}")),
+                },
+                Err(error) => SettingsOutcome {
+                    pref_scrape_enabled: !target,
+                    error: Some(format!("保存刮削开关的后台任务失败：{error}")),
+                },
+            };
+            channel.post(UiMessage::Settings(Box::new(outcome)));
+        });
+    }
+
+    /// 开关写库结果落地：以库里的真值为准重贴开关与数据。
+    fn apply_settings(&self, outcome: SettingsOutcome) {
+        self.local.set_scrape_pref(outcome.pref_scrape_enabled);
+        *self.settings_error.borrow_mut() = outcome.error;
+        let view = self.settings_view();
+        self.app.set_settings(&view);
+        self.refresh_scrape_views();
+    }
+
+    /// 开关切换后重贴**当前（设置页）与之前路由**的数据：关掉时 overlay 立刻消失，
+    /// 打开后回到那一页就是补齐后的内容。缓存不动（关开关只是暂停）。
+    fn refresh_scrape_views(&self) {
+        match self.app.settings_return_route() {
+            Some(Route::Home) | None => self.rebuild_home_from_cache(),
+            Some(Route::Library { .. }) => {
+                if let Some(view) = self.rebuild_library_after_refresh() {
+                    self.state.borrow_mut().library = Some(view);
+                }
+            }
+            Some(Route::Search { term }) => {
+                if let Ok(view) = self.local.search_view(&term, views::SEARCH_LIMIT) {
+                    self.app.set_search(&view);
+                    self.state.borrow_mut().search = Some(view);
+                }
+            }
+            Some(Route::Detail { item_id }) => {
+                let season = self
+                    .state
+                    .borrow()
+                    .series
+                    .as_ref()
+                    .and_then(|series| series.selected.clone());
+                self.show_cached_detail(&item_id, season.as_deref());
+            }
+            // 播放页没有缓存视图可重贴（S4b 才需要处理 key 变更后的播放页）；
+            // 设置页自己的视图由 `set_settings` 贴。
+            Some(Route::Player { .. }) | Some(Route::Settings) => {}
+        }
+    }
+
     fn activate_tab(&self, library_id: &str) {
         // `HOME_TAB_ID` 是「首页」标签：库标签要等刷新完成才出现，没有这个入口
         // 用户进了媒体库就回不到首页。
@@ -3521,6 +3659,24 @@ fn install_callbacks(shell: &Rc<Shell>) {
         });
     }
     {
+        // 顶栏「设置」：路由 / 切页已由 nova-ui 完成，这里只贴视图。
+        let weak = Rc::downgrade(shell);
+        shell.app.on_settings_open(move || {
+            if let Some(shell) = weak.upgrade() {
+                shell.open_settings();
+            }
+        });
+    }
+    {
+        // 设置页的刮削开关：运行值立刻生效，写库在后台（结果走 UiMessage::Settings）。
+        let weak = Rc::downgrade(shell);
+        shell.app.on_settings_toggle(move || {
+            if let Some(shell) = weak.upgrade() {
+                shell.toggle_scrape_enabled();
+            }
+        });
+    }
+    {
         // 提交：把表单交给后台连接流程；密码立即包进 SecretString。
         let weak = Rc::downgrade(shell);
         shell
@@ -3690,6 +3846,18 @@ fn page_name(page: nova_ui::Page) -> &'static str {
         nova_ui::Page::Detail => "detail",
         nova_ui::Page::Player => "player",
         nova_ui::Page::Search => "search",
+        nova_ui::Page::Settings => "settings",
+    }
+}
+
+/// 设置页焦点槽 → 控件 id（`view.settings.focus` 用；越界返回 `null`）。
+///
+/// 槽位与 `SettingsView::focus_rows` 同口径：0 = 刮削开关、1 = 返回。
+fn settings_focus_target(index: i32) -> Option<&'static str> {
+    match index {
+        0 => Some("settings.scrape.toggle"),
+        1 => Some("settings.back"),
+        _ => None,
     }
 }
 
@@ -3964,6 +4132,7 @@ fn apply_message(message: UiMessage) {
             item_id,
         } => shell.apply_scrape(generation, item_id),
         UiMessage::SlowFill => shell.slowfill_visible(),
+        UiMessage::Settings(outcome) => shell.apply_settings(*outcome),
         UiMessage::ScrapeAction {
             generation,
             item_id,
@@ -4134,6 +4303,12 @@ fn debug_scrape(shell: &Shell, enable: bool) -> serde_json::Value {
                     }
                 }
                 Some(Route::Home) | None => shell.apply_search(""),
+                // 设置页：重贴“下面那层路由”的数据（开关显示由 `set_settings` 更新）。
+                Some(Route::Settings) => {
+                    shell.refresh_scrape_views();
+                    let view = shell.settings_view();
+                    shell.app.set_settings(&view);
+                }
                 Some(Route::Player { .. }) => {}
             }
         }

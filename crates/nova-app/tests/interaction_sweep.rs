@@ -43,9 +43,10 @@ use slint::ComponentHandle;
 /// `page` 写 `"*"` 表示**条件性**目标：它只在特定状态下才出现在清单里
 /// （搜索框已聚焦 / 对话框已打开），所以这里只豁免、不要求每次扫描都出现。
 const KNOWN_DEAD: &[(&str, &str, &str)] = &[
-    // `home.nav.tab.0`（当前「首页」标签）已不在清单里：点它会撤销顶栏搜索框的
-    // 聚焦态（点任何非输入控件都应把键盘还给全局 FocusScope，体检 R2-1），
-    // 状态摘要因此会变——从"同页空操作"变成一条真实可观测的行为。
+    // `home.nav.tab.0`（当前「首页」标签）不进这里：它由扫描器按「当前所在标签」
+    // 识别成 `no_op`（`App::is_current_library_tab`）。顶栏多出「设置」入口后，
+    // 点它之前 `home.nav.settings` 已经清掉过 `search-focused`，所以这条标签的
+    // 点击不会再靠"撤销搜索框聚焦态"间接产生变化。
     (
         "*",
         "library.nav.search-input",
@@ -1122,4 +1123,51 @@ fn sweep_keeps_the_dialog_closed_when_it_started_closed() {
         "没有对话框时清单里不该出现 dialog.*：{:?}",
         scan.ids
     );
+}
+
+/// §9-17：设置页的 sweep 覆盖入口与返回按钮，**跳过**写偏好的开关。
+///
+/// 开关会写 `prefs.scrape_enabled`，恢复器撤不回来（与 `dialog.connect` /
+/// `detail.scrape.*` 同类），所以它在 `SWEEP_NEVER_CLICK` 里：结果里标 `skipped`，
+/// 不判 dead。返回按钮与顶栏标签照常扫，扫完必须回到设置页。
+#[test]
+fn settings_page_sweep_skips_the_pref_writing_targets() {
+    let dir = tempfile::tempdir().expect("临时目录");
+    let local = seeded_local(dir.path());
+    let app = build_app(&local, Page::Home, 0.88);
+    // 走真实的导航入口：栈变成「首页 → 设置」，返回按钮这才存在。
+    app.open_settings();
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(200));
+
+    let scan = scan(&app);
+    assert_eq!(scan.page, "settings");
+    assert!(!scan.aborted, "扫描不该提前收尾：{:?}", scan.abort_reason);
+    assert!(
+        scan.ids.iter().any(|id| id == "settings.scrape.toggle"),
+        "刮削开关必须在清单里：{:?}",
+        scan.ids
+    );
+    assert!(
+        scan.ids.iter().any(|id| id == "settings.back"),
+        "返回按钮必须在清单里：{:?}",
+        scan.ids
+    );
+    assert!(
+        scan.skipped.iter().any(|id| id == "settings.scrape.toggle"),
+        "写偏好的开关必须跳过点击：{:?}",
+        scan.skipped
+    );
+    assert!(
+        scan.dead.is_empty(),
+        "设置页不该有 dead 目标：{:?}",
+        scan.dead
+    );
+    assert!(
+        scan.unrestored.is_empty(),
+        "每个目标点完都要能恢复：{:?}",
+        scan.unrestored
+    );
+    // 返回按钮真的点了、也真的回去了：扫完停在设置页。
+    assert_eq!(app.page(), Page::Settings, "扫完要回到设置页");
+    assert_eq!(app.current_route(), Some(Route::Settings));
 }

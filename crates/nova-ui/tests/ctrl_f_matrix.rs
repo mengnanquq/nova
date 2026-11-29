@@ -110,6 +110,11 @@ fn app_on(page: Page) -> Rc<App> {
             app.set_search(&SearchView::from_cards("", Vec::new()));
             app.show_page(Page::Search);
         }
+        // 设置页没有搜索框：Ctrl+F 打开空查询的搜索页（与详情页同一支）。
+        Page::Settings => {
+            app.show_home();
+            app.open_settings();
+        }
     }
     app.ui().show().expect("显示窗口");
     if page == Page::Search {

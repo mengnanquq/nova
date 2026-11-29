@@ -32,6 +32,7 @@ export component LibraryPage inherits Rectangle {
 
     callback open-item(string);
     callback tab-activated(string);
+    callback settings();
     callback sort();
     callback search();
     callback search-changed(string);
@@ -269,6 +270,9 @@ export component LibraryPage inherits Rectangle {
         search-text <=> root.search-text;
         tab-activated(id) => {
             root.tab-activated(id);
+        }
+        settings => {
+            root.settings();
         }
         search => {
             root.search();

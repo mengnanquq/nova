@@ -207,7 +207,10 @@ TVmaze ≤2 次/秒、Wikimedia 串行 ≤1 次/秒、TMDB ≤4 次/秒；
 | 怎么清 | `scrape::purge` | 按来源 / 时间删行，并删掉对应的图片文件 |
 
 **开关与零请求。** 唯一的开关读取点是 `Local::scrape_enabled()` =
-`prefs.scrape_enabled`（默认 false）`||` debug 构建下的调试开关。唯一的网络入口是
+`Local::pref_scrape_enabled()`（默认 false，`Local` 内的 `AtomicBool`，启动时由偏好播种）
+`||` debug 构建下的调试开关。设置页（S4a）切开关时先改这个原子值（立即生效、关掉时
+overlay 立刻消失、**不清缓存**），再在后台把 `prefs.scrape_enabled` 写进 SQLite；
+写失败则回滚到库里的真值并在页面上显示错误。唯一的网络入口是
 `scrape::scrape_target`，它第一件事就是检查开关（关闭 → `ScrapeError::NoMatch`，不发请求）；
 `plan` 在关闭时直接返回 `None`。wiremock 用例 `disabled_scrape_makes_zero_requests`
 断言 `received_requests` 为空，并在同一组 mock 上打开开关证明“真的会发”。

@@ -35,7 +35,7 @@ printf '{"cmd":"view"}\n' | socat - UNIX-CONNECT:/tmp/nova.sock
 | `{"cmd":"tab","library":"<id>"}` | 切媒体库标签；`"library":"@home"` = 首页，空串 / 缺省也按首页处理（R6-12，合成「全部」库不再能从这条命令直达） |
 | `{"cmd":"search","term":"..."}` | 用本地缓存过滤首页（旧行为，兼容保留） |
 | `{"cmd":"search","term":"...","page":true}` | 进搜索页并把查询词填好（本地缓存立即出结果，同时打一次服务端搜索） |
-| `{"cmd":"scrape","enable":true}` | 打开 / 关闭客户端刮削（`enable` 必填）。**只写内存**：不动 `preferences`、不碰密钥环、不产生文件，所以可以在真实数据目录上开（S4 之前界面上没有开关入口）。回包 `{"ok":true,"enabled":…,"override":…}`；开关真的变了时按当前路由从缓存重贴一次（关掉立刻回到纯服务端数据）。**release 构建直接返回 `{"ok":false,"error":"release 不支持"}`**，不会静默生效 |
+| `{"cmd":"scrape","enable":true}` | 打开 / 关闭客户端刮削（`enable` 必填）。**只写内存**：不动 `preferences`、不碰密钥环、不产生文件，所以可以在真实数据目录上开。界面上的开关入口已经存在（首页 / 媒体库顶栏右侧「设置」→ 客户端刮削），这条命令保留作**只读调试路径**：它不写偏好，进程退出就回到偏好里的值。回包 `{"ok":true,"enabled":…,"override":…}`；开关真的变了时按当前路由从缓存重贴一次（关掉立刻回到纯服务端数据）。**release 构建直接返回 `{"ok":false,"error":"release 不支持"}`**，不会静默生效 |
 | `{"cmd":"screenshot","path":"/tmp/x.png"}` | 窗口自截（见下），**异步**：等文件出现；无显示器 / 锁屏时约 200ms 后自动改走离屏渲染，不必等帧回调 |
 | `{"cmd":"targets"}` | 当前页面的**可交互目标清单**（按钮 / 开关 / 输入框 / 卡片 / 标签 / 滑杆 / 滚动箭头） |
 | `{"cmd":"click","target":"library.sort"}` | 按名字点一个目标（发 `PointerMoved` → `PointerPressed` → `PointerReleased`） |
@@ -151,6 +151,7 @@ UI 属性）；`view.focus` 是 Rust 侧镜像，只在键盘移动 / 确认时�
 
 | 字段 | 含义 |
 |---|---|
+| `page` | 当前页面名：`home` / `library` / `detail` / `player` / `search` / `settings`（与 `targets` 回包的 `page` 同一口径；设置页就是 `settings`） |
 | `route` | 路由栈**顶**（`Some(Home)` / `Some(Library { id, title })` / …）。它跟随真实导航：`tab` 换库是**替换栈顶**，所以切库后这里就是新库的 id / 标题；`route` 还停在旧库 id 就是路由栈没更新（体检 R8-A2，已修） |
 | `status` | 连接状态（`nova_app::status::Status` 的 `Debug` 输出）：`Connected { … }` / `NoServer` / `MissingToken { … }` / `Expired { … }` / `RefreshFailed { … }`。横幅背后真正的状态，离线排查先看它 |
 | `search_focused` | 顶栏搜索框是否真的持有焦点（Ctrl+F / 点击搜索后的交接态） |
@@ -166,6 +167,7 @@ UI 属性）；`view.focus` 是 Rust 侧镜像，只在键盘移动 / 确认时�
 | `detail.scrape` | 客户端刮削状态（详情页才有）：`enabled`（实际生效，含调试覆盖）/ `override`（是否来自 `{"cmd":"scrape"}`）/ `dismissed`（已解除匹配）/ `sources`（`[{source,status,fetched_at,fail_count,next_retry_at}]`）/ `fields_from_scrape`（实际补到的字段：`overview` / `poster` / `backdrop` / `episode_stills`）/ `credits`（署名行，逐行就是界面上那几行）/ `buttons`（详情页此刻**存在**的纠错按钮：有刮削内容且未解除时是 `["unmatch","rematch"]`，解除后只剩 `["rematch"]`（文案变「恢复匹配」，目标 id 不变），关闭刮削 / 没有刮削内容时是 `[]`）。核对“开关是否生效、哪个来源成功、补了哪些字段、按钮该不该在”先读它 |
 | `detail.season_open` / `detail.season_cursor` | 季菜单是否展开、菜单光标停在第几季（下标）。核对“切季后焦点停在季选择器上”“Enter 重新打开菜单”“没误播第一集”时先读这两个值（真机事故后加的探针） |
 | `detail.episodes` | 选集面板**实际渲染**的集：`[{id, number, progress}]`（集 id / 集号 / 进度，没有进度时 `progress` 是 `null`）。核对“真机 18778 有 16 集”“点第 3 集播的是第 3 集”“进度条只在 progress > 0 时出现”用它 |
+| `settings` | 设置页（S4a）：`scrape_enabled`（实际生效 = 偏好 \|\| 调试覆盖）/ `pref_scrape_enabled`（落库真值，也就是开关显示的值）/ `override`（是否来自 `{"cmd":"scrape"}`）/ `tmdb_key_set`（密钥环里有没有 TMDB key，S4a 恒为 `false`，**永不输出 key**）/ `focus`（`{index, target}`：焦点槽下标 + 控件 id，槽位见 `SettingsView::focus_rows`）/ `error`（写库失败时回滚开关后的错误文案，`null` = 无错误）。核对“开关真的写进偏好没有”“关掉后 overlay 有没有消失”先读它 |
 | `dialog.open` / `address` / `user` / `password_len` / `error` | 「添加服务器」对话框的字段与错误文案；**密码只报字符长度**，不回显明文 |
 | `player.playing` / `player.buffering` / `player.ended` / `player.position_ms` / `player.error` / `player.volume` / `player.muted` | 播放页即时状态。`ended` 是**引擎侧**的“已播完”（`SessionState::Ended` 直传，不靠“位置 ≥ 时长”猜）；界面侧的播完判定是 `ended && !playing`。要确认“是不是真的播完了”就看这三个字段，或看日志。播完后 `Enter` / 播放键 / 拖动进度条都已生效：重播会把 `position_ms` 拉回 0（新会话），拖动会落到目标位置并回到 `playing: true`。**从片尾往回拖之后必须仍是 `playing: true` 且位置在中段**；如果拖完立刻变回 `playing: false` + 位置到底，就是引擎又把旧 `eof-reached=true` 当成了一次新片尾（日志里会有一条 `忽略重复 / 过期的 eof-reached=true`）。片尾后**直接拖到 100%**（或 `→` 连按到片尾）时 `ended` 可能仍是 `false`（mpv 不会为“seek 到时长”再报一次 `Ended`），但 `position_ms` 会钉在时长上：宿主按“停在片尾”处理（`Player::at_end_of_media`：位置距时长一帧以内，**或**引擎自己已报到 `eof-reached`——后者兜底“元数据时长比真实文件长”，这时 `position_ms` 会停在真实 EOF、离元数据时长还差一截；但引擎报的 EOF 只在“位置仍在它记下的片尾附近”时算数，而且 seek **不清**这份引擎侧记账：拖回中段后 `eof-reached=false` 还没到的窗口里不会再被当成播完，拖到 100% 时位置正好落在记下的片尾上、仍算播完；过期的 `eof-reached=true` 不会再报一次 `Ended`，也不会写回引擎状态），所以此时按播放 / `Enter` 仍是**从头重播**而不是从片尾恢复一秒 |
 | `player.controls_visible` | 控制层当前是否可见。**隐藏时 `targets` 里绝大多数 `player.*` 会消失**（控制块不再布局，只剩 `player.mute` 这类登记总线的快照），按 id 点它们会得到 `unknown target`：先发一个唤醒键（例如 `{"cmd":"key","key":"Down"}`，控制层可见时 `↑` / `↓` 才是音量键）或一次 `hover` / `click` 再点。验证“片尾 / 隐藏控制层”的分支时先读这个字段，别靠猜 |

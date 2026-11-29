@@ -570,3 +570,57 @@ fn narrow_navbar_scrolls_the_focused_tab_into_view() {
         app.ui().get_nav_tabs_scroll_x()
     );
 }
+
+/// §9-15：顶栏右侧「设置」是键盘可达的槽位（下标 = 标签数 + 1），`Enter` 打开设置页；
+/// 搜索页的顶栏没有这个槽（`show-settings: false`，不能多出一个按 Enter 没反应的格子）。
+#[test]
+fn navbar_settings_slot_opens_the_settings_page() {
+    let app = setup_home();
+    let opened = Rc::new(std::cell::Cell::new(0));
+    {
+        let opened = Rc::clone(&opened);
+        app.on_settings_open(move || opened.set(opened.get() + 1));
+    }
+
+    press(&app, Key::UpArrow);
+    press(&app, Key::UpArrow);
+    assert_eq!(app.focus_layer(), FocusLayer::Navbar, "前提：焦点在顶栏");
+
+    let tabs = home_with_hero_overview().library_tabs.len();
+    for _ in 0..(tabs + 1) {
+        press(&app, Key::RightArrow);
+    }
+    assert_eq!(
+        app.nav_focus(),
+        tabs + 1,
+        "标签之后依次是搜索槽（{tabs}）与设置槽（{}）",
+        tabs + 1
+    );
+
+    press(&app, Key::Return);
+    settle(&app);
+    assert_eq!(opened.get(), 1, "Enter 必须触发恰好一次「设置」回调");
+    assert_eq!(app.page(), Page::Settings);
+    assert_eq!(app.current_route(), Some(Route::Settings));
+
+    // 搜索页的顶栏只有标签：往右走到头也停在最后一个标签上。
+    let search = setup(1280.0, 800.0);
+    search.set_home(&home_with_hero_overview());
+    search.show_home();
+    search.open_search(&SearchView::from_cards("", Vec::new()));
+    search.ui().invoke_focus_search_input();
+    press(&search, Key::UpArrow);
+    assert_eq!(
+        search.focus_layer(),
+        FocusLayer::Navbar,
+        "搜索页输入框里按 ↑ 进顶栏"
+    );
+    for _ in 0..(tabs + 4) {
+        press(&search, Key::RightArrow);
+    }
+    assert_eq!(
+        search.nav_focus(),
+        tabs - 1,
+        "搜索页的顶栏没有搜索 / 设置槽，焦点停在最后一个标签"
+    );
+}

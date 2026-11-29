@@ -13,6 +13,7 @@ pub mod home;
 pub mod library;
 pub mod player;
 pub mod search;
+pub mod settings;
 
 pub use app::{App, FocusLayer, KeyCommand, Page, PlayerKey, SweepEntry, SweepReport};
 pub use assets::ImageStore;

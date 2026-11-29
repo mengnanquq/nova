@@ -551,6 +551,8 @@ export component SearchPage inherits Rectangle {
         // 结果区滚动超过 40px 后顶栏变实底（与 `library.slint` 同一阈值）。
         scrolled: results.content-y < -40px;
         show-search: false;
+        // 搜索页也不给「设置」占一个焦点槽（那个槽在首页 / 媒体库的顶栏上）。
+        show-settings: false;
         target-prefix: "search.";
         targets-visible: root.visible;
         focus-index: root.nav-focus;

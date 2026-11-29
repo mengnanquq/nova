@@ -687,6 +687,7 @@ export component HomePage inherits Rectangle {
     callback open-item(string);
     callback hero-play();
     callback tab-activated(string);
+    callback settings();
     callback search();
     callback search-changed(string);
     callback search-submit();
@@ -1497,6 +1498,9 @@ export component HomePage inherits Rectangle {
         search-text <=> root.search-text;
         tab-activated(id) => {
             root.tab-activated(id);
+        }
+        settings => {
+            root.settings();
         }
         search => {
             root.search();
