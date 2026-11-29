@@ -725,7 +725,12 @@ fn purge_runs_at_startup_and_keeps_fresh_rows() {
     )
     .expect("图片缓存");
     // 旧图的缓存文件与索引都在。
-    let stale_key = nova_images::cache_key("https://img/old.jpg", None);
+    let stale_key = scrape_cache_key(
+        nova_ui::ImageKind::ScrapedPoster,
+        "https://img/old.jpg",
+        POSTER_WIDTH,
+    )
+    .expect("合成缓存键");
     let stale_path = cache.path_for(&stale_key);
     std::fs::create_dir_all(stale_path.parent().expect("分桶目录")).expect("建目录");
     std::fs::write(&stale_path, b"old bytes").expect("写缓存文件");
@@ -788,6 +793,153 @@ fn purge_runs_at_startup_and_keeps_fresh_rows() {
         purge(&db, &cache, ScrapeSource::Tmdb, None).expect("清空 TMDB"),
         1
     );
+}
+
+/// 清理必须真的删掉**图片服务写进去的**文件与索引。
+///
+/// 回归背景：`purge` 以前拿行里的真实地址算 `cache_key`，而图片服务用的是
+/// `nova-scrape://…` 合成 URL 的键，于是行删了、文件还在（上面的用例按真实地址
+/// 种缓存，等于自己骗自己）。这里走 `ImageService::load` 的真实写入路径：下载 →
+/// 解码 → 落盘 → 记索引，再用同一个图片服务函数断言三个键都被删干净。
+#[tokio::test]
+async fn purge_removes_images_written_by_the_image_service() {
+    use nova_images::{FetchFuture, Fetcher};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct FakeFetcher {
+        calls: AtomicUsize,
+    }
+    impl Fetcher for FakeFetcher {
+        fn fetch<'a>(&'a self, _url: &'a str) -> FetchFuture<'a> {
+            Box::pin(async move {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(PNG_1X1.to_vec())
+            })
+        }
+    }
+
+    const PNG_1X1: &[u8] = &[
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f,
+        0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0x38,
+        0x61, 0xa3, 0xf1, 0x1f, 0x00, 0x05, 0x28, 0x02, 0x2c, 0x27, 0xfa, 0x01, 0xdb, 0x00, 0x00,
+        0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    ];
+
+    let dir = tempfile::tempdir().expect("临时目录");
+    let series = series_with_imdb();
+    let mut season = item(MediaKind::Season, "s1");
+    season.parent_id = Some(series.id.clone());
+    season.index_number = Some(1);
+    let mut episode = item(MediaKind::Episode, "e1");
+    episode.parent_id = Some(season.id.clone());
+    episode.index_number = Some(1);
+    let db = database(dir.path(), &[series, season, episode]);
+    let now = 2_000_000_000;
+    write_row(
+        &db,
+        "67044",
+        ScrapeSource::Tmdb,
+        None,
+        Some("https://img/poster.jpg"),
+        Some("https://img/backdrop.jpg"),
+        Some(episodes_json(&[(1, 1, "", Some("https://img/still.jpg"))])),
+        now - MAX_CACHE_AGE_SECONDS - 10,
+    );
+
+    let cache = std::sync::Arc::new(
+        ImageCache::new(
+            dir.path().join("images"),
+            std::sync::Arc::new(db_open(dir.path())),
+            64 * 1024 * 1024,
+        )
+        .expect("图片缓存"),
+    );
+    let fetcher = Arc::new(FakeFetcher {
+        calls: AtomicUsize::new(0),
+    });
+    let service = crate::images::ImageService::new(
+        Arc::clone(&cache),
+        Arc::clone(&fetcher) as Arc<dyn Fetcher>,
+    );
+    let settings = settings_with_key();
+    let specs = [
+        image_spec(
+            &db,
+            &server_id(),
+            &nova_ui::ImageKey::scraped_poster("67044"),
+            &settings,
+        )
+        .expect("海报请求"),
+        image_spec(
+            &db,
+            &server_id(),
+            &nova_ui::ImageKey::scraped_backdrop("67044"),
+            &settings,
+        )
+        .expect("背景图请求"),
+        image_spec(
+            &db,
+            &server_id(),
+            &nova_ui::ImageKey::scraped_thumb("e1"),
+            &settings,
+        )
+        .expect("集剧照请求"),
+    ];
+    for spec in &specs {
+        assert!(
+            service.load(spec).await.is_some(),
+            "图片服务应当把 {:?} 写进缓存",
+            spec.key
+        );
+    }
+    assert_eq!(fetcher.calls.load(Ordering::SeqCst), 3, "三张图各下载一次");
+
+    // 图片服务实际用的键与 purge 用同一个函数算出来。
+    let expected = [
+        scrape_cache_key(
+            nova_ui::ImageKind::ScrapedPoster,
+            "https://img/poster.jpg",
+            POSTER_WIDTH,
+        )
+        .expect("海报键"),
+        scrape_cache_key(
+            nova_ui::ImageKind::ScrapedBackdrop,
+            "https://img/backdrop.jpg",
+            BACKDROP_WIDTH,
+        )
+        .expect("背景键"),
+        scrape_cache_key(
+            nova_ui::ImageKind::ScrapedThumb,
+            "https://img/still.jpg",
+            THUMB_WIDTH,
+        )
+        .expect("剧照键"),
+    ];
+    for key in &expected {
+        assert!(cache.path_for(key).exists(), "落盘前文件在：{key}");
+        assert!(
+            db.cached_image(key).expect("查索引").is_some(),
+            "落盘前索引在：{key}"
+        );
+    }
+
+    let deleted = purge(
+        &db,
+        &cache,
+        ScrapeSource::Tmdb,
+        Some(now - MAX_CACHE_AGE_SECONDS),
+    )
+    .expect("清理过期行");
+    assert_eq!(deleted, 1);
+    for key in &expected {
+        assert!(!cache.path_for(key).exists(), "文件要删掉：{key}");
+        assert!(
+            db.cached_image(key).expect("查索引").is_none(),
+            "索引也要删掉：{key}"
+        );
+    }
 }
 
 /// `ImageCache::new` 需要一个 `Arc<Database>`（索引在这里），与上面那个 `db` 共用文件。

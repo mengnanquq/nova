@@ -234,15 +234,19 @@ TVmaze ≤2 次/秒、Wikimedia 串行 ≤1 次/秒、TMDB ≤4 次/秒；
 - **关闭功能 ⇒ 连已缓存的刮削内容也不显示**（方案 §12.1）：用户关掉功能时期望界面回到
   纯服务端数据；真机验收会往真实库里写 `scrape_cache`，下次正常启动（prefs=false）不能看到。
 
-**图片管线。** 第三方图片用独立 scheme `nova-scrape://image/<条目>/<段>?u=<真实地址>&w=<宽度>`：
+**图片管线。** 第三方图片用独立 scheme `nova-scrape://image/<段>?u=<真实地址>&w=<宽度>`：
 
 - 缓存键由合成 URL 决定，服务端图与刮削图**不会互相顶替**（同一个条目同一视角换图源时，
-  同键会被图片服务当成“已请求”而永远看不到新图）；
+  同键会被图片服务当成“已请求”而永远看不到新图）。路径里**不含条目 id**：键只由
+  「真实地址 + 图片种类 + 宽度」决定，清理时用同一个函数就能从缓存行还原全部键
+  （见下文 `scrape::purge`）；同一个真实地址被多个条目引用也只落一份文件；
+- `u=` 只接受 **https**：`http` / `data` / `file` / `javascript` 等 scheme 一律拒绝
+  （`parse_scrape_url` 返回 `None`，远程下载器不会去访问非 TLS 资源）；
 - `ImageSpec::from_key` 对三种 `Scraped*` kind 直接返回 `None`，服务端图片解析器从不认
   `nova-scrape://`；
 - 下载器按 scheme 分流（`images::RoutingFetcher`）：服务端图片走 `ProviderFetcher`（带会话
   令牌），第三方图片走 `RemoteImageFetcher`（**独立** `reqwest::Client`，只有 UA
-  `Nova/<版本> (…)`））。鉴权头因此不可能泄漏到第三方；
+  `Nova/<版本> (…)`）。鉴权头因此不可能泄漏到第三方；
 - 复用同一个 `<data>/images` 目录与 `ImageCache`：键空间已由 scheme 隔开；暂不按来源分
   配额（要分预算得给 `image_cache` 加 `origin` 列 = 下一次迁移）。
 
@@ -268,8 +272,11 @@ TVmaze ≤2 次/秒、Wikimedia 串行 ≤1 次/秒、TMDB ≤4 次/秒；
 - 启动时 `Local::open` 调一次 `scrape::purge(Tmdb, now - 180 天)`；
 - `ui::run_window` 里挂一个 24 小时的后台任务（首 tick 立即跑，与启动那次幂等）；
 - 用户删 key 时调 `purge(Tmdb, None)`（S4 接入；S3 只提供函数 + 测试）；
-- `purge` 先按行里的海报 / 背景图 / 每集剧照地址算出缓存键（`cache_key(url, None)`），
-  调 `ImageCache::remove` 删文件与索引，再删行。行删了文件还在等于没删。
+- `purge` 用图片服务**同一个函数**（`images::scrape_cache_key`）从行里的海报 / 背景图 /
+  每集剧照合成缓存键（按 `Scraped*` 种类与对应宽度），调 `ImageCache::remove` 删文件与
+  索引，再删行。直接拿真实地址算 `cache_key` 是另一把钥匙，会留下文件和索引；
+- `ImageCache::remove` **先删文件、再删索引**：删文件失败时保留索引并打日志（下次清理 /
+  LRU 淘汰还会再试），不会留下磁盘上找不回的孤儿文件。
 
 ## 本地数据
 

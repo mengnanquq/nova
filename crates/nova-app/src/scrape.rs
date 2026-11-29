@@ -49,7 +49,7 @@ use nova_storage::{Database, ScrapeFailure, ScrapeRow, ScrapeSource, ScrapeStatu
 use serde::{Deserialize, Serialize};
 
 use crate::error::AppError;
-use crate::images::{BACKDROP_WIDTH, ImageSpec, POSTER_WIDTH, THUMB_WIDTH};
+use crate::images::{BACKDROP_WIDTH, ImageSpec, POSTER_WIDTH, THUMB_WIDTH, scrape_cache_key};
 
 /// 一轮「后台慢补」最多处理多少条可见条目。
 ///
@@ -968,11 +968,18 @@ pub fn purge(
         Some(before) => db.scrape_rows_by_source_older_than(source, before)?,
         None => db.scrape_rows_by_source(source)?,
     };
-    for (_server, _item, row) in &rows {
-        for url in row_image_urls(row) {
-            let key = nova_images::cache_key(&url, None);
+    for (server, item, row) in &rows {
+        for key in row_image_keys(row) {
+            // `ImageCache::remove` 先删文件、再删索引：删文件失败时索引还在，
+            // 不会留下「磁盘上有孤儿文件、索引里查不到」的状态；这里只记日志，
+            // 下一次清理 / LRU 淘汰还会再试。
             if let Err(error) = cache.remove(&key) {
-                tracing::warn!(%error, "删除刮削图片缓存失败");
+                tracing::warn!(
+                    %error,
+                    server = server.as_str(),
+                    item = item.as_str(),
+                    "删除刮削图片缓存失败（保留索引，下次再试）"
+                );
             }
         }
     }
@@ -990,23 +997,39 @@ pub fn purge(
     Ok(deleted)
 }
 
-/// 一行里所有引用到的图片地址（海报 / 背景图 / 每集剧照）。
-fn row_image_urls(row: &ScrapeRow) -> Vec<String> {
-    let mut urls = Vec::new();
-    for url in [row.poster_url.as_deref(), row.backdrop_url.as_deref()]
-        .into_iter()
-        .flatten()
-    {
-        if !url.is_empty() {
-            urls.push(url.to_string());
+/// 一行引用到的全部图片缓存键（海报 / 背景图 / 每集剧照）。
+///
+/// 键必须由图片服务同一个函数（[`scrape_cache_key`]）合成：真实地址直接
+/// `cache_key` 算的是另一把钥匙，文件永远不会被删到。图片按「种类 × 宽度」
+/// 落盘，这里逐字段用对应的 `Scraped*` kind 与宽度，正好覆盖图片服务会写出的
+/// 三种键，不需要知道条目 / 集 id。
+fn row_image_keys(row: &ScrapeRow) -> Vec<String> {
+    let mut keys = Vec::new();
+    let mut push = |kind, url: Option<&str>, width| {
+        if let Some(url) = url.filter(|url| !url.is_empty()) {
+            if let Some(key) = scrape_cache_key(kind, url, width) {
+                keys.push(key);
+            }
         }
-    }
+    };
+    push(
+        nova_ui::ImageKind::ScrapedPoster,
+        row.poster_url.as_deref(),
+        POSTER_WIDTH,
+    );
+    push(
+        nova_ui::ImageKind::ScrapedBackdrop,
+        row.backdrop_url.as_deref(),
+        BACKDROP_WIDTH,
+    );
     for entry in episode_map(row).values() {
-        if let Some(still) = entry.still.as_ref().filter(|url| !url.is_empty()) {
-            urls.push(still.clone());
-        }
+        push(
+            nova_ui::ImageKind::ScrapedThumb,
+            entry.still.as_deref(),
+            THUMB_WIDTH,
+        );
     }
-    urls
+    keys
 }
 
 // ---------------------------------------------------------------------------

@@ -250,9 +250,10 @@ impl ImageCache {
 
     /// 按缓存键删一张图：删文件 + 删索引记录，返回文件是否真的存在过。
     ///
-    /// 索引先删、文件后删：反过来的话，文件删了而索引没删会留下“索引说有、磁盘
-    /// 上没有”的记录（只在下次命中时多一次下载，但没必要）。文件不存在不算错
-    /// （可能被用户手工清过），索引删除失败则如实返回错误。
+    /// **先删文件、再删索引**：反过来的话，文件删失败时索引已经没了，磁盘上留下
+    /// 一份谁也找不到、也不会被 LRU 淘汰的孤儿文件。删文件失败时保留索引并返回
+    /// 错误（日志里写清楚），下次清理还会再试。文件不存在不算错（可能被用户手工
+    /// 清过），照常删索引；索引删除失败如实返回错误。
     ///
     /// 只给本地缓存用（刮削来源的缓存按条款过期时需要真的删掉，见
     /// `nova-app` 的 `scrape::purge`）；正常的淘汰仍走 [`ImageCache::evict`]。
@@ -262,15 +263,20 @@ impl ImageCache {
             Some(_) => true,
             None => path.exists(),
         };
-        self.db.delete_image(key)?;
         match std::fs::remove_file(&path) {
-            Ok(()) => Ok(true),
-            Err(source) if source.kind() == std::io::ErrorKind::NotFound => Ok(existed),
+            Ok(()) => {}
+            Err(source) if source.kind() == std::io::ErrorKind::NotFound => {}
             Err(source) => {
-                tracing::warn!(path = %path.display(), %source, "删除缓存文件失败");
-                Ok(existed)
+                tracing::warn!(
+                    path = %path.display(),
+                    %source,
+                    "删除缓存文件失败，保留索引等下次重试"
+                );
+                return Err(ImageError::io(&path, source));
             }
         }
+        self.db.delete_image(key)?;
+        Ok(existed)
     }
 
     /// 当前缓存占用的总字节数（以索引为准）。
@@ -500,6 +506,32 @@ mod tests {
         assert_ne!(
             cache_key("https://host/ab", Some("c")),
             cache_key("https://host/a", Some("bc"))
+        );
+    }
+
+    #[test]
+    fn remove_keeps_the_index_when_the_file_cannot_be_deleted() {
+        let dir = tempfile::tempdir().expect("临时目录");
+        let db = std::sync::Arc::new(
+            nova_storage::Database::open(dir.path().join("nova.db")).expect("建库"),
+        );
+        let cache = ImageCache::new(
+            dir.path().join("images"),
+            std::sync::Arc::clone(&db),
+            1 << 20,
+        )
+        .expect("图片缓存");
+        let key = cache_key("https://host/a", None);
+        let path = cache.path_for(&key);
+        // 用一个目录占住文件路径：`remove_file` 必定失败（Linux 上返回 EISDIR）。
+        std::fs::create_dir_all(&path).expect("建目录");
+        db.record_image(&key, &rel_path(&key), 1).expect("记索引");
+
+        let error = cache.remove(&key).expect_err("删文件失败要如实报错");
+        assert!(matches!(error, ImageError::Io { .. }));
+        assert!(
+            db.cached_image(&key).expect("查索引").is_some(),
+            "文件没删掉就不能先删索引（否则留下孤儿文件）"
         );
     }
 

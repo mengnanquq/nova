@@ -181,6 +181,9 @@ impl ImageSpec {
     ///
     /// 缓存键由 `nova-scrape://` 合成 URL 决定（里面带着真实地址），与服务端图片
     /// 不撞；真实地址不会进日志（日志只打 [`nova_images::endpoint_of`] 的结果）。
+    ///
+    /// 合成 URL **不含条目 id**：键只由「真实地址 + 图片种类 + 宽度」决定，清理时
+    /// 不必回溯条目 / 集 id 就能用同一个函数算出全部键（见 `scrape::purge`）。
     pub fn from_scrape(key: &ImageKey, real_url: &str, width: u32) -> Option<Self> {
         let kind = key.kind;
         if !matches!(
@@ -189,7 +192,7 @@ impl ImageSpec {
         ) {
             return None;
         }
-        let url = synthetic_scrape_url(&key.item_id, kind, real_url, width)?;
+        let url = synthetic_scrape_url(kind, real_url, width)?;
         Some(Self {
             key: key.clone(),
             url,
@@ -936,22 +939,21 @@ fn parse_synthetic_url(url: &str) -> Option<ParsedImage> {
     })
 }
 
-/// 构造刮削图片的合成 URL：`nova-scrape://image/<条目>/<段>?u=<真实地址>&w=<宽度>`。
+/// 构造刮削图片的合成 URL：`nova-scrape://image/<段>?u=<真实地址>&w=<宽度>`。
 ///
 /// 真实地址放在查询串里（`query_pairs_mut` 会做百分号编码）：第三方地址经常带
-/// 自己的查询串，直接拼进路径会把它截断。缓存键由整个合成 URL 决定，所以同一个
-/// 条目的服务端图与刮削图不会互相顶替。
-fn synthetic_scrape_url(
-    item_id: &str,
-    kind: ImageKind,
-    real_url: &str,
-    width: u32,
-) -> Option<String> {
+/// 自己的查询串，直接拼进路径会把它截断。缓存键由整个合成 URL 决定，所以服务端图
+/// 与刮削图不会互相顶替。
+///
+/// 路径里**不拼条目 id**：键只由内容（真实地址）、图片种类与宽度决定。这样
+/// `scrape::purge` 能拿同一个函数从缓存行还原出全部缓存键，不用遍历条目 / 集
+/// 反查 id；同一个真实地址被多个条目引用时也只落一份文件。
+fn synthetic_scrape_url(kind: ImageKind, real_url: &str, width: u32) -> Option<String> {
     let segment = scrape_kind_segment(kind)?;
-    let mut url = Url::parse(&format!("{SCRAPE_SCHEME}://{URL_HOST}/item")).ok()?;
+    let mut url = Url::parse(&format!("{SCRAPE_SCHEME}://{URL_HOST}/image")).ok()?;
     {
         let mut segments = url.path_segments_mut().ok()?;
-        segments.push(item_id).push(segment);
+        segments.push(segment);
     }
     {
         let mut query = url.query_pairs_mut();
@@ -959,6 +961,14 @@ fn synthetic_scrape_url(
         query.append_pair("w", &width.to_string());
     }
     Some(url.into())
+}
+
+/// 刮削图片的缓存键：与图片服务构造请求用的是同一个函数（见 [`ImageSpec::from_scrape`]）。
+///
+/// 清理（`scrape::purge`）必须走这里，不能拿真实地址直接 `cache_key`——那算出来是
+/// 另一把钥匙，行删了文件还在。
+pub(crate) fn scrape_cache_key(kind: ImageKind, real_url: &str, width: u32) -> Option<String> {
+    synthetic_scrape_url(kind, real_url, width).map(|url| nova_images::cache_key(&url, None))
 }
 
 /// 刮削图片种类 → URL 分段。
@@ -985,7 +995,7 @@ fn parse_scrape_url(url: &str) -> Option<ParsedScrape> {
         return None;
     }
     let segments: Vec<&str> = parsed.path_segments()?.collect();
-    if segments.len() != 3 || segments[0] != "item" {
+    if segments.len() != 2 || segments[0] != "image" {
         return None;
     }
     let mut real_url = None;
@@ -994,7 +1004,10 @@ fn parse_scrape_url(url: &str) -> Option<ParsedScrape> {
             real_url = Some(value.into_owned());
         }
     }
-    Some(ParsedScrape { url: real_url? })
+    // 只接受 https：`u=` 是第三方图片地址，http / data / file 等 scheme 一律拒绝
+    // （远程下载器不该被一个合成 URL 带去访问非 TLS 资源）。
+    let real = Url::parse(&real_url?).ok()?;
+    (real.scheme() == "https").then_some(ParsedScrape { url: real.into() })
 }
 
 /// 是否刮削图片的合成地址（分流用）。
@@ -2176,7 +2189,7 @@ mod tests {
     #[test]
     fn scrape_url_roundtrips_the_real_url_with_its_own_query() {
         let real = "https://image.tmdb.org/t/p/w500/a.jpg?token=abc&size=2";
-        let url = synthetic_scrape_url("42", ImageKind::ScrapedBackdrop, real, BACKDROP_WIDTH)
+        let url = synthetic_scrape_url(ImageKind::ScrapedBackdrop, real, BACKDROP_WIDTH)
             .expect("合成刮削 URL");
         let parsed = parse_scrape_url(&url).expect("还原");
         assert_eq!(parsed.url, real, "真实地址里的查询串要原样还原");
@@ -2189,6 +2202,30 @@ mod tests {
             "真实地址的查询串要被百分号编码进 u=，不能裸露在同一个查询串里"
         );
         assert!(parse_scrape_url("nova-image://image/42/poster?w=300").is_none());
+        assert!(parse_scrape_url(&url).is_some(), "https 的真实地址要能还原");
+    }
+
+    #[test]
+    fn scrape_url_rejects_non_https_real_urls() {
+        for real in [
+            "http://host/a.jpg",
+            "data:image/png;base64,AAAA",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+        ] {
+            let url = synthetic_scrape_url(ImageKind::ScrapedPoster, real, POSTER_WIDTH)
+                .expect("合成 URL 本身能拼出来");
+            assert!(
+                parse_scrape_url(&url).is_none(),
+                "u= 只接受 https，必须拒绝 {real}"
+            );
+        }
+        let ok = synthetic_scrape_url(ImageKind::ScrapedPoster, "https://host/a.jpg", POSTER_WIDTH)
+            .expect("https");
+        assert_eq!(
+            parse_scrape_url(&ok).expect("还原").url,
+            "https://host/a.jpg"
+        );
     }
 
     #[tokio::test]
@@ -2208,9 +2245,8 @@ mod tests {
         // 刮削图片走独立客户端：这里连不上（127.0.0.1:1），但错误绝不是
         // `Unavailable`——证明它没有走到 `ProviderFetcher`。
         let scraped_url = synthetic_scrape_url(
-            "42",
             ImageKind::ScrapedPoster,
-            "http://127.0.0.1:1/never.jpg",
+            "https://127.0.0.1:1/never.jpg",
             POSTER_WIDTH,
         )
         .expect("刮削 URL");
