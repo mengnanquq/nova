@@ -217,12 +217,18 @@ impl Overlay {
                 return Self::default();
             }
         };
-        let dismissed = match db.dismissed_items(server, ids) {
-            Ok(dismissed) => dismissed.into_iter().collect(),
-            Err(error) => {
-                tracing::warn!(%error, "读取解除匹配标记失败");
-                HashSet::new()
+        // 「解除匹配」只有详情页的调试通道要看；列表页多查一次 `scrape_dismissed`
+        // 纯属浪费（dismiss 时行已经删了，列表本来就不会显示）。
+        let dismissed = if with_episodes {
+            match db.dismissed_items(server, ids) {
+                Ok(dismissed) => dismissed.into_iter().collect(),
+                Err(error) => {
+                    tracing::warn!(%error, "读取解除匹配标记失败");
+                    HashSet::new()
+                }
             }
+        } else {
+            HashSet::new()
         };
         let mut grouped: HashMap<ItemId, Vec<CachedRow>> = HashMap::new();
         for (item_id, row) in rows {
@@ -1239,10 +1245,13 @@ pub fn debug_json(
             })
         })
         .collect::<Vec<_>>();
+    // 直接问库：关闭刮削时 `Overlay::load_detail` 是空的（不显示任何刮削内容），
+    // 但「有没有被解除匹配」是本地状态，调试通道要如实反映。
+    let dismissed = db.is_dismissed(server, &id).unwrap_or(false);
     serde_json::json!({
         "enabled": settings.enabled,
         "override": override_on,
-        "dismissed": overlay.dismissed(&id),
+        "dismissed": dismissed,
         "sources": sources,
         "fields_from_scrape": fields,
         "credits": credits,

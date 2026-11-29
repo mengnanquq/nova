@@ -3906,19 +3906,6 @@ pub(crate) fn accept_search_result(
         && message_term.trim() == current_input.trim()
 }
 
-/// 一条详情结果是否应当上屏。
-///
-/// “代次 + 路由”双重判定只在这里实现一份：调用方只负责把当前值读出来。
-///
-/// 详情刷新没有取消机制：点开 A 又立刻点开 B 时，A 的响应可能后到。以前
-/// `apply_detail` 不看路由也不看代次，迟到的 A 会直接盖掉 B 的详情页（海报 /
-/// 标题 /
-/// 播放按钮全指向 A），点「播放」就播错片（体检 R7-D3）。
-///
-/// **播放页路由一律拒绝**：详情结果只能写详情页的模型。剧集播单集时，把单集的
-/// 详情写进 `state.detail/series` 会毁掉选中季与焦点（QA R-S4-1/R-S4-2）。
-/// 播放页自己的标题 / 进度由 `Player` 的视图刷新负责，不走这条；
-/// 电影同样适用（不需要在播放页上重建详情）。
 /// 每天一次清理过期的 TMDB 刮削缓存（条款要求缓存不超过 180 天）。
 fn runtime_for_scrape_purge(runtime: &Handle, local: Arc<Local>) {
     runtime.spawn(async move {
@@ -3987,6 +3974,19 @@ fn debug_scrape(shell: &Shell, enable: bool) -> serde_json::Value {
     }
 }
 
+/// 一条详情结果是否应当上屏。
+///
+/// “代次 + 路由”双重判定只在这里实现一份：调用方只负责把当前值读出来。
+///
+/// 详情刷新没有取消机制：点开 A 又立刻点开 B 时，A 的响应可能后到。以前
+/// `apply_detail` 不看路由也不看代次，迟到的 A 会直接盖掉 B 的详情页（海报 /
+/// 标题 /
+/// 播放按钮全指向 A），点「播放」就播错片（体检 R7-D3）。
+///
+/// **播放页路由一律拒绝**：详情结果只能写详情页的模型。剧集播单集时，把单集的
+/// 详情写进 `state.detail/series` 会毁掉选中季与焦点（QA R-S4-1/R-S4-2）。
+/// 播放页自己的标题 / 进度由 `Player` 的视图刷新负责，不走这条；
+/// 电影同样适用（不需要在播放页上重建详情）。
 pub(crate) fn accept_detail(
     current_generation: u64,
     message_generation: u64,

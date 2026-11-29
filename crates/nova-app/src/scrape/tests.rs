@@ -559,7 +559,7 @@ fn dismissed_items_get_no_overlay_and_no_target() {
     db.dismiss(&server_id(), &id, 100).expect("解除匹配");
 
     let settings = settings_enabled();
-    let overlay = Overlay::load(&db, &server_id(), std::slice::from_ref(&id), &settings);
+    let overlay = Overlay::load_detail(&db, &server_id(), std::slice::from_ref(&id), &settings);
     assert!(overlay.dismissed(&id));
     assert!(!overlay.has_rows(&id), "解除匹配的条目整条不参与");
     assert!(
@@ -1304,6 +1304,58 @@ fn debug_json_reports_sources_fields_and_credits() {
         "署名行要说明简介来自 TVmaze"
     );
     assert_eq!(json["buttons"], serde_json::json!([]), "S3b 才填按钮");
+}
+
+/// 列表页的 overlay 不读 `scrape_dismissed`；详情页的 overlay 才需要这个标记。
+#[test]
+fn list_overlay_does_not_read_dismissed_flags() {
+    let dir = tempfile::tempdir().expect("临时目录");
+    let series = series_with_imdb();
+    let db = database(dir.path(), std::slice::from_ref(&series));
+    let id = ItemId::new("67044");
+    write_row(
+        &db,
+        "67044",
+        ScrapeSource::TvMaze,
+        Some(("刮削简介", "en")),
+        None,
+        None,
+        None,
+        10,
+    );
+    db.dismiss(&server_id(), &id, 100).expect("解除匹配");
+    let settings = settings_enabled();
+    let summary = Overlay::load(&db, &server_id(), std::slice::from_ref(&id), &settings);
+    assert!(
+        !summary.dismissed(&id),
+        "列表页不再查 scrape_dismissed（dismiss 已经把行删掉）"
+    );
+    assert!(!summary.has_rows(&id));
+    let detail = Overlay::load_detail(&db, &server_id(), std::slice::from_ref(&id), &settings);
+    assert!(detail.dismissed(&id), "详情页调试通道仍要看这个标记");
+}
+
+/// 关闭刮削时 `view.detail.scrape.dismissed` 也要如实反映本地标记。
+#[test]
+fn debug_json_reports_dismissed_even_when_disabled() {
+    let dir = tempfile::tempdir().expect("临时目录");
+    let series = series_with_imdb();
+    let db = database(dir.path(), std::slice::from_ref(&series));
+    let id = ItemId::new("67044");
+    db.dismiss(&server_id(), &id, 100).expect("解除匹配");
+    let detail = nova_ui::DetailView::new("67044", "邪恶力量");
+    let json = debug_json(
+        &db,
+        &server_id(),
+        &ScrapeSettings::disabled(),
+        false,
+        &detail,
+    );
+    assert_eq!(
+        json["dismissed"],
+        serde_json::json!(true),
+        "关闭刮削只影响显示，不影响解除匹配这个本地状态"
+    );
 }
 
 // ---------------------------------------------------------------------------

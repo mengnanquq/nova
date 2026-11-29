@@ -236,6 +236,8 @@ TVmaze ≤2 次/秒、Wikimedia 串行 ≤1 次/秒、TMDB ≤4 次/秒；
 - **没有 TMDB key 时 TMDB 行完全不参与**（连已缓存的也不用；S4 之前 `Local::tmdb_key()`
   恒为 `None`）。
 - **已「解除匹配」的条目整条不参与**：`plan` 不发请求，`Overlay` 也不显示。
+  `scrape_dismissed` 只给详情页的调试通道读（`Overlay::load_detail`）；列表页的
+  `Overlay::load` 不再额外查这张表（dismiss 时行已经删掉，列表本来就不会显示）。
 - **关闭功能 ⇒ 连已缓存的刮削内容也不显示**（方案 §12.1）：用户关掉功能时期望界面回到
   纯服务端数据；真机验收会往真实库里写 `scrape_cache`，下次正常启动（prefs=false）不能看到。
 

@@ -77,6 +77,8 @@ CI 的 `tmdb-live` job 只在 master 的 push 上运行，从 GitHub environment
 | `rate_limited_retry_after_extends_the_backoff` | 429 的 `Retry-After` 覆盖退避表 |
 | `overview_credit_follows_the_source_that_actually_displayed` | 正文来自 TMDB 时署名 TMDB 并带 notice |
 | `overlay_parses_the_episode_json_once` | 327 集 JSON 每个来源只解析一次 |
+| `list_overlay_does_not_read_dismissed_flags` | 列表页不查 `scrape_dismissed`，详情页仍读 |
+| `debug_json_reports_dismissed_even_when_disabled` | 关闭刮削时 `view.detail.scrape.dismissed` 如实反映 |
 | `slowfill_batch_is_capped_and_deduplicated` | 慢补每轮 ≤4、同一条目不重复 |
 | `disabled_scrape_orchestration_makes_zero_requests` | `scrape_enabled=false` 时按需 / 慢补 / 每日清理入口零请求 |
 | `debug_override_does_not_write_prefs` | `{"cmd":"scrape"}` 只写内存，prefs 仍是关 |
