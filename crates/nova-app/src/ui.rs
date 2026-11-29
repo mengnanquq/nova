@@ -5234,6 +5234,77 @@ mod tests {
         assert_eq!(fresh.len(), keys.len(), "忘掉之后这些键要能重新装载");
     }
 
+    /// S3b 复审：写库期间离开详情页（代次 +1）后，迟到的 `ScrapeAction` 必须被
+    /// 丢弃，不能把旧详情贴回来。
+    ///
+    /// 代次是这类动作唯一的过期判据（`accept_detail`）：离开再回到同一部剧时路由
+    /// 与会话都对得上，只有代次变了。这里把详情标题改成哨兵：动作若被采纳，哨兵会被
+    /// 缓存里的真标题盖掉。
+    #[test]
+    fn stale_scrape_action_does_not_repaste_the_detail() {
+        init_test_backend();
+        let dir = tempfile::tempdir().expect("临时目录");
+        let local = local_with_scrapable_series(&dir, None);
+        write_tvmaze_row(&local);
+        let runtime = multi_thread_runtime();
+        let app = Rc::new(App::new_with(AppWindow::new().expect("窗口")));
+        let shell = Rc::new(super::Shell::for_test(
+            Rc::clone(&app),
+            Arc::clone(&local),
+            runtime.handle().clone(),
+        ));
+        super::SHELL.with(|slot| *slot.borrow_mut() = Some(Rc::clone(&shell)));
+        super::install_callbacks(&shell);
+
+        app.open_detail("scrape-s1");
+        let stale = *shell.detail_generation.borrow();
+        // 离开详情页（`open_detail` / `play` 都会 +1）：旧动作的代次过期。
+        let current = shell.next_detail_generation();
+        assert_ne!(current, stale, "前提：代次真的前进了一格");
+        {
+            let mut state = shell.state.borrow_mut();
+            let detail = state.detail.as_mut().expect("前提：详情已打开");
+            detail.title = "哨兵标题".to_string();
+        }
+
+        // 写库完成回主线程的那条消息：代次是离开之前那一代。
+        shell.channel.post(super::UiMessage::ScrapeAction {
+            generation: stale,
+            item_id: "scrape-s1".to_string(),
+            action: super::ScrapeAction::Unmatched,
+        });
+        super::channel_drain(&shell.channel);
+        assert_eq!(
+            shell
+                .state
+                .borrow()
+                .detail
+                .as_ref()
+                .map(|d| d.title.clone()),
+            Some("哨兵标题".to_string()),
+            "过期的刮削动作不能重贴旧详情"
+        );
+
+        // 对照：同一个动作用**当前**代次一定会落地（哨兵被缓存里的真标题盖掉），
+        // 证明上面那条断言不是「什么都没发生」。
+        shell.channel.post(super::UiMessage::ScrapeAction {
+            generation: current,
+            item_id: "scrape-s1".to_string(),
+            action: super::ScrapeAction::Unmatched,
+        });
+        super::channel_drain(&shell.channel);
+        assert_ne!(
+            shell
+                .state
+                .borrow()
+                .detail
+                .as_ref()
+                .map(|d| d.title.clone()),
+            Some("哨兵标题".to_string()),
+            "当前代次的刮削动作必须重贴详情"
+        );
+    }
+
     /// S3b：刮削开关关闭时两个按钮都不出现，即使有人直接派发这两个回调也
     /// **一个第三方请求都不发**（`spawn_scrape` 自己门控）。
     #[test]

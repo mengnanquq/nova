@@ -326,8 +326,8 @@ export struct Target {
 
 详情页没有顶栏（页内就是 hero + 按钮行 + 选集面板），它的按钮行、季选择器与每一集
 都在内容层的扁平焦点里，`↑` 仍是行间上移。焦点行依次是：**hero 按钮行**（有播放入口时
-`0` 是「▶ 播放」，后面是版本行；没有时 `0` 是「我的列表」；刮削纠错按钮（`detail.scrape.*`，
-见下文）排在按钮行末尾）→ **季选择器**（只在 `seasons.length > 1` 时存在）→ **每一集一行**；
+`0` 是「▶ 播放」，后面是版本行；没有时 `0` 是「我的列表」；刮削纠错按钮 `detail.scrape.*`
+排在按钮行末尾，见下文）→ **季选择器**（只在 `seasons.length > 1` 时存在）→ **每一集一行**；
 `.slint` 里的焦点环与滚动用派生属性
 `episode-base = data.season-index + (seasons.length > 1 ? 1 : 0)`，Rust 侧的 `focus_rows` /
 `episode_base` 用同一个口径（`DetailView::hero_slot_count` / `season_index`），两边不各算一份。
@@ -727,6 +727,7 @@ hero 按钮行只剩「更多信息」；`pages::app` 的 `hero_slots` 随之变
 ## 视觉规范
 
 深色、克制、以内容为主。不用渐变堆装饰，不用霓虹发光。
+
 **颜色**
 
 | 名称 | 值 | 用途 |

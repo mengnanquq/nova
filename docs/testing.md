@@ -99,6 +99,17 @@ CI 的 `tmdb-live` job 只在 master 的 push 上运行，从 GitHub environment
 `Shell::slowfill_visible` 与 `purge_expired_tmdb_scrape`；打开调试开关后同一个入口必须
 真的打到 mock，证明「空」不是因为地址没接上。
 
+## 详情页刮削纠错与署名（S3b 复审）
+
+| 用例 | 钉住什么 |
+|---|---|
+| `nova-app` `ui::tests::rematch_forgets_the_scraped_image_keys_before_repasting` | 解除 / 重新匹配 / 恢复匹配**三种动作**都在重贴前 `ImageService::forget` 当前刮削图片键（`begin_window_for_test` 模拟 `started`，断言落地后清掉、再上报能重新装载） |
+| `nova-app` `ui::tests::stale_scrape_action_does_not_repaste_the_detail` | `UiMessage::ScrapeAction` 的代次守卫：离开详情页后迟到的动作被丢弃（哨兵标题不被覆盖；同代次的对照组必须落地） |
+| `nova-ui` `tests/detail_scrape.rs::repasting_after_rematch_keeps_focus_on_the_hero_row_and_enter_does_not_play` | 同一部剧重贴详情后焦点按逻辑目标换算（`pages::detail::rebase_focus`）：hero 行从 3 格变 1 格时焦点 clamp 回 hero 行，`Enter` 不起播（`on_play` / `on_play_episode` 两个 spy） |
+| `nova-ui` `tests/detail_scrape.rs::credits_start_on_the_same_left_edge_as_the_overview` | 署名块与简介**左沿相同**（探针 `detail-overview-left` / `detail-credit-left`，署名在条件子树里由块自己上报 `absolute-position.x`） |
+| `nova-ui` `tests/detail_scrape.rs::multi_version_row_keeps_the_scrape_slots_after_the_versions` | 多版本（`sources.len() > 1`）+ 两个纠错按钮的完整焦点槽：`0` 播放、`1..=n` 版本、末尾两个纠错按钮，到头不越界 |
+| `nova-ui` `tests/detail_scrape.rs::arrows_reach_the_scrape_buttons_and_enter_activates_them` | `Enter` 在纠错按钮上**只发那一个回调**：play spy 为空、季菜单不展开 |
+
 ## 异步等待：轮询条件，不睡固定时长
 
 后台任务（图片预取、`begin()` 投递 `OpenReady`）的完成时间取决于机器负载，

@@ -17,7 +17,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Duration;
 
-use common::{init_backend, install_backdrops, series_detail_view};
+use common::{detail_view, init_backend, install_backdrops, series_detail_view};
 use nova_ui::{App, AppWindow, DetailView};
 use slint::ComponentHandle;
 use slint::Model as _;
@@ -263,12 +263,28 @@ fn arrows_reach_the_scrape_buttons_and_enter_activates_them() {
     app.on_detail_scrape_unmatch(move || sink.borrow_mut().push("unmatch"));
     let sink = Rc::clone(&hits);
     app.on_detail_scrape_rematch(move || sink.borrow_mut().push("rematch"));
+    // 反证：Enter 在纠错按钮上只能发它自己的回调——不能顺带起播（整片 / 单集）
+    // 或展开季菜单。
+    let played = Rc::new(RefCell::new(Vec::<String>::new()));
+    let sink = Rc::clone(&played);
+    app.on_play(move |id| sink.borrow_mut().push(id.to_string()));
+    let sink = Rc::clone(&played);
+    app.on_play_episode(move |id| sink.borrow_mut().push(id.to_string()));
 
     assert_eq!(app.focus_index(), 0, "初始焦点在「播放」");
     press(&app, Key::RightArrow);
     assert_eq!(app.focus_index(), 1, "→ 走到「解除匹配」");
     press(&app, Key::Return);
     assert_eq!(hits.borrow().as_slice(), ["unmatch"], "Enter 触发解除匹配");
+    assert!(
+        played.borrow().is_empty(),
+        "Enter 在「解除匹配」上只能解除，不能起播：{:?}",
+        played.borrow()
+    );
+    assert!(
+        !app.ui().get_detail_season_open(),
+        "Enter 在「解除匹配」上不能展开季菜单"
+    );
 
     press(&app, Key::RightArrow);
     assert_eq!(app.focus_index(), 2, "→ 走到「重新自动匹配」");
@@ -413,5 +429,60 @@ fn credits_start_on_the_same_left_edge_as_the_overview() {
     assert!(
         (credits - overview).abs() <= 1.0,
         "署名左沿 {credits} 必须与简介左沿 {overview} 一致（署名块不能自己定宽居中）"
+    );
+}
+
+/// S3b 复审：多版本（`sources.len() > 1`）叠上两个纠错按钮的焦点槽。
+///
+/// 修复前 hero 按钮行的槽位数只按「播放 + 版本」算，两个纠错按钮会与季选择器
+/// 撞槽 / 走不到；这里锁住完整一行：`0` 播放、`1..=n` 版本、最后两个是
+/// 解除匹配 / 重新自动匹配（电影没有季选择器与集行，这一行就是全部焦点）。
+#[test]
+fn multi_version_row_keeps_the_scrape_slots_after_the_versions() {
+    let app = window();
+    let mut view = detail_view();
+    assert_eq!(view.sources.len(), 3, "前提：多版本");
+    view.credit_lines = vec!["简介：TVmaze".to_string()];
+    view.show_unmatch = true;
+    view.show_rematch = true;
+    show(&app, &view, "dune");
+    settle(&app);
+
+    let detail = app.ui().get_detail();
+    assert_eq!(
+        detail.unmatch_index, 4,
+        "播放 0 + 三个版本 1..=3，解除匹配在 4"
+    );
+    assert_eq!(detail.rematch_index, 5);
+    assert_eq!(
+        detail.season_index, 6,
+        "hero 按钮行 6 格（播放 + 3 版本 + 2 纠错）之后才是季选择器"
+    );
+
+    let hits = Rc::new(RefCell::new(Vec::<&'static str>::new()));
+    let sink = Rc::clone(&hits);
+    app.on_detail_scrape_unmatch(move || sink.borrow_mut().push("unmatch"));
+    let sink = Rc::clone(&hits);
+    app.on_detail_scrape_rematch(move || sink.borrow_mut().push("rematch"));
+    let played = Rc::new(RefCell::new(Vec::<String>::new()));
+    let sink = Rc::clone(&played);
+    app.on_play(move |id| sink.borrow_mut().push(id.to_string()));
+
+    assert_eq!(app.focus_index(), 0, "初始焦点在「播放」");
+    for expected in 1..=4 {
+        press(&app, Key::RightArrow);
+        assert_eq!(app.focus_index(), expected, "→ 逐格走到「解除匹配」");
+    }
+    press(&app, Key::Return);
+    assert_eq!(hits.borrow().as_slice(), ["unmatch"]);
+    press(&app, Key::RightArrow);
+    assert_eq!(app.focus_index(), 5, "→ 走到「重新自动匹配」");
+    press(&app, Key::Return);
+    assert_eq!(hits.borrow().as_slice(), ["unmatch", "rematch"]);
+    press(&app, Key::RightArrow);
+    assert_eq!(app.focus_index(), 5, "hero 按钮行 6 格，到头不越界");
+    assert!(
+        played.borrow().is_empty(),
+        "两个纠错按钮上的 Enter 不能起播"
     );
 }
