@@ -177,8 +177,10 @@ TMDB key 只在查询串里，错误类型不含地址，错误文案与日志�
 
 限流与客户端：独立 `reqwest::Client`（rustls + 平台根证书，不共享 provider 的鉴权头），
 User-Agent 固定为 `Nova/<版本> (https://github.com/mengnanquq/nova)`。每来源一个限流器：
-TVmaze ≤2 次/秒、Wikimedia 串行 ≤1 次/秒、TMDB ≤4 次/秒，所有 Wikimedia 请求带 `maxlag=5`；
-429 读 `Retry-After`（上限 2 秒）后退避；超时 15 秒；只对幂等 GET 最多重试 2 次。
+TVmaze ≤2 次/秒、Wikimedia 串行 ≤1 次/秒、TMDB ≤4 次/秒；
+429 读 `Retry-After`：不超过库内上限（默认 2 秒）就等这么久再重试，超过就**立刻**返回
+`RateLimited`（带着服务端给的原始等待时长）由上层退避；超时 15 秒；只对幂等 GET
+最多重试 2 次。
 错误分为 `Network` / `RateLimited` / `NotFound` / `KeyInvalid` / `Decode` 五类（TMDB 的
 `status_code 7` → `KeyInvalid`，`34` → `NotFound`）。
 

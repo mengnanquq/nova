@@ -550,7 +550,7 @@ async fn wikidata_uses_tmdb_property_for_movies_without_imdb() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn retry_after_is_honoured_and_capped() {
+async fn retry_after_beyond_cap_is_returned_immediately() {
     let server = MockServer::start().await;
 
     Mock::given(method("GET"))
@@ -559,7 +559,7 @@ async fn retry_after_is_honoured_and_capped() {
         .with_priority(2)
         .mount(&server)
         .await;
-    // 优先级更高、只生效一次：第一次 429，重试落到上面的 200。
+    // 优先级更高、只生效一次：只该被请求一次。
     Mock::given(method("GET"))
         .and(path("/tvmaze/shows/18"))
         .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "30"))
@@ -574,20 +574,136 @@ async fn retry_after_is_honoured_and_capped() {
         .await;
 
     let started = Instant::now();
+    let error = scraper(&server)
+        .scrape(&ScrapeTarget::show(18))
+        .await
+        .expect_err("Retry-After 超过库内上限时不该在库里等");
+    let elapsed = started.elapsed();
+
+    // `retry_after_cap` = 300ms，30 秒远超过它：原值原样交给调用方。
+    match error {
+        ScrapeError::RateLimited { retry_after, .. } => {
+            assert_eq!(retry_after, Some(Duration::from_secs(30)));
+        }
+        other => panic!("期望 RateLimited，实际 {other:?}"),
+    }
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "不应在库里等 Retry-After，elapsed = {elapsed:?}"
+    );
+    assert_eq!(received(&server).await.len(), 1, "只该发出一次请求");
+}
+
+#[tokio::test]
+async fn retry_after_within_cap_is_retried_in_library() {
+    let server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/tvmaze/shows/18"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(show_json()))
+        .with_priority(2)
+        .mount(&server)
+        .await;
+    // `Retry-After: 0` 在上限（300ms）以内：库内等 0 秒再重试。
+    Mock::given(method("GET"))
+        .and(path("/tvmaze/shows/18"))
+        .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "0"))
+        .with_priority(1)
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/tvmaze/shows/18/episodes"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(episodes_json()))
+        .mount(&server)
+        .await;
+
     let result = scraper(&server)
         .scrape(&ScrapeTarget::show(18))
         .await
-        .expect("重试后应成功");
+        .expect("上限内重试后应成功");
+    assert_eq!(result.source, ScrapeSource::Tvmaze);
+    assert_eq!(received(&server).await.len(), 3, "首次 + 重试 + 单集");
+}
+
+/// `config` 的 `retry_after_cap` 是 300ms，这里要一个能盖住 `Retry-After: 1` 的上限。
+fn config_with_cap(server: &MockServer, cap: Duration) -> ScrapeConfig {
+    ScrapeConfig {
+        retry_after_cap: cap,
+        ..config(server)
+    }
+}
+
+/// 退避时不得持有来源的串行闸门：否则一次 429 会把同来源其它条目的请求全堵住。
+#[tokio::test]
+async fn backoff_does_not_hold_the_serial_gate() {
+    let server = MockServer::start().await;
+
+    // A 的搜索：第一次 429（Retry-After: 1，在上限 2s 内），重试后空结果。
+    Mock::given(method("GET"))
+        .and(path("/wikidata/w/api.php"))
+        .and(query_param("srsearch", "haswbstatement:P345=tt0000001"))
+        .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "1"))
+        .with_priority(1)
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/wikidata/w/api.php"))
+        .and(query_param("srsearch", "haswbstatement:P345=tt0000001"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"query": {"search": []}})))
+        .with_priority(2)
+        .mount(&server)
+        .await;
+    // B 的搜索：直接成功（空结果）。
+    Mock::given(method("GET"))
+        .and(path("/wikidata/w/api.php"))
+        .and(query_param("srsearch", "haswbstatement:P345=tt0000002"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"query": {"search": []}})))
+        .mount(&server)
+        .await;
+
+    let scraper = Scraper::new(config_with_cap(&server, Duration::from_secs(2)))
+        .expect("HTTP 客户端应能构造");
+    let a = ScrapeTarget::movie(ids(Some("tt0000001"), None, None));
+    let b = ScrapeTarget::movie(ids(Some("tt0000002"), None, None));
+
+    let started = Instant::now();
+    let (first, second) = tokio::join!(scraper.scrape(&a), async {
+        // 让 A 先拿到闸门并撞上 429。
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        scraper.scrape(&b).await
+    });
     let elapsed = started.elapsed();
 
-    assert_eq!(result.source, ScrapeSource::Tvmaze);
-    // Retry-After: 30 被 `retry_after_cap` 压到 300ms；没压住就会等 30 秒。
+    assert!(matches!(first, Err(ScrapeError::NotFound { .. })));
+    assert!(matches!(second, Err(ScrapeError::NotFound { .. })));
+    // 串行执行：总耗时约 1s（A 的退避）而不是 2s（A 等完才轮到 B）。
     assert!(
-        elapsed >= Duration::from_millis(250),
-        "elapsed = {elapsed:?}"
+        elapsed < Duration::from_millis(1_800),
+        "退避时闸门应已释放，elapsed = {elapsed:?}"
     );
-    assert!(elapsed < Duration::from_secs(5), "elapsed = {elapsed:?}");
-    assert_eq!(received(&server).await.len(), 3);
+
+    let searches: Vec<String> = received(&server)
+        .await
+        .iter()
+        .filter_map(|request| {
+            request
+                .url
+                .query_pairs()
+                .find(|(key, _)| key == "srsearch")
+                .map(|(_, value)| value.into_owned())
+        })
+        .collect();
+    assert_eq!(
+        searches,
+        vec![
+            "haswbstatement:P345=tt0000001".to_string(),
+            "haswbstatement:P345=tt0000002".to_string(),
+            "haswbstatement:P345=tt0000001".to_string(),
+        ],
+        "B 的请求应插在 A 的退避期间，而不是等 A 重试完"
+    );
 }
 
 #[tokio::test]

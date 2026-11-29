@@ -15,7 +15,8 @@
 //! - 免 key 来源是主线：剧集走 TVmaze，电影走 Wikidata→Wikipedia；TMDB 是可选项，
 //!   没有 key 就完全不参与。
 //! - 每个来源一个限流器（TVmaze ≤2/s、Wikimedia 串行 ≤1/s、TMDB ≤4/s），429 读
-//!   `Retry-After` 并设上限；超时 15 秒；只对幂等 GET 最多重试 2 次。
+//!   `Retry-After`：不超过上限的等一下就重试，超过上限的立刻返回 `RateLimited`
+//!   交给上层退避；超时 15 秒；只对幂等 GET 最多重试 2 次。
 //!
 //! ## 用法
 //!

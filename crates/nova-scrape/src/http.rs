@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Nova contributors
 
-//! 独立的 HTTP 客户端：每来源限流、超时、幂等 GET 重试、429 退避。
+//! 独立的 HTTP 客户端：每来源限流、超时、幂等 GET 重试、429 分流。
 //!
 //! 为什么不用 provider 的客户端：
 //!
@@ -9,7 +9,7 @@
 //! - 两边的重试语义不同：provider 失败会影响界面状态（登录过期），这里只是"补一张图"。
 //!
 //! 所以这里自建 `reqwest::Client`（rustls + 平台根证书，不提供跳过校验的开关），
-//! 每个请求只带固定 UA。地址与查询串不进错误（TMDB 的 key 在查询串里）。
+//! 每个请求只带固定 UA。地址与查询串不进错误（TMDB v3 key 在查询串、v4 令牌在请求头）。
 
 use std::time::{Duration, SystemTime};
 
@@ -51,6 +51,12 @@ fn build_client() -> Result<reqwest::Client, ScrapeError> {
         .map_err(|error| {
             ScrapeError::network(Source::Tvmaze, format!("创建 HTTP 客户端失败：{error}"))
         })
+}
+
+/// 一次发送的结果：`reqwest::Error` 要留着判断能不能重试，不能提前压成文案。
+enum Sent {
+    Response(reqwest::Response),
+    Transport(reqwest::Error),
 }
 
 /// 一个来源的节流装置。
@@ -100,27 +106,43 @@ impl HttpClient {
 
     /// GET 一个 JSON 响应。
     ///
-    /// 只用于幂等 GET：传输错误与 5xx 最多重试 [`MAX_RETRIES`] 次；429 优先按
-    /// `Retry-After` 等待（有上限），等待后仍失败则报 [`ScrapeError::RateLimited`]。
+    /// 只用于幂等 GET：传输错误与 5xx 最多重试 [`MAX_RETRIES`] 次。
+    ///
+    /// 429 的处理按 `retry_after_cap` 分成两种：
+    ///
+    /// - `Retry-After` **不超过**上限：库内等这么久再重试（最多 [`MAX_RETRIES`] 次）；
+    /// - `Retry-After` **超过**上限：**立刻**返回 [`ScrapeError::RateLimited`]（带服务端
+    ///   给的原始 `retry_after`），退避交给调用方——库内等两秒既不够服务端要的时间，
+    ///   又白占一次重试；
+    /// - 没有 `Retry-After`：按指数退避。
+    ///
+    /// 等待期间不持有本来源的串行闸门与限流槽位：一次退避不该卡住同来源的其它请求。
     pub(crate) async fn get_json(&self, source: Source, url: Url) -> Result<Value, ScrapeError> {
         let paced = self.paced(source);
-        let _serial: Option<SemaphorePermit<'_>> = match &paced.serial {
-            Some(semaphore) => Some(
-                semaphore
-                    .acquire()
-                    .await
-                    .map_err(|_| ScrapeError::network(source, "并发闸门已关闭"))?,
-            ),
-            None => None,
-        };
-
         let mut attempt: u32 = 0;
         loop {
-            paced.limiter.acquire().await;
+            // 串行闸门与限流槽位只覆盖“发这一次请求”，出了这个块就释放——
+            // 退避的 sleep 必须在释放之后，否则一次 429 会把同来源的请求全堵住。
+            let sent = {
+                let _serial: Option<SemaphorePermit<'_>> = match &paced.serial {
+                    Some(semaphore) => Some(
+                        semaphore
+                            .acquire()
+                            .await
+                            .map_err(|_| ScrapeError::network(source, "并发闸门已关闭"))?,
+                    ),
+                    None => None,
+                };
+                paced.limiter.acquire().await;
+                match self.client.get(url.clone()).send().await {
+                    Ok(response) => Sent::Response(response),
+                    Err(error) => Sent::Transport(error),
+                }
+            };
 
-            let response = match self.client.get(url.clone()).send().await {
-                Ok(response) => response,
-                Err(error) => {
+            let response = match sent {
+                Sent::Response(response) => response,
+                Sent::Transport(error) => {
                     if is_retryable_transport(&error) && attempt < MAX_RETRIES {
                         attempt += 1;
                         sleep(backoff(attempt)).await;
@@ -139,11 +161,28 @@ impl HttpClient {
                     .and_then(|value| value.to_str().ok())
                     .and_then(|value| parse_retry_after(value, SystemTime::now()));
 
+                // 服务端要的等待超过上限：不在库里等（等不够，还会白占一次重试），
+                // 直接把原值交出去，由上层按自己的节奏退避。
+                if retry_after.is_some_and(|wait| wait > self.retry_after_cap) {
+                    tracing::debug!(
+                        source = source.as_str(),
+                        "Retry-After 超过库内上限，交给调用方退避"
+                    );
+                    return Err(ScrapeError::RateLimited {
+                        origin: source,
+                        retry_after,
+                    });
+                }
+
                 if attempt < MAX_RETRIES {
                     attempt += 1;
-                    let wait = retry_after
-                        .unwrap_or_else(|| backoff(attempt))
-                        .min(self.retry_after_cap.max(Duration::from_millis(1)));
+                    let wait = match retry_after {
+                        // 已经确认不超过上限。
+                        Some(wait) => wait,
+                        None => {
+                            backoff(attempt).min(self.retry_after_cap.max(Duration::from_millis(1)))
+                        }
+                    };
                     tracing::debug!(
                         source = source.as_str(),
                         wait_ms = wait.as_millis(),

@@ -110,7 +110,8 @@ pub struct ScrapeConfig {
     pub fetch_series_backdrop: bool,
     /// 限流参数。
     pub rate_limits: RateLimits,
-    /// `Retry-After` 的等待上限（超过就按上限等，不挂在那里一分钟）。
+    /// `Retry-After` 的库内等待上限：超过它就不在库里等，直接返回
+    /// [`ScrapeError::RateLimited`](crate::ScrapeError::RateLimited)，交给调用方退避。
     pub retry_after_cap: Duration,
 }
 
@@ -162,7 +163,9 @@ impl std::fmt::Debug for ScrapeConfig {
     }
 }
 
-/// `Retry-After` 的等待上限：2 秒。
+/// `Retry-After` 的库内等待上限：2 秒。
 ///
-/// 界面上等不起一分钟；超过上限就按上限等，仍然失败就交给调用方退避。
+/// 界面上等不起一分钟；超过上限的等待**不**在库里做——库里等两秒既不够服务端要的
+/// 时间，又白占一次重试，所以直接返回 `RateLimited{retry_after}` 让上层按自己的节奏
+/// 退避（服务端给的原始值一点不少地带出去）。
 pub const DEFAULT_RETRY_AFTER_CAP: Duration = Duration::from_secs(2);
