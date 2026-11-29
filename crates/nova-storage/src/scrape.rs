@@ -134,6 +134,9 @@ const RETRY_BACKOFF_SECONDS: [i64; 4] = [60 * 60, 6 * 60 * 60, 24 * 60 * 60, 7 *
 /// `no_match` 之后固定等待 30 天（秒）。
 const NO_MATCH_RETRY_SECONDS: i64 = 30 * 24 * 60 * 60;
 
+/// 服务端 `Retry-After` 最多采信 30 天（秒）。
+const MAX_RETRY_AFTER_SECONDS: i64 = NO_MATCH_RETRY_SECONDS;
+
 /// 一个条目在一个来源上的刮削结果。
 ///
 /// 对应 `scrape_cache` 的一行，但**不含** `server_id` / `item_id`：主键由调用
@@ -364,6 +367,9 @@ impl Database {
     /// `retry_after_seconds` 来自 429 的 `Retry-After`：`next_retry_at` 取
     /// `max(退避表, now + retry_after)`。服务端说「两小时后再来」时，退避表先排到
     /// 一小时没有意义——那次请求注定还是 429。`None` 时与上面完全一致。
+    ///
+    /// `retry_after` 封顶 [`MAX_RETRY_AFTER_SECONDS`]（30 天，与 `no_match` 相同）：
+    /// 服务端给一个离谱的大数时不能让条目永远不再重试。
     pub fn record_scrape_failure_with_retry(
         &self,
         server_id: &ServerId,
@@ -396,7 +402,8 @@ impl Database {
         let delay = kind.retry_delay_seconds(fail_count);
         let retry_after = retry_after_seconds
             .map(|seconds| i64::try_from(seconds).unwrap_or(i64::MAX))
-            .unwrap_or(0);
+            .unwrap_or(0)
+            .min(MAX_RETRY_AFTER_SECONDS);
         let next_retry_at = now.saturating_add(delay.max(retry_after));
         let written = tx.execute(
             schema::SQL_UPSERT_SCRAPE_FAILURE,

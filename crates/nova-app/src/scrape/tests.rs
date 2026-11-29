@@ -782,6 +782,36 @@ async fn rate_limited_retry_after_extends_the_backoff() {
 }
 
 #[tokio::test]
+async fn absurd_retry_after_is_capped_at_thirty_days() {
+    let mock = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/wikidata/w/api.php"))
+        .and(query_param("list", "search"))
+        .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "1000000000000"))
+        .mount(&mock)
+        .await;
+    let dir = tempfile::tempdir().expect("临时目录");
+    let series = scrape_series();
+    let db = Arc::new(database(dir.path(), std::slice::from_ref(&series)));
+    let settings = settings_for(&mock.uri());
+    let now = 1_000_000;
+    let _ = scrape_item(&db, &server_id(), &series, &settings, now, false).await;
+
+    let rows = db
+        .scrape_rows(&server_id(), &ItemId::new("67044"))
+        .expect("读行");
+    let wikipedia = rows
+        .iter()
+        .find(|row| row.source == ScrapeSource::Wikipedia)
+        .expect("Wikipedia 错误行");
+    assert_eq!(
+        wikipedia.next_retry_at,
+        Some(now + 30 * 24 * 60 * 60),
+        "离谱的 Retry-After 不能让条目永远不再重试"
+    );
+}
+
+#[tokio::test]
 async fn failure_records_backoff_and_retries_later() {
     let mock = MockServer::start().await;
     // Wikidata 一律 404：电影（只有 imdb，没有 key）会回退到维基并失败。

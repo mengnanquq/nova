@@ -3912,7 +3912,13 @@ fn runtime_for_scrape_purge(runtime: &Handle, local: Arc<Local>) {
         let mut ticker = tokio::time::interval(std::time::Duration::from_secs(24 * 60 * 60));
         loop {
             ticker.tick().await;
-            purge_expired_tmdb_scrape(&local);
+            // 同步 SQLite + 删文件：放到阻塞线程池，不占 tokio worker。
+            let local = Arc::clone(&local);
+            if let Err(error) =
+                tokio::task::spawn_blocking(move || purge_expired_tmdb_scrape(&local)).await
+            {
+                tracing::warn!(%error, "每日清理任务异常结束");
+            }
         }
     });
 }

@@ -1119,14 +1119,14 @@ pub fn purge(
     for (server, item, row) in &rows {
         for key in row_image_keys(row) {
             // `ImageCache::remove` 先删文件、再删索引：删文件失败时索引还在，
-            // 不会留下「磁盘上有孤儿文件、索引里查不到」的状态；这里只记日志，
-            // 下一次清理 / LRU 淘汰还会再试。
+            // 不会留下「磁盘上有孤儿文件、索引里查不到」的状态；这里只记日志。
+            // 随后刮削行照样删除（条款优先），这份文件之后由图片缓存的 LRU 淘汰回收。
             if let Err(error) = cache.remove(&key) {
                 tracing::warn!(
                     %error,
                     server = server.as_str(),
                     item = item.as_str(),
-                    "删除刮削图片缓存失败（保留索引，下次再试）"
+                    "删除刮削图片缓存失败（保留索引，交给 LRU 淘汰）"
                 );
             }
         }

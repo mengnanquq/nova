@@ -269,8 +269,8 @@ TVmaze ≤2 次/秒、Wikimedia 串行 ≤1 次/秒、TMDB ≤4 次/秒；
   以前只拿最终结果，TVmaze 的失败被 Wikipedia 盖掉，它永远没有退避行、每次打开都重来。
 - **失败只写退避行，不推消息**：`NotFound` / `NoMatch` → `no_match`（30 天），其余
   （含 `RateLimited`）→ `error`（1h → 6h → 24h → 7d）。429 带 `Retry-After` 时
-  `next_retry_at = max(退避表, now + Retry-After)`（存储层
-  `record_scrape_failure_with_retry`）。成功写 `status = ok`、`fetched_at = now`；
+  `next_retry_at = max(退避表, now + min(Retry-After, 30 天))`（存储层
+  `record_scrape_failure_with_retry`；封顶防止离谱的大数让条目永不重试）。成功写 `status = ok`、`fetched_at = now`；
   已被解除匹配的写入被 SQL 层跳过，界面不重建。
 - 结果落地走 `UiMessage::Scrape` → `Shell::apply_scrape`：详情页重贴（保留选中季），列表页
   按当前路由重建；代次 / 路由不匹配的晚到结果丢弃并打一条 debug 日志。
