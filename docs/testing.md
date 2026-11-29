@@ -146,7 +146,7 @@ CI 的 `tmdb-live` job 只在 master 的 push 上运行，从 GitHub environment
 真机上的 key 全链路（填非法 key → 假 key → 删 key 清 TMDB 行）用副本 +
 `NOVA_CREDENTIALS=memory` 走两段式流程，见「真机测试用真实数据」。
 
-## 详情页刮削纠错与署名（S3b 复审）
+## 详情页刮削纠错与署名
 
 | 用例 | 钉住什么 |
 |---|---|

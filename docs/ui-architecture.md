@@ -780,8 +780,7 @@ hero 按钮行只剩「更多信息」；`pages::app` 的 `hero_slots` 随之变
   `This application uses TMDB and the TMDB APIs but is not endorsed, certified, or otherwise approved by TMDB.`
   （与设置页「数据来源与许可」区共用同一段文字）。渲染顺序与来源判断只有
   `Overlay::credits` 一份实现，界面不拼署名；布局跟 `overview-wrap` 同一写法：
-  **整块不定宽**，每行 `width: parent.width`，左沿与简介 / 标题对齐（S3b 复审：
-  内层布局曾写死 `width: 697px`，1280 宽窗口下被居中到左沿 291.5px，与简介的 152px 错开）；
+  **整块不定宽**，每行 `width: parent.width`，左沿与简介 / 标题对齐（给内层布局定宽会被居中）；
 - **带来源页的行可点击**：`url` 非空的那几行（TVmaze / 维基 / TMDB 的条目页）整行挂
   `TouchArea` 并登记成 `detail.credit.N`（`kind: "button"`，`label` 是那一行文字），
   点击只把 URL 交给上层；notice 行没有 `url`，是纯文字、不登记。这些目标**不进键盘
