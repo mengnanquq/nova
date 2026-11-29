@@ -196,6 +196,24 @@ struct SettingsKeyOutcome {
     outcome: crate::settings::KeyOutcome,
 }
 
+/// `spawn_blocking` 的 join 失败：只带错误文案，**不动**已有的 key 缓存。
+///
+/// 以前这里写死 `key: None`，一次 join 失败就把内存里的 key 抹掉了（刮削随即停用，
+/// 设置页却还显示「已保存」）。`keep` 是发起请求时的那份 key：保存失败仍是旧 key，
+/// 删除没有旧 key（删掉的意图优先）。
+fn key_task_failed(
+    keep: Option<SecretString>,
+    action: &str,
+    error: &str,
+) -> crate::settings::KeyOutcome {
+    crate::settings::KeyOutcome {
+        key: keep,
+        purged_tmdb_rows: 0,
+        key_saved: false,
+        error: Some(format!("{action} key 的后台任务失败：{error}")),
+    }
+}
+
 /// 挂起的一次窗口自截。
 ///
 /// 有显示器时合成器每帧都回调，`wait` 还没到期就先用 `glReadPixels` 回读窗口真实
@@ -3343,6 +3361,8 @@ impl Shell {
         }
         let write_seq = self.local.begin_key_write();
         let previous = self.local.tmdb_key().map(SecretString::new);
+        // join 失败的分支要保留旧 key（`previous` 本身被 move 进后台任务）。
+        let keep = previous.clone();
         let secret = SecretString::new(raw.trim());
         let local = Arc::clone(&self.local);
         let channel = Arc::clone(&self.channel);
@@ -3365,12 +3385,7 @@ impl Shell {
             let outcome = match result {
                 Ok(Some(outcome)) => outcome,
                 Ok(None) => return,
-                Err(error) => crate::settings::KeyOutcome {
-                    key: None,
-                    purged_tmdb_rows: 0,
-                    key_saved: false,
-                    error: Some(format!("保存 key 的后台任务失败：{error}")),
-                },
+                Err(error) => key_task_failed(keep, "保存", &error.to_string()),
             };
             channel.post(UiMessage::SettingsKey(Box::new(SettingsKeyOutcome {
                 write_seq,
@@ -3401,12 +3416,7 @@ impl Shell {
             let outcome = match result {
                 Ok(Some(outcome)) => outcome,
                 Ok(None) => return,
-                Err(error) => crate::settings::KeyOutcome {
-                    key: None,
-                    purged_tmdb_rows: 0,
-                    key_saved: false,
-                    error: Some(format!("删除 key 的后台任务失败：{error}")),
-                },
+                Err(error) => key_task_failed(None, "删除", &error.to_string()),
             };
             channel.post(UiMessage::SettingsKey(Box::new(SettingsKeyOutcome {
                 write_seq,
@@ -5178,8 +5188,8 @@ mod tests {
     use super::{ImageScope, accept_detail, sweep_with_audio_guard};
     use super::{LibraryView, Route, Status, online_provider, recovered_session};
     use super::{
-        PlayerAudio, accept_search_result, debounce_still_current, refresh_library_target,
-        sweep_preserving_audio,
+        PlayerAudio, accept_search_result, debounce_still_current, key_task_failed,
+        refresh_library_target, sweep_preserving_audio,
     };
     use std::cell::RefCell;
     use std::rc::Rc;
@@ -9208,5 +9218,28 @@ mod tests {
         assert_eq!(others.len(), 1, "非图片消息保持原样");
         assert_eq!(images[0].0, ImageKey::poster("p0"));
         assert_eq!(images[4].0, ImageKey::poster("p4"));
+    }
+
+    /// `spawn_blocking` 的 join 失败时**保留**原来的 key：一次任务失败不能把内存里
+    /// 的 key 抹掉（以前这里写死 `key: None`，刮削随即停用，设置页却还显示「已保存」）。
+    #[test]
+    fn key_task_join_failure_keeps_the_previous_key() {
+        let previous = nova_secrets::SecretString::new("0123456789abcdef0123456789abcdef");
+        let outcome = key_task_failed(Some(previous), "保存", "task panicked");
+        let key = outcome.key.expect("失败时仍是旧 key");
+        assert_eq!(key.expose(), "0123456789abcdef0123456789abcdef");
+        assert!(!outcome.key_saved, "join 失败不算保存成功（不清空输入框）");
+        assert_eq!(outcome.purged_tmdb_rows, 0);
+        let error = outcome.error.expect("要有错误文案");
+        assert!(error.contains("保存 key 的后台任务失败"), "{error}");
+        assert!(
+            !error.contains("0123456789"),
+            "错误文案里不能有明文：{error}"
+        );
+
+        // 删除路径没有「旧 key」可留：失败时保持「已删除」的意图。
+        let outcome = key_task_failed(None, "删除", "task panicked");
+        assert!(outcome.key.is_none());
+        assert!(!outcome.key_saved);
     }
 }

@@ -211,20 +211,29 @@ pub fn external_url_allowed(raw: &str) -> Option<String> {
     allowed.then(|| parsed.to_string())
 }
 
-/// 打开外部链接：`xdg-open` + `spawn`，**不等待**子进程；失败只记 `warn`。
+/// 打开外部链接：`xdg-open` + `spawn`，**不阻塞 UI 线程**；失败只记 `warn`。
+///
+/// `spawn` 之后立刻起一个线程 `wait`，把退出码收走：不 wait 的子进程退出后会变成
+/// 僵尸进程（设置页的许可链接会被反复点开，僵尸会一直攒着）。
 ///
 /// 不在白名单里的地址直接拒绝（一次进程都不 spawn）。返回是否真的发起了打开。
 pub fn open_external(raw: &str) -> bool {
     open_external_with(raw, |url| {
-        std::process::Command::new("xdg-open")
-            .arg(url)
-            .spawn()
-            .map(|_child| ())
+        let mut child = std::process::Command::new("xdg-open").arg(url).spawn()?;
+        std::thread::spawn(move || {
+            if let Err(error) = child.wait() {
+                tracing::warn!(%error, "回收 xdg-open 子进程失败");
+            }
+        });
+        Ok(())
     })
 }
 
 /// 可注入 opener 的版本：测试只记录调用，CI 不会真的拉起浏览器。
-pub fn open_external_with<F>(raw: &str, opener: F) -> bool
+///
+/// **私有**（`open_external` 是本模块唯一的对外入口）：不给集成测试 / 其他模块留
+/// 一个“可以替换掉真正打开逻辑”的公共 API，注入能力只服务本文件的单测。
+fn open_external_with<F>(raw: &str, opener: F) -> bool
 where
     F: FnOnce(&str) -> std::io::Result<()>,
 {
@@ -646,6 +655,23 @@ mod tests {
             }
         }
         out
+    }
+
+    /// 白名单的拒绝用例：IP 地址与 `xn--` 同形域都不是白名单域。
+    #[test]
+    fn allowlist_rejects_ip_literals_and_punycode_lookalikes() {
+        for url in [
+            // IP 地址（不是域名，白名单里只有域）。
+            "https://1.2.3.4/",
+            "https://1.2.3.4/themoviedb.org",
+            // `xn--` 同形域：显式 punycode。
+            "https://www.xn--themmdb-9ya.org/",
+            "https://xn--themoviedb-org-4ta.com/",
+            // IDN 写法：`url` 会把它规范成 `xn--` 形式，白名单里没有这条。
+            "https://www.themovédb.org/",
+        ] {
+            assert!(external_url_allowed(url).is_none(), "应当拒绝：{url}");
+        }
     }
 
     /// §9-9：调试快照里永远没有 key 明文。

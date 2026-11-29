@@ -377,7 +377,9 @@ key 状态、凭证后端、焦点槽与两段错误文案（见 `docs/debugging
    （v4 读取令牌 `eyJ…` / v3 32 位十六进制），不通过就只在 key 区显示错误。
 3. **删 / 换 key 清 TMDB 缓存**：删除、或者换成**不同**的 key 时清掉全部 TMDB 刮削行
    （连同图片文件）；换回同一个 key 不清。写密钥环、清缓存都在后台，结果经
-   `UiMessage::SettingsKey` 回主线程，按 `Local::begin_key_write` 的序号丢弃乱序旧结果。
+   `UiMessage::SettingsKey` 回主线程，按 `Local::begin_key_write` 的序号丢弃乱序旧结果；
+   `spawn_blocking` 的 join 失败时**保留**原来的 key（`ui.rs` 的 `key_task_failed`），
+   一次任务失败不能把内存里的 key 抹掉。
 4. **输入框只在保存成功后才清空**：保存回调只把明文交出去一次，结果回来之前输入内容
    留着——形状校验失败（`validate_tmdb_key`）与写密钥环失败都保留输入框内容、只在 key
    区显示错误，用户改一个字符就能重试。写进密钥环之后由 `nova-app` 调
@@ -401,14 +403,18 @@ key 状态、凭证后端、焦点槽与两段错误文案（见 `docs/debugging
 - host 必须**等于**白名单域或是它的子域：`evil-themoviedb.org`（不是
   `.themoviedb.org` 的后缀）与 `themoviedb.org.evil.com` 都拒绝。
 
-打开方式是 `xdg-open` + `spawn`（不等待子进程、失败只 `warn`），不引入新 crate。
+打开方式是 `xdg-open` + `spawn`（不阻塞 UI 线程，失败只 `warn`），`spawn` 之后立刻
+起一个线程 `wait` 回收子进程（不 wait 的 xdg-open 退出后会变成僵尸），不引入新 crate。
 链接的目标 id 是 `settings.credit.N` / `detail.credit.N`，都按前缀进
 `SWEEP_NEVER_CLICK_PREFIXES`（扫描不该给人开浏览器窗口）。
 
 键盘可达性：**设置页**的许可链接各占一个焦点槽（`5` 起，见上文设置页的槽表），
 `Enter` 与鼠标点击走同一条回调；**详情页**的署名行仍只有鼠标能点（它们不进焦点槽，
-不是操作详情页所必需的入口）。测试用注入的 opener
-（`open_external_with`）只记录调用，CI 不会真的拉起浏览器。
+不是操作详情页所必需的入口）。测试用注入的 opener（`open_external_with`，私有的
+单测入口，只记录调用）验证「只触发 opener」，CI 不会真的拉起浏览器。
+
+白名单的拒绝用例还有两类同形 / 伪装地址：IP 字面量（`https://1.2.3.4/`）与 `xn--`
+同形域（显式 punycode 和 `url` 规范化出来的 IDN 都算）。
 
 详情页没有顶栏（页内就是 hero + 按钮行 + 选集面板），它的按钮行、季选择器与每一集
 都在内容层的扁平焦点里，`↑` 仍是行间上移。焦点行依次是：**hero 按钮行**（有播放入口时

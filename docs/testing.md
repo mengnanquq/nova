@@ -123,8 +123,10 @@ CI 的 `tmdb-live` job 只在 master 的 push 上运行，从 GitHub environment
 | `nova-app` `settings::tests::memory_credentials_mode_reports_not_persistent` | `NOVA_CREDENTIALS=memory` 时状态行写明「本次运行内有效」并带上 `credential_note` 原文 |
 | `nova-app` `settings::tests::key_status_quotes_the_credential_note_and_speaks_in_settings_terms` | 退化时状态行 = 设置页语义（「重启后需要重新填写」）+ note 原文；不出现「重新登录」 |
 | `nova-app` `settings::tests::settings_copy_never_contains_markdown_backticks` | 设置页的全部可见文案（`.slint` 字符串字面量 + 常量 + 运行期拼出来的错误）里没有反引号 / 代码块 |
+| `nova-app` `ui::tests::key_task_join_failure_keeps_the_previous_key` | `spawn_blocking` 的 join 失败时保留原来的 key（`key_saved == false`，错误里没有明文） |
 | `nova-app` `settings::tests::debug_json_never_prints_the_key` | 调试快照里永远没有 key 明文（只有 `tmdb_key_set` / `tmdb_rows` / 凭证后端口径 / 许可链接） |
 | `nova-app` `settings::tests::external_urls_are_limited_to_https_on_allowlisted_hosts` | 白名单：`http`、带 userinfo、`evil-themoviedb.org`、`themoviedb.org.evil.com` 全部拒绝；白名单域与其子域放行 |
+| `nova-app` `settings::tests::allowlist_rejects_ip_literals_and_punycode_lookalikes` | IP 字面量（`https://1.2.3.4/`）与 `xn--` 同形域（显式 punycode / IDN 规范化）都拒绝 |
 | `nova-app` `settings::tests::open_external_uses_the_injected_opener_and_skips_rejected_urls` | 注入的 opener：只记录调用、被拒的 URL 一次都不打开、opener 失败只记 warn |
 | `nova-ui` `tests/settings_page.rs::arrows_walk_the_settings_rows_and_enter_activates_each` | 固定槽位 `0..4`，不存在的槽被跳过；`Enter` 各触发**恰好一次**回调 |
 | `nova-ui` `tests/settings_page.rs::save_and_delete_buttons_follow_the_input_and_the_saved_key` | 「保存」只在输入非空时出现、「删除 key」只在已保存时出现（目标清单） |
