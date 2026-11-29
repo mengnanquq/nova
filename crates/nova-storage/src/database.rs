@@ -168,6 +168,10 @@ fn migrate(conn: &mut Connection, path: Option<&Path>) -> Result<()> {
         tx.execute_batch(schema::MIGRATION_V4)
             .map_err(|source| StorageError::Migrate { from, to, source })?;
     }
+    if from < 5 {
+        tx.execute_batch(schema::MIGRATION_V5)
+            .map_err(|source| StorageError::Migrate { from, to, source })?;
+    }
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)
         .map_err(|source| StorageError::Migrate { from, to, source })?;
     tx.commit()
@@ -599,5 +603,153 @@ mod tests {
             .map(|library| library.id.as_str())
             .collect();
         assert_eq!(ids, vec!["lib-a", "lib-b"]);
+    }
+
+    /// v4 旧库升到 v5：原数据一条不丢，两张刷削表建出来且为空、可写；重复打开幂等。
+    ///
+    /// 迁移前（`SCHEMA_VERSION == 4`）：`scrape_cache` / `scrape_dismissed` 不存在，
+    /// 下面的读 / 写都会直接报错。
+    #[test]
+    fn v4_database_is_upgraded_to_v5_and_gets_scrape_tables() {
+        use crate::{ScrapeRow, ScrapeSource, ScrapeStatus};
+
+        let dir = tempfile::tempdir().expect("临时目录");
+        let path = dir.path().join("nova.db");
+        let item = MediaItem {
+            parent_index_number: None,
+            id: ItemId::new("m1"),
+            kind: MediaKind::Movie,
+            title: "旧库里的电影".to_owned(),
+            sort_title: "旧库里的电影".to_owned(),
+            original_title: None,
+            year: Some(2001),
+            overview: None,
+            genres: Vec::new(),
+            runtime: None,
+            parent_id: Some(ItemId::new("lib-old")),
+            index_number: None,
+            index_number_end: None,
+            child_count: None,
+            images: ImageSet::default(),
+            user_data: UserData::default(),
+            provider_ids: ProviderIds::default(),
+        };
+        {
+            let conn = Connection::open(&path).expect("建旧库");
+            for migration in [
+                schema::MIGRATION_V1,
+                schema::MIGRATION_V2,
+                schema::MIGRATION_V3,
+                schema::MIGRATION_V4,
+            ] {
+                conn.execute_batch(migration).expect("建 v4");
+            }
+            conn.pragma_update(None, "user_version", 4_i64)
+                .expect("标记 v4");
+            conn.execute(
+                schema::SQL_UPSERT_SERVER,
+                params![
+                    "srv-old",
+                    codec::enum_to_text(&nova_core::ServerKind::Jellyfin).expect("服务器类型文本"),
+                    "旧服务器",
+                    "http://127.0.0.1:8096",
+                    Option::<String>::None,
+                    Option::<String>::None,
+                    "{\"state\":\"unauthorized\"}",
+                    "zh-CN",
+                    1_i64,
+                ],
+            )
+            .expect("写服务器");
+            conn.execute(
+                schema::SQL_UPSERT_ITEM,
+                params![
+                    "srv-old",
+                    "m1",
+                    codec::enum_to_text(&MediaKind::Movie).expect("枚举文本"),
+                    item.title.as_str(),
+                    item.sort_key(),
+                    item.year.map(i64::from),
+                    Option::<i64>::None,
+                    "lib-old",
+                    Option::<i64>::None,
+                    0_i64,
+                    0_i64,
+                    codec::encode(&item).expect("payload"),
+                    10_i64,
+                ],
+            )
+            .expect("写条目");
+            conn.execute(
+                schema::SQL_INSERT_LIBRARY,
+                params![
+                    "srv-old", "lib-old", "电影", "movie", "movies", 1_i64, 0_i64
+                ],
+            )
+            .expect("写媒体库");
+        }
+
+        let server_id = ServerId::new("srv-old");
+        let item_id = ItemId::new("m1");
+        let db = Database::open(&path).expect("打开旧库并升级");
+        assert_eq!(db.schema_version().expect("读版本"), 5);
+        // 旧数据都在。
+        assert_eq!(db.item_count(&server_id).expect("条目数"), 1);
+        assert_eq!(db.libraries(&server_id).expect("读媒体库").len(), 1);
+        assert_eq!(
+            db.item(&server_id, &item_id)
+                .expect("读条目")
+                .expect("条目还在")
+                .title,
+            "旧库里的电影"
+        );
+        // 新表建好了：读是空的、也没被解除匹配。
+        assert!(
+            db.scrape_rows(&server_id, &item_id)
+                .expect("读刷削行")
+                .is_empty(),
+            "升级出来的 scrape_cache 应当为空"
+        );
+        assert!(!db.is_dismissed(&server_id, &item_id).expect("读解除标记"));
+        assert!(
+            db.due_for_scrape(&server_id, &item_id, ScrapeSource::TvMaze, 100)
+                .expect("查询是否到期"),
+            "没有行时应当到期"
+        );
+        // 新表可写。
+        db.upsert_scrape_row(
+            &server_id,
+            &item_id,
+            &ScrapeRow {
+                source: ScrapeSource::Wikipedia,
+                external_id: Some("Q1".to_owned()),
+                status: ScrapeStatus::Ok,
+                overview: Some("简介".to_owned()),
+                overview_lang: Some("zh".to_owned()),
+                poster_url: None,
+                poster_credit: None,
+                backdrop_url: None,
+                backdrop_credit: None,
+                page_url: Some("https://zh.wikipedia.org/wiki/Q1".to_owned()),
+                episodes: None,
+                fetched_at: 100,
+                fail_count: 0,
+                next_retry_at: None,
+            },
+        )
+        .expect("写刷削行");
+
+        // 再次打开幂等：版本不回退、数据不变。
+        drop(db);
+        let db = Database::open(&path).expect("再次打开");
+        assert_eq!(db.schema_version().expect("读版本"), 5);
+        assert_eq!(db.item_count(&server_id).expect("条目数"), 1);
+        assert_eq!(
+            db.scrape_rows(&server_id, &item_id)
+                .expect("读刷削行")
+                .len(),
+            1,
+            "重复打开不能丢刷削行"
+        );
     }
 }

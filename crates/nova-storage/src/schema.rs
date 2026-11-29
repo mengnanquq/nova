@@ -10,7 +10,7 @@
 //! - 本模块的语句都是静态字面量，不存在运行期拼装。
 
 /// 当前 schema 版本，写入 `PRAGMA user_version`。
-pub(crate) const SCHEMA_VERSION: i64 = 4;
+pub(crate) const SCHEMA_VERSION: i64 = 5;
 
 /// `preferences` 表里 [`nova_core::UserPreferences`] 的键名。
 pub(crate) const PREFERENCES_KEY: &str = "user_preferences";
@@ -141,7 +141,8 @@ FROM servers
 WHERE id = ?1
 ";
 
-/// 删除服务器（`items` / `sources` / `sync_state` 由外键级联）。
+/// 删除服务器（`items` / `sources` / `sync_state` / `libraries` /
+/// `scrape_cache` / `scrape_dismissed` 由外键级联）。
 pub(crate) const SQL_DELETE_SERVER: &str = "DELETE FROM servers WHERE id = ?1";
 
 // ---------------------------------------------------------------------------
@@ -474,6 +475,56 @@ UPDATE libraries SET position = (
 );
 ";
 
+/// v5：客户端刷削缓存与「解除匹配」标记。
+///
+/// 服务端没给海报 / 简介 / 剧照时，Nova 自己（按外部 id）去 TVmaze / Wikipedia /
+/// TMDB 查。结果只用于本地显示，不写回服务端。
+///
+/// `scrape_cache` 每个**条目 × 来源**一行：
+///
+/// - `source` 取 `tvmaze` / `wikipedia` / `tmdb`（枚举文本列，与 `items.kind` 同一编码）；
+/// - `status` 取 `ok` / `no_match` / `error`，`fail_count` + `next_retry_at` 只服务于退避；
+/// - `poster_credit` / `backdrop_credit` / `episodes` 是 JSON 文本列（可为 NULL）：
+///   署名字段与「（季,集）→ 剧照」的结构由 `nova-scrape` 定义，本层只原样存取；
+/// - `page_url` 是署名要链回的来源页面。
+///
+/// `scrape_dismissed` 是用户「解除匹配」的标记：有标记的条目不再显示刷削结果、
+/// 也不再发请求；「重新自动匹配」清掉它。两者都挂 `items(server_id, id)` 外键，
+/// 删条目 / 删服务器时级联删除（`prune_unreachable` 走的就是 `delete_items`）。
+///
+/// 与 `mylist` 不同：这两个表存的都是可重建的缓存（重新刷削即可取回），
+/// 所以跟条目一起删是正确行为。
+pub(crate) const MIGRATION_V5: &str = "
+CREATE TABLE scrape_cache (
+    server_id       TEXT    NOT NULL,
+    item_id         TEXT    NOT NULL,
+    source          TEXT    NOT NULL,
+    external_id     TEXT,
+    status          TEXT    NOT NULL,
+    overview        TEXT,
+    overview_lang   TEXT,
+    poster_url      TEXT,
+    poster_credit   TEXT,
+    backdrop_url    TEXT,
+    backdrop_credit TEXT,
+    page_url        TEXT,
+    episodes        TEXT,
+    fetched_at      INTEGER NOT NULL,
+    fail_count      INTEGER NOT NULL DEFAULT 0,
+    next_retry_at   INTEGER,
+    PRIMARY KEY (server_id, item_id, source),
+    FOREIGN KEY (server_id, item_id) REFERENCES items(server_id, id) ON DELETE CASCADE
+);
+
+CREATE TABLE scrape_dismissed (
+    server_id    TEXT    NOT NULL,
+    item_id      TEXT    NOT NULL,
+    dismissed_at INTEGER NOT NULL,
+    PRIMARY KEY (server_id, item_id),
+    FOREIGN KEY (server_id, item_id) REFERENCES items(server_id, id) ON DELETE CASCADE
+);
+";
+
 // ---------------------------------------------------------------------------
 // libraries
 // ---------------------------------------------------------------------------
@@ -498,6 +549,94 @@ pub(crate) const SQL_SELECT_LIBRARIES: &str = "
 SELECT id, name, kind, collection_type, item_count FROM libraries
 WHERE server_id = ?1
 ORDER BY position, name COLLATE NOCASE, id
+";
+
+// ---------------------------------------------------------------------------
+// scrape_cache / scrape_dismissed
+// ---------------------------------------------------------------------------
+
+/// 写入一条刷削结果（同一条目同一来源只保留一行）。
+///
+/// 成功拉取后调用：`fail_count` 与 `next_retry_at` 由调用方按行里的值重置。
+pub(crate) const SQL_UPSERT_SCRAPE_ROW: &str = "
+INSERT INTO scrape_cache (
+    server_id, item_id, source, external_id, status, overview, overview_lang,
+    poster_url, poster_credit, backdrop_url, backdrop_credit, page_url, episodes,
+    fetched_at, fail_count, next_retry_at
+) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+ON CONFLICT(server_id, item_id, source) DO UPDATE SET
+    external_id     = excluded.external_id,
+    status          = excluded.status,
+    overview        = excluded.overview,
+    overview_lang   = excluded.overview_lang,
+    poster_url      = excluded.poster_url,
+    poster_credit   = excluded.poster_credit,
+    backdrop_url    = excluded.backdrop_url,
+    backdrop_credit = excluded.backdrop_credit,
+    page_url        = excluded.page_url,
+    episodes        = excluded.episodes,
+    fetched_at      = excluded.fetched_at,
+    fail_count      = excluded.fail_count,
+    next_retry_at   = excluded.next_retry_at
+";
+
+/// 读一条条目的全部来源（按 `source` 排序，结果稳定）。
+pub(crate) const SQL_SELECT_SCRAPE_ROWS: &str = "
+SELECT source, external_id, status, overview, overview_lang, poster_url, poster_credit,
+       backdrop_url, backdrop_credit, page_url, episodes, fetched_at, fail_count, next_retry_at
+FROM scrape_cache
+WHERE server_id = ?1 AND item_id = ?2
+ORDER BY source
+";
+
+/// 一次读出多个条目（列表可见页用）；`?2` 是条目 id 的 JSON 数组。
+///
+/// 不用运行期拼 `IN (?, ?, …)`：本模块的语句都是静态字面量（见模块文档），
+/// `json_each` 让占位符个数保持固定。
+pub(crate) const SQL_SELECT_SCRAPE_ROWS_FOR: &str = "
+SELECT item_id, source, external_id, status, overview, overview_lang, poster_url, poster_credit,
+       backdrop_url, backdrop_credit, page_url, episodes, fetched_at, fail_count, next_retry_at
+FROM scrape_cache
+WHERE server_id = ?1 AND item_id IN (SELECT value FROM json_each(?2))
+ORDER BY item_id, source
+";
+
+/// 一条刷削行的重试状态（失败计数 / 下次重试时间）。
+pub(crate) const SQL_SELECT_SCRAPE_RETRY: &str = "
+SELECT fail_count, next_retry_at FROM scrape_cache
+WHERE server_id = ?1 AND item_id = ?2 AND source = ?3
+";
+
+/// 记一次失败：只改状态、失败计数与下次重试时间，不动已缓存的内容与 `fetched_at`。
+pub(crate) const SQL_UPSERT_SCRAPE_FAILURE: &str = "
+INSERT INTO scrape_cache (server_id, item_id, source, status, fetched_at, fail_count, next_retry_at)
+VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+ON CONFLICT(server_id, item_id, source) DO UPDATE SET
+    status        = excluded.status,
+    fail_count    = excluded.fail_count,
+    next_retry_at = excluded.next_retry_at
+";
+
+/// 删一条条目的全部刷削行（解除匹配 / 重新自动匹配）。
+pub(crate) const SQL_DELETE_SCRAPE_ROWS: &str = "
+DELETE FROM scrape_cache WHERE server_id = ?1 AND item_id = ?2
+";
+
+/// 标记「解除匹配」。
+pub(crate) const SQL_UPSERT_SCRAPE_DISMISSED: &str = "
+INSERT INTO scrape_dismissed (server_id, item_id, dismissed_at)
+VALUES (?1, ?2, ?3)
+ON CONFLICT(server_id, item_id) DO UPDATE SET dismissed_at = excluded.dismissed_at
+";
+
+/// 取消「解除匹配」。
+pub(crate) const SQL_DELETE_SCRAPE_DISMISSED: &str = "
+DELETE FROM scrape_dismissed WHERE server_id = ?1 AND item_id = ?2
+";
+
+/// 读「解除匹配」的标记时间。
+pub(crate) const SQL_SELECT_SCRAPE_DISMISSED: &str = "
+SELECT dismissed_at FROM scrape_dismissed WHERE server_id = ?1 AND item_id = ?2
 ";
 
 #[cfg(test)]
@@ -539,6 +678,15 @@ mod tests {
             SQL_SELECT_LIBRARIES,
             SQL_UPSERT_SYNC_STATE,
             SQL_SELECT_SYNC_STATE,
+            SQL_UPSERT_SCRAPE_ROW,
+            SQL_SELECT_SCRAPE_ROWS,
+            SQL_SELECT_SCRAPE_ROWS_FOR,
+            SQL_SELECT_SCRAPE_RETRY,
+            SQL_UPSERT_SCRAPE_FAILURE,
+            SQL_DELETE_SCRAPE_ROWS,
+            SQL_UPSERT_SCRAPE_DISMISSED,
+            SQL_DELETE_SCRAPE_DISMISSED,
+            SQL_SELECT_SCRAPE_DISMISSED,
             SQL_UPSERT_IMAGE,
             SQL_TOUCH_IMAGE,
             SQL_SELECT_IMAGE,

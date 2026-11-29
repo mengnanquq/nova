@@ -148,10 +148,34 @@ TLS：`reqwest` 使用 `rustls-tls-native-roots`，默认校验证书与主机�
 
 | 数据 | 位置 | 说明 |
 |---|---|---|
-| 配置与偏好 | SQLite `preferences` | 见 `UserPreferences` |
+| 配置与偏好 | SQLite `preferences` | 见 `UserPreferences`；客户端刷削开关 `scrape_enabled` 默认关 |
 | 媒体索引缓存 | SQLite `items` / `sources` / `streams` | 可整表重建，服务端是唯一事实来源 |
+| 刷削缓存 | SQLite `scrape_cache` | 客户端刷削结果，每个条目每个来源一行；可重建，默认关闭 |
+| 刷削解除标记 | SQLite `scrape_dismissed` | 用户「解除匹配」的条目：不再显示刷削结果，也不再拉取 |
 | 图片缓存 | 文件系统，按内容哈希命名 | 有容量上限与 LRU 淘汰 |
 | 凭证 | 系统凭证存储 | 不落 SQLite，不落日志 |
+
+### 本地 schema 版本（v5）
+
+`PRAGMA user_version` 当前是 **5**。旧库在 `Database::open` 时按 v1→v5 顺序补齐，
+整个迁移在一个事务里，失败回滚、重复打开幂等，无需手动迁移（DDL 见
+`crates/nova-storage/src/schema.rs`）。
+
+v5 新增两张表，存客户端刷削（服务端缺海报 / 简介 / 剧照时自己按外部 id 补）的结果。
+两张表都是可重建的缓存，`ON DELETE CASCADE` 挂在 `items(server_id, id)` 上：删条目
+（包括整库刷新后的 `prune_unreachable`）或删服务器时一起清掉。
+
+- `scrape_cache(server_id, item_id, source)`：`source` 取 `tvmaze` / `wikipedia` / `tmdb`，
+  `status` 取 `ok` / `no_match` / `error`；`poster_credit` / `backdrop_credit` / `episodes`
+  是 JSON 文本列（署名与「（季,集）→ 剧照」的结构由 `nova-scrape` 定义，存储层原样
+  存取）；`fail_count` + `next_retry_at` 记失败退避（1h → 6h → 24h → 7d，`no_match`
+  固定 30 天），时间由调用方传入。
+- `scrape_dismissed(server_id, item_id)`：「解除匹配」的标记。解除时同时删掉该条目的
+  缓存行，`due_for_scrape` 对已解除的条目一律返回 false；「重新自动匹配」
+  （`clear_scrape`）清行并取消标记。
+
+刷削相关的读写只在 `crates/nova-storage/src/scrape.rs`，本层不依赖 `nova-scrape`：
+行结构与来源枚举在 storage 里定义，由 S3 做转换。
 
 ### 整库刷新请求哪些字段（`Fields`）
 

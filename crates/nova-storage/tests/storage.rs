@@ -402,6 +402,7 @@ fn preferences_default_then_roundtrip_with_durations() {
         resume_min_position: Duration::new(45, 250_000_000),
         finished_threshold: Duration::new(120, 999_999_999),
         progress_report_interval: Duration::new(7, 1),
+        scrape_enabled: true,
     };
     db.set_preferences(&prefs).expect("写入");
     assert_eq!(db.preferences().expect("读取"), prefs);
@@ -484,7 +485,7 @@ fn migration_is_idempotent_across_opens() {
 
     for _ in 0..3 {
         let db = Database::open(&path).expect("打开");
-        assert_eq!(db.schema_version().expect("版本"), 4);
+        assert_eq!(db.schema_version().expect("版本"), 5);
         db.upsert_server(&server_info(), 1).expect("写入");
     }
 
@@ -493,7 +494,7 @@ fn migration_is_idempotent_across_opens() {
     let version: i64 = conn
         .pragma_query_one(None, "user_version")
         .expect("读取版本");
-    assert_eq!(version, 4);
+    assert_eq!(version, 5);
 
     // 文件库必须走 WAL。
     let journal: String = conn
@@ -519,7 +520,7 @@ fn schema_newer_than_supported_is_rejected() {
             error,
             StorageError::SchemaTooNew {
                 found: 99,
-                supported: 4
+                supported: 5
             }
         ),
         "错误的变体：{error:?}"
@@ -540,7 +541,7 @@ fn migration_failure_rolls_back() {
 
     let error = Database::open(&path).expect_err("迁移应失败");
     assert!(
-        matches!(error, StorageError::Migrate { from: 0, to: 4, .. }),
+        matches!(error, StorageError::Migrate { from: 0, to: 5, .. }),
         "错误的变体：{error:?}"
     );
 

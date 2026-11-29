@@ -59,6 +59,12 @@ pub struct UserPreferences {
     pub finished_threshold: Duration,
     /// 播放进度上报间隔。
     pub progress_report_interval: Duration,
+    /// 是否开启客户端刷削（默认关：不开关就一个请求也不发）。
+    ///
+    /// 旧版本写的 prefs JSON 没有这个键，`#[serde(default)]` 让它反序列化成
+    /// `false`（保持默认关闭的承诺）。TMDB key 不放在这里——它进系统密钥环。
+    #[serde(default)]
+    pub scrape_enabled: bool,
 }
 
 impl Default for UserPreferences {
@@ -74,6 +80,7 @@ impl Default for UserPreferences {
             resume_min_position: Duration::from_secs(30),
             finished_threshold: Duration::from_secs(90),
             progress_report_interval: Duration::from_secs(10),
+            scrape_enabled: false,
         }
     }
 }
@@ -95,6 +102,7 @@ mod tests {
         assert_eq!(prefs.subtitle_mode, SubtitleMode::Always);
         assert_eq!(prefs.effective_report_interval(), Duration::from_secs(10));
         assert!(prefs.finished_threshold >= Duration::from_secs(60));
+        assert!(!prefs.scrape_enabled, "刷削默认关：不开就不发请求");
     }
 
     #[test]
@@ -118,5 +126,16 @@ mod tests {
         let json = serde_json::to_string(&prefs).unwrap();
         let back: UserPreferences = serde_json::from_str(&json).unwrap();
         assert_eq!(back, prefs);
+    }
+
+    /// 刮削默认关：旧版本写下的 JSON（没有 `scrape_enabled`）也要能读，且读出来是关。
+    #[test]
+    fn old_preferences_without_scrape_flag_deserialize_to_disabled() {
+        let mut old = serde_json::to_value(UserPreferences::default()).unwrap();
+        let object = old.as_object_mut().unwrap();
+        object.remove("scrape_enabled");
+        let back: UserPreferences = serde_json::from_value(old).unwrap();
+        assert!(!back.scrape_enabled, "旧 prefs 反序列化后刷削必须仍然是关");
+        assert_eq!(back, UserPreferences::default());
     }
 }

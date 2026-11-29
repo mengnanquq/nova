@@ -13,6 +13,7 @@
 //! 只依赖 `nova-core`：实体类型（[`nova_core::MediaItem`]、[`nova_core::MediaSource`]、
 //! [`nova_core::UserPreferences`]、[`nova_core::ServerInfo`]）由 core 定义，本层负责存。
 //! 上层（`nova-library`、`nova-app`）只用 [`Database`] 上的方法，拿不到裸连接。
+//! 客户端刷削结果（[`ScrapeRow`]）也在这里定义与存储，**不**依赖 `nova-scrape`。
 //!
 //! # 连接与并发
 //!
@@ -71,6 +72,7 @@ mod libraries;
 mod mylist;
 mod prefs;
 mod schema;
+mod scrape;
 mod servers;
 mod sources;
 mod sync;
@@ -81,5 +83,6 @@ pub use errors::{Result, StorageError};
 pub use image_cache::CachedImage;
 pub use items::library_items;
 pub use libraries::StoredLibrary;
+pub use scrape::{ScrapeFailure, ScrapeRow, ScrapeSource, ScrapeStatus};
 pub use servers::StoredServer;
 pub use sync::SyncState;
