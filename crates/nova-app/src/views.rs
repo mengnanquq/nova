@@ -2804,4 +2804,145 @@ mod tests {
             "默认季没有集时不能留一个会落到错误卡的按钮"
         );
     }
+    /// 「库页简介不另行优化」的**可复现**计时入口（默认不跑）。
+    ///
+    /// 复现命令（合成副本，规模对齐真实库）：
+    ///
+    /// ```text
+    /// cargo test -p nova-app --lib library_overview_timing -- --ignored --nocapture
+    /// ```
+    ///
+    /// 口径：4546 部电影（真实「海外电影」库的条目数）、每部 550 字节简介
+    /// （合计 ≈ 2.5 MB，与真实库同期量级）；各量 5 次取中位数，三项分别是
+    /// `library_view` 全流程（SQLite 读 + JSON 解码 + `card_view`）、同一批条目的
+    /// `card_view`，以及把简介置空后的 `card_view`（差值 ≈ 简介字段的成本）。
+    ///
+    /// 判据见 `docs/testing.md`：「简介相关」的成本 ≤ 5 ms 就不动代码。
+    #[test]
+    #[ignore = "计时测试：cargo test -p nova-app --lib library_overview_timing -- --ignored --nocapture"]
+    fn library_overview_timing() {
+        use std::time::{Duration as StdDuration, Instant};
+
+        fn median(mut samples: Vec<StdDuration>) -> StdDuration {
+            samples.sort();
+            samples[samples.len() / 2]
+        }
+
+        const COUNT: usize = 4546;
+        let db = Database::open_in_memory().expect("内存库");
+        let server = server("srv-1");
+        db.upsert_server(&server.info, 1).expect("写服务器");
+        // 27 个汉字 ≈ 81 字节，×7 ≈ 567 字节（真实库平均简介 550 字节）。
+        let overview = "保罗·厄崔迪与契妮及弗雷曼人并肩作战，走上复仇之路。".repeat(7);
+        let library_id = ItemId::new("lib-movies");
+        let movies: Vec<MediaItem> = (0..COUNT)
+            .map(|index| {
+                let mut movie = item(
+                    &format!("m{index:05}"),
+                    &format!("第 {index} 部"),
+                    MediaKind::Movie,
+                    StdDuration::ZERO,
+                    Some(7200),
+                );
+                movie.parent_id = Some(library_id.clone());
+                movie.overview = Some(overview.clone());
+                movie
+            })
+            .collect();
+        let bytes: usize = movies
+            .iter()
+            .map(|movie| movie.overview.as_deref().unwrap_or("").len())
+            .sum();
+        db.upsert_items(&server.info.id, &movies, 1)
+            .expect("写条目");
+
+        let tab = LibraryTab::new("lib-movies", "海外电影");
+        let items = db
+            .children(&server.info.id, Some(&library_id))
+            .expect("按库取条目");
+        assert_eq!(items.len(), COUNT, "前提：合成库的规模要和真实库对齐");
+        let overlay = Overlay::load(
+            &db,
+            &server.info.id,
+            &item_ids(&items),
+            &ScrapeSettings::disabled(),
+        );
+        let stripped: Vec<MediaItem> = items
+            .iter()
+            .cloned()
+            .map(|mut movie| {
+                movie.overview = None;
+                movie
+            })
+            .collect();
+
+        // Slint 装配：真实启动尺寸 1280×800，量 `App::set_library`（卡片模型 + 网格窗口）。
+        // 无头 testing 后端只影响渲染，`.slint` 的属性写入与模型转换同一条路径。
+        let _ =
+            slint::platform::set_platform(Box::new(i_slint_backend_testing::TestingBackend::new(
+                i_slint_backend_testing::TestingBackendOptions {
+                    mock_time: true,
+                    threading: false,
+                    renderer_name: Some("software".into()),
+                },
+            )));
+        let app = nova_ui::App::new_with(nova_ui::AppWindow::new().expect("窗口"));
+        use slint::ComponentHandle as _;
+        app.ui().set_window_w(1280.0);
+        app.ui().set_window_h(800.0);
+        app.ui()
+            .window()
+            .set_size(slint::LogicalSize::new(1280.0, 800.0));
+
+        let (mut full, mut cards, mut without_overview, mut assemble) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for _ in 0..5 {
+            let start = Instant::now();
+            let view = library_view(
+                &db,
+                &server.info.id,
+                &tab,
+                vec![tab.clone()],
+                None,
+                LibrarySort::RecentlyAdded,
+                &ScrapeSettings::disabled(),
+            )
+            .expect("建库页视图");
+            full.push(start.elapsed());
+            assert_eq!(view.cards.len(), COUNT);
+
+            let start = Instant::now();
+            let built: Vec<CardView> = items.iter().map(|item| card_view(item, &overlay)).collect();
+            cards.push(start.elapsed());
+            assert_eq!(built.len(), COUNT);
+
+            let start = Instant::now();
+            app.set_library(&view);
+            assemble.push(start.elapsed());
+
+            let start = Instant::now();
+            let bare: Vec<CardView> = stripped
+                .iter()
+                .map(|item| card_view(item, &overlay))
+                .collect();
+            without_overview.push(start.elapsed());
+            assert_eq!(bare.len(), COUNT);
+        }
+
+        let full = median(full);
+        let cards = median(cards);
+        let bare = median(without_overview);
+        let assemble = median(assemble);
+        println!(
+            "库页简介计时：{} 部 / 简介共 {:.2} MB；library_view 中位 {:.2} ms（其中 card_view \
+             {:.2} ms、简介置空后 {:.2} ms，简介本身 Δ {:.2} ms）；App::set_library 中位 {:.2} ms",
+            COUNT,
+            bytes as f64 / (1024.0 * 1024.0),
+            full.as_secs_f64() * 1e3,
+            cards.as_secs_f64() * 1e3,
+            bare.as_secs_f64() * 1e3,
+            (cards.saturating_sub(bare)).as_secs_f64() * 1e3,
+            assemble.as_secs_f64() * 1e3,
+        );
+    }
 }

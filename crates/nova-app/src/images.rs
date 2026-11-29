@@ -2141,6 +2141,14 @@ mod tests {
     /// 修复前整季 200 张剧照一次进队列：切季后这 200 个任务照样排队、照样下载，
     /// 新的季要排在它们后面。现在旧季的键不在任何可见窗口里，
     /// `cancel_if_unwanted` 会在下载前把它们丢掉。
+    ///
+    /// **只验证 `ImageService` 这一层**（手工喂两个窗口）：它在修复前也能通过——
+    /// `begin_window` / `cancel_if_unwanted` 的取消语义一直是对的，缺的是「上层只报
+    /// 可见窗口」。真正的回归证据在 `nova-app` 的 `ui::tests` 里：
+    /// `opening_a_200_episode_season_requests_only_the_visible_thumbnails`（修复前
+    /// `ImageScope::Detail` 里是整季 200 张）与
+    /// `leaving_detail_does_not_repopulate_the_released_scope`（离屏后要报空集），
+    /// 那两条走的是真实 `Shell` 的上报链路。
     #[test]
     fn switching_seasons_drops_queued_thumbnails_of_the_old_season() {
         let runtime = tokio::runtime::Builder::new_current_thread()

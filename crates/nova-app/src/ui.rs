@@ -5902,9 +5902,7 @@ mod tests {
              修复前是整季 200 张，被 `MAX_PREFETCH` 截成 120 张排队"
         );
         assert!(
-            !keys.contains(&ImageKey::thumb(format!(
-                "eff-e{episodes_on_disk:03}"
-            ))),
+            !keys.contains(&ImageKey::thumb(format!("eff-e{episodes_on_disk:03}"))),
             "最后一集在屏幕之外，不该进预取"
         );
     }

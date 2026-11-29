@@ -121,6 +121,35 @@ CI 的 `tmdb-live` job 只在 master 的 push 上运行，从 GitHub environment
 | `nova-ui` `tests/image_window.rs::detail_window_at_a_mid_scroll_position_covers_exactly_the_visible_rows` | 滚到第 ~50 行时请求的剧照**正好**是「可见行 ± 3」那一段（按 `episode-rows-top` + `detail-scroll-y` + `detail-viewport-h` 复算后逐行对账；off-by-one 或预取行数改了都变红） |
 | `nova-app` `ui::tests::session_recovery_prefetch_does_not_queue_the_whole_season` | 会话恢复重排预取时详情页只带「海报 / 背景图 + 可见窗口的剧照」（修复前整季 200 张 → 被 `MAX_PREFETCH` 截成 120 张排队） |
 
+## 性能取舍的计时口径（库页卡片简介）
+
+提交 `fb2b2f2` 的取舍：库页卡片简介**不另行优化**（不截断、不预渲染，卡面照原样带
+简介文本）。这是个**取舍**，不是外部标准：判据是本次任务自定的 **5 ms** —— 简介相关
+的成本（`card_view` 里的简介字段 + `.slint` 装配里简介那部分）低于它就不改代码，因为
+可选的两条路都要付代价（截断卡面简介改视觉 / 预渲染首行多一份布局），收益抵不过
+复杂度。这不是硬指标，换一批数据重新量、超过 5 ms 就该回头做。
+
+复现命令（`#[ignore]`，默认不跑；合成副本，规模对齐真实库）：
+
+```bash
+cargo test -p nova-app --lib library_overview_timing -- --ignored --nocapture
+```
+
+口径：4546 部电影（真实「海外电影」库的条目数）、每部 ≈567 字节简介（合计 2.34 MB，
+与真实库的 2.5 MB 同量级）；各量 5 次取中位数。本机 debug 构建实测：
+
+| 项 | 中位 |
+|---|---|
+| `library_view` 全流程（SQLite 读 + JSON 解码 + `card_view`） | 20.5 ms |
+| 其中 `card_view`（4546 张） | 1.5 ms |
+| 把简介置空后的 `card_view`（差值 = 简介字段本身） | 1.24 ms（Δ 0.27 ms） |
+| `App::set_library`（Slint 装配，1280×800 无头软件渲染器） | 6.2 ms |
+
+结论：大头是 SQLite 读 + JSON 解码（≈19 ms），简介本身只有零点几 ms 到毫秒级，
+所以不动代码。真机库副本（磁盘 SQLite、release 档）在提交 `fb2b2f2` 里量到
+`library_view` 29 ms、`card_view` ≈0.5 ms、Slint 装配 2.8–3.9 ms，结论一致
+（那次的量法未写进仓库，能复现的是上表这条命令；两个口径的**量级**一致）。
+
 依赖方向变了：`nova-app` 现在直接依赖 `nova-scrape`（转换行结构、按目标抓）与 `reqwest`
 （第三方图片的独立客户端）。`nova-storage` 仍然不依赖 `nova-scrape`。
 

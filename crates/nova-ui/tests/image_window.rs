@@ -20,9 +20,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use common::{home_filled, init_backend, library_view};
-use nova_ui::{
-    App, AppWindow, CardView, HomeView, ImageKey, LibraryRowView, LibraryView, Page,
-};
+use nova_ui::{App, AppWindow, CardView, HomeView, ImageKey, LibraryRowView, LibraryView, Page};
 use slint::ComponentHandle;
 use slint::platform::{Key, WindowEvent};
 
@@ -591,8 +589,7 @@ fn movie_detail_requests_poster_and_backdrop_without_thumbnails() {
         "电影背景图必须在请求集合里：{keys:?}"
     );
     assert!(
-        keys.iter()
-            .all(|key| key.kind != nova_ui::ImageKind::Thumb),
+        keys.iter().all(|key| key.kind != nova_ui::ImageKind::Thumb),
         "没有集行就不该请求任何剧照：{keys:?}"
     );
 }
@@ -630,8 +627,7 @@ fn empty_season_requests_poster_and_backdrop_without_thumbnails() {
         "0 集的季仍要请求海报 + 背景图：{keys:?}"
     );
     assert!(
-        keys.iter()
-            .all(|key| key.kind != nova_ui::ImageKind::Thumb),
+        keys.iter().all(|key| key.kind != nova_ui::ImageKind::Thumb),
         "0 集时一张剧照都不该请求：{keys:?}"
     );
     assert!(
@@ -700,11 +696,13 @@ fn detail_window_at_a_mid_scroll_position_covers_exactly_the_visible_rows() {
     // 与 `detail.slint` 的 `episode-first-visible` / `episode-last-visible` 同一套算式
     // （可见行 ± `episode-prefetch` = 3）。
     let prefetch = 3.0;
-    let first = (((-scroll_y - rows_top) / pitch).floor() - prefetch)
-        .clamp(0.0, (count - 1) as f64) as usize;
+    let first = (((-scroll_y - rows_top) / pitch).floor() - prefetch).clamp(0.0, (count - 1) as f64)
+        as usize;
     let last = (((-scroll_y + viewport - rows_top) / pitch).ceil() + prefetch)
         .clamp(0.0, count as f64) as usize;
-    let expected: Vec<String> = (first..last).map(|index| format!("s1-e{index:03}")).collect();
+    let expected: Vec<String> = (first..last)
+        .map(|index| format!("s1-e{index:03}"))
+        .collect();
     assert!(
         (45..=56).contains(&first),
         "前提：这条用例要停在第 50 行附近（实际 first = {first}）"
