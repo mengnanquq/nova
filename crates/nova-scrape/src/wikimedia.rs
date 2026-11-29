@@ -13,8 +13,10 @@
 //! 5. `prop=imageinfo&iiprop=extmetadata|url`：作者（Artist，剥 HTML）、许可简称、
 //!    许可地址、文件描述页。作者或许可缺任一项就**不用**这张图。
 //!
-//! 所有请求都带 `maxlag=5`（Wikimedia 对批量/慢客户端的要求），限流由
-//! [`HttpClient`] 统一处理（串行、≤1 次/秒）。
+//! 只读 GET **不带** `maxlag`：MediaWiki 的 API:Etiquette 把它留给写入与批量任务，
+//! 单条只读查询不该因为从库延迟而被拒。限流由 [`HttpClient`] 统一负责（串行且 ≤1 次/秒）。
+//!
+//! 真收到 `error.code=maxlag` 时不在库里 sleep，直接报 `RateLimited{retry_after: lag}`。
 
 use std::time::Duration;
 
@@ -28,15 +30,6 @@ use crate::http::{HttpClient, endpoint, with_query};
 use nova_core::MediaKind;
 
 use crate::model::{Credit, ImageRef, ScrapeResult, ScrapeSource, ScrapeTarget};
-
-/// Wikimedia 要求的“客户端落后不要超过这么多秒”。
-const MAXLAG: &str = "5";
-
-/// `maxlag` 错误（服务端比对库延迟超限）的最大重试次数。
-const MAXLAG_RETRIES: u32 = 2;
-
-/// 每次等待 `maxlag` 的时长上限（服务端可能报几分钟的延迟）。
-const MAXLAG_WAIT_CAP: Duration = Duration::from_secs(5);
 
 /// IMDb 的 Wikidata 属性。
 const PROP_IMDB: &str = "P345";
@@ -173,7 +166,6 @@ async fn find_entity(
             ("srsearch", &search),
             ("srlimit", "1"),
             ("format", "json"),
-            ("maxlag", MAXLAG),
         ],
     );
     let value = api_json(http, Source::Wikidata, url).await?;
@@ -216,7 +208,6 @@ async fn fetch_sitelinks(
             ("props", "sitelinks"),
             ("sitefilter", "zhwiki|enwiki"),
             ("format", "json"),
-            ("maxlag", MAXLAG),
         ],
     );
     let value = api_json(http, Source::Wikidata, url).await?;
@@ -258,7 +249,6 @@ async fn fetch_page(
         ("redirects", "1"),
         ("titles", title),
         ("format", "json"),
-        ("maxlag", MAXLAG),
     ];
     // `variant` 只对中文维基有意义；别的站点给了也用不上。
     if wiki.lang == "zh" {
@@ -304,7 +294,6 @@ async fn fetch_free_image(
             ("redirects", "1"),
             ("titles", article_title),
             ("format", "json"),
-            ("maxlag", MAXLAG),
         ],
     );
     let value = api_json(http, Source::Wikipedia, url).await?;
@@ -347,7 +336,6 @@ async fn fetch_credit(
             ("iiprop", "extmetadata|url"),
             ("titles", &format!("File:{file}")),
             ("format", "json"),
-            ("maxlag", MAXLAG),
         ],
     );
 
@@ -405,50 +393,54 @@ async fn fetch_credit(
     }))
 }
 
-/// 取一个 MediaWiki API 的 JSON，并按 `maxlag` 约定退避重试。
+/// 取一个 MediaWiki API 的 JSON，并把 API 层错误分类。
 ///
-/// MediaWiki 的 `maxlag` 是**200 + `error.code=maxlag`**：服务端在告诉我们"我的从库
-/// 落后了，别催"。规范做法是按它给的 `lag` 等一下再试，而不是把它当成"没有结果"——
-/// 否则 Wikidata 搜索一遇到查询服务延迟，整条补全链就会静默退化成 NotFound。
+/// 只读 GET 不带 `maxlag`（见模块文档），所以正常情况下这里不会看到 `maxlag`。万一
+/// 服务端仍以 `error.code=maxlag` 拒绝（HTTP 200 里的错误对象），**不在库里 sleep**：
+/// 立即返回 `RateLimited{retry_after: 服务端给的 lag}`，退避交给调用方——库内睡几秒
+/// 既不够服务端要的时间，又卡住同来源其它请求。
 ///
-/// 其它 API 错误（例如条目不存在）原样返回，由调用方按"没找到"处理。
+/// 其它 `error.code` 一律**不再吞掉**（以前当成“没结果”，等于把错误静默降级成
+/// NotFound，上层会把它当成“这个条目没有简介”）：
+///
+/// - `ratelimited` → [`ScrapeError::RateLimited`]；
+/// - 其余 → [`ScrapeError::Decode`]（错误码 + `info` 摘要，不含请求地址）。
 async fn api_json(http: &HttpClient, source: Source, url: Url) -> Result<Value, ScrapeError> {
-    let mut attempt: u32 = 0;
-    loop {
-        let value = http.get_json(source, url.clone()).await?;
-        let Some(error) = value.get("error") else {
-            return Ok(value);
-        };
-        let is_maxlag = error.get("code").and_then(Value::as_str) == Some("maxlag");
-        if !is_maxlag {
-            return Ok(value);
-        }
+    let value = http.get_json(source, url).await?;
+    let Some(error) = value.get("error") else {
+        return Ok(value);
+    };
+    let code = error
+        .get("code")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
 
-        let wait = error
-            .get("lag")
-            .and_then(Value::as_f64)
-            .filter(|lag| lag.is_finite() && *lag > 0.0)
-            .map(Duration::from_secs_f64)
-            .unwrap_or(Duration::from_secs(1))
-            .min(MAXLAG_WAIT_CAP);
-
-        if attempt >= MAXLAG_RETRIES {
-            tracing::debug!(
-                wait_ms = wait.as_millis(),
-                "Wikimedia 一直处于 maxlag，交给调用方退避"
-            );
-            return Err(ScrapeError::RateLimited {
-                origin: source,
-                retry_after: Some(wait),
-            });
+    match code {
+        "maxlag" => Err(ScrapeError::RateLimited {
+            origin: source,
+            // 服务端报的 lag 原值（秒），不做截断。
+            retry_after: error
+                .get("lag")
+                .and_then(Value::as_f64)
+                .filter(|lag| lag.is_finite() && *lag > 0.0)
+                .map(Duration::from_secs_f64),
+        }),
+        "ratelimited" => Err(ScrapeError::RateLimited {
+            origin: source,
+            retry_after: None,
+        }),
+        other => {
+            let info = error
+                .get("info")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let info: String = info.chars().take(120).collect();
+            Err(ScrapeError::decode(
+                source,
+                format!("MediaWiki 返回错误 {other}：{info}"),
+            ))
         }
-        attempt += 1;
-        tracing::debug!(
-            wait_ms = wait.as_millis(),
-            attempt,
-            "Wikimedia 报 maxlag，按延迟等待后重试"
-        );
-        tokio::time::sleep(wait).await;
     }
 }
 

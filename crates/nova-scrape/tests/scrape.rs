@@ -437,54 +437,67 @@ async fn wikipedia_drops_image_without_author() {
 }
 
 #[tokio::test]
-async fn wikimedia_maxlag_error_is_retried_before_giving_up() {
+async fn wikimedia_read_requests_do_not_send_maxlag() {
     let server = MockServer::start().await;
-    // 第一次搜索回 maxlag（HTTP 200 + error.code），按 lag 等待后重试成功。
+    mount_wikidata(&server, true, true).await;
+    mount_zh_wikipedia(&server, "简介", true, true).await;
+
+    scraper(&server)
+        .scrape(&ScrapeTarget::movie(ids(Some("tt2271315"), None, None)))
+        .await
+        .expect("应匹配到维基百科");
+
+    // 只读 GET 不带 `maxlag`（MediaWiki 的 API:Etiquette 把它留给写入/批量任务）。
+    for request in received(&server).await {
+        assert!(
+            !request.url.query_pairs().any(|(key, _)| key == "maxlag"),
+            "只读请求不该带 maxlag：{}",
+            request.url
+        );
+    }
+}
+
+#[tokio::test]
+async fn wikimedia_maxlag_is_reported_immediately_with_server_lag() {
+    let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/wikidata/w/api.php"))
         .and(query_param("list", "search"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "error": {"code": "maxlag", "lag": 0.05, "info": "Waiting for wdqs"}
         })))
-        .with_priority(1)
-        .up_to_n_times(1)
         .mount(&server)
         .await;
-    Mock::given(method("GET"))
-        .and(path("/wikidata/w/api.php"))
-        .and(query_param("list", "search"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "query": {"search": [{"title": "Q100"}]}
-        })))
-        .with_priority(2)
-        .mount(&server)
-        .await;
-    Mock::given(method("GET"))
-        .and(path("/wikidata/w/api.php"))
-        .and(query_param("action", "wbgetentities"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "entities": {"Q100": {"sitelinks": {"zhwiki": {"title": "某电影"}}}}
-        })))
-        .mount(&server)
-        .await;
-    mount_zh_wikipedia(&server, "简介", false, true).await;
 
-    let result = scraper(&server)
+    let started = Instant::now();
+    let error = scraper(&server)
         .scrape(&ScrapeTarget::movie(ids(Some("tt2271315"), None, None)))
         .await
-        .expect("maxlag 重试后应成功");
-    assert_eq!(result.external_id, "Q100");
-    assert_eq!(received(&server).await.len(), 5, "搜索多一次重试");
+        .expect_err("maxlag 应报限流");
+    let elapsed = started.elapsed();
+
+    match error {
+        ScrapeError::RateLimited { retry_after, .. } => {
+            assert_eq!(retry_after, Some(Duration::from_secs_f64(0.05)));
+        }
+        other => panic!("期望 RateLimited，实际 {other:?}"),
+    }
+    // 不在库里 sleep，也不重试：一次请求就交出去。
+    assert_eq!(received(&server).await.len(), 1, "maxlag 不该在库内重试");
+    assert!(
+        elapsed < Duration::from_millis(50),
+        "不应等 lag，elapsed = {elapsed:?}"
+    );
 }
 
 #[tokio::test]
-async fn wikimedia_persistent_maxlag_is_reported_as_rate_limited() {
+async fn wikimedia_ratelimited_code_is_rate_limited() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/wikidata/w/api.php"))
         .and(query_param("list", "search"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "error": {"code": "maxlag", "lag": 0.01}
+            "error": {"code": "ratelimited", "info": "Too many requests"}
         })))
         .mount(&server)
         .await;
@@ -492,9 +505,36 @@ async fn wikimedia_persistent_maxlag_is_reported_as_rate_limited() {
     let error = scraper(&server)
         .scrape(&ScrapeTarget::movie(ids(Some("tt2271315"), None, None)))
         .await
-        .expect_err("持续 maxlag 应报限流");
+        .expect_err("ratelimited 应报限流");
     assert!(matches!(error, ScrapeError::RateLimited { .. }));
-    assert_eq!(received(&server).await.len(), 3, "首次 + 2 次重试");
+    assert_eq!(received(&server).await.len(), 1);
+}
+
+#[tokio::test]
+async fn wikimedia_other_api_errors_are_not_swallowed() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/wikidata/w/api.php"))
+        .and(query_param("list", "search"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "error": {"code": "badvalue", "info": "Unrecognized value for parameter"}
+        })))
+        .mount(&server)
+        .await;
+
+    // 以前会被当成「搜索没有结果」→ 整条链变成 NotFound。
+    let error = scraper(&server)
+        .scrape(&ScrapeTarget::movie(ids(Some("tt2271315"), None, None)))
+        .await
+        .expect_err("MediaWiki 错误不该当成没找到");
+    match error {
+        ScrapeError::Decode { origin, message } => {
+            assert_eq!(origin.as_str(), "Wikidata");
+            assert!(message.contains("badvalue"), "message = {message}");
+        }
+        other => panic!("期望 Decode，实际 {other:?}"),
+    }
+    assert_eq!(received(&server).await.len(), 1);
 }
 
 #[tokio::test]

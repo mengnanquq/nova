@@ -88,10 +88,10 @@ async fn wikimedia_live_missing_poster_movie() {
                 result.page_url.is_some()
             );
         }
-        // 上游限流（例如 Wikidata 的查询服务延迟超过 `maxlag=5`）不代表代码有问题：
+        // 上游限流（例如服务端报 `maxlag`，或 HTTP 429）不代表代码有问题：
         // 这次抽查判不了，如实打印出来，不把 `#[ignore]` 的抽查变成定时炸弹。
         Err(ScrapeError::RateLimited { .. }) => {
-            eprintln!("Wikipedia live：上游限流（maxlag），本次抽查无法判定");
+            eprintln!("Wikipedia live：上游限流（RateLimited），本次抽查无法判定");
         }
         Err(error) => panic!("Wikidata→Wikipedia 查 tt2271315 失败：{error}"),
     }
