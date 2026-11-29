@@ -931,6 +931,60 @@ async fn episode_stills_come_from_the_series_row() {
     );
 }
 
+/// Overlay 的 `episodes` JSON 每个来源只解析一次，不随集数增长成 O(n²)。
+///
+/// 回归背景：`still` / `episode_overview` 每次调用都 `serde_json::from_value`，
+/// 详情页渲染 327 集就是 327 次解析同一份 JSON。
+#[test]
+fn overlay_parses_the_episode_json_once() {
+    let dir = tempfile::tempdir().expect("临时目录");
+    let series = series_with_imdb();
+    let db = database(dir.path(), std::slice::from_ref(&series));
+    let mut map = serde_json::Map::new();
+    for episode in 1..=327 {
+        map.insert(
+            format!("1:{episode}"),
+            serde_json::json!({
+                "overview": format!("第 {episode} 集"),
+                "still": format!("https://img/e{episode}.jpg"),
+            }),
+        );
+    }
+    write_row(
+        &db,
+        "67044",
+        ScrapeSource::TvMaze,
+        None,
+        None,
+        None,
+        Some(serde_json::Value::Object(map)),
+        10,
+    );
+    let id = ItemId::new("67044");
+    let settings = settings_enabled();
+    reset_parse_calls();
+    let overlay = Overlay::load_detail(&db, &server_id(), std::slice::from_ref(&id), &settings);
+    assert_eq!(parse_calls(), 1, "读一次 overlay 只解析一次 JSON");
+
+    for episode in 1..=327 {
+        assert_eq!(
+            overlay.still(&id, 1, episode).as_deref(),
+            Some(format!("https://img/e{episode}.jpg").as_str())
+        );
+        assert_eq!(
+            overlay
+                .episode_overview(&id, Some(1), Some(episode))
+                .as_deref(),
+            Some(format!("第 {episode} 集").as_str())
+        );
+    }
+    assert_eq!(
+        parse_calls(),
+        1,
+        "逐集查询不能再解析 JSON（修复前是 1 + 327 次）"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // 6. 清理
 // ---------------------------------------------------------------------------

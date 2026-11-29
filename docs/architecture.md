@@ -276,6 +276,9 @@ TVmaze ≤2 次/秒、Wikimedia 串行 ≤1 次/秒、TMDB ≤4 次/秒；
 **列表页不读 `episodes`。** 剧集行的 `episodes` 是整份「（季,集）→ 剧照」JSON（327 集实测
 50–150 KiB），列表只需要海报 / 简介：`Overlay::load` 用
 `Database::scrape_rows_summary_for`（该列固定成 NULL），详情页才用 `scrape_rows_for` 读全行。
+详情页的 `Overlay` 在装载时把每行 JSON **解析一次**成 `(季, 集) → 条目` 的内存索引
+（`CachedRow.episodes`）；`still` / `episode_overview` 直接查表，不再逐集反序列化
+（327 集 × 每集一次 = O(n²) 已修）。
 
 **清理时机。** TMDB 条款要求缓存不超过 6 个月：
 

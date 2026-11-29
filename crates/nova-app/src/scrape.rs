@@ -121,6 +121,24 @@ fn priority(kind: MediaKind) -> &'static [ScrapeSource] {
 /// 集剧照的来源优先级（只有剧集行里有单集映射）。
 const STILL_PRIORITY: [ScrapeSource; 2] = [ScrapeSource::TvMaze, ScrapeSource::Tmdb];
 
+#[cfg(test)]
+thread_local! {
+    /// 测试用：`episodes_from_json` 的调用次数（每个测试线程独立，互不干扰）。
+    static PARSE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// 测试用：清零当前线程的 JSON 解析次数。
+#[cfg(test)]
+pub(crate) fn reset_parse_calls() {
+    PARSE_CALLS.with(|calls| calls.set(0));
+}
+
+/// 测试用：当前线程累计的 JSON 解析次数。
+#[cfg(test)]
+pub(crate) fn parse_calls() -> usize {
+    PARSE_CALLS.with(std::cell::Cell::get)
+}
+
 /// 合并层：某个服务器上一批条目的刮削结果。
 ///
 /// 关闭刮削时是**空** overlay（不是“有但不用”）：用户关掉功能时期望界面回到
@@ -128,8 +146,27 @@ const STILL_PRIORITY: [ScrapeSource; 2] = [ScrapeSource::TvMaze, ScrapeSource::T
 /// （`prefs.scrape_enabled = false`）不能看到那些内容。
 #[derive(Clone, Debug, Default)]
 pub struct Overlay {
-    rows: HashMap<ItemId, Vec<ScrapeRow>>,
+    rows: HashMap<ItemId, Vec<CachedRow>>,
     dismissed: HashSet<ItemId>,
+}
+
+/// 一行刮削结果 + 它已经解析好的单集映射。
+///
+/// 剧集行的 `episodes` 是整份 327 集的 JSON；以前每次 `still` / `episode_overview`
+/// 都重新 `serde_json` 一遍，详情页按集渲染就是 O(n²)。这里在 `load_detail` 时
+/// 每个来源只解析一次，后续全部走内存索引。
+#[derive(Clone, Debug)]
+struct CachedRow {
+    row: ScrapeRow,
+    episodes: BTreeMap<(u32, u32), EpisodeJson>,
+}
+
+impl std::ops::Deref for CachedRow {
+    type Target = ScrapeRow;
+
+    fn deref(&self) -> &Self::Target {
+        &self.row
+    }
 }
 
 impl Overlay {
@@ -187,13 +224,21 @@ impl Overlay {
                 HashSet::new()
             }
         };
-        let mut grouped: HashMap<ItemId, Vec<ScrapeRow>> = HashMap::new();
+        let mut grouped: HashMap<ItemId, Vec<CachedRow>> = HashMap::new();
         for (item_id, row) in rows {
             // 没有 TMDB key 时 TMDB 行完全不参与（方案 §12.2），哪怕缓存里还有。
             if row.source == ScrapeSource::Tmdb && !settings.has_tmdb_key() {
                 continue;
             }
-            grouped.entry(item_id).or_default().push(row);
+            let episodes = if with_episodes {
+                episode_map(&row)
+            } else {
+                BTreeMap::new()
+            };
+            grouped
+                .entry(item_id)
+                .or_default()
+                .push(CachedRow { row, episodes });
         }
         Self {
             rows: grouped,
@@ -212,7 +257,7 @@ impl Overlay {
     }
 
     /// 某个条目某个来源的行（已过滤掉不参与显示的来源）。
-    fn row(&self, item_id: &ItemId, source: ScrapeSource) -> Option<&ScrapeRow> {
+    fn row(&self, item_id: &ItemId, source: ScrapeSource) -> Option<&CachedRow> {
         self.rows
             .get(item_id)?
             .iter()
@@ -224,8 +269,8 @@ impl Overlay {
         &'a self,
         item_id: &ItemId,
         sources: &'static [ScrapeSource],
-        pick: impl Fn(&'a ScrapeRow) -> Option<T>,
-    ) -> Option<(T, &'a ScrapeRow)> {
+        pick: impl Fn(&'a CachedRow) -> Option<T>,
+    ) -> Option<(T, &'a CachedRow)> {
         sources
             .iter()
             .filter_map(|source| {
@@ -322,8 +367,10 @@ impl Overlay {
             let Some(row) = self.row(series_id, source) else {
                 continue;
             };
-            let still = episode_entry(row, season, episode)
-                .and_then(|entry| entry.still)
+            let still = row
+                .episodes
+                .get(&(season, episode))
+                .and_then(|entry| entry.still.clone())
                 .filter(|url| !url.is_empty());
             if still.is_some() {
                 return still;
@@ -365,7 +412,10 @@ impl Overlay {
             let Some(row) = self.row(series_id, *source) else {
                 continue;
             };
-            if let Some(text) = episode_entry(row, season, episode).and_then(|entry| entry.overview)
+            if let Some(text) = row
+                .episodes
+                .get(&(season, episode))
+                .and_then(|entry| entry.overview.clone())
             {
                 if !text.trim().is_empty() {
                     return Some(text);
@@ -397,7 +447,7 @@ impl Overlay {
     fn still_source(&self, series_id: &ItemId) -> Option<ScrapeSource> {
         STILL_PRIORITY.iter().copied().find(|source| {
             self.row(series_id, *source).is_some_and(|row| {
-                episode_map(row)
+                row.episodes
                     .values()
                     .any(|entry| entry.still.as_deref().is_some_and(|url| !url.is_empty()))
             })
@@ -408,7 +458,7 @@ impl Overlay {
     fn has_any_still(&self, series_id: &ItemId) -> bool {
         self.rows.get(series_id).is_some_and(|rows| {
             rows.iter().any(|row| {
-                episode_map(row)
+                row.episodes
                     .values()
                     .any(|entry| entry.still.as_deref().is_some_and(|url| !url.is_empty()))
             })
@@ -459,7 +509,7 @@ impl Overlay {
             .get(item_id)
             .map(|rows| {
                 rows.iter()
-                    .map(|row| (row.source, row.clone()))
+                    .map(|cached| (cached.source, cached.row.clone()))
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default()
@@ -579,6 +629,8 @@ fn episodes_to_json(episodes: &BTreeMap<(u32, u32), EpisodeInfo>) -> Option<serd
 
 /// JSON → 单集映射（键形状不对的条目直接跳过）。
 fn episodes_from_json(value: Option<&serde_json::Value>) -> BTreeMap<(u32, u32), EpisodeJson> {
+    #[cfg(test)]
+    PARSE_CALLS.with(|calls| calls.set(calls.get() + 1));
     let mut out = BTreeMap::new();
     let Some(object) = value.and_then(serde_json::Value::as_object) else {
         return out;
@@ -596,11 +648,6 @@ fn episodes_from_json(value: Option<&serde_json::Value>) -> BTreeMap<(u32, u32),
         out.insert((season, episode), entry);
     }
     out
-}
-
-/// 从某个来源的行里取某一集的条目。
-fn episode_entry(row: &ScrapeRow, season: u32, episode: u32) -> Option<EpisodeJson> {
-    episodes_from_json(row.episodes.as_ref()).remove(&(season, episode))
 }
 
 fn episode_map(row: &ScrapeRow) -> BTreeMap<(u32, u32), EpisodeJson> {
