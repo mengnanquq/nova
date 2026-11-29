@@ -1046,6 +1046,8 @@ export component AppWindow inherits Window {
     out property <length> detail-focus-top: detail-page.probe-focus-top;
     out property <length> detail-focus-bottom: detail-page.probe-focus-bottom;
     out property <length> detail-scroll-y: detail-page.probe-scroll-y;
+    // 选集面板第一行集行的上沿（内容坐标，`body.y + body.height − 集行总高` 的反推值）。
+    out property <length> detail-episode-rows-top: detail-page.probe-episode-rows-top;
     out property <length> detail-viewport-h: detail-page.probe-viewport-h;
     out property <length> detail-season-top: detail-page.probe-season-top;
     out property <length> detail-season-bottom: detail-page.probe-season-bottom;

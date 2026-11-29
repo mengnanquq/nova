@@ -76,8 +76,11 @@ export component DetailPage inherits Rectangle {
     // 是否已在「我的列表」：由 Rust 侧根据本地数据库决定（`DetailView.in_my_list`），
     // 界面只负责显示与发回调。以前这里是纯局部 bool，重开详情就归零。
     in property <bool> in-my-list: false;
-    // 页面是否在前台（`app.slint` 传 `page == 2`）：离屏时上报空窗口，把
+    // 页面是否在前台（`app.slint` 传 `page == 2`）：离屏时集区间置空，Rust 侧
+    // （`pages::app` 的 `on_detail_episode_images`）据此把**整份**键集报成空集，把
     // `ImageScope::Detail` 里的键放掉（与首页各行 `page-active` 同一口径）。
+    // 注意：这里只能把区间算成 0，不能只靠它清 scope——`window_image_keys` 还带着
+    // 海报 / 背景图，而那两键要不要跟着清是 Rust 的决定（见 `pages::app`）。
     in property <bool> page-active: true;
     // 视图落地一代（Rust 每次 `set_detail` +1）：强制重报一次窗口，即使行区间没变
     // ——换条目 / 换季 / 从播放页回来都要重新上报（`begin_window` 会去重）。
@@ -177,6 +180,11 @@ export component DetailPage inherits Rectangle {
     out property <length> probe-viewport-h: flick.height;
     out property <length> probe-episode-row-h: Theme.detail-episode-row-height;
     out property <length> probe-episode-thumb-w: Theme.detail-episode-thumb-w;
+    // 第一行集行上沿（内容坐标）：`body.y + body.height − 集行总高` 的反推值。
+    // `tests/detail_episodes.rs::episode_rows_top_matches_the_first_row_position`
+    // 拿它和第一条集行的真实 y 对账：集行后面加 footer（内容块下沿不再是末行
+    // 下沿）或改行高 / 行距时，反推公式会先错，那条测试随之变红。
+    out property <length> probe-episode-rows-top: root.episode-rows-top;
 
     // ---- 集缩略图的可见窗口 ----
     //
@@ -203,7 +211,9 @@ export component DetailPage inherits Rectangle {
     property <int> episode-last-visible: root.episode-count == 0 ? 0
         : clamp(ceil((-flick.content-y + flick.height - root.episode-rows-top)
             / root.episode-row-pitch) + root.episode-prefetch, 0, root.episode-count);
-    // 上报口径：页面不在前台时报空窗口（滚动 / 切页 / 切季都会重算）。
+    // 上报口径：页面不在前台时集区间置空（滚动 / 切页 / 切季都会重算）。整份键集
+    // 是否为空由 Rust 决定：离屏时它直接返回空键（见 `pages::app` 的
+    // `on_detail_episode_images`），否则海报 / 背景图会重新塞回刚释放的 scope。
     out property <int> episode-image-first: root.page-active ? root.episode-first-visible : 0;
     out property <int> episode-image-count: root.page-active
         ? max(0, root.episode-last-visible - root.episode-first-visible) : 0;

@@ -20,7 +20,9 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use common::{home_filled, init_backend, library_view};
-use nova_ui::{App, AppWindow, CardView, HomeView, ImageKey, LibraryRowView, LibraryView};
+use nova_ui::{
+    App, AppWindow, CardView, HomeView, ImageKey, LibraryRowView, LibraryView, Page,
+};
 use slint::ComponentHandle;
 use slint::platform::{Key, WindowEvent};
 
@@ -510,4 +512,134 @@ fn press_n(app: &App, key: Key, n: usize) {
     for _ in 0..n {
         press(app, key);
     }
+}
+
+/// 离屏上报必须是**整份空集**：Slint 的 `changed` 是延迟触发的，离开详情页后的那次
+/// 上报会落在 `release_images_for_page` 之后——只要它还带着海报 / 背景图，就会把 2 个
+/// 键重新塞回刚释放的 `ImageScope::Detail`（`is_wanted` 恒真、`trim` 永远保护它们）。
+///
+/// 修复前：`window_image_keys` 无条件拼上常驻键，离屏上报里仍有海报 + 背景图，失败。
+#[test]
+fn off_screen_detail_reports_an_empty_window() {
+    let app = app_1280x800();
+    let mut view = common::series_detail_view();
+    view.seasons = vec![common::season_row("s1-1", "第 1 季", 3)];
+    let seen: Rc<RefCell<Vec<Vec<ImageKey>>>> = Rc::new(RefCell::new(Vec::new()));
+    {
+        let seen = Rc::clone(&seen);
+        app.on_detail_images(move |keys| seen.borrow_mut().push(keys.to_vec()));
+    }
+    app.set_detail(&view);
+    app.open_detail("s1");
+    app.ui().show().expect("显示窗口");
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(400));
+    assert!(
+        seen.borrow()
+            .last()
+            .is_some_and(|keys| keys.contains(&ImageKey::poster("s1"))),
+        "前提：在前台时海报在请求集合里"
+    );
+
+    // 切页：`.slint` 的 `changed page-active` / 集区间收窄都是延迟的，下一轮才报。
+    let before = seen.borrow().len();
+    app.show_page(Page::Home);
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(400));
+    let after: Vec<Vec<ImageKey>> = seen.borrow()[before..].to_vec();
+    assert!(
+        !after.is_empty(),
+        "离屏后必须重报一次（`page-active` 变了），否则清不了 scope"
+    );
+    for keys in after {
+        assert!(
+            keys.is_empty(),
+            "离屏上报必须整份为空（修复前还带着海报 / 背景图）：{keys:?}"
+        );
+    }
+}
+
+/// 电影没有集行：窗口恒为空，海报 / 背景图只能靠 `image-gen` 那一档代次带上去。
+///
+/// 这是**补覆盖**（回答审查的「电影路径谁带常驻键」）：修复前后都通过，因为
+/// `static_image_keys` 自始至终拼在 `window_image_keys` 前面；但它钉住了
+/// 「没有集时也得请求海报 + 背景图、且不请求任何剧照」这个口径。
+#[test]
+fn movie_detail_requests_poster_and_backdrop_without_thumbnails() {
+    let app = app_1280x800();
+    let view = common::detail_view();
+    assert!(view.episodes.is_empty(), "前提：电影没有集行");
+    let seen: Rc<RefCell<Vec<Vec<ImageKey>>>> = Rc::new(RefCell::new(Vec::new()));
+    {
+        let seen = Rc::clone(&seen);
+        app.on_detail_images(move |keys| seen.borrow_mut().push(keys.to_vec()));
+    }
+    app.set_detail(&view);
+    app.open_detail("dune");
+    app.ui().show().expect("显示窗口");
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(400));
+
+    let keys = seen
+        .borrow()
+        .last()
+        .cloned()
+        .expect("电影详情落地后也必须上报一次（海报 / 背景图靠它带上）");
+    assert!(
+        keys.contains(&ImageKey::poster("dune")),
+        "电影海报必须在请求集合里：{keys:?}"
+    );
+    assert!(
+        keys.contains(&ImageKey::backdrop("dune")),
+        "电影背景图必须在请求集合里：{keys:?}"
+    );
+    assert!(
+        keys.iter()
+            .all(|key| key.kind != nova_ui::ImageKind::Thumb),
+        "没有集行就不该请求任何剧照：{keys:?}"
+    );
+}
+
+/// 0 集的季（集拉取失败 / 全被过滤）：与电影同一支——只剩常驻键，一张剧照都不请求。
+///
+/// 同样是**补覆盖**（修复前后都通过），钉住的是「空季不是‘没有窗口’，常驻键照旧」。
+#[test]
+fn empty_season_requests_poster_and_backdrop_without_thumbnails() {
+    let app = app_1280x800();
+    let mut view = common::series_detail_view();
+    view.seasons = vec![
+        common::season_row("s1-0", "特别篇", 0),
+        common::season_row("s1-1", "第 1 季", 3),
+    ];
+    view.selected_season = 0;
+    view.episodes.clear();
+    let seen: Rc<RefCell<Vec<Vec<ImageKey>>>> = Rc::new(RefCell::new(Vec::new()));
+    {
+        let seen = Rc::clone(&seen);
+        app.on_detail_images(move |keys| seen.borrow_mut().push(keys.to_vec()));
+    }
+    app.set_detail(&view);
+    app.open_detail("s1");
+    app.ui().show().expect("显示窗口");
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(400));
+
+    let keys = seen
+        .borrow()
+        .last()
+        .cloned()
+        .expect("0 集的季落地后也必须上报一次（海报 / 背景图靠它带上）");
+    assert!(
+        keys.contains(&ImageKey::poster("s1")) && keys.contains(&ImageKey::backdrop("s1")),
+        "0 集的季仍要请求海报 + 背景图：{keys:?}"
+    );
+    assert!(
+        keys.iter()
+            .all(|key| key.kind != nova_ui::ImageKind::Thumb),
+        "0 集时一张剧照都不该请求：{keys:?}"
+    );
+    assert!(
+        !seen
+            .borrow()
+            .iter()
+            .flatten()
+            .any(|key| key.kind == nova_ui::ImageKind::Thumb),
+        "整个过程（含落地前）都不该出现剧照键"
+    );
 }

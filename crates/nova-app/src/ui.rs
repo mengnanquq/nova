@@ -5738,6 +5738,84 @@ mod tests {
         );
     }
 
+    /// 离开详情页后 `ImageScope::Detail` 必须保持空：不能往后又被塞回常驻键。
+    ///
+    /// 修复前：`release_images_for_page` 释放 scope 之后，Slint 延迟触发的
+    /// `changed page-active` 才上报，而 `window_image_keys` 无条件带着海报 / 背景图
+    /// → 刚释放的 scope 里又出现 2 个键（`is_wanted` 恒真、`trim` 永远保护它们）。
+    /// 现在离屏上报直接报空集，这次上报变成一次无害的“清空”。
+    #[test]
+    fn leaving_detail_does_not_repopulate_the_released_scope() {
+        init_test_backend();
+        let dir = tempfile::tempdir().expect("临时目录");
+        let server_id = ServerId::new("srv-a");
+        {
+            let db = nova_storage::Database::open(dir.path().join("nova.db")).expect("建库");
+            db.upsert_server(&server_info(), 1).expect("写服务器");
+            let mut series = item("eff-s1", "邪恶力量", "");
+            series.kind = MediaKind::Series;
+            series.parent_id = None;
+            let mut season = item("eff-se1", "第 1 季", "eff-s1");
+            season.kind = MediaKind::Season;
+            season.index_number = Some(1);
+            season.child_count = Some(2);
+            let mut first = item("eff-e001", "第 1 集", "eff-se1");
+            first.kind = MediaKind::Episode;
+            first.index_number = Some(1);
+            let mut second = item("eff-e002", "第 2 集", "eff-se1");
+            second.kind = MediaKind::Episode;
+            second.index_number = Some(2);
+            db.upsert_items(&server_id, &[series, season, first, second], 1)
+                .expect("写剧集与季");
+        }
+        let env = crate::env::Env {
+            data_dir: dir.path().to_path_buf(),
+            credentials: crate::env::CredentialMode::Memory,
+        };
+        let local = Arc::new(crate::local::Local::open_with(&env, None, None).expect("打开状态"));
+        let runtime = multi_thread_runtime();
+        let app = Rc::new(App::new_with(AppWindow::new().expect("窗口")));
+        app.ui()
+            .window()
+            .set_size(slint::LogicalSize::new(1280.0, 800.0));
+        let shell = Rc::new(super::Shell::for_test(
+            Rc::clone(&app),
+            Arc::clone(&local),
+            runtime.handle().clone(),
+        ));
+        super::SHELL.with(|slot| *slot.borrow_mut() = Some(Rc::clone(&shell)));
+        super::install_callbacks(&shell);
+
+        app.open_detail("eff-s1");
+        app.ui().show().expect("显示窗口");
+        i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(400));
+
+        // 只看这条详情带来的键（`visible_keys()` 是各来源的并集）。
+        let detail_keys = || -> Vec<ImageKey> {
+            shell
+                .images
+                .visible_keys()
+                .into_iter()
+                .filter(|key| key.item_id.starts_with("eff-"))
+                .collect()
+        };
+        assert!(
+            detail_keys().contains(&ImageKey::poster("eff-s1")),
+            "前提：在前台时海报在 `ImageScope::Detail` 里（{:?}）",
+            detail_keys()
+        );
+
+        // 切到首页：`on_page_changed` 里 `release_images_for_page` 当场释放 Detail scope，
+        // 而 `.slint` 的 `changed page-active` 要到下一轮才上报——这正是竞态的窗口。
+        app.show_page(Page::Home);
+        i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(400));
+        assert!(
+            detail_keys().is_empty(),
+            "离开详情页后延迟上报不能把键塞回已释放的 scope：{:?}",
+            detail_keys()
+        );
+    }
+
     /// S3b 复审：重新匹配 / 恢复匹配落地时**也要**忘掉当前的刮削图片键。
     ///
     /// 修复前只有 `ScrapeAction::Unmatched` 分支调 `ImageService::forget`：重新匹配

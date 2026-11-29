@@ -113,6 +113,10 @@ CI 的 `tmdb-live` job 只在 master 的 push 上运行，从 GitHub environment
 | `nova-ui` `tests/image_window.rs::switching_seasons_reports_only_the_new_season_thumbnails` | 切季后请求集合整个换成新一季，旧季的不再出现 |
 | `nova-app` `ui::tests::opening_a_200_episode_season_requests_only_the_visible_thumbnails` | 走真实 `Shell::open_detail`：`ImageScope::Detail` 的可见集合 ≤ 12 张剧照，滚到底部后最后一集进来 |
 | `nova-app` `images::tests::switching_seasons_drops_queued_thumbnails_of_the_old_season` | 切季后旧季还没开始的剧照请求一张都不再下载，且「已请求」标记被解除 |
+| `nova-ui` `tests/image_window.rs::off_screen_detail_reports_an_empty_window` | 离开详情页后的延迟上报是**整份空集**（修复前还带着海报 / 背景图，会把 2 个键塞回刚释放的 scope） |
+| `nova-app` `ui::tests::leaving_detail_does_not_repopulate_the_released_scope` | 同上，走真实 `Shell`：`release_images_for_page` 之后 `ImageScope::Detail` 保持空 |
+| `nova-ui` `tests/image_window.rs::movie_detail_requests_poster_and_backdrop_without_thumbnails` | 电影没有集行（窗口恒空）时仍请求海报 + 背景图，且一张剧照都不请求（补覆盖） |
+| `nova-ui` `tests/image_window.rs::empty_season_requests_poster_and_backdrop_without_thumbnails` | 0 集的季同上：只剩常驻键，不请求任何剧照（补覆盖） |
 
 依赖方向变了：`nova-app` 现在直接依赖 `nova-scrape`（转换行结构、按目标抓）与 `reqwest`
 （第三方图片的独立客户端）。`nova-storage` 仍然不依赖 `nova-scrape`。

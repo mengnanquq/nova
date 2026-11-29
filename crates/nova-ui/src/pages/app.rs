@@ -2323,18 +2323,29 @@ fn wire(ui: &AppWindow, state: &Rc<RefCell<State>>) {
         });
     }
     {
+        let weak = ui.as_weak();
         let state = state.clone();
         // 详情页选集面板自己按可见行区间上报（行距 / 滚动 / 集行几何在 `.slint`）。
         ui.on_detail_episode_images(move |first, count| {
             let first = usize::try_from(first).unwrap_or(0);
             let count = usize::try_from(count).unwrap_or(0);
+            // 离屏上报必须报**空集**，不能只把集区间置 0：`window_image_keys` 还会
+            // 带上常驻的海报 / 背景图，而 Slint 的 `changed` 是延迟触发的——这条上报
+            // 可能落在 `release_images_for_page` 之后，把 2 个键重新塞回刚释放的
+            // `ImageScope::Detail`（`is_wanted` 从此恒为真）。
+            // 判据用「窗口当前停在哪一页」而不是回调参数：延迟上报到达时页面早已切走。
+            let on_detail = weak
+                .upgrade()
+                .is_some_and(|ui| Page::from_index(ui.get_page()) == Page::Detail);
             // 不拿着 state 的 borrow 回调：上层收到后可能重贴详情视图。
             let (handler, keys) = {
                 let state = state.borrow();
-                (
-                    state.callbacks.detail_images.clone(),
-                    state.detail.window_image_keys(first, count),
-                )
+                let keys = if on_detail {
+                    state.detail.window_image_keys(first, count)
+                } else {
+                    Vec::new()
+                };
+                (state.callbacks.detail_images.clone(), keys)
             };
             if let Some(handler) = handler {
                 handler(&keys);

@@ -321,6 +321,14 @@ export struct Target {
 切季后旧季还在排队、尚未开始的请求会在拿到下载名额时被
 `RequestState::cancel_if_unwanted` 丢掉，不再把整季排在前面。
 
+**离屏上报报整份空集**（`pages::app` 的 `on_detail_episode_images`）：`.slint` 只能把
+`page-active` 折成「集区间 = 0」，海报 / 背景图是 Rust 拼上去的常驻键。而 Slint 的
+`changed` 是**延迟**触发的，离开详情页时报的这一次很可能落在 `release_images_for_page`
+之后；只要它带着那 2 个常驻键，就会重新塞回刚释放的 `ImageScope::Detail`（`is_wanted`
+从此恒为真、`trim` 永远保护它们）。所以判据放在 Rust：回调里读窗口当前页，不是
+`Detail` 就直接返回空键集（回调参数只看集区间，不参与这个判断——延迟上报时页面早已
+切走，而 0 集季 / 电影本身也是合法窗口）。
+
 ## 键盘 / 遥控器导航
 
 所有页面都必须能纯键盘 / 遥控器走完（不依赖鼠标悬停）。焦点分三层，内容层的扁平
