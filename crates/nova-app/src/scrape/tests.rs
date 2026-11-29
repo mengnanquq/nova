@@ -1564,3 +1564,87 @@ fn episode_numbers_walk_up_to_the_series() {
         "条目不存在时返回 None"
     );
 }
+
+/// 内置 key 生效时，TMDB 请求带的是**内置** key（用户 key 一个字节都不发）。
+///
+/// `KeySource::resolve` 的优先级在这里落到网络层：同一组输入（内置 + 用户 key）
+/// 经 wiremock 检查实际发出的请求。
+#[tokio::test]
+async fn builtin_key_is_the_one_sent_to_tmdb() {
+    /// 内置 key（测试假值，形状与 v3 `api_key` 一致）。
+    const BUILTIN: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    /// 用户自填的 key（测试假值）：内置 key 存在时不该出现在任何请求里。
+    const USER: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    let mock = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/tmdb/movie/603"))
+        .and(query_param("api_key", BUILTIN))
+        .and(query_param("language", "zh-CN"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": 603,
+            "overview": "内置 key 的简介",
+            "poster_path": null,
+            "backdrop_path": null
+        })))
+        .mount(&mock)
+        .await;
+    // TMDB 客户端每次都会读一次 `/configuration`（图片尺寸），没有图也照读。
+    Mock::given(method("GET"))
+        .and(path("/tmdb/configuration"))
+        .and(query_param("api_key", BUILTIN))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "images": {
+                "secure_base_url": "https://image.tmdb.org/t/p/",
+                "poster_sizes": ["w500"],
+                "backdrop_sizes": ["w1280"]
+            }
+        })))
+        .mount(&mock)
+        .await;
+
+    let resolved = crate::tmdb_key::KeySource::resolve(
+        Some(BUILTIN),
+        Some(nova_secrets::SecretString::new(USER)),
+    );
+    let settings = ScrapeSettings {
+        enabled: true,
+        tmdb_key: resolved.key.map(|key| key.expose().to_owned()),
+        bases: BaseUrls::all(&mock.uri()),
+        rate_limits: RateLimits::new(1_000, 1_000, 1_000),
+    };
+    let mut movie = item(MediaKind::Movie, "m-builtin");
+    movie.provider_ids.tmdb = Some("603".to_owned());
+    let report = scrape_target(&settings, &ScrapeTarget::movie(movie.provider_ids.clone()))
+        .await
+        .expect("有钱应当能构造并抓取");
+    assert!(
+        report.success().is_some(),
+        "TMDB 命中失败：{:?}",
+        report.attempts
+    );
+    let success = report.success().expect("TMDB 命中");
+    assert_eq!(success.external_id, "603");
+
+    let requests = mock.received_requests().await.unwrap_or_default();
+    assert!(!requests.is_empty(), "必须真的发出请求");
+    for request in &requests {
+        assert!(
+            !request.url.as_str().contains(USER),
+            "用户 key 不该出现在请求里：{}",
+            request.url
+        );
+        let api_keys: Vec<String> = request
+            .url
+            .query_pairs()
+            .filter(|(key, _)| key == "api_key")
+            .map(|(_, value)| value.into_owned())
+            .collect();
+        assert_eq!(
+            api_keys,
+            [BUILTIN],
+            "TMDB 请求带的是内置 key：{}",
+            request.url
+        );
+    }
+}

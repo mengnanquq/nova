@@ -19,6 +19,9 @@ pub fn apply(ui: &AppWindow, view: &SettingsView) {
     ui.set_settings_override(view.override_enabled);
     ui.set_settings_error(view.error.clone().unwrap_or_default().into());
     ui.set_settings_tmdb_key_set(view.tmdb_key_set);
+    // 内置 key（发布包）：key 区整块**不实例化**（输入框 / 保存 / 删除 / 错误区），
+    // 只剩状态行。槽位在 `SettingsView` 里按同一个判据算。
+    ui.set_settings_builtin_key(!view.tmdb_key_source.has_key_area());
     ui.set_settings_key_status(view.key_status.clone().into());
     ui.set_settings_key_error(view.key_error.clone().unwrap_or_default().into());
     ui.set_settings_tmdb_notice(view.tmdb_notice.clone().into());

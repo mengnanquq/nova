@@ -50,8 +50,10 @@ GL 上下文用 `libEGL` 的 surfaceless 平台建，音轨固定 `ao=null`（**
 | `tests/tmdb_live.rs` | TMDB（≤3 次请求） | 环境变量 `NOVA_TMDB_LIVE_KEY`；没设置时直接返回、算通过 |
 
 CI 的 `tmdb-live` job 只在 master 的 push 上运行，从 GitHub environment `TMDB key`
-的 secret `TMDB_KEY` 取 key 填进 `NOVA_TMDB_LIVE_KEY`；PR 不跑。key 不进仓库、不进
-发布包，测试输出先脱敏。
+的 secret `TMDB_KEY` 取 key 填进 `NOVA_TMDB_LIVE_KEY`；PR 不跑。key 不进仓库，
+测试输出先脱敏。发布包的**内置** key 走另一条通道（`NOVA_TMDB_KEY`），与 live 测试
+互不相干：CI 没有 `NOVA_TMDB_KEY`，`nova-app` 的 `build.rs` 对「未设置 / 只有空白」
+按未内置处理，构建与全量测试照常通过。
 
 ## 客户端刮削的应用侧接入（S3a）
 
@@ -125,11 +127,21 @@ CI 的 `tmdb-live` job 只在 master 的 push 上运行，从 GitHub environment
 | `nova-app` `settings::tests::settings_copy_never_contains_markdown_backticks` | 设置页的全部可见文案（`.slint` 字符串字面量 + 常量 + 运行期拼出来的错误）里没有反引号 / 代码块 |
 | `nova-app` `ui::tests::key_task_join_failure_keeps_the_previous_key` | `spawn_blocking` 的 join 失败时保留原来的 key（`key_saved == false`，错误里没有明文） |
 | `nova-app` `ui::tests::settings_focus_target_names_the_license_links` | `view.settings.focus.target` 对许可链接槽给 `settings.credit.N`（越界 / 没有链接时给 `null`） |
-| `nova-app` `settings::tests::debug_json_never_prints_the_key` | 调试快照里永远没有 key 明文（只有 `tmdb_key_set` / `tmdb_rows` / 凭证后端口径 / 许可链接） |
+| `nova-app` `settings::tests::debug_json_never_prints_the_key` | 调试快照里永远没有 key 明文（只有 `tmdb_key_set` / `tmdb_key_source` / `tmdb_rows` / 凭证后端口径 / 许可链接） |
+| `nova-app` `settings::tests::debug_json_reports_the_builtin_key_source_without_the_key` | 内置 key 构建：快照只有 `tmdb_key_source=builtin` 与「已内置于本构建」状态行，**没有** key 本身 |
+| `nova-app` `settings::tests::builtin_key_wins_and_leaves_the_user_entry_alone` | 内置 key 优先：`Local::tmdb_key()` / `ScrapeSettings.tmdb_key` 都是内置 key；密钥环里的用户条目原样留着（不读不用不删） |
+| `nova-app` `settings::tests::builtin_key_does_not_purge_existing_tmdb_rows` | 内置 key 变化不 purge（已有的 TMDB 行照常统计） |
+| `nova-app` `tmdb_key::tests::resolve_prefers_builtin_and_never_falls_back_to_the_user_key` | `KeySource::resolve` 的四种组合（有无内置 × 有无用户 key）；内置优先，内置为空白时算未内置 |
+| `nova-app` `tmdb_key::tests::debug_never_prints_the_key` | `ResolvedKey` 的 `Debug` 不含明文 |
+| `nova-app` `tests/builtin_key_shape.rs` | `build.rs` 的形状校验与 `nova_scrape::validate_tmdb_key` 逐条同口径（同一份源码被两边 `#[path]` 包含） |
+| `nova-app` `scrape::tests::builtin_key_is_the_one_sent_to_tmdb` | 内置 + 用户 key 同时存在时，wiremock 看到 TMDB 请求带的是**内置** key，用户 key 一个字节都不发 |
 | `nova-app` `settings::tests::external_urls_are_limited_to_https_on_allowlisted_hosts` | 白名单：`http`、带 userinfo、`evil-themoviedb.org`、`themoviedb.org.evil.com` 全部拒绝；白名单域与其子域放行 |
 | `nova-app` `settings::tests::allowlist_rejects_ip_literals_and_punycode_lookalikes` | IP 字面量（`https://1.2.3.4/`）与 `xn--` 同形域（显式 punycode / IDN 规范化）都拒绝 |
 | `nova-app` `settings::tests::open_external_uses_the_injected_opener_and_skips_rejected_urls` | 注入的 opener：只记录调用、被拒的 URL 一次都不打开、opener 失败只记 warn |
-| `nova-ui` `tests/settings_page.rs::arrows_walk_the_settings_rows_and_enter_activates_each` | 固定槽位 `0..4`，不存在的槽被跳过；`Enter` 各触发**恰好一次**回调 |
+| `nova-ui` `tests/settings_page.rs::arrows_walk_the_settings_rows_and_enter_activates_each` | 有 key 区时槽位 `0..4`，不存在的槽被跳过；`Enter` 各触发**恰好一次**回调 |
+| `nova-ui` `tests/settings_page.rs::builtin_key_build_has_no_key_area_and_focus_reaches_the_last_credit` | 内置 key 构建：清单里没有任何 `settings.key.*` 目标、状态行是「TMDB：已内置于本构建」；槽位由 Rust 算（开关 → 返回 → 许可链接），`↓` 走到最后一条、`Enter` 只触发那一条 opener；`state_digest` 有 `key_source=builtin` 且没有 32 位十六进制串 |
+| `nova-ui` `viewmodel::settings::tests::builtin_key_drops_the_key_slots_and_keeps_the_credits_reachable` | 内置 key 时 `back_slot()=1`、`credits_slot()=2`，中间不经过任何 key 槽 |
+| `nova-app` `ui::tests::settings_focus_target_follows_a_builtin_key_build` | 内置 key 构建的 `view.settings.focus.target`：槽 `1` 是 `settings.back`、`2` 起是 `settings.credit.N`，不会给出 key 区 id |
 | `nova-ui` `tests/settings_page.rs::save_and_delete_buttons_follow_the_input_and_the_saved_key` | 「保存」只在输入非空时出现、「删除 key」只在已保存时出现（目标清单） |
 | `nova-ui` `tests/settings_page.rs::enter_on_the_key_rows_saves_and_deletes_once` | `Enter` 在保存 / 删除上各只触发一个回调；保存回调本身不清空输入，成功落地后 `clear_settings_key_input` 清空、焦点回到输入槽 |
 | `nova-ui` `tests/settings_page.rs::key_input_is_masked_and_clears_after_save` | 输入框打码（源码断言 `input-type: InputType.password`）、`state_digest` 只有长度指纹、保存成功后清空 |
@@ -267,13 +279,31 @@ const KNOWN_DEAD: &[(&str, &str, &str)] = &[
 **设置页的 TMDB key 走两段式**（key 存取不能落进真实密钥环）：
 
 - **A 段（真实目录 + 默认凭证 + `flock`，只读）**：进设置页，读 `view.settings` 核对
-  `tmdb_key_set` 反映真实情况（没存过就是 `false`），截一张 960 宽的设置页图确认
-  logo / notice / 许可行；**不点** key 控件与外链；
+  `tmdb_key_source`（发布包是 `builtin`，开发构建没有用户 key 时是 `none`）与
+  `tmdb_key_set` 反映真实情况，截一张 960 宽的设置页图确认 logo / notice / 许可行；
+  **不点** key 控件与外链；内置 key 的构建里本来就没有 key 控件（清单里没有
+  `settings.key.*`），状态行是「TMDB：已内置于本构建」；
 - **B 段（副本 + `NOVA_CREDENTIALS=memory`）**：`.backup` 数据库 + `cp -a images`，
   在副本里种一行 `source='tmdb'` 的 `scrape_cache` 行，然后：填形状非法的 key → 报错、
   `tmdb_key_set=false`；填形状合法的**假** 32 位十六进制 key → 保存成功、
   `credentials_persistent=false`；点「删除 key」→ `tmdb_key_set=false`、`tmdb_rows=0`。
   用完删掉副本。**不使用任何真实 TMDB key。**
+
+**内置 key 的发布构建怎么验（不碰真实 key / 不碰 `target/release`）**：
+
+- 全量测试不设 `NOVA_TMDB_KEY`（CI 同款）：`build.rs` 按未内置处理，所有已有用例照常；
+- 用**假 key** 单独构建到独立目录：`NOVA_TMDB_KEY=0123456789abcdef0123456789abcdef
+  CARGO_TARGET_DIR=target/w-bk-fake cargo build -p nova-app`。用真实数据目录 + 默认
+  凭证 + `flock` 启动（只打开设置页，不点开关、不发 TMDB 请求），`view` 里应看到
+  `tmdb_key_source=builtin`、清单里没有 `settings.key.*`，状态行是「TMDB：已内置于本构建」；
+  截一张 960 宽的设置页图。退出后用 `strings` 确认假 key 真的在二进制里（证明注入成功，
+  **不是**证明 key 正确），然后删掉这个构建目录。假的构建绝不能放进
+  `target/release` 或 `dist/`。
+- 形状非法值（例如 `NOVA_TMDB_KEY=badkey`）跑一次 `cargo check`：编译失败，输出里
+  **不能出现** `badkey`。
+- `build.sh` 只测失败路径：`env -u NOVA_TMDB_KEY packaging/appimage/build.sh` 在检查处
+  退出，`.dev/` 与 `dist/` 没有新文件、也没有触发编译。**不要跑成功的打包**（会写
+  `target/release`）。
 
 ## 并行开发：一个任务一个分支
 
@@ -338,6 +368,10 @@ Jellyfin 的 `UpdatePlayState` 对**片长不足 300 秒**的条目直接标记"
 并且这个"已看完"状态不会因为重新播放而自动恢复，需要 `DELETE /UserPlayedItems/{id}` 复位。
 
 ## 环境变量
+
+`NOVA_TMDB_KEY` 不是测试用的：它只在**发布构建**里把 TMDB key 内置进二进制
+（`build.sh` 强制要求），CI 与本地全量测试都不设它（`build.rs` 按未内置处理）。
+TMDB 的 live 测试用另一个变量 `NOVA_TMDB_LIVE_KEY`。
 
 真实集成测试通过环境变量找服务端（没有设置就跳过，不失败）：
 

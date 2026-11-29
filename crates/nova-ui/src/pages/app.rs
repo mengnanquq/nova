@@ -19,9 +19,9 @@ use crate::pages::{
 };
 use crate::viewmodel::{
     AddServerError, AddServerErrorKind, AddServerView, BannerData, DetailView, HomeView, ImageKey,
-    LibraryView, Navigator, PlayerView, Route, SLOT_BACK, SLOT_CREDITS, SLOT_KEY_DELETE,
-    SLOT_KEY_INPUT, SLOT_KEY_SAVE, SLOT_SCRAPE_TOGGLE, SearchView, SettingsView, TargetInfo,
-    grid_window, move_focus, rebase_focus, rebase_home_focus,
+    LibraryView, Navigator, PlayerView, Route, SLOT_KEY_DELETE, SLOT_KEY_INPUT, SLOT_KEY_SAVE,
+    SLOT_SCRAPE_TOGGLE, SearchView, SettingsView, TargetInfo, grid_window, move_focus,
+    rebase_focus, rebase_home_focus,
 };
 use crate::{AppWindow, Target, TargetBus};
 
@@ -957,11 +957,13 @@ impl App {
         // 输入框里的 TMDB key 明文**绝不**进摘要：只放指纹（长度），与对话框密码同一
         // 口径（见 `password_fingerprint`）。
         let settings_line = format!(
-            "enabled={};pref={};override={};key_set={};key_fp={};focus={};error={};key_error={}",
+            "enabled={};pref={};override={};key_set={};key_source={};key_fp={};focus={};\
+             error={};key_error={}",
             state.settings.scrape_enabled,
             state.settings.pref_scrape_enabled,
             state.settings.override_enabled,
             state.settings.tmdb_key_set,
+            state.settings.tmdb_key_source.as_str(),
             password_fingerprint(ui.get_settings_key_text().as_str()),
             ui.get_settings_focus(),
             state.settings.error.as_deref().unwrap_or(""),
@@ -3699,16 +3701,20 @@ fn activate(ui: &AppWindow, state: &Rc<RefCell<State>>) -> bool {
 /// - 返回就是 `go_back`（页面上的返回按钮也在 `app.slint` 里接到同一个 `back` 回调）。
 fn activate_settings(ui: &AppWindow, state: &Rc<RefCell<State>>) -> bool {
     let focus = current_focus(ui, state, Page::Settings);
+    // 视图先拷出来：`ui.invoke_*` 会同步回调上层，不能握着 `State` 的借用。
+    let settings = state.borrow().settings.clone();
     match focus {
         SLOT_SCRAPE_TOGGLE => {
             ui.invoke_settings_toggle();
             true
         }
-        SLOT_KEY_INPUT => {
+        // key 区的三个槽只在有 key 区时存在（内置 key 时槽 `1..=3` 根本不在，
+        // 不能拿固定编号去 match，否则会撞上「返回」/ 许可链接）。
+        _ if settings.key_area_present() && focus == SLOT_KEY_INPUT => {
             ui.invoke_focus_settings_key();
             true
         }
-        SLOT_KEY_SAVE => {
+        _ if settings.key_area_present() && focus == SLOT_KEY_SAVE => {
             let text = ui.get_settings_key_text();
             if text.is_empty() {
                 return false;
@@ -3716,22 +3722,20 @@ fn activate_settings(ui: &AppWindow, state: &Rc<RefCell<State>>) -> bool {
             ui.invoke_settings_key_save(text);
             true
         }
-        SLOT_KEY_DELETE => {
+        _ if settings.key_area_present() && focus == SLOT_KEY_DELETE => {
             ui.invoke_settings_key_delete();
             true
         }
-        SLOT_BACK => go_back(ui, state),
-        _ if focus >= SLOT_CREDITS => {
+        // 返回与许可链接的槽号**由视图模型算**（内置 key 时没有 key 区，返回紧跟
+        // 开关、链接整体前移），这里不写死编号。
+        _ if focus == settings.back_slot() => go_back(ui, state),
+        _ if focus >= settings.credits_slot() => {
             // 许可链接：`Enter` 与鼠标点击走同一条回调（`settings.credit-open`），
             // URL 的白名单 / https 校验在上层（`nova-app` 的 `open_external`）。
-            let url = {
-                let state = state.borrow();
-                state
-                    .settings
-                    .credits
-                    .get(focus - SLOT_CREDITS)
-                    .map(|credit| credit.url.clone())
-            };
+            let url = focus
+                .checked_sub(settings.credits_slot())
+                .and_then(|index| settings.credits.get(index))
+                .map(|credit| credit.url.clone());
             match url {
                 Some(url) if !url.is_empty() => {
                     ui.invoke_credit_open(url.into());

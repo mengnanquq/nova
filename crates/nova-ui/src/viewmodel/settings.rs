@@ -18,18 +18,43 @@ pub const SLOT_KEY_SAVE: usize = 2;
 /// 焦点槽：「删除 key」按钮（**只在已保存 key 时存在**）。
 pub const SLOT_KEY_DELETE: usize = 3;
 
-/// 焦点槽：「返回」按钮（导航栈只有一层时不存在，见 [`SettingsView::focus_rows`]）。
+/// 焦点槽：「返回」按钮在有 key 区时的编号（内置 key 时没有 key 区，返回挪到 `1`）。
+///
+/// 只有 `SettingsView::back_slot()` 该用它；许可链接的槽号一律从
+/// [`SettingsView::credit_slot`] 取，**不要写死**。
 pub const SLOT_BACK: usize = 4;
 
-/// 焦点槽：「数据来源与许可」里的第一条可点链接；第 `i` 条 = `SLOT_CREDITS + i`。
+/// TMDB key 的来源（`view.settings.tmdb_key_source`）。
 ///
-/// 许可链接在**开关与 key 区之后**，键盘 `↓` 一路能走到最后一条（`Enter` 打开
-/// 浏览器，白名单在 `nova-app`）；`url` 为空的行不占槽。
-pub const SLOT_CREDITS: usize = 5;
+/// 内置 key（发布包）时设置页**不实例化** key 区：输入框、保存、删除、错误区都不存在，
+/// 只显示一行状态。[`Self::as_str`] 是调试通道里的三个取值，**永不**带出 key 本身。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TmdbKeySource {
+    /// 编译期内置（发布包）：生效 key = 内置 key，密钥环里的用户 key 不参与。
+    Builtin,
+    /// 用户自填（存系统密钥环）。
+    User,
+    /// 没有 key。
+    #[default]
+    None,
+}
 
-/// 第 `index` 条许可链接的焦点槽号。
-pub fn credit_slot(index: usize) -> usize {
-    SLOT_CREDITS + index
+impl TmdbKeySource {
+    /// 调试通道 / 视图里用的字符串。
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Builtin => "builtin",
+            Self::User => "user",
+            Self::None => "none",
+        }
+    }
+
+    /// 设置页的 key 区（输入框 / 保存 / 删除 / 错误区）是否需要实例化。
+    #[must_use]
+    pub fn has_key_area(self) -> bool {
+        !matches!(self, Self::Builtin)
+    }
 }
 
 /// 设置页「数据来源与许可」区里**可点击**的一行。
@@ -88,8 +113,10 @@ pub struct SettingsView {
     pub pref_scrape_enabled: bool,
     /// 调试通道的覆盖开关是否打开（只写内存，仅本次运行）。
     pub override_enabled: bool,
-    /// 密钥环里是否存了 TMDB key（**永不**带出 key 本身）。
+    /// 有没有生效的 TMDB key（内置或用户填的；**永不**带出 key 本身）。
     pub tmdb_key_set: bool,
+    /// 生效 key 的来源（`builtin` / `user` / `none`）；`builtin` 时没有 key 区。
+    pub tmdb_key_source: TmdbKeySource,
     /// 缓存里还有多少行 TMDB 来源的刮削结果（删 / 换 key 后应当归零）。
     pub tmdb_rows: usize,
     /// 凭证后端是否持久化（`NOVA_CREDENTIALS=memory` / 密钥环不可用时为假）。
@@ -118,37 +145,75 @@ impl SettingsView {
         }
     }
 
+    /// 是否有 TMDB key 区（内置 key 时整块不实例化）。
+    #[must_use]
+    pub fn key_area_present(&self) -> bool {
+        self.tmdb_key_source.has_key_area()
+    }
+
+    /// 「返回」按钮此刻的槽号。
+    ///
+    /// 有 key 区时是 [`SLOT_BACK`]（`4`：`0` 开关、`1` 输入框、`2` 保存、`3` 删除）；
+    /// 内置 key 时 key 区整块不实例化，它紧跟开关（`1`）。
+    #[must_use]
+    pub fn back_slot(&self) -> usize {
+        if self.key_area_present() {
+            SLOT_BACK
+        } else {
+            SLOT_SCRAPE_TOGGLE + 1
+        }
+    }
+
+    /// 「数据来源与许可」第一条链接的槽号（`返回` 之后一行）。
+    #[must_use]
+    pub fn credits_slot(&self) -> usize {
+        self.back_slot() + 1
+    }
+
+    /// 第 `index` 条许可链接的槽号；`.slint` 的 `slot-credits` 与它同口径。
+    #[must_use]
+    pub fn credit_slot(&self, index: usize) -> usize {
+        self.credits_slot() + index
+    }
+
     /// 某个焦点槽此刻是否有控件。
     ///
-    /// 「保存」跟输入框内容走，「删除 key」跟密钥环状态走：「返回」跟导航栈走，
-    /// `5` 起是「数据来源与许可」里的许可链接（`url` 非空才有，顺序与 `credits` 一致）。
+    /// 「保存」跟输入框内容走，「删除 key」跟生效 key 走，「返回」跟导航栈走；
+    /// 许可链接从 [`Self::credits_slot`] 起（`url` 非空才有，顺序与 `credits` 一致）。
     pub fn slot_present(&self, slot: usize, back_available: bool, key_input_filled: bool) -> bool {
-        match slot {
-            SLOT_SCRAPE_TOGGLE | SLOT_KEY_INPUT => true,
-            SLOT_KEY_SAVE => key_input_filled,
-            SLOT_KEY_DELETE => self.tmdb_key_set,
-            SLOT_BACK => back_available,
-            _ => self
-                .credits
-                .get(slot - SLOT_CREDITS)
-                .is_some_and(|credit| !credit.url.is_empty()),
+        if slot == SLOT_SCRAPE_TOGGLE {
+            return true;
         }
+        if self.key_area_present() {
+            match slot {
+                SLOT_KEY_INPUT => return true,
+                SLOT_KEY_SAVE => return key_input_filled,
+                SLOT_KEY_DELETE => return self.tmdb_key_set,
+                _ => {}
+            }
+        }
+        if slot == self.back_slot() {
+            return back_available;
+        }
+        slot.checked_sub(self.credits_slot())
+            .and_then(|index| self.credits.get(index))
+            .is_some_and(|credit| !credit.url.is_empty())
     }
 
     /// 此刻存在的焦点槽（升序）。
     pub fn present_slots(&self, back_available: bool, key_input_filled: bool) -> Vec<usize> {
-        (0..credit_slot(self.credits.len()))
+        (0..self.credit_slot(self.credits.len()))
             .filter(|slot| self.slot_present(*slot, back_available, key_input_filled))
             .collect()
     }
 
     /// 焦点行：每个槽一行，**宽度 0 = 那个控件不存在**。
     ///
-    /// 槽位编号固定（`0` 开关、`1` 输入框、`2` 保存、`3` 删除、`4` 返回、`5` 起是许可
-    /// 链接），条件控件消失时对应行宽为 0——`.slint` 侧的焦点环与 `nova-app` 的
+    /// 槽位编号由 [`Self::back_slot`] / [`Self::credits_slot`] 算（内置 key 时 key 区
+    /// 没有槽），条件控件消失时对应行宽为 0——`.slint` 侧的焦点环与 `nova-app` 的
     /// `view.settings.focus.target` 都按同一个槽号比较，不各自算一份。
     pub fn focus_rows(&self, back_available: bool, key_input_filled: bool) -> Vec<usize> {
-        (0..credit_slot(self.credits.len()))
+        (0..self.credit_slot(self.credits.len()))
             .map(|slot| usize::from(self.slot_present(slot, back_available, key_input_filled)))
             .collect()
     }
@@ -218,12 +283,16 @@ mod tests {
     #[test]
     fn credit_links_take_focus_slots_after_the_back_button() {
         let view = SettingsView::new();
-        assert_eq!(SLOT_CREDITS, 5, "跳转槽号是固定编号，不能随手改");
-        assert_eq!(credit_slot(0), 5);
-        assert_eq!(credit_slot(3), 8);
-        assert!(view.slot_present(credit_slot(3), true, false));
+        assert_eq!(
+            view.credits_slot(),
+            5,
+            "槽号由 Rust 算：开关 + 3 个 key 槽 + 返回"
+        );
+        assert_eq!(view.credit_slot(0), 5);
+        assert_eq!(view.credit_slot(3), 8);
+        assert!(view.slot_present(view.credit_slot(3), true, false));
         assert!(
-            !view.slot_present(credit_slot(4), true, false),
+            !view.slot_present(view.credit_slot(4), true, false),
             "没有第 5 条链接"
         );
 
@@ -231,15 +300,18 @@ mod tests {
         let mut focus = SLOT_BACK;
         for index in 0..view.credits.len() {
             focus = view.move_focus(focus, 1, true, false);
-            assert_eq!(focus, credit_slot(index), "第 {index} 条许可链接");
+            assert_eq!(focus, view.credit_slot(index), "第 {index} 条许可链接");
         }
         let last = view.credits.len() - 1;
         assert_eq!(
             view.move_focus(focus, 1, true, false),
-            credit_slot(last),
+            view.credit_slot(last),
             "最后一条再 `↓` 不动"
         );
-        assert_eq!(view.move_focus(credit_slot(0), -1, true, false), SLOT_BACK);
+        assert_eq!(
+            view.move_focus(view.credit_slot(0), -1, true, false),
+            SLOT_BACK
+        );
     }
 
     /// `url` 为空的行是纯文字（例如 notice）：不占槽，`↓` 直接跳过。
@@ -247,13 +319,16 @@ mod tests {
     fn credit_links_without_a_url_have_no_focus_slot() {
         let mut view = SettingsView::new();
         view.credits[1].url.clear();
-        assert!(!view.slot_present(credit_slot(1), true, false));
+        assert!(!view.slot_present(view.credit_slot(1), true, false));
         assert_eq!(
-            view.move_focus(credit_slot(0), 1, false, false),
-            credit_slot(2),
+            view.move_focus(view.credit_slot(0), 1, false, false),
+            view.credit_slot(2),
             "跳过不可点的那一行"
         );
-        assert_eq!(view.focus_rows(false, false).len(), 4 + credit_slot(0));
+        assert_eq!(
+            view.focus_rows(false, false).len(),
+            view.credit_slot(view.credits.len())
+        );
     }
 
     #[test]
@@ -266,7 +341,7 @@ mod tests {
         );
         assert_eq!(
             view.move_focus(SLOT_KEY_INPUT, 1, false, false),
-            credit_slot(0),
+            view.credit_slot(0),
             "「保存」/「删除」/「返回」都不存在：直接落到第一条许可链接"
         );
         assert_eq!(
@@ -302,6 +377,12 @@ mod tests {
         assert!(!view.pref_scrape_enabled);
         assert!(!view.override_enabled);
         assert!(!view.tmdb_key_set);
+        assert_eq!(
+            view.tmdb_key_source,
+            TmdbKeySource::None,
+            "默认没有 key；没内置时输入区照常实例化"
+        );
+        assert!(view.key_area_present());
         assert_eq!(view.tmdb_rows, 0);
         assert!(!view.credentials_persistent, "空视图不代表持久凭证");
         assert!(view.credential_note.is_none());
@@ -318,5 +399,56 @@ mod tests {
             assert!(credit.url.starts_with("https://"), "{}", credit.url);
             assert!(!credit.text.trim().is_empty());
         }
+    }
+
+    /// 内置 key：key 区整块不实例化，槽位相应前移，许可链接仍然一路走到底。
+    #[test]
+    fn builtin_key_drops_the_key_slots_and_keeps_the_credits_reachable() {
+        let mut view = SettingsView::new();
+        view.tmdb_key_source = TmdbKeySource::Builtin;
+        view.tmdb_key_set = true;
+        assert!(!view.key_area_present());
+        assert_eq!(view.back_slot(), 1, "key 区没有槽：返回紧跟开关");
+        assert_eq!(view.credits_slot(), 2);
+        assert_eq!(view.credit_slot(3), 5);
+
+        // 开关 → 返回 → 4 条许可链接；没有输入框 / 保存 / 删除的槽。
+        assert_eq!(view.focus_rows(true, true), vec![1, 1, 1, 1, 1, 1]);
+        // 槽 `1` 是「返回」，不是 Key 输入框；`2` / `3` 是许可链接，不是保存 / 删除。
+        assert!(view.slot_present(SLOT_KEY_INPUT, true, true), "槽 1 = 返回");
+        assert!(
+            !view.slot_present(SLOT_KEY_INPUT, false, true),
+            "没有返回时槽 1 空"
+        );
+        assert_eq!(
+            view.credit_slot(0),
+            SLOT_KEY_SAVE,
+            "内置 key 时槽 2 就是第一条许可链接"
+        );
+        assert_eq!(view.credit_slot(1), SLOT_KEY_DELETE);
+
+        // `↓` 从开关一路走到最后一条链接，中途不落在任何 key 槽上。
+        let mut focus = SLOT_SCRAPE_TOGGLE;
+        let mut visited = vec![focus];
+        for _ in 0..view.credits.len() + 2 {
+            focus = view.move_focus(focus, 1, true, true);
+            visited.push(focus);
+        }
+        assert_eq!(
+            visited,
+            vec![0, 1, 2, 3, 4, 5, 5],
+            "开关 → 返回 → 第 0..3 条许可链接，最后一条再 `↓` 不动"
+        );
+    }
+
+    /// 来源字符串就是 `view.settings.tmdb_key_source` 的三个取值。
+    #[test]
+    fn key_source_strings_are_stable() {
+        assert_eq!(TmdbKeySource::Builtin.as_str(), "builtin");
+        assert_eq!(TmdbKeySource::User.as_str(), "user");
+        assert_eq!(TmdbKeySource::None.as_str(), "none");
+        assert!(TmdbKeySource::User.has_key_area());
+        assert!(TmdbKeySource::None.has_key_area());
+        assert!(!TmdbKeySource::Builtin.has_key_area());
     }
 }

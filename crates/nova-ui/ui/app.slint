@@ -137,6 +137,8 @@ export component AppWindow inherits Window {
     // `settings-key-save` 的参数就是明文——它不经视图模型、不进状态摘要。
     in-out property <string> settings-key-text: "";
     in property <bool> settings-tmdb-key-set: false;
+    // 内置 key 的构建（发布包）：设置页没有 key 输入区，只显示状态行。
+    in property <bool> settings-builtin-key: false;
     in property <string> settings-key-status: "";
     in property <string> settings-key-error: "";
     in property <string> settings-tmdb-notice: "";
@@ -753,6 +755,7 @@ export component AppWindow inherits Window {
                 error: root.settings-error;
                 key-text <=> root.settings-key-text;
                 tmdb-key-set: root.settings-tmdb-key-set;
+                builtin-key: root.settings-builtin-key;
                 key-status: root.settings-key-status;
                 key-error: root.settings-key-error;
                 tmdb-notice: root.settings-tmdb-notice;

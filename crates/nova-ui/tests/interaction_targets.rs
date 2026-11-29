@@ -78,8 +78,9 @@ const TOUCH_AREAS: &[Case] = &[
         pages: &["settings"],
         coverage: Coverage::Targets(&["settings.back"]),
     },
-    // 「保存」/「删除 key」只在条件子树里实例化（有输入 / 已保存 key），
-    // 由 `settings-key` 场景断言（见 `settings_key_and_credit_targets_are_registered`）。
+    // key 区整块是条件子树（内置 key 的构建不实例化；有输入 / 已保存 key 决定
+    // 保存 / 删除在不在），`settings.key.*` 目标都由那一块自己登记，由
+    // `settings-key` 场景断言（见 `settings_key_and_credit_targets_are_registered`）。
     Case {
         file: "settings.slint",
         component: "SettingsPage",
@@ -1697,7 +1698,7 @@ fn a_vanished_conditional_target_is_gone_after_one_refresh() {
 
 /// 设置页：目标清单可点、`TouchArea` 登记完整；设置页不给自己挂入口。
 ///
-/// key 输入框常驻；「保存」/「删除 key」是条件子树（有输入 / 已保存才实例化），
+/// key 区是条件子树（内置 key 时不实例化；有输入 / 已保存才出现保存 / 删除），
 /// 许可链接是重复元素——它们不在这里断言，见 `settings_page.rs` 的对应用例。
 #[test]
 fn settings_page_has_its_controls_registered() {

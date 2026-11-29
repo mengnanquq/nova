@@ -23,6 +23,9 @@ use crate::local::Local;
 /// 密钥环里 TMDB key 的条目名（服务名固定是 `nova`，见 [`nova_secrets::KeyringStore`]）。
 pub const TMDB_KEY_ENTRY: &str = "tmdb/api-key";
 
+/// 内置 key 构建的状态行（设置页 key 区只剩这一行；**不含** key 的任何片段）。
+pub const BUILTIN_KEY_STATUS: &str = "TMDB：已内置于本构建";
+
 /// key 形状不合法时的提示（**不回显输入**）。
 ///
 /// 面向上层的**可见文案**：不带反引号（反引号在界面上原样显示，不是代码格式）。
@@ -57,7 +60,7 @@ pub struct KeyOutcome {
     pub error: Option<String>,
 }
 
-/// 从密钥环读 TMDB key（`Local::open` 启动时调一次）。
+/// 从密钥环读 TMDB key（`Local::open` 启动时调一次；**只在内置 key 不存在时**）。
 ///
 /// 读失败只记 `warn` 并当作"没有 key"：设置页 / 刮削都不该因为密钥环没解锁而
 /// 起不来，错误信息也不该带明文（`SecretError` 本来就不带）。
@@ -260,6 +263,8 @@ pub fn debug_json(local: &Local) -> serde_json::Value {
         "pref_scrape_enabled": view.pref_scrape_enabled,
         "override": view.override_enabled,
         "tmdb_key_set": view.tmdb_key_set,
+        // key 的来源（builtin / user / none）：永不输出 key 本身、长度或前缀。
+        "tmdb_key_source": view.tmdb_key_source.as_str(),
         "tmdb_rows": view.tmdb_rows,
         "credentials_persistent": view.credentials_persistent,
         "credential_note": view.credential_note,
@@ -292,6 +297,8 @@ mod tests {
     const FAKE_KEY: &str = "0123456789abcdef0123456789abcdef";
     /// 另一个形状合法的假 key（验证"换 key 也清缓存"）。
     const OTHER_KEY: &str = "fedcba9876543210fedcba9876543210";
+    /// 用户自己填的假 key（验证内置 key 优先时不读不用不删它）。
+    const USER_KEY: &str = "aabbccddeeff00112233445566778899";
 
     fn server_id() -> ServerId {
         ServerId::new(SERVER)
@@ -691,6 +698,89 @@ mod tests {
         assert!(json.contains("\"tmdb_rows\":0"), "{json}");
         // 许可链接也要能读到（真机核对「来源与许可」区用）。
         assert!(json.contains("www.tvmaze.com"), "{json}");
+    }
+
+    /// 内置 key：`view.settings` 只说来源，**永不**带出 key 本身、长度或前缀。
+    #[test]
+    fn debug_json_reports_the_builtin_key_source_without_the_key() {
+        let dir = tempfile::tempdir().expect("临时目录");
+        let env = crate::env::Env {
+            data_dir: dir.path().to_path_buf(),
+            credentials: crate::env::CredentialMode::Memory,
+        };
+        let local = Local::open(&env, None)
+            .expect("打开状态目录")
+            .with_builtin_key_for_test(OTHER_KEY);
+        let json = debug_json(&local).to_string();
+        assert!(!json.contains(OTHER_KEY), "内置 key 不能进调试快照：{json}");
+        assert!(json.contains("\"tmdb_key_source\":\"builtin\""), "{json}");
+        assert!(json.contains("\"tmdb_key_set\":true"), "{json}");
+        assert!(json.contains(BUILTIN_KEY_STATUS), "{json}");
+    }
+
+    /// 内置 key 优先：生效 key = 内置 key；密钥环里的用户条目**原样留着**（不读不用不删）。
+    #[test]
+    fn builtin_key_wins_and_leaves_the_user_entry_alone() {
+        let dir = tempfile::tempdir().expect("临时目录");
+        let env = crate::env::Env {
+            data_dir: dir.path().to_path_buf(),
+            credentials: crate::env::CredentialMode::Memory,
+        };
+        let mut local = Local::open(&env, None).expect("打开状态目录");
+        // 用独立的 `MemoryStore`：`NOVA_CREDENTIALS=memory` 的 store 是整个测试进程
+        // 共享的，往里面种 key 会污染别的用例。
+        local.credentials = Arc::new(MemoryStore::new());
+        local
+            .credentials
+            .set(TMDB_KEY_ENTRY, &SecretString::new(USER_KEY))
+            .expect("种一个用户 key");
+        let local = local.with_builtin_key_for_test(FAKE_KEY);
+
+        assert_eq!(
+            local.tmdb_key().as_deref(),
+            Some(FAKE_KEY),
+            "生效 key 是内置的"
+        );
+        assert_eq!(local.tmdb_key_source().as_str(), "builtin");
+        let view = local.settings_view();
+        assert_eq!(view.tmdb_key_source.as_str(), "builtin");
+        assert!(view.tmdb_key_set, "有生效 key");
+        assert_eq!(view.key_status, BUILTIN_KEY_STATUS);
+        assert_eq!(
+            local.scrape_settings().tmdb_key.as_deref(),
+            Some(FAKE_KEY),
+            "刮削配置用的是内置 key"
+        );
+        let stored = local
+            .credentials
+            .get(TMDB_KEY_ENTRY)
+            .expect("读密钥环")
+            .map(|key| key.expose().to_owned());
+        assert_eq!(
+            stored.as_deref(),
+            Some(USER_KEY),
+            "内置 key 不该改写 / 删除用户的条目"
+        );
+    }
+
+    /// 内置 key 变化不 purge：启动后的设置视图照常统计已有的 TMDB 行。
+    #[test]
+    fn builtin_key_does_not_purge_existing_tmdb_rows() {
+        let dir = tempfile::tempdir().expect("临时目录");
+        let db = database(dir.path());
+        write_tmdb_row(&db, "https://img/tmdb.jpg");
+        let env = crate::env::Env {
+            data_dir: dir.path().to_path_buf(),
+            credentials: crate::env::CredentialMode::Memory,
+        };
+        let local = Local::open(&env, None)
+            .expect("打开状态目录")
+            .with_builtin_key_for_test(FAKE_KEY);
+        assert_eq!(
+            local.settings_view().tmdb_rows,
+            1,
+            "内置 key 变化不清缓存（只有用户删 / 换自己的 key 才 purge）"
+        );
     }
 
     /// 白名单：只接受 https + 无 userinfo + 白名单域（含子域）。

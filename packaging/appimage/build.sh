@@ -9,6 +9,9 @@
 #   NOVA_SKIP_BUILD=1 packaging/appimage/build.sh   # 复用已有 target/release/nova-desktop
 #   NOVA_OUT_NAME=Foo-x86_64.AppImage ...           # 覆盖产物名（默认 Nova-x86_64.AppImage）
 #
+# 环境变量 NOVA_TMDB_KEY 是**必需的**：发布包内置 TMDB key，未设置（或只有空白）
+# 时脚本在任何文件操作 / 编译之前就报错退出。开发构建不需要它。
+#
 # 中间产物落在 .dev/appimage/（AppDir）与 .dev/cache/（appimagetool），都不进版本库。
 
 set -euo pipefail
@@ -33,6 +36,23 @@ APPIMAGETOOL="$APPIMAGETOOL_DIR/squashfs-root/AppRun"
 log() { printf '==> %s\n' "$*" >&2; }
 warn() { printf '!!  %s\n' "$*" >&2; }
 die() { printf 'xx  %s\n' "$*" >&2; exit 1; }
+
+# ---------------------------------------------------------------------------
+# 0) 发布包必须内置 TMDB key：**在任何文件操作 / 编译之前**检查
+# ---------------------------------------------------------------------------
+# 检查放在这里（变量与函数定义之后、第一次 rm/mkdir/cargo 之前）：缺 key 时脚本
+# 立即退出，不会留下半成品 AppDir，也不会触发一次注定要被重来的 release 编译。
+# key 只经环境变量交给 `cargo build` 与 `src/tmdb_key.rs` 的 `option_env!`；
+# 这条提示（以及整个脚本）绝不回显 key 本身、长度或前缀。
+_tmdb_key_stripped="${NOVA_TMDB_KEY:-}"
+_tmdb_key_stripped="${_tmdb_key_stripped//[[:space:]]/}"
+if [[ -z "$_tmdb_key_stripped" ]]; then
+  die "NOVA_TMDB_KEY 未设置：发布包要内置 TMDB key。先导出环境变量再运行，例如：
+  export NOVA_TMDB_KEY='<32 位十六进制的 v3 api_key，或 eyJ 开头的 v4 读取令牌>'
+  packaging/appimage/build.sh
+没有 key 就留在开发构建里（设置页会显示 key 输入框）；发布包不接受空值。"
+fi
+unset _tmdb_key_stripped
 
 # ---------------------------------------------------------------------------
 # “必须由宿主提供”的库：显卡驱动 / 显示服务器 / 字体栈 / 音频服务 / libc ABI。
@@ -94,7 +114,8 @@ if [[ "${NOVA_SKIP_BUILD:-0}" == "1" ]]; then
   log "跳过编译（NOVA_SKIP_BUILD=1）"
 else
   log "编译 release 二进制：cargo build --release --locked -p nova-app"
-  (cd "$ROOT" && cargo build --release --locked -p nova-app)
+  # 显式把 key 交给这次编译（`build.rs` 校验形状、`option_env!` 读取）；不留痕到文件。
+  (cd "$ROOT" && NOVA_TMDB_KEY="$NOVA_TMDB_KEY" cargo build --release --locked -p nova-app)
 fi
 [[ -x "$BIN" ]] || die "找不到可执行文件 $BIN（先跑 cargo build --release -p nova-app）"
 

@@ -65,7 +65,10 @@ nova-cli ─┬─> nova-provider ─┬─> nova-core
 落库由调用方决定。这样 provider 的集成测试不需要数据库，storage 的测试不需要网络。
 
 `nova-scrape` 只依赖 `nova-core`：它不知道数据库、界面与 `nova-app` 的存在，也不读密钥环
-（TMDB key 由调用方传入）。
+（TMDB key 由调用方传入）。决定「用哪个 key」在 `nova-app`：发布包在编译期通过
+`NOVA_TMDB_KEY` 内置（`build.rs` 校验形状，`src/tmdb_key.rs` 的 `option_env!` 读取），
+开发构建才从密钥环读用户 key。内置 key 是**二进制里的一段明文，可以被提取**——这是
+已知且接受的（用户决定的方案 A），不要试图混淆它。
 
 `spikes/` 下是一次性原型，可随时整体删除，不参与产品构建。
 
@@ -236,10 +239,12 @@ overlay 立刻消失、**不清缓存**），再在后台把 `prefs.scrape_enabl
   语言的（例：TVmaze 英文 + TMDB 中文 → 用 TMDB 的中文）。`Overlay::overview` 把
   实际取用的来源一起返回，署名（`Overlay::credits`）与界面显示同源：正文来自 TMDB
   就署 TMDB 并带 TMDB notice，不会按优先级重新猜成 TVmaze。
-- **没有 TMDB key 时 TMDB 行完全不参与**（连已缓存的也不用）。key 来自密钥环
-  `tmdb/api-key`（`Local::tmdb_key()`：启动读一次、之后读内存缓存；设置页保存 / 删除
-  在后台写，结果按序号落地）。删 key 或换成不同的 key 时
-  `purge_scrape(Tmdb, None)` 清掉全部 TMDB 行与图片文件。
+- **没有 TMDB key 时 TMDB 行完全不参与**（连已缓存的也不用）。生效 key 的优先级是
+  「内置 key → 用户 key → 没有」：内置 key 存在时（发布包）**不读、不用、也不删**密钥环
+  里的 `tmdb/api-key`；没有内置 key 时（开发构建）从密钥环读用户 key
+  （`Local::tmdb_key()`：启动解析一次、之后读内存缓存；设置页保存 / 删除在后台写，
+  结果按序号落地）。删用户 key 或换成不同的用户 key 时 `purge_scrape(Tmdb, None)`
+  清掉全部 TMDB 行与图片文件；**内置 key 变化不 purge**（进程里没有可比的旧内置 key）。
 - **已「解除匹配」的条目整条不参与**：`plan` 不发请求，`Overlay` 也不显示。
   `scrape_dismissed` 只给详情页的调试通道读（`Overlay::load_detail`）；列表页的
   `Overlay::load` 不再额外查这张表（dismiss 时行已经删掉，列表本来就不会显示）。

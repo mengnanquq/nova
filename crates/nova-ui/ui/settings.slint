@@ -7,9 +7,11 @@
 //! 说明文字、来源许可链接与错误区。写给谁、写到哪里都在 `nova-app`（写库、
 //! 写密钥环、清缓存、打开外部链接）；这里只摆放与焦点。
 //!
-//! 焦点槽（与 `SettingsView::slot_present` 同口径）：`0` 开关、`1` Key 输入框、
-//! `2` 保存（有输入才有）、`3` 删除 key（已保存才有）、`4` 返回（栈不止一层才有），
-//! `5` 起是「数据来源与许可」里的可点链接（`settings.credit.N`，顺序与 `credits` 一致）。
+//! 焦点槽（与 `SettingsView::slot_present` 同口径）：`0` 开关；有 key 区时 `1` Key
+//! 输入框、`2` 保存（有输入才有）、`3` 删除 key（已保存才有）、`4` 返回（栈不止一层
+//! 才有）；**内置 key 的构建整块 key 区不实例化**，返回紧跟开关（`1`）。许可链接从
+//! 「返回」的下一槽起（`slot-back + 1`，`settings.credit.N`，顺序与 `credits` 一致）——
+//! 起始槽号由 Rust 下发，这里不写死。
 
 import { Theme } from "theme.slint";
 import { CreditLineData, TabData, Target, TargetBus } from "models.slint";
@@ -29,6 +31,8 @@ export component SettingsPage inherits Rectangle {
     // 输入框内容：**明文只活在这一次输入里**，保存后上层立刻清空。
     in-out property <string> key-text: "";
     in property <bool> tmdb-key-set: false;
+    // 内置 key 的构建（发布包）：key 区整块**不实例化**，只显示一行状态。
+    in property <bool> builtin-key: false;
     in property <string> key-status: "";
     in property <string> key-error: "";
     in property <string> tmdb-notice: "";
@@ -55,18 +59,20 @@ export component SettingsPage inherits Rectangle {
     // 许可 / 署名链接：点是打开浏览器（白名单在上层）。
     callback credit-open(string);
 
-    // 焦点槽常量（与 `nova-ui/src/viewmodel/settings.rs` 一致）。
+    // 焦点槽常量（与 `nova-ui/src/viewmodel/settings.rs` 的 `back_slot` /
+    // `credits_slot` 同口径）。内置 key 时 key 区没有槽：返回紧跟开关，
+    // 许可链接整体前移（`slot-back + 1`）。
     property <int> slot-toggle: 0;
     property <int> slot-key-input: 1;
     property <int> slot-key-save: 2;
     property <int> slot-key-delete: 3;
-    property <int> slot-back: 4;
-    // 许可链接的起始槽号：第 `i` 行 = `slot-credits + i`。
-    property <int> slot-credits: 5;
+    property <int> slot-back: root.builtin-key ? 1 : 4;
+    // 许可链接的起始槽号：第 `i` 行 = `slot-credits + i`（不写死 `5`）。
+    property <int> slot-credits: root.slot-back + 1;
 
     // ---- 调试通道：可交互目标（见 docs/ui-architecture.md）----
-    // 开关与 Key 输入框是常驻的直接子控件 → 声明式列出；保存 / 删除 / 返回与
-    // 许可链接是条件子树或重复元素 → `TargetBus` 登记。
+    // 开关是常驻的直接子控件 → 声明式列出；Key 输入框 / 保存 / 删除（key 区是
+    // 条件子树：内置 key 时整块不实例化）、返回与许可链接 → `TargetBus` 登记。
     out property <[Target]> targets: [
         {
             id: "settings.scrape.toggle",
@@ -76,15 +82,6 @@ export component SettingsPage inherits Rectangle {
             y: toggle-area.absolute-position.y,
             width: toggle-area.width,
             height: toggle-area.height,
-        },
-        {
-            id: "settings.key.input",
-            kind: "input",
-            label: "TMDB API Key",
-            x: key-input.absolute-position.x,
-            y: key-input.absolute-position.y,
-            width: key-input.width,
-            height: key-input.height,
         },
     ];
 
@@ -100,10 +97,13 @@ export component SettingsPage inherits Rectangle {
         }
     }
 
-    /// 把键盘焦点交给 Key 输入框（`Enter` 落在槽 `1` 上时由上层调用）。
+    /// 把键盘焦点交给 Key 输入框（`Enter` 落在输入槽上时由上层调用）。
+    ///
+    /// 输入框在**条件子树**里（内置 key 时不实例化），父作用域看不到它的名字，
+    /// 所以用「请求序号」让那一块自己 `focus()`（与 `scroll-to-index` 同一做法）。
+    property <int> key-focus-request: 0;
     public function focus-key-input() {
-        root.focus-index = 1;
-        key-input.focus();
+        root.key-focus-request = root.key-focus-request + 1;
     }
 
     background: Theme.bg;
@@ -345,8 +345,25 @@ export component SettingsPage inherits Rectangle {
                 }
             }
 
-            // ---- TMDB API Key ----
-            Rectangle {
+            // ---- TMDB key ----
+            // 内置 key 的构建（发布包）：只有状态行，**不实例化**输入框 / 保存 /
+            // 删除 / 错误区（用 `if`，不是 `visible: false`）。
+            if (root.builtin-key) : Rectangle {
+                width: parent.width;
+                height: builtin-status.preferred-height;
+                background: transparent;
+
+                builtin-status := Text {
+                    width: parent.width;
+                    text: root.key-status;
+                    color: Theme.text-muted;
+                    font-family: Theme.font-family;
+                    font-size: Theme.font-14;
+                    wrap: word-wrap;
+                }
+            }
+
+            if (!root.builtin-key) : Rectangle {
                 width: parent.width;
                 height: key-section.preferred-height;
                 background: transparent;
@@ -378,6 +395,29 @@ export component SettingsPage inherits Rectangle {
                         Rectangle {
                             height: Theme.input-height;
                             horizontal-stretch: 1;
+
+                            // `focus-key-input()` 的请求序号：输入框在这个条件子树里，
+                            // 父作用域拿不到名字，只能由自己响应。
+                            property <int> focus-seq: root.key-focus-request;
+                            changed focus-seq => {
+                                key-input.focus();
+                            }
+
+                            // 条件子树：自己登记目标（父作用域看不到未实例化的元素名）。
+                            property <int> target-gen: TargetBus.gen;
+                            changed target-gen => {
+                                if (root.visible) {
+                                    TargetBus.register({
+                                        id: "settings.key.input",
+                                        kind: "input",
+                                        label: "TMDB API Key",
+                                        x: key-input.absolute-position.x,
+                                        y: key-input.absolute-position.y,
+                                        width: key-input.width,
+                                        height: key-input.height,
+                                    });
+                                }
+                            }
 
                             property <int> scroll-seq: root.scroll-request;
                             changed scroll-seq => {

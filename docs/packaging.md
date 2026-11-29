@@ -7,10 +7,25 @@ deb/rpm/Flatpak 等发行版渠道等发布流程稳定后再补。
 
 ## 构建
 
+发布包**必须内置 TMDB key**（用户决定的方案 A：用户不需要手动填）：
+
 ```bash
+export NOVA_TMDB_KEY='<32 位十六进制的 v3 api_key，或 eyJ 开头的 v4 读取令牌>'
 packaging/appimage/build.sh                     # 编译 release + 打包
-NOVA_SKIP_BUILD=1 packaging/appimage/build.sh   # 复用 target/release/nova-desktop
+NOVA_SKIP_BUILD=1 packaging/appimage/build.sh   # 复用 target/release/nova-desktop（同样要求该变量）
 ```
+
+- `build.sh` 在**任何文件操作或编译之前**检查 `NOVA_TMDB_KEY`：未设置或只有空白时
+  直接 `die` 退出（提示怎么设置，**不回显 key**），不会留下半成品 AppDir，也不会触发
+  一次注定重来的 release 编译；
+- key 通过环境变量传给 `cargo build --release`；`nova-app/build.rs` 输出
+  `cargo:rerun-if-env-changed=NOVA_TMDB_KEY` 并校验形状（32 位十六进制或 `eyJ`
+  开头的 JWT，与 `nova_scrape::TmdbKey::parse` 同口径）；不合法则**编译失败**，
+  错误信息里没有 key；
+- 二进制里能提取出内置 key 是已知且接受的（见 `docs/architecture.md`）；key 不进
+  仓库、不落进 `.dev/` 或 `dist/` 之外的任何文件；
+- 开发构建（`cargo build -p nova-app` / `cargo test`）不需要这个变量：没有内置 key
+  时设置页保留 key 输入框，CI 也照常构建（CI 里没有 `NOVA_TMDB_KEY`）。
 
 脚本 `set -euo pipefail`，幂等（每次先 `rm -rf` AppDir）。依赖 `cargo`、`mksquashfs`
 （squashfs-tools，appimagetool 内部用）、`curl`（首次下载 appimagetool）。

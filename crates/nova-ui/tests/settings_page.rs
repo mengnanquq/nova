@@ -817,3 +817,87 @@ fn credit_rows_grow_when_the_text_wraps_at_800px() {
         long.height
     );
 }
+
+/// 内置 key 的构建（发布包）：key 区**整块不实例化**（没有输入 / 保存 / 删除目标），
+/// 只有状态行；槽位相应前移，`↓` 仍能一路走到最后一条许可链接。
+#[test]
+fn builtin_key_build_has_no_key_area_and_focus_reaches_the_last_credit() {
+    let app = setup_settings();
+    let mut view = app.settings_view();
+    view.tmdb_key_set = true;
+    view.tmdb_key_source = nova_ui::TmdbKeySource::Builtin;
+    view.key_status = nova_app_builtin_status();
+    app.set_settings(&view);
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(120));
+
+    let targets = settle(&app);
+    let ids: Vec<&str> = targets.iter().map(|target| target.id.as_str()).collect();
+    assert!(
+        !ids.iter().any(|id| id.starts_with("settings.key.")),
+        "内置 key 时不该有 key 区目标：{ids:?}"
+    );
+    for id in [
+        "settings.scrape.toggle",
+        "settings.back",
+        "settings.credit.0",
+    ] {
+        assert!(ids.contains(&id), "缺少目标 {id}（清单：{ids:?}）");
+    }
+    assert_eq!(
+        app.ui().get_settings_key_status(),
+        view.key_status,
+        "状态行要说明 key 已内置于本构建"
+    );
+    assert!(
+        !app.ui().get_settings_key_status().contains("0123456789"),
+        "状态行不能带 key 片段"
+    );
+
+    // 槽位：0 开关、1 返回、2 起是许可链接（Rust 算，不写死 5）。
+    assert_eq!(app.ui().get_settings_focus(), 0);
+    assert_eq!(view.credits_slot(), 2);
+    press(&app, Key::DownArrow);
+    assert_eq!(app.ui().get_settings_focus(), 1, "↓ 直接落到「返回」");
+    let opened = Rc::new(RefCell::new(Vec::<String>::new()));
+    {
+        let opened = Rc::clone(&opened);
+        app.on_credit_open(move |url| opened.borrow_mut().push(url.to_string()));
+    }
+    for index in 0..view.credits.len() {
+        press(&app, Key::DownArrow);
+        assert_eq!(
+            app.ui().get_settings_focus(),
+            view.credit_slot(index) as i32,
+            "第 {index} 条许可链接"
+        );
+    }
+    let last = view.credits.len() - 1;
+    press(&app, Key::DownArrow);
+    assert_eq!(
+        app.ui().get_settings_focus(),
+        view.credit_slot(last) as i32,
+        "最后一条再 ↓ 不动"
+    );
+    press(&app, Key::Return);
+    assert_eq!(
+        opened.borrow().as_slice(),
+        [view.credits[last].url.clone()],
+        "最后一条链接上的 Enter 只触发那一条 opener"
+    );
+
+    // 状态摘要：只说来源，不含任何 key（内置 key 进不了界面，这里再钉一次）。
+    let digest = app.state_digest();
+    assert!(digest.contains("key_source=builtin"), "{digest}");
+    assert!(
+        !digest
+            .split(|c: char| !c.is_ascii_hexdigit())
+            .any(|token| token.len() == 32),
+        "摘要里不能有 32 位十六进制串：{digest}"
+    );
+}
+
+/// 内置 key 构建的状态行原文（与 `nova_app::settings::BUILTIN_KEY_STATUS` 一致；
+/// `nova-ui` 的测试不依赖 `nova-app`，所以这里照抄一份）。
+fn nova_app_builtin_status() -> String {
+    "TMDB：已内置于本构建".to_string()
+}

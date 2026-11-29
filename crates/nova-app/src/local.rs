@@ -111,11 +111,16 @@ pub struct Local {
     scrape_override: AtomicBool,
     /// 刮削来源地址（生产用 [`nova_scrape::BaseUrls::default`]，测试注入 wiremock）。
     scrape_bases: nova_scrape::BaseUrls,
-    /// TMDB key 的内存副本（启动时从密钥环读一次，之后读它）。
+    /// TMDB key 的内存副本（启动时解析一次：内置 key 优先，否则读密钥环）。
     ///
     /// 写密钥环在后台、由 UI 线程按序号落地（[`Local::apply_key_result`]），
     /// 明文只在这个 `SecretString` 里：`Debug` 脱敏，日志 / 视图 / 调试快照都拿不到。
     tmdb_key: Mutex<Option<SecretString>>,
+    /// 生效 key 的来源（`view.settings.tmdb_key_source`）。
+    ///
+    /// 启动时定下：内置 key（发布包）→ [`crate::tmdb_key::KeySource::Builtin`]，
+    /// 且**不读密钥环**；否则按密钥环里有没有用户 key 给 `User` / `None`。
+    tmdb_key_source: crate::tmdb_key::KeySource,
     /// key 写入请求的**最近序号**（乱序返回时以它为准，同刮削开关的序号）。
     key_write_seq: AtomicU64,
 }
@@ -139,10 +144,19 @@ impl Local {
         if let Some(note) = &credentials.note {
             tracing::info!(note, "凭证存储退化");
         }
-        // TMDB key 只在启动时读一次：之后 `tmdb_key()` 读缓存，写密钥环由设置页的
+        // TMDB key 只在启动时解析一次：之后 `tmdb_key()` 读缓存，写密钥环由设置页的
         // 后台任务 + [`Local::apply_key_result`] 更新它（`Scraper` 每次现建，
         // `ScrapeSettings` 每次现取，没有要失效的缓存）。
-        let tmdb_key = crate::settings::read_tmdb_key(credentials.store.as_ref());
+        //
+        // 内置 key（发布包）优先：有内置 key 时**不读密钥环**——用户的旧 key 不参与、
+        // 也不删除（用户之后可能换回没有内置 key 的开发构建）。
+        let builtin_key = crate::tmdb_key::builtin_tmdb_key();
+        let user_key = if builtin_key.is_some() {
+            None
+        } else {
+            crate::settings::read_tmdb_key(credentials.store.as_ref())
+        };
+        let resolved_key = crate::tmdb_key::KeySource::resolve(builtin_key, user_key);
         let servers = db.servers()?;
         let (server, mut status) = select_server(servers, requested_server)?;
 
@@ -246,7 +260,8 @@ impl Local {
             scrape_write_seq: AtomicU64::new(0),
             scrape_override: AtomicBool::new(false),
             scrape_bases: nova_scrape::BaseUrls::default(),
-            tmdb_key: Mutex::new(tmdb_key),
+            tmdb_key: Mutex::new(resolved_key.key),
+            tmdb_key_source: resolved_key.source,
             key_write_seq: AtomicU64::new(0),
         })
     }
@@ -876,19 +891,27 @@ impl Local {
     /// 写库 / 写密钥环的失败文案）。
     pub fn settings_view(&self) -> SettingsView {
         let tmdb_key_set = self.tmdb_key_set();
+        let tmdb_key_source = self.tmdb_key_source;
         SettingsView {
             scrape_enabled: self.scrape_enabled(),
             pref_scrape_enabled: self.pref_scrape_enabled(),
             override_enabled: self.scrape_override(),
             tmdb_key_set,
+            tmdb_key_source: tmdb_key_source.into(),
             tmdb_rows: crate::settings::tmdb_rows(&self.db),
             credentials_persistent: self.credentials_persistent,
             credential_note: self.credential_note.clone(),
-            key_status: crate::settings::key_status(
-                tmdb_key_set,
-                self.credentials_persistent,
-                self.credential_note.as_deref(),
-            ),
+            // 内置 key 时状态行只说明「已内置于本构建」：不提密钥环、不带长度 /
+            // 前缀，用户没有输入区可操作。
+            key_status: if tmdb_key_source == crate::tmdb_key::KeySource::Builtin {
+                crate::settings::BUILTIN_KEY_STATUS.to_owned()
+            } else {
+                crate::settings::key_status(
+                    tmdb_key_set,
+                    self.credentials_persistent,
+                    self.credential_note.as_deref(),
+                )
+            },
             tmdb_notice: crate::scrape::TMDB_NOTICE.to_owned(),
             credits: nova_ui::credit_links(),
             error: None,
@@ -946,6 +969,21 @@ impl Local {
     /// 密钥环里有没有 TMDB key（**不带明文**，设置页 / 调试快照用它）。
     pub fn tmdb_key_set(&self) -> bool {
         lock(&self.tmdb_key).is_some()
+    }
+
+    /// 生效 key 的来源（`view.settings.tmdb_key_source`；**不带明文**）。
+    pub fn tmdb_key_source(&self) -> crate::tmdb_key::KeySource {
+        self.tmdb_key_source
+    }
+
+    /// 测试专用：模拟「这个构建内置了 key」（生产路径由 `builtin_tmdb_key()` 决定，
+    /// 测试不读编译期环境变量）。
+    #[cfg(test)]
+    pub fn with_builtin_key_for_test(mut self, key: &'static str) -> Self {
+        let resolved = crate::tmdb_key::KeySource::resolve(Some(key), None);
+        *lock(&self.tmdb_key) = resolved.key;
+        self.tmdb_key_source = resolved.source;
+        self
     }
 
     /// 换内存里的 TMDB key（`None` = 没有）。返回是否真的变了。

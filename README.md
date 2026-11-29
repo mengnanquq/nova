@@ -43,9 +43,10 @@ Nova 是一个开源的 Linux 桌面媒体中心，用来浏览和播放你自�
   补发队列照常重试。
 - **我的列表**：在详情页把影片加入本地列表。
 - **客户端元数据补全（默认关闭）**：服务端缺海报 / 简介 / 剧照时，按外部 id 从
-  TVmaze（剧集）、Wikidata → 维基百科（电影）补空缺，服务端已有的一律优先；填了
-  TMDB API Key 时才额外用 TMDB。开关与 key 在设置页，关闭时不发任何第三方请求、
-  也不显示之前抓到的内容。
+  TVmaze（剧集）、Wikidata → 维基百科（电影）以及 TMDB 补空缺，服务端已有的一律优先。
+  **发布包内置 TMDB key**，开启刮削后就用它补全；自行编译时可以用环境变量
+  `NOVA_TMDB_KEY` 注入，没有注入就在设置页自己填写。开关在设置页，关闭时不发任何
+  第三方请求、也不显示之前抓到的内容。
 - **离线浏览**：媒体库索引和海报缓存在本地，连不上服务器时仍可浏览和搜索已缓存的内容；横幅上的「重试」会重新刷新服务器数据。
 - **键盘 / 遥控器**：所有页面都能只用键盘走完，焦点有清晰的描边提示。
 
@@ -53,10 +54,14 @@ Nova 是一个开源的 Linux 桌面媒体中心，用来浏览和播放你自�
 
 - 没有账号体系，没有遥测。默认不发任何第三方请求。
 - 打开「客户端刮削」后，只把条目的外部 id（TMDB id / IMDb id / TVDB id）发给
-  TVmaze、Wikimedia（以及填了 key 时的 TMDB），不发送片名、简介、服务器地址、
-  访问令牌、观看记录或账号信息；抓到的图片会下载到本地缓存。
-- 访问令牌与 TMDB API Key 只存进系统密钥环（Secret Service），本地数据库里只记录
-  键名；密码不落盘。用 `NOVA_CREDENTIALS=memory` 时凭证只在本次运行内有效。
+  TVmaze、Wikimedia 与 TMDB，不发送片名、简介、服务器地址、访问令牌、观看记录或
+  账号信息；抓到的图片会下载到本地缓存。
+- 发布包内置的 TMDB key 会被编译进可执行文件，**可以从二进制里提取出来**——这是
+  已知且接受的（内置 key 用于所有用户，不承担账号权限）。自行编译时可以用
+  `NOVA_TMDB_KEY` 注入，也可以不注入、在设置页填自己的 key。
+- 访问令牌与设置页里填的 TMDB API Key 只存进系统密钥环（Secret Service），本地
+  数据库里只记录键名；密码不落盘。用 `NOVA_CREDENTIALS=memory` 时凭证只在本次
+  运行内有效。
 - HTTPS 始终校验证书，不提供"跳过证书校验"的开关。
 - 本地数据位于 `~/.local/share/nova`（可用 `NOVA_DATA_DIR` 改），删掉它只会丢缓存，
   下次连接服务器会重新同步。
@@ -89,6 +94,10 @@ sudo apt install build-essential pkg-config libclang-dev libmpv-dev libdbus-1-de
 cargo build --release -p nova-app
 ./target/release/nova-desktop
 ```
+
+自行编译的构建没有内置 TMDB key：想要用它，要么在编译时注入
+`NOVA_TMDB_KEY=<32 位十六进制或 eyJ 开头的 v4 读取令牌> cargo build …`，要么在
+设置页填写。打发布包（`packaging/appimage/build.sh`）则**必须**设置该环境变量。
 
 打包成单文件 AppImage：`packaging/appimage/build.sh`，产物在 `dist/`，细节见
 [`docs/packaging.md`](docs/packaging.md)。

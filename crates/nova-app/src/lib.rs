@@ -64,6 +64,7 @@ pub mod scrape;
 pub mod settings;
 pub mod snapshot;
 pub mod status;
+pub mod tmdb_key;
 pub mod ui;
 pub mod views;
 
