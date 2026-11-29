@@ -5341,8 +5341,12 @@ mod tests {
     ///
     /// 测试专用注入 base URL（`Local::set_scrape_bases`）把来源指向 wiremock；
     /// 关闭状态下 `received_requests` 必须为空，打开后再走一遍同一入口证明 mock 接得住。
-    #[tokio::test]
-    async fn disabled_scrape_orchestration_makes_zero_requests() {
+    ///
+    /// 用 `multi_thread_runtime` 而不是 `#[tokio::test]`：零请求断言要**边排空界面消息
+    /// 边**等窗口（[`drain_expecting_nothing`]），同步轮询帮不上忙的 current_thread
+    /// runtime 上会把这一段直接阻塞掉。
+    #[test]
+    fn disabled_scrape_orchestration_makes_zero_requests() {
         use crate::env::{CredentialMode, Env};
         use crate::images::ImageScope;
         use crate::local::Local;
@@ -5350,7 +5354,9 @@ mod tests {
         use wiremock::MockServer;
 
         init_test_backend();
-        let mock = MockServer::start().await;
+        let runtime = multi_thread_runtime();
+        let handle = runtime.handle().clone();
+        let mock = runtime.block_on(MockServer::start());
         let dir = tempfile::tempdir().expect("临时目录");
         let server_id = ServerId::new("srv-orchestration");
         {
@@ -5379,7 +5385,7 @@ mod tests {
         let shell = Rc::new(super::Shell::for_test(
             Rc::clone(&app),
             Arc::clone(&local),
-            tokio::runtime::Handle::current(),
+            handle.clone(),
         ));
 
         // 让 6 个条目进入可见窗口（图片任务拿不到服务端图，不会联网）。
@@ -5391,46 +5397,39 @@ mod tests {
                 ]
             })
             .collect();
-        shell.images.request_window(
-            &local,
-            ImageScope::HomeRow(1),
-            &keys,
-            &tokio::runtime::Handle::current(),
-            |_, _| {},
-        );
+        shell
+            .images
+            .request_window(&local, ImageScope::HomeRow(1), &keys, &handle, |_, _| {});
 
         shell.open_detail("m0");
         shell.slowfill_visible();
         super::purge_expired_tmdb_scrape(&local);
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        assert!(
-            mock.received_requests()
-                .await
-                .unwrap_or_default()
-                .is_empty(),
-            "scrape_enabled=false 的任何编排入口都必须零请求"
+        // 零请求断言：窗口内每轮先排空界面消息再问 mock（关闭刮削时这三个入口都
+        // 不会建任务，不存在可等的「已处理」信号，只能靠封窗证明）。
+        drain_expecting_nothing(
+            &shell,
+            "scrape_enabled=false 的任何编排入口都必须零请求",
+            QUIET_WINDOW,
+            || {
+                !runtime
+                    .block_on(async { mock.received_requests().await.unwrap_or_default() })
+                    .is_empty()
+            },
         );
 
         // 打开开关再走同一个入口：必须真的请求 wiremock（证明上面为空不是假象）。
         #[cfg(debug_assertions)]
         local.set_scrape_override(true);
         shell.open_detail("m0");
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-        loop {
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            if !mock
-                .received_requests()
-                .await
-                .unwrap_or_default()
-                .is_empty()
-            {
-                break;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "打开刮削后同一个入口应当真的请求来源"
-            );
-        }
+        drain_until_value(
+            &shell,
+            "打开刮削后同一个入口应当真的请求来源",
+            || {
+                let seen = runtime
+                    .block_on(async { mock.received_requests().await.unwrap_or_default().len() });
+                (seen > 0).then_some(seen)
+            },
+        );
     }
 
     /// S3b：详情页刮削纠错用的本地库（一台服务器 + 一个带 IMDb id、缺简介的剧集）。
@@ -5500,16 +5499,69 @@ mod tests {
         );
     }
 
-    /// 驱动一遍界面消息队列，直到 `done` 成立（后台写库 → `UiMessage` → 主线程重贴）。
-    fn drain_until(shell: &Rc<super::Shell>, done: impl Fn() -> bool) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    /// 排空界面消息的轮询间隔。
+    const UI_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(20);
+
+    /// 等界面消息 / 条件成立的上限（`docs/testing.md`：轮询上限放宽到 10 秒）。
+    const UI_SETTLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+    /// 「零副作用」断言（零请求 / 零消息 / 没写缓存）的封窗时长。
+    ///
+    /// 这类断言只能靠“等一段时间都没发生”来证明，也没有可观察的「已处理」信号；
+    /// 窗口取 150ms：本地 mock 的请求与后台写库都在个位数毫秒内落地，这个窗口只覆盖
+    /// 调度抖动，同时失败的用例不用等满 10 秒就能报错。
+    const QUIET_WINDOW: std::time::Duration = std::time::Duration::from_millis(150);
+
+    /// 逐轮「排空界面消息 → 取值」，`probe` 第一次返回 `Some` 时把它交出去。
+    ///
+    /// **等后台结果的轮询都要用它**，不能只轮询副作用本身：后台任务常常先写库 / 清标记
+    /// （副作用 A），再投递 `UiMessage`，而副作用 B（重新调度刮削、重贴详情、清图片键）
+    /// 要等那条消息被处理才发生。只等 A 的循环会在消息到达之前返回，之后又不再排空消息，
+    /// 那条消息就永远没人处理（`restore_clears_the_flag_and_reschedules_the_scrape`
+    /// 在 CI 上偶发失败过的根因）。
+    fn drain_until_value<T>(
+        shell: &Rc<super::Shell>,
+        what: &str,
+        mut probe: impl FnMut() -> Option<T>,
+    ) -> T {
+        let deadline = std::time::Instant::now() + UI_SETTLE_TIMEOUT;
         loop {
             super::channel_drain(&shell.channel);
-            if done() {
+            if let Some(value) = probe() {
+                return value;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "等界面消息超时：{what}"
+            );
+            std::thread::sleep(UI_POLL_INTERVAL);
+        }
+    }
+
+    /// 逐轮「排空界面消息 → 检查」，条件成立即返回（后台写库 → `UiMessage` → 主线程重贴）。
+    fn drain_until(shell: &Rc<super::Shell>, what: &str, done: impl Fn() -> bool) {
+        drain_until_value(shell, what, || done().then_some(()));
+    }
+
+    /// 证明 `window` 内「坏结果」一次都没出现：每轮先排空消息再检查，出现即失败。
+    ///
+    /// 零请求 / 零消息 / 没写缓存这类断言只能靠时间窗证明（见 [`QUIET_WINDOW`]）；
+    /// 但每一轮也必须先排空界面消息：否则消息里排着的请求（比如重新调度刮削）根本没
+    /// 机会发出去，断言会“空过”。
+    fn drain_expecting_nothing(
+        shell: &Rc<super::Shell>,
+        what: &str,
+        window: std::time::Duration,
+        violated: impl Fn() -> bool,
+    ) {
+        let deadline = std::time::Instant::now() + window;
+        loop {
+            super::channel_drain(&shell.channel);
+            assert!(!violated(), "不该发生却发生了：{what}");
+            if std::time::Instant::now() >= deadline {
                 return;
             }
-            assert!(std::time::Instant::now() < deadline, "等界面消息超时");
-            std::thread::sleep(std::time::Duration::from_millis(20));
+            std::thread::sleep(UI_POLL_INTERVAL);
         }
     }
 
@@ -5547,7 +5599,11 @@ mod tests {
         );
 
         app.ui().invoke_detail_scrape_unmatch();
-        drain_until(&shell, || !app.ui().get_detail().show_unmatch);
+        drain_until(
+            &shell,
+            "解除匹配落地（按钮切到「恢复匹配」）",
+            || !app.ui().get_detail().show_unmatch,
+        );
 
         let detail = app.ui().get_detail();
         assert!(!detail.show_unmatch, "解除后没有「解除匹配」");
@@ -5604,7 +5660,9 @@ mod tests {
         assert_eq!(detail.rematch_label.as_str(), "恢复匹配");
 
         app.ui().invoke_detail_scrape_rematch();
-        drain_until(&shell, || {
+        // 这里等的是**写库**（副作用 A）：后台先清标记、随后才投递 `ScrapeAction`，
+        // 所以条件成立**不代表**消息已落地。
+        drain_until(&shell, "恢复匹配写库结果落地", || {
             !local.db.is_dismissed(&server_id, &id).unwrap_or(true)
         });
 
@@ -5615,24 +5673,15 @@ mod tests {
         let rows = local.db.scrape_rows(&server_id, &id).expect("读行");
         // 重新刮一次会写进新的失败行（wiremock 没有挂任何响应 → 404 → Error），
         // 关键是旧行已经被清掉且真的发出了请求。
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-        let runtime_handle = runtime.handle().clone();
-        let requests = loop {
-            // 标记在后台任务里先清掉、`ScrapeAction` 随后才投递：上面的 `drain_until`
-            // 可能在消息到达之前就返回，所以这里每一轮也要排空界面消息，否则重新调度
-            // 刮削的那条消息永远没人处理（慢机器上必现）。
-            super::channel_drain(&shell.channel);
-            let seen = runtime_handle
+        // 副作用 B（重新调度刮削）只有 `ScrapeAction` 被处理才会发生，所以这个轮询
+        // 每一轮都要先排空界面消息（`drain_until_value` 自己会排）：只轮询 mock 的
+        // 请求数时，那条消息永远没人处理（慢机器上必现）。
+        let what = format!("恢复匹配必须重新调度刮削（wiremock 没收到请求；行：{rows:?}）");
+        let requests = drain_until_value(&shell, &what, || {
+            let seen = runtime
                 .block_on(async { mock.received_requests().await.unwrap_or_default().len() });
-            if seen > 0 {
-                break seen;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "恢复匹配必须重新调度刮削（wiremock 没收到请求；行：{rows:?}）"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        };
+            (seen > 0).then_some(seen)
+        });
         assert!(requests > 0, "恢复匹配后必须重新发请求");
     }
 
@@ -5944,7 +5993,9 @@ mod tests {
 
         app.ui().invoke_detail_scrape_rematch();
         // 清行落地 → 重贴（回到纯服务端数据）→ 两个纠错按钮都不存在。
-        drain_until(&shell, || !app.ui().get_detail().show_rematch);
+        drain_until(&shell, "重新匹配后两个纠错按钮消失", || {
+            !app.ui().get_detail().show_rematch
+        });
 
         for key in &keys {
             assert!(
@@ -6059,18 +6110,37 @@ mod tests {
             !detail.show_unmatch && !detail.show_rematch,
             "关闭刮削时一个按钮都不出现"
         );
+        let server_id = ServerId::new("srv-scrape-ui");
+        let id = ItemId::new("scrape-s1");
+        // 两个回调都只写库 + 投递消息，唯一能排刮削的地方是消息处理里的
+        // `apply_scrape_action` → `spawn_scrape`。分两步等写库落地（写库先于投递
+        // 消息），再在封窗内边排空消息边确认没有请求。
         app.ui().invoke_detail_scrape_unmatch();
+        drain_until(&shell, "「解除匹配」写库落地", || {
+            local
+                .db
+                .is_dismissed(&server_id, &id)
+                .is_ok_and(|dismissed| dismissed)
+        });
+        drain_expecting_nothing(
+            &shell,
+            "刮削关闭时「解除匹配」不得发出第三方请求",
+            QUIET_WINDOW,
+            || mock_received_any(&runtime, &mock),
+        );
+
         app.ui().invoke_detail_scrape_rematch();
-        // 给后台任务一点时间（真有请求会在这段时间里撞上 mock）。
-        for _ in 0..10 {
-            super::channel_drain(&shell.channel);
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        assert!(
-            runtime
-                .block_on(async { mock.received_requests().await.unwrap_or_default() })
-                .is_empty(),
-            "刮削关闭时两个回调都不得发出第三方请求"
+        drain_until(&shell, "「恢复匹配」写库落地", || {
+            local
+                .db
+                .is_dismissed(&server_id, &id)
+                .is_ok_and(|dismissed| !dismissed)
+        });
+        drain_expecting_nothing(
+            &shell,
+            "刮削关闭时「恢复匹配」不得发出第三方请求",
+            QUIET_WINDOW,
+            || mock_received_any(&runtime, &mock),
         );
     }
 
@@ -7829,6 +7899,13 @@ mod tests {
             .expect("tokio runtime")
     }
 
+    /// wiremock 是否收到过任何请求（零请求断言的唯一取值入口）。
+    fn mock_received_any(runtime: &tokio::runtime::Runtime, mock: &wiremock::MockServer) -> bool {
+        !runtime
+            .block_on(async { mock.received_requests().await.unwrap_or_default() })
+            .is_empty()
+    }
+
     /// 把本地缓存里的续播点改成 `secs`（模拟旧缓存 / 离线时留下的值）。
     fn seed_local_resume(local: &crate::local::Local, id: &str, secs: u64) {
         let server = ServerId::new("srv-series");
@@ -7860,7 +7937,8 @@ mod tests {
     }
 
     fn wait_for_log_entry(log: &Arc<Mutex<Vec<&'static str>>>, entry: &'static str) {
-        for _ in 0..300 {
+        let deadline = std::time::Instant::now() + UI_SETTLE_TIMEOUT;
+        while std::time::Instant::now() < deadline {
             if log_entries(log).contains(&entry) {
                 return;
             }
@@ -7870,12 +7948,13 @@ mod tests {
     }
 
     /// 等后台任务把 `PlaybackSettled` 投回主线程（不是“队列里随便有东西”）。
+    ///
+    /// 故意**不**排空队列：这一步就是要看到那条消息，处理它的是调用方随后的
+    /// `channel_drain`。
     fn wait_for_playback_settled(shell: &super::Shell) {
-        for _ in 0..300 {
-            let settled = super::lock(&shell.channel.queue)
-                .iter()
-                .any(|message| matches!(message, super::UiMessage::PlaybackSettled));
-            if settled {
+        let deadline = std::time::Instant::now() + UI_SETTLE_TIMEOUT;
+        while std::time::Instant::now() < deadline {
+            if has_playback_settled(shell) {
                 return;
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
@@ -7890,7 +7969,8 @@ mod tests {
     }
 
     fn wait_for_status_expired(local: &crate::local::Local) {
-        for _ in 0..300 {
+        let deadline = std::time::Instant::now() + UI_SETTLE_TIMEOUT;
+        while std::time::Instant::now() < deadline {
             if matches!(local.status(), Status::Expired { .. }) {
                 return;
             }
@@ -8178,8 +8258,17 @@ mod tests {
             ))));
         // 不替换 sink：本地是 MissingToken，`Exit` 上报会得到 `NoToken` → 未送达。
         shell.exit_player(std::time::Duration::from_secs(600));
-        // 未送达分支不再发第二次重建；测试等后台任务把这个结论处理完。
-        std::thread::sleep(std::time::Duration::from_millis(150));
+        // 未送达分支不投递任何消息，没有可等的「已处理」信号：封窗内每轮先排空
+        // 消息，再确认后台既没回拉、也没改本地续播点。
+        drain_expecting_nothing(
+            &shell,
+            "离线退出不得回拉 / 不得改本地续播点",
+            QUIET_WINDOW,
+            || {
+                log_entries(&log).contains(&"item")
+                    || local_resume(&local, "s1-1-1") != std::time::Duration::from_secs(600)
+            },
+        );
 
         assert!(
             !log_entries(&log).contains(&"item"),
@@ -8480,7 +8569,17 @@ mod tests {
 
             shell.exit_player(std::time::Duration::from_secs(600));
             wait_for_log_entry(&log, "item");
-            std::thread::sleep(std::time::Duration::from_millis(100));
+            // 回拉失败后的判定也在后台任务里（不投递消息）：封窗内边排空边确认
+            // 会话没过期、缓存也没被写。
+            drain_expecting_nothing(
+                &shell,
+                "403 / NoToken 不得标过期、不得写缓存",
+                QUIET_WINDOW,
+                || {
+                    matches!(local.status(), Status::Expired { .. })
+                        || local_resume(&local, "s1-1-1") != std::time::Duration::from_secs(600)
+                },
+            );
 
             assert!(
                 !matches!(local.status(), Status::Expired { .. }),
@@ -8563,8 +8662,13 @@ mod tests {
         shell.play("s1-1-2");
         gate.add_permits(1);
         wait_for_log_entry(&log, "item-gated");
-        // 给后台任务一点时间跑完写库判定（测试等待异步收尾，不是生产完成信号）。
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        // 丢弃旧回拉结果的判定也在后台任务里：封窗内边排空消息边确认旧结果没写缓存。
+        drain_expecting_nothing(
+            &shell,
+            "新会话开始后旧回拉结果必须丢弃",
+            QUIET_WINDOW,
+            || local_resume(&local, "s1-1-1") != std::time::Duration::from_secs(600),
+        );
 
         assert_eq!(
             local_resume(&local, "s1-1-1"),
@@ -9258,6 +9362,7 @@ mod tests {
         };
         assert!(throttle.allow(), "第一条失败要打日志");
         assert!(!throttle.allow(), "紧接着的重复失败要压住");
+        // 节流窗口本身就是按真实时间计的：这里只能真的等过间隔，不是等异步任务。
         std::thread::sleep(std::time::Duration::from_millis(60));
         assert!(throttle.allow(), "过了间隔窗口后重新放行");
     }
