@@ -16,7 +16,7 @@
 //! 渲染不在这里：`mpv_render_context_*` 必须在持有 GL 上下文的线程上调用
 //! （见 [`crate::engine::MpvEngine::render`]）。这里只用 `mpv_handle`。
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
@@ -43,6 +43,17 @@ const EVENT_WAIT_SECS: f64 = 0.02;
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
 /// 日志尾部保留多少行（用来判 4xx / 解码失败）。
 const LOG_TAIL_LIMIT: usize = 60;
+/// mpv 原文日志（`error` / `warn`）的限流窗口长度。
+///
+/// 10 秒：够长到能盖住一次解码失败 / 一次网络抖动的爆发（TrueHD 那种每几十毫秒
+/// 一条可能要持续好几秒），又短到用户真的在排查时不会等太久就看到下一条。
+const MPV_LOG_WINDOW: Duration = Duration::from_secs(10);
+/// 同一个 prefix 在一个窗口内最多写几条原文（`error` / `warn` 共用这个额度）。
+///
+/// 5 条：一次真错误基本一条就够看；留几条给“错得不一样”的相邻日志，超出的一律
+/// 降级为 `debug`（原文不丢）并补一条汇总。不同 prefix 各算各的，字幕 / 网络 / 解码
+/// 同时出声时不会互相挤掉。
+const MPV_LOG_BURST: u32 = 5;
 
 /// 引擎 → worker 的控制面命令。
 #[derive(Debug)]
@@ -309,6 +320,70 @@ fn eof_guard_samples(
     }
 }
 
+/// 限流后能不能按原级别写出去。
+#[derive(Debug, PartialEq, Eq)]
+struct LogAdmission {
+    /// 按原级别写出去；`false` = 降为 `debug`（原文仍然完整写出去）。
+    emit: bool,
+    /// 本窗口内第一次被抑制：调用方补一条“后续降级”的提示。
+    first_suppressed: bool,
+    /// 上一个窗口被抑制掉的条数（`>0` 时补一条汇总）。
+    reported_suppressed: u32,
+}
+
+/// 一个 prefix 在一个窗口内的记账。
+#[derive(Debug)]
+struct LogWindow {
+    since: Instant,
+    emitted: u32,
+    suppressed: u32,
+}
+
+/// mpv 原文日志的限流（只看会以 `error!` / `warn!` 出去的 `fatal` / `error` / `warn`）。
+///
+/// 同一个 prefix 每 [`MPV_LOG_WINDOW`]最多写 [`MPV_LOG_BURST`] 条原文，超出的降级为
+/// `debug`；窗口滑动时把上一个窗口抑制掉的条数交回调用方（补一条“已抑制 n 条”）。
+/// 纯状态机 + 显式传 `now`，单测不用真等 10 秒。
+#[derive(Debug, Default)]
+struct LogLimiter {
+    windows: HashMap<String, LogWindow>,
+}
+
+impl LogLimiter {
+    /// 这个 prefix 的这一条能不能按原级别写。
+    fn admit(&mut self, prefix: &str, now: Instant) -> LogAdmission {
+        let window = self.windows.entry(prefix.to_owned()).or_insert(LogWindow {
+            since: now,
+            emitted: 0,
+            suppressed: 0,
+        });
+        let mut reported_suppressed = 0;
+        if now.duration_since(window.since) >= MPV_LOG_WINDOW {
+            reported_suppressed = window.suppressed;
+            *window = LogWindow {
+                since: now,
+                emitted: 0,
+                suppressed: 0,
+            };
+        }
+        if window.emitted < MPV_LOG_BURST {
+            window.emitted += 1;
+            return LogAdmission {
+                emit: true,
+                first_suppressed: false,
+                reported_suppressed,
+            };
+        }
+        let first_suppressed = window.suppressed == 0;
+        window.suppressed = window.suppressed.saturating_add(1);
+        LogAdmission {
+            emit: false,
+            first_suppressed,
+            reported_suppressed,
+        }
+    }
+}
+
 /// 轮询的片尾判据：这一拍读到的位置已经贴到这一拍读到的时长。
 fn polled_position_is_at_the_end(time_pos: Option<f64>, duration: Option<f64>) -> bool {
     match (time_pos, duration) {
@@ -405,6 +480,8 @@ pub(crate) struct Worker {
     /// 当前文件的媒体描述（用于错误分类：是不是网络地址）。
     is_network_url: bool,
     log_tail: VecDeque<String>,
+    /// mpv 原文日志的限流（同 prefix 每 10 秒最多几条 `warn`，见 [`LogLimiter`]）。
+    log_limiter: LogLimiter,
     desired: Desired,
     last_tracks: Option<Vec<RawTrack>>,
     last_buffering: bool,
@@ -533,6 +610,7 @@ impl Worker {
             shared,
             is_network_url: false,
             log_tail: VecDeque::new(),
+            log_limiter: LogLimiter::default(),
             desired: Desired::new(None, SubtitleChoice::Off),
             last_tracks: None,
             last_buffering: false,
@@ -735,7 +813,7 @@ impl Worker {
                 // 日志里可能有播放直链（含令牌）：进缓冲区前先脱敏。
                 self.log_tail.push_back(redact_secrets(&text));
                 // 原始日志同样脱敏，级别按 mpv 自己的级别映射（见 [`log_mpv_line`]）。
-                log_mpv_line(&line);
+                log_mpv_line(&mut self.log_limiter, &line);
             }
             MpvEvent::Other(id) => debug!(target: "nova_playback_mpv", "忽略 mpv 事件 {id}"),
         }
@@ -1199,10 +1277,47 @@ fn log_level_for(level: &str) -> tracing::Level {
 
 /// 把一条 mpv 日志按它自己的级别写出去（文本先脱敏：里面可能有直链 / 令牌）。
 ///
+/// `error` / `warn` 两级要过 [`LogLimiter`]：同一次解码失败（TrueHD / DTS 的
+/// `Invalid non-blank`、`Could not find codec parameters`）或一次网络抖动，mpv 会每几十
+/// 毫秒送一条同 prefix 的 error，默认 `warn` 过滤下整屏都是同一句话。
+/// 被抑制的那些仍然以 `debug` 写出完整**原文**：定位解码问题时，把
+/// `EngineOptions::log_level` 调低就能看到，不需要提前把 `error` 调回 `debug`
+///（那样默认过滤下真的错误也看不见了）。
+///
 /// 用 `if` 而不是动态级别的事件：`tracing` 的 callsite 元数据要求级别是常量。
-fn log_mpv_line(line: &crate::ffi::LogLine) {
+fn log_mpv_line(limiter: &mut LogLimiter, line: &crate::ffi::LogLine) {
     let (prefix, mpv_level, text) = (&line.prefix, &line.level, redact_secrets(&line.text));
     let level = log_level_for(mpv_level);
+    let noisy = matches!(level, tracing::Level::ERROR | tracing::Level::WARN);
+    if noisy {
+        let admission = limiter.admit(prefix, Instant::now());
+        if admission.reported_suppressed > 0 {
+            warn!(
+                target: "nova_playback_mpv",
+                "{prefix}: 上一个 {window} 秒窗口已抑制 {count} 条同类日志（原文降到 debug）",
+                window = MPV_LOG_WINDOW.as_secs(),
+                count = admission.reported_suppressed
+            );
+        }
+        if admission.first_suppressed {
+            warn!(
+                target: "nova_playback_mpv",
+                "{prefix}: 同类日志超过 {burst} 条 / {window} 秒，后续降级为 debug（原文不丢，调低 log_level 可看）",
+                burst = MPV_LOG_BURST,
+                window = MPV_LOG_WINDOW.as_secs()
+            );
+        }
+        if !admission.emit {
+            debug!(
+                target: "nova_playback_mpv",
+                "{} {} {}",
+                prefix,
+                mpv_level,
+                text
+            );
+            return;
+        }
+    }
     if level == tracing::Level::ERROR {
         tracing::error!(
             target: "nova_playback_mpv",
@@ -1473,6 +1588,55 @@ mod tests {
             "片尾位置要留着：位置守卫靠它区分“拖回中段”与“拖到 100%”"
         );
         assert!(!ended.reported, "“已报过片尾”仍要清零");
+    }
+
+    /// 复审 🟡4：同一个 prefix 的 mpv `error` / `warn` 原文要限流。
+    ///
+    /// 一次 TrueHD 解码失败 / 一次网络抖动会每几十毫秒送一条同 prefix 的 error，
+    /// 默认 `warn` 过滤下整屏都是同一句话。修复前每条都按 `warn!` 写出（不抹删），
+    /// 这里用注入的 `now` 验证：额度内照写，超出降级（调用方写 `debug`，原文不丢），
+    /// 窗口滑动时报告上一个窗口抑制了多少条，不同 prefix 互不影响。
+    #[test]
+    fn mpv_log_limiter_caps_one_prefix_per_window_and_reports_the_suppressed_count() {
+        let mut limiter = LogLimiter::default();
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+
+        // 额度内的前 N 条照写，且没有抑制可报。
+        for index in 0..MPV_LOG_BURST {
+            let admission = limiter.admit("ffmpeg/audio", at(u64::from(index)));
+            assert!(admission.emit, "第 {index} 条仍在额度内");
+            assert!(!admission.first_suppressed);
+            assert_eq!(admission.reported_suppressed, 0);
+        }
+
+        // 超出：降为 debug，第一次被抑制时提示一次，之后不重复。
+        let over = limiter.admit("ffmpeg/audio", at(10));
+        assert!(!over.emit, "超出额度要降级为 debug");
+        assert!(over.first_suppressed, "第一次抑制要提示一次");
+        let again = limiter.admit("ffmpeg/audio", at(20));
+        assert!(!again.emit);
+        assert!(!again.first_suppressed, "同窗口内不重复提示");
+
+        // 别的 prefix 不受影响（字幕 / 网络同时出声时不能互相挤掉）。
+        assert!(
+            limiter.admit("cplayer", at(21)).emit,
+            "另一个 prefix 有自己的额度"
+        );
+
+        // 窗口滑动：配额恢复，并报告上一个窗口抑制了多少条。
+        let next = limiter.admit(
+            "ffmpeg/audio",
+            start + MPV_LOG_WINDOW + Duration::from_millis(1),
+        );
+        assert!(next.emit, "新窗口的额度要恢复");
+        assert_eq!(next.reported_suppressed, 2, "要报告上一个窗口被抑制的条数");
+        // 汇总只报一次（同一个新窗口内不再重复报旧窗口）。
+        let following = limiter.admit(
+            "ffmpeg/audio",
+            start + MPV_LOG_WINDOW + Duration::from_millis(2),
+        );
+        assert_eq!(following.reported_suppressed, 0);
     }
 
     /// 复审 🟡1：`last_time_pos == None` 时，片尾观察要用**实时读**到的位置。

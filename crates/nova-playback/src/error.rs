@@ -100,29 +100,94 @@ impl std::error::Error for PlaybackError {}
 
 /// 把自由文本里的地址与令牌替换成 `<已脱敏>`。
 ///
-/// 规则刻意保守：任何含 `://`、`api_key`、`apikey`、`token`、`password` 的"词"整体替换，
-/// 宁可多抹掉一些诊断信息，也不要漏出播放直链里的一次性令牌。
+/// 规则刻意保守：宁可多抹掉一些诊断信息，也不要漏出播放直链里的一次性令牌。三件事：
+///
+/// 1. 任何含 `api_key`、`apikey`、`token`、`password`、`secret`、`authorization`
+///    的“词”整体替换（`?api_key=x`、`X-Emby-Token=…` 都在这一类）；
+/// 2. 整词是个地址就替换，**带不带 scheme 都算**：不带 `://` 的
+///    `192.168.1.9:8096/videos/1/stream` 在 mpv / ffmpeg 日志里很常见（有意回避
+///    `://` 那种写法也一样不能漏）；
+/// 3. 键和值被空格分开时（`X-Emby-Token: abc`、`Authorization: Bearer abc`）
+///    值一起换掉：只换键名等于什么都没做。
 pub fn redact_secrets(text: &str) -> String {
-    text.split_whitespace()
-        .map(redact_word)
-        .collect::<Vec<_>>()
-        .join(" ")
+    let mut words: Vec<String> = Vec::new();
+    // 上一个词是“键”（`token:` / `api_key=` / `X-Emby-Token:`），值在下一个词里。
+    let mut redact_next = false;
+    for word in text.split_whitespace() {
+        if redact_next {
+            words.push(REDACTED.to_owned());
+            // `Authorization: Bearer <令牌>`：令牌在再下一个词。
+            redact_next = is_auth_scheme(word);
+            continue;
+        }
+        if redact_word_is_sensitive(word) {
+            // 键自己带上了分隔符（`token=` / `X-Emby-Token:`）时值在下一个词里。
+            redact_next = ends_with_key_separator(word);
+            words.push(REDACTED.to_owned());
+            continue;
+        }
+        words.push(word.to_owned());
+    }
+    words.join(" ")
 }
 
-fn redact_word(word: &str) -> String {
+/// 脱敏后的占位文字（测试也用它断言）。
+const REDACTED: &str = "<已脱敏>";
+
+/// 这个“词”是否含秘密（键名、令牌、或整个地址）。
+fn redact_word_is_sensitive(word: &str) -> bool {
     let lower = word.to_ascii_lowercase();
-    let sensitive = lower.contains("://")
+    lower.contains("://")
         || lower.contains("api_key")
         || lower.contains("apikey")
         || lower.contains("token")
         || lower.contains("password")
         || lower.contains("secret")
-        || lower.contains("authorization");
-    if sensitive {
-        "<已脱敏>".to_owned()
-    } else {
-        word.to_owned()
+        || lower.contains("authorization")
+        || looks_like_address(&lower)
+}
+
+/// 这个“词”看起来像地址（`host:port` + 路径 / 查询串，**不需要** `://`）。
+///
+/// 只认“主机名 + 冒号 + 端口 + `/` 或 `?`”这种形状：端口后面直接接路径 / 查询串，
+/// 或者没有路径但主机名带点 / 是 `localhost`。时间戳（`12:34:56`）与
+/// `key: value` 这种普通冒号都匹配不上。
+fn looks_like_address(word: &str) -> bool {
+    let Some((host, rest)) = word.split_once(':') else {
+        return false;
+    };
+    if host.is_empty()
+        || !host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '[' | ']'))
+    {
+        return false;
     }
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    if digits.is_empty() {
+        return false;
+    }
+    let tail = &rest[digits.len()..];
+    let with_path = tail.starts_with('/') || tail.starts_with('?') || tail.starts_with('#');
+    let bare_host_port = tail.is_empty()
+        && (host.contains('.') || host.eq_ignore_ascii_case("localhost") || host == "[::1]");
+    with_path || bare_host_port
+}
+
+/// 键名后面直接跟了分隔符：值在下一个词里。
+fn ends_with_key_separator(word: &str) -> bool {
+    let trimmed = word.trim_end_matches(['"', '\'', ',', ';']);
+    trimmed.ends_with(':') || trimmed.ends_with('=')
+}
+
+/// `Authorization` 头的认证方案：令牌跟在它后面（`Bearer <令牌>`）。
+fn is_auth_scheme(word: &str) -> bool {
+    matches!(
+        word.trim_matches([':', ',', ';', '"', '\''])
+            .to_ascii_lowercase()
+            .as_str(),
+        "bearer" | "basic" | "digest" | "negotiate"
+    )
 }
 
 #[cfg(test)]
@@ -173,6 +238,39 @@ mod tests {
         assert!(!raw.contains("abc123"));
         assert!(raw.contains("timeout"), "非敏感的上下文应保留：{raw}");
         assert_eq!(PlaybackError::Network.raw_message(), None);
+    }
+
+    /// 脱敏要盖住**不带 scheme** 的地址片段：mpv / ffmpeg 的日志里常见
+    /// `192.168.1.9:8096/videos/1/stream?api_key=…` 这种写法，没有 `://` 就整词
+    /// 不换的话令牌会原样落到日志里。同理，`X-Emby-Token: <值>` 这种“键值被空格
+    /// 分开”的写法只换掉键名、值仍然会漏出去。
+    #[test]
+    fn redact_covers_schemeless_addresses_and_key_value_pairs() {
+        let cases = [
+            ("open 192.168.1.9:8096/videos/1/stream?api_key=zq81", "zq81"),
+            ("GET /videos/1/stream?api_key=qq7x HTTP/1.1", "qq7x"),
+            ("GET /videos/1/stream?ApiKey=vv42 HTTP/1.1", "vv42"),
+            ("media/x?api_key=mm93", "mm93"),
+            ("X-Emby-Token: tt17", "tt17"),
+            ("Authorization: Bearer bb28", "bb28"),
+            ("header token=nn55", "nn55"),
+            ("password=pp66", "pp66"),
+        ];
+        for (text, value) in cases {
+            let redacted = redact_secrets(text);
+            assert!(!redacted.contains(value), "{value} 泄漏了：{redacted}");
+        }
+        assert!(
+            !redact_secrets("open 192.168.1.9:8096/videos/1/stream").contains("192.168"),
+            "不带 scheme 的主机地址也要抹掉"
+        );
+        // 非敏感的上下文要留着：诊断全靠它们。
+        let kept = redact_secrets("decoder failed after 30s: timeout, retrying");
+        assert!(kept.contains("decoder"), "{kept}");
+        assert!(kept.contains("30s"), "{kept}");
+        assert!(kept.contains("timeout"), "{kept}");
+        // 时间戳不能被当成 `host:port`。
+        assert!(redact_secrets("12:34:56 done").contains("12:34:56"));
     }
 
     #[test]

@@ -247,6 +247,11 @@ mpv 自己的日志按**它自己的级别**落地（`worker::log_level_for`）�
 就能看到 mpv 的解码 / 网络报错原文（文本已脱敏，不含直链 / 令牌）；要看到更多就把
 `NOVA_LOG` 调到 `debug` / `trace` 并配合 `EngineOptions::log_level` 调低。
 
+`error` / `warn` 两级有限流（`worker::LogLimiter`）：同一个 mpv prefix 每 10 秒最多 5 条
+原文，超出的部分降级为 `debug`（**原文不丢**，只是默认过滤下不显示），窗口滑动时补一条
+“已抑制 n 条”。TrueHD / DTS 那类不产生 `end-file` 的解码错误也走这条路：被抑制的原文
+把 `NOVA_LOG` 调到 `debug` 就能看到，`end-file` 的 `log_tail` 不受限流影响。
+
 起播位置的决定有一条 **info**（`起播位置`）：`item`、`resume_at_ms` 与 `reason`——
 `stored`（服务端 / 缓存里的续播点）、`current`（重试保留当前会话的位置）、
 `replay-from-start`（播完重播，固定 0）。排查“按了播放却从头开始”先看这一条。
