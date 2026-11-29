@@ -680,6 +680,9 @@ hero 按钮行只剩「更多信息」；`pages::app` 的 `hero_slots` 随之变
   不出现）；显示了 TMDB 来源的字段时最后一行是条款要求的
   `This product uses the TMDB API but is not endorsed or certified by TMDB.`
   （logo 留到 S4）。渲染顺序与来源判断只有 `Overlay::credits` 一份实现，界面不拼署名；
+  布局跟 `overview-wrap` 同一写法：**整块不定宽**，每行 `width: parent.width`，左沿与
+  简介 / 标题对齐（S3b 复审：内层布局曾写死 `width: 697px`，1280 宽窗口下被居中到左沿
+  291.5px，与简介的 152px 错开）；
 - **它不可点击**：程序目前**没有打开外部链接的能力**（slint 默认特性关着，全仓无
   `open-url` / `webbrowser`），所以署名不挂 `TouchArea`、不登记 `Target`；
   若以后要可点（S4），需要给这些行加 `detail.credit.N` 并进「不点击清单」（会拉起浏览器）。

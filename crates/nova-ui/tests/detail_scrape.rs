@@ -393,3 +393,25 @@ fn repasting_after_rematch_keeps_focus_on_the_hero_row_and_enter_does_not_play()
         "Enter 应当落在「我的列表」上（hero 行第 0 格）"
     );
 }
+
+/// 新功能测试（布局）：署名块与简介块必须**左沿对齐**。
+///
+/// 修复前署名块的嵌套 `VerticalLayout` 写死 `width: 697px`，在 1280 宽的窗口里
+/// 被父布局居中：署名整块缩在中间、和左边齐平的简介/标题错开，看着像渲染坏了。
+#[test]
+fn credits_start_on_the_same_left_edge_as_the_overview() {
+    let app = window();
+    show(&app, &scraped_movie(), "dune");
+    settle(&app);
+
+    let overview = f64::from(app.ui().get_detail_overview_left());
+    let credits = f64::from(app.ui().get_detail_credit_left());
+    assert!(
+        overview > 0.0,
+        "前提：简介块在内容列里（左沿应等于内容列起点），实际 {overview}"
+    );
+    assert!(
+        (credits - overview).abs() <= 1.0,
+        "署名左沿 {credits} 必须与简介左沿 {overview} 一致（署名块不能自己定宽居中）"
+    );
+}

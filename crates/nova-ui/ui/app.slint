@@ -104,6 +104,9 @@ export component AppWindow inherits Window {
     out property <length> detail-overview-bottom: detail-page.probe-overview-bottom;
     out property <length> detail-buttons-top: detail-page.probe-buttons-top;
     out property <length> detail-buttons-bottom: detail-page.probe-buttons-bottom;
+    // 简介与刮削署名块的左沿（测试：两者必须在同一列，署名不能自己居中）。
+    out property <length> detail-overview-left: detail-page.probe-overview-left;
+    out property <length> detail-credit-left: detail-page.probe-credit-left;
     // 字幕安全区（逻辑像素）：控制块顶边到窗口底边 + theme 的安全间距。
     // `pages::app::player_push_subtitle_margin` 读它，再交给引擎换算成 `sub-pos` 百分比。
     out property <length> player-subtitle-inset: player-page.subtitle-safe-inset;
