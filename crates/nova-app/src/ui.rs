@@ -4788,12 +4788,12 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 #[cfg(test)]
 mod tests {
+    use super::{ImageScope, accept_detail, sweep_with_audio_guard};
     use super::{LibraryView, Route, Status, online_provider, recovered_session};
     use super::{
         PlayerAudio, accept_search_result, debounce_still_current, refresh_library_target,
         sweep_preserving_audio,
     };
-    use super::{ImageScope, accept_detail, sweep_with_audio_guard};
     use std::cell::RefCell;
     use std::rc::Rc;
     use std::sync::atomic::AtomicU64;

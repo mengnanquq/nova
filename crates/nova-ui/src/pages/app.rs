@@ -1589,20 +1589,29 @@ impl App {
         self.state.borrow().search.clone()
     }
 
-    /// 设置详情页视图并刷新界面。换条目时把焦点收回播放按钮。
+    /// 设置详情页视图并刷新界面。换条目时把焦点收回播放按钮；同一部剧重贴时
+    /// 把焦点换算到新布局里同一个逻辑目标（[`detail::rebase_focus`]）。
     pub fn set_detail(&self, view: &DetailView) {
         {
             let images = self.images.borrow();
             detail::apply(&self.ui, view, &images);
         }
-        let reset_focus = {
+        // 焦点以 `.slint` 的 `detail-focus` 为准（悬停会直接改它）。
+        let current = current_focus(&self.ui, &self.state, Page::Detail);
+        let (reset_focus, focus) = {
             let mut state = self.state.borrow_mut();
             let changed = state.detail.item_id != view.item_id;
-            if changed {
-                state.focus.detail = 0;
-            }
+            // 重贴会改行宽 / 行数（刮削纠错按钮消失后 hero 按钮行从 3 格变 1 格）：
+            // 保留下标不动会把焦点滑到下一行，多季剧集上「重新自动匹配」落地后
+            // 正好落到第 1 集，再按 Enter 就误播。这里按逻辑目标换算并 clamp。
+            let focus = if changed {
+                0
+            } else {
+                detail::rebase_focus(&state.detail, current, view)
+            };
+            state.focus.detail = focus;
             state.detail = view.clone();
-            changed
+            (changed, focus)
         };
         if reset_focus {
             self.ui.set_detail_focus(0);
@@ -1612,6 +1621,8 @@ impl App {
             // 焦点再也走不到集行。
             self.ui.set_detail_season_open(false);
             self.ui.set_detail_season_cursor(0);
+        } else if self.ui.get_detail_focus() != focus as i32 {
+            self.ui.set_detail_focus(focus as i32);
         }
     }
 

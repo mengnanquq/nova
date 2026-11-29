@@ -321,3 +321,75 @@ fn buttons_are_absent_when_scrape_is_disabled() {
     }
     assert_eq!(*hits.borrow(), 0, "没有按钮时按键不能触发刮削动作");
 }
+
+/// S3b 复审（**安全问题**）：重贴详情时焦点必须按逻辑目标换算，不能因为按钮
+/// 消失而漂到集行上误播。
+///
+/// 修复前 `App::set_detail` 只在 `item_id` 变化时复位焦点。多季剧集上焦点停在
+/// 「重新自动匹配」（hero 行第 3 格，下标 2）时重贴落地：刮削行被清掉，两个纠错
+/// 按钮都不再实例化，hero 行从 3 格变 1 格，而下标 2 在新布局里正好是**第 1 集**
+/// ——再按 Enter 就播第一集了。
+#[test]
+fn repasting_after_rematch_keeps_focus_on_the_hero_row_and_enter_does_not_play() {
+    let app = window();
+    let mut view = series_detail_view();
+    view.playable = false;
+    view.credit_lines = vec!["简介：TVmaze".to_string()];
+    view.show_unmatch = true;
+    view.show_rematch = true;
+    show(&app, &view, "s1");
+    settle(&app);
+
+    // play spy：整片与单集两条起播路径都要为空。
+    let played = Rc::new(RefCell::new(Vec::<String>::new()));
+    let sink = Rc::clone(&played);
+    app.on_play(move |id| sink.borrow_mut().push(id.to_string()));
+    let sink = Rc::clone(&played);
+    app.on_play_episode(move |id| sink.borrow_mut().push(id.to_string()));
+    let toggled = Rc::new(RefCell::new(0));
+    let sink = Rc::clone(&toggled);
+    app.on_detail_my_list_toggle(move || *sink.borrow_mut() += 1);
+
+    press(&app, Key::RightArrow);
+    press(&app, Key::RightArrow);
+    assert_eq!(app.focus_index(), 2, "前提：焦点在「重新自动匹配」上");
+
+    // 落地：清行后重贴，两个纠错按钮都不存在（hero 行 3 格 → 1 格）。
+    let mut landed = view.clone();
+    landed.credit_lines.clear();
+    landed.show_unmatch = false;
+    landed.show_rematch = false;
+    app.set_detail(&landed);
+    settle(&app);
+
+    let detail = app.ui().get_detail();
+    let hero_slots = detail.season_index as usize;
+    assert_eq!(hero_slots, 1, "前提：落地后 hero 按钮行只剩 1 格");
+    assert_eq!(
+        app.ui().get_detail_episode_base(),
+        2,
+        "只剩季选择器占 1 格，第一集从 2 开始"
+    );
+    assert_eq!(
+        app.focus_index(),
+        0,
+        "焦点必须回到 hero 按钮行（clamp 到末格）"
+    );
+    assert!(
+        app.focus_index() < hero_slots,
+        "焦点不能在季选择器 / 集行上：hero 行 {hero_slots} 格，焦点 {}",
+        app.focus_index()
+    );
+
+    press(&app, Key::Return);
+    assert!(
+        played.borrow().is_empty(),
+        "重贴后按 Enter 不能起播（否则焦点漂移就等于误播）：{:?}",
+        played.borrow()
+    );
+    assert_eq!(
+        *toggled.borrow(),
+        1,
+        "Enter 应当落在「我的列表」上（hero 行第 0 格）"
+    );
+}

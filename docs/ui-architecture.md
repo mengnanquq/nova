@@ -443,6 +443,17 @@ model，库行按 `library_id` 匹配，所以行内 `PosterCard` 实例不会�
   纠错按钮个数（`0..=2`）。季选择器的下标是 `season_index()`（= hero 按钮行的槽位数），
   `.slint` 只比较这个下标（`DetailData.season-index`），不自己数按钮。剧集页的 `Enter` 在
   焦点落到「我的列表」上时切列表（`activate_detail`），不会复活一个界面上不存在的播放按钮。
+- **同一部剧重贴详情时焦点按逻辑目标换算**（`pages::detail::rebase_focus`，入口是
+  `App::set_detail`）：重贴会改**行宽**（刮削纠错按钮消失 → hero 按钮行从 3 格变 1 格）
+  与**行数**（集变少），只换 `item_id` 才复位是不够的。规则按行（不按下标）：
+  原来在 hero 按钮行 → 仍在 hero 行、行内下标 clamp 到新行宽 - 1；原来在季选择器 → 仍是
+  季选择器（季选择器没了退到 hero 行末格）；原来在第 n 集 → 仍是第 n 集（集变少留最后
+  一集，一集不剩退季选择器，再没有退 hero 行末格）。**为什么要按行**：真机事故级问题
+  ——多季剧集焦点在「重新自动匹配」（下标 2）时匹配落地，两个按钮消失、hero 行从 3 格
+  变 1 格，下标 2 在新布局里正好是第 1 集，再按 `Enter` 就直接播第一集。重贴后的焦点
+  永远落在**界面上真实存在**的槽位上（回归：`tests/detail_scrape.rs` 的
+  `repasting_after_rematch_keeps_focus_on_the_hero_row_and_enter_does_not_play`）。
+  行宽没变时下标原样保留（图片到达 / 列表状态重贴不挪焦点）。
 - 电影与单集（`MediaKind::Movie` / `MediaKind::Episode`）不受影响：`sources` 为空时
   播放按钮照常在。
 
@@ -697,7 +708,9 @@ hero 按钮行只剩「更多信息」；`pages::app` 的 `hero_slots` 随之变
   `season_index()`，经 `DetailData.unmatch-index` / `rematch-index` / `season-index` 下发
   （`-1` = 那个按钮不存在），`.slint` 只比较。`focus_rows` 的行宽用
   `DetailView::hero_slot_count()`，所以 `←` / `→` 能到这两个按钮，`↓` 才进季选择器；
-  `Enter` 在 `activate_detail` 里按同一组下标派发回调；
+  `Enter` 在 `activate_detail` 里按同一组下标派发回调。动作落地重贴时焦点按
+  `pages::detail::rebase_focus` 换算（规则见「详情页」的焦点模型）：按钮消失后
+  hero 行变窄，焦点必须 clamp 回 hero 行，不能漂到集行上误播；
 - 回调链路：`DetailPage.scrape-unmatch` / `scrape-rematch` → `AppWindow` 的
   `detail-scrape-unmatch` / `detail-scrape-rematch` → `nova-ui` 的
   `App::on_detail_scrape_unmatch` / `on_detail_scrape_rematch` → `nova-app` 的
