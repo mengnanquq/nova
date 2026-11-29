@@ -4,7 +4,8 @@
 //! TVmaze：剧集与单集剧照（免 key）。
 //!
 //! 只按外部 id 查：`/lookup/shows?imdb=` / `?thetvdb=`。TVmaze 对这两个查询会回
-//! 301/302 跳转到 `/shows/{id}`，由 `reqwest` 的默认跳转策略跟随（客户端没有关掉它）。
+//! 301/302 跳转到 `/shows/{id}`，只由本 crate 的跳转策略在白名单内跟随（同一 origin
+//! 或 `*.tvmaze.com`，最多 3 跳，见 `http.rs`）。
 //!
 //! 结果里的署名就是 show 的 `url`（tvmaze.com 页面）；文本/图片许可为 CC BY-SA，
 //! 调用方展示时必须链接回该页。

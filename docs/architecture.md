@@ -155,7 +155,7 @@ TLS：`reqwest` 使用 `rustls-tls-native-roots`，默认校验证书与主机�
 
 | 条目 | 来源 | 做什么 |
 |---|---|---|
-| 剧集 | TVmaze（免 key） | `/lookup/shows?imdb=` / `?thetvdb=`（跟随 301/302 到 `/shows/{id}`）取海报、简介与署名页；`/shows/{id}/episodes` 取整部剧的单集简介与剧照，按 `(季号, 集号)` 建索引 |
+| 剧集 | TVmaze（免 key） | `/lookup/shows?imdb=` / `?thetvdb=`（301/302 到 `/shows/{id}`，只跟随同 origin 或 `*.tvmaze.com`、最多 3 跳）取海报、简介与署名页；`/shows/{id}/episodes` 取整部剧的单集简介与剧照，按 `(季号, 集号)` 建索引 |
 | 电影 | Wikidata → Wikipedia（免 key） | IMDb `P345` / TMDB `P4947` 找实体 → zhwiki / enwiki 条目 → `extracts` 简介（中文优先，空则英文）与 `pageimages`（`pilicense=free`）自由图片 |
 | 剧集兜底 | Wikidata → Wikipedia | TVmaze 查不到时同上，TMDB 属性用 `P4983` |
 | 可选 | TMDB（调用方传 key） | `/movie/{id}` / `/tv/{id}` / `/find/{imdb}`，`language=zh-CN`，简介空回退 `en-US`；图片用 `/configuration` 的 `secure_base_url`，尺寸优先 w500 / w1280 |
@@ -183,6 +183,10 @@ TVmaze ≤2 次/秒、Wikimedia 串行 ≤1 次/秒、TMDB ≤4 次/秒；
 最多重试 2 次。
 错误分为 `Network` / `RateLimited` / `NotFound` / `KeyInvalid` / `Decode` 五类（TMDB 的
 `status_code 7` → `KeyInvalid`，`34` → `NotFound`）。
+
+跳转也按来源限制：TMDB **一个都不跟随**（key 不能跟着 `Location` 发出去）；TVmaze 只允许
+同一 origin 或 `*.tvmaze.com`、最多 3 跳；Wikidata / Wikipedia 只允许同一 origin。不符合
+策略的 3xx 不跟随、按 HTTP 失败处理，跳转目标收不到任何请求（wiremock 用例断言）。
 
 来源 base URL 可注入（`BaseUrls`），所以全部网络用例用 wiremock 离线跑；真机抽查是
 `#[ignore]` 测试（`tests/live.rs`），TMDB 的真机测试从 `NOVA_TMDB_LIVE_KEY` 读 key，

@@ -236,6 +236,120 @@ async fn tvmaze_series_follows_lookup_redirect_and_maps_episodes() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 跳转策略
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn tvmaze_does_not_follow_cross_origin_redirect() {
+    let server = MockServer::start().await;
+    let elsewhere = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/tvmaze/lookup/shows"))
+        .respond_with(
+            ResponseTemplate::new(302)
+                .insert_header("Location", format!("{}/stolen", elsewhere.uri())),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/stolen"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(show_json()))
+        .mount(&elsewhere)
+        .await;
+
+    let error = scraper(&server)
+        .scrape(&ScrapeTarget::series(ids(Some("tt0460681"), None, None)))
+        .await
+        .expect_err("跨 origin 的 302 不该跟随");
+    assert!(
+        matches!(error, ScrapeError::Network { .. }),
+        "实际 {error:?}"
+    );
+    assert!(
+        received(&elsewhere).await.is_empty(),
+        "跳转目标一个请求都不该收到"
+    );
+}
+
+#[tokio::test]
+async fn tvmaze_stops_after_three_same_origin_redirects() {
+    let server = MockServer::start().await;
+    let uri = server.uri();
+    for (from, to) in [(18, 19), (19, 20), (20, 21), (21, 22)] {
+        Mock::given(method("GET"))
+            .and(path(format!("/tvmaze/shows/{from}")))
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .insert_header("Location", format!("{uri}/tvmaze/shows/{to}")),
+            )
+            .mount(&server)
+            .await;
+    }
+    Mock::given(method("GET"))
+        .and(path("/tvmaze/shows/22"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(show_json()))
+        .mount(&server)
+        .await;
+
+    let error = scraper(&server)
+        .scrape(&ScrapeTarget::show(18))
+        .await
+        .expect_err("第 4 跳应停下");
+    assert!(
+        matches!(error, ScrapeError::Network { .. }),
+        "实际 {error:?}"
+    );
+    let paths: Vec<String> = received(&server)
+        .await
+        .iter()
+        .map(|request| request.url.path().to_string())
+        .collect();
+    assert_eq!(
+        paths,
+        vec![
+            "/tvmaze/shows/18",
+            "/tvmaze/shows/19",
+            "/tvmaze/shows/20",
+            "/tvmaze/shows/21",
+        ],
+        "只该跟随 3 跳"
+    );
+}
+
+#[tokio::test]
+async fn wikimedia_does_not_follow_cross_origin_redirect() {
+    let server = MockServer::start().await;
+    let elsewhere = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/wikidata/w/api.php"))
+        .respond_with(ResponseTemplate::new(302).insert_header(
+            "Location",
+            format!("{}/wikidata/w/api.php?leak=1", elsewhere.uri()),
+        ))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/wikidata/w/api.php"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "query": {"search": [{"title": "Q100"}]}
+        })))
+        .mount(&elsewhere)
+        .await;
+
+    let error = scraper(&server)
+        .scrape(&ScrapeTarget::movie(ids(Some("tt2271315"), None, None)))
+        .await
+        .expect_err("跨 origin 的 302 不该跟随");
+    assert!(
+        matches!(error, ScrapeError::Network { .. }),
+        "实际 {error:?}"
+    );
+    assert!(received(&elsewhere).await.is_empty());
+}
+
 #[tokio::test]
 async fn tvmaze_lookup_falls_back_to_tvdb_id() {
     let server = MockServer::start().await;
@@ -904,6 +1018,40 @@ async fn tmdb_find_by_imdb_id_works_without_tmdb_id() {
         .expect("应通过 /find 匹配");
     assert_eq!(result.source, ScrapeSource::Tmdb);
     assert_eq!(result.external_id, "603");
+}
+
+#[tokio::test]
+async fn tmdb_does_not_follow_redirects_with_the_key() {
+    let server = MockServer::start().await;
+    let elsewhere = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/tmdb/movie/603"))
+        .respond_with(
+            ResponseTemplate::new(302)
+                .insert_header("Location", format!("{}/tmdb/movie/603", elsewhere.uri())),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/tmdb/movie/603"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": 603})))
+        .mount(&elsewhere)
+        .await;
+
+    let error = Scraper::new(tmdb_config(&server))
+        .expect("应能构造")
+        .scrape(&ScrapeTarget::movie(ids(None, None, Some("603"))))
+        .await
+        .expect_err("TMDB 跳转不该跟随（key 不能跟着跑）");
+    assert!(
+        matches!(error, ScrapeError::Network { .. }),
+        "实际 {error:?}"
+    );
+    assert!(
+        received(&elsewhere).await.is_empty(),
+        "跳转目标一个请求都不该收到"
+    );
 }
 
 #[tokio::test]

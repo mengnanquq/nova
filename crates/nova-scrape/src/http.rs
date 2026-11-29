@@ -10,6 +10,15 @@
 //!
 //! 所以这里自建 `reqwest::Client`（rustls + 平台根证书，不提供跳过校验的开关），
 //! 每个请求只带固定 UA。地址与查询串不进错误（TMDB v3 key 在查询串、v4 令牌在请求头）。
+//!
+//! 跳转策略按来源分开（每来源一个 `reqwest::Client`）：
+//!
+//! - TMDB：`Policy::none()`——key 在查询串或 `Authorization` 头里，**不能**跟着跳转发出去；
+//! - TVmaze：`/lookup/shows` 靠 301/302 跳到 `/shows/{id}`，只许留在同一 origin 或
+//!   `*.tvmaze.com`，最多 [`MAX_REDIRECTS`] 跳；
+//! - Wikimedia（Wikidata + Wikipedia）：只许同一 origin。
+//!
+//! 不符合策略的 3xx 不跟随（响应原样返回），由重试/错误逻辑当成 HTTP 失败。
 
 use std::time::{Duration, SystemTime};
 
@@ -41,16 +50,76 @@ pub const USER_AGENT: &str = concat!(
     " (https://github.com/mengnanquq/nova)"
 );
 
-/// 构造带固定 UA 与超时的客户端。
-fn build_client() -> Result<reqwest::Client, ScrapeError> {
+/// 跳转最多跟几跳。
+///
+/// `reqwest` 的 `previous()` 第一项是初始地址（不是跳转），所以 `len() > MAX_REDIRECTS`
+/// 时停下 = 已经跟了 3 跳。
+const MAX_REDIRECTS: usize = 3;
+
+/// 构造带固定 UA、超时与指定跳转策略的客户端。
+fn build_client(
+    source: Source,
+    redirect: reqwest::redirect::Policy,
+) -> Result<reqwest::Client, ScrapeError> {
     reqwest::Client::builder()
         .user_agent(USER_AGENT)
         .timeout(REQUEST_TIMEOUT)
-        // 默认策略跟随最多 10 次跳转：TVmaze 的 `/lookup/shows` 会 301/302 到 `/shows/{id}`。
+        .redirect(redirect)
         .build()
-        .map_err(|error| {
-            ScrapeError::network(Source::Tvmaze, format!("创建 HTTP 客户端失败：{error}"))
-        })
+        .map_err(|error| ScrapeError::network(source, format!("创建 HTTP 客户端失败：{error}")))
+}
+
+/// TMDB：一个跳转都不跟。
+///
+/// key 要么在查询串（v3 `api_key`）要么在 `Authorization` 头（v4 Bearer），两种都会
+/// 跟着 `Location` 发出去，所以宁可把 3xx 当成失败。
+fn tmdb_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::none()
+}
+
+/// TVmaze：只跟随同一 origin 或 `*.tvmaze.com`，最多 [`MAX_REDIRECTS`] 跳。
+fn tvmaze_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        let Some(start) = attempt.previous().first() else {
+            return attempt.stop();
+        };
+        if attempt.previous().len() > MAX_REDIRECTS {
+            return attempt.stop();
+        }
+        let next = attempt.url();
+        if same_origin(start, next) || is_tvmaze_host(next) {
+            attempt.follow()
+        } else {
+            attempt.stop()
+        }
+    })
+}
+
+/// Wikimedia：只跟随同一 origin（scheme + host + 端口都一样）。
+fn same_origin_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        let Some(start) = attempt.previous().first() else {
+            return attempt.stop();
+        };
+        if attempt.previous().len() > MAX_REDIRECTS || !same_origin(start, attempt.url()) {
+            return attempt.stop();
+        }
+        attempt.follow()
+    })
+}
+
+fn same_origin(a: &Url, b: &Url) -> bool {
+    a.scheme() == b.scheme()
+        && a.host_str() == b.host_str()
+        && a.port_or_known_default() == b.port_or_known_default()
+}
+
+/// `tvmaze.com` 或其子域，且走 https。
+fn is_tvmaze_host(url: &Url) -> bool {
+    url.scheme() == "https"
+        && url
+            .host_str()
+            .is_some_and(|host| host == "tvmaze.com" || host.ends_with(".tvmaze.com"))
 }
 
 /// 一次发送的结果：`reqwest::Error` 要留着判断能不能重试，不能提前压成文案。
@@ -59,16 +128,18 @@ enum Sent {
     Transport(reqwest::Error),
 }
 
-/// 一个来源的节流装置。
+/// 一个来源的节流装置（客户端与限流器一一对应：跳转策略按来源不同）。
 struct Paced {
+    client: reqwest::Client,
     limiter: RateLimiter,
     /// Wikimedia 要求串行：同一时刻只有一个请求在飞。
     serial: Option<Semaphore>,
 }
 
 impl Paced {
-    fn new(per_second: u32, serial: bool) -> Self {
+    fn new(client: reqwest::Client, per_second: u32, serial: bool) -> Self {
         Self {
+            client,
             limiter: RateLimiter::per_second(per_second),
             serial: serial.then(|| Semaphore::new(1)),
         }
@@ -77,7 +148,6 @@ impl Paced {
 
 /// crate 内部用的 HTTP 客户端。
 pub(crate) struct HttpClient {
-    client: reqwest::Client,
     tvmaze: Paced,
     wikimedia: Paced,
     tmdb: Paced,
@@ -88,10 +158,21 @@ impl HttpClient {
     /// 按配置构造（限流器与来源一一对应）。
     pub(crate) fn new(limits: RateLimits, retry_after_cap: Duration) -> Result<Self, ScrapeError> {
         Ok(Self {
-            client: build_client()?,
-            tvmaze: Paced::new(limits.tvmaze_per_second, false),
-            wikimedia: Paced::new(limits.wikimedia_per_second, true),
-            tmdb: Paced::new(limits.tmdb_per_second, false),
+            tvmaze: Paced::new(
+                build_client(Source::Tvmaze, tvmaze_redirect_policy())?,
+                limits.tvmaze_per_second,
+                false,
+            ),
+            wikimedia: Paced::new(
+                build_client(Source::Wikidata, same_origin_redirect_policy())?,
+                limits.wikimedia_per_second,
+                true,
+            ),
+            tmdb: Paced::new(
+                build_client(Source::Tmdb, tmdb_redirect_policy())?,
+                limits.tmdb_per_second,
+                false,
+            ),
             retry_after_cap,
         })
     }
@@ -134,7 +215,7 @@ impl HttpClient {
                     None => None,
                 };
                 paced.limiter.acquire().await;
-                match self.client.get(url.clone()).send().await {
+                match paced.client.get(url.clone()).send().await {
                     Ok(response) => Sent::Response(response),
                     Err(error) => Sent::Transport(error),
                 }
