@@ -39,6 +39,20 @@ GL 上下文用 `libEGL` 的 surfaceless 平台建，音轨固定 `ao=null`（**
 轮询只用来清 `false`（`poll_properties` 除 250ms 定时一拍，另在 `FileLoaded` 与
 `PlaybackRestart` 各调一次）；`true` 只走属性观察 / `end-file` / `FileLoaded` 播种之后。
 
+## 元数据补全真机用例（`nova-scrape/tests/{live,tmdb_live}.rs`）
+
+两个文件都是 `#[ignore]`，默认不跑；离线行为全部由 `nova-scrape/tests/scrape.rs`
+（wiremock）覆盖。
+
+| 用例 | 打到谁 | 需要什么 |
+|---|---|---|
+| `tests/live.rs` | TVmaze、Wikidata / Wikipedia（免 key） | 网络 |
+| `tests/tmdb_live.rs` | TMDB（≤3 次请求） | 环境变量 `NOVA_TMDB_LIVE_KEY`；没设置时直接返回、算通过 |
+
+CI 的 `tmdb-live` job 只在 master 的 push 上运行，从 GitHub environment `TMDB key`
+的 secret `TMDB_KEY` 取 key 填进 `NOVA_TMDB_LIVE_KEY`；PR 不跑。key 不进仓库、不进
+发布包，测试输出先脱敏。
+
 ## 异步等待：轮询条件，不睡固定时长
 
 后台任务（图片预取、`begin()` 投递 `OpenReady`）的完成时间取决于机器负载，

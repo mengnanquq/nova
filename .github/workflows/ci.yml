@@ -37,6 +37,22 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace --all-targets
 
+  # TMDB 真机连通性（≤3 次请求）：只在 master 的 push 上跑，PR 拿不到 secret 也不跑。
+  # key 只经环境变量传给 `#[ignore]` 测试，测试自身会脱敏输出；secret 缺失时测试直接
+  # 返回（算通过），不让 CI 因为没配 key 而红。
+  tmdb-live:
+    name: TMDB live
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    environment: TMDB key
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test -p nova-scrape --test tmdb_live -- --ignored
+        env:
+          NOVA_TMDB_LIVE_KEY: ${{ secrets.TMDB_KEY }}
+
   # 跨平台构建矩阵等界面落地（阶段 3）后再加：
   # - windows-latest: 需预装 GStreamer MSVC 运行时或改用 vcpkg
   # - macos-latest: brew install gstreamer mpv
