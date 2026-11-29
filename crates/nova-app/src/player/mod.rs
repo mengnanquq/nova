@@ -1785,13 +1785,19 @@ impl Player {
             // 续播点（上次退出时服务端记的值），直接重跑就会把本次已经播过的一段
             // 丢掉——用户看到的是“按重试，位置回到很久以前甚至 0”。
             //
-            // 本次打开还没真的出过画面（`reportable_position() == None`）、或者已经
-            // 停在片尾时不留位置：前者没有可信读数，后者交给 `begin` 的播完规则
-            // （从头重播）。
+            // 本次打开还没真的出过画面（`reportable_position()` == None）时不留位置：
+            // 没有可信读数，交给 `begin` 的默认规则。
+            //
+            // 停在片尾（`at_end_of_media()`）时明确从头重播：不能在这里“不留位置”
+            // 等 `begin` 去判——它的重播启发式要求 `target` / `pending` 还指向同一条目，
+            // 而重试恰恰常发生在两者都已清空之后（取直链失败的错误卡），那时 `Auto`
+            // 会读回存储的续播点（常常还贴在片尾），重试结果就是“一打开就在片尾”。
             let resume = if self.at_end_of_media() {
-                None
+                StartResume::FromStart
             } else {
-                self.session.reportable_position()
+                self.session
+                    .reportable_position()
+                    .map_or(StartResume::Auto, StartResume::At)
             };
             self.begin_from(
                 start.item_id.as_str(),
@@ -1799,7 +1805,7 @@ impl Player {
                 // 偏好传 `None`（与 `replay` 一致）：读数据库里的当前值，
                 // 不用起播那一刻的快照。
                 None,
-                resume.map_or(StartResume::Auto, StartResume::At),
+                resume,
                 &post,
             );
             return;
@@ -3044,6 +3050,46 @@ mod tests {
                 .map(|target| target.item_id.as_str()),
             Some("item-1"),
             "重试必须重新起播同一条目"
+        );
+    }
+
+    /// 复审 🟡3：会话停在片尾时重试，必须**从 0 开始**，不能续在存储的续播点。
+    ///
+    /// 修复前这条路径交给 `begin` 的“播完就重播”启发式去判（`at_end_of_media()`
+    /// **且** `target` / `pending` 还指向同一条目）。`target` / `pending` 一空（取直链
+    /// 失败后错误卡就是这种形状），启发式失效，`Auto` 就读回存储里的 45:47——重试
+    /// 的结果是“一打开就在片尾”。现在 `retry` 自己就把起播方式钉成
+    /// [`StartResume::FromStart`]。
+    #[test]
+    fn retrying_at_the_end_starts_over_instead_of_the_stored_resume_point() {
+        let (_dir, _local, mut player, _runtime, posted) = resume_fixture(true);
+        let post = post_to(&posted);
+
+        player.begin("item-1", None, None, &post);
+        let first = wait_for_open(&posted).expect("首次起播请求");
+        assert_eq!(
+            first.resume_at,
+            Duration::from_secs(2747),
+            "用例前提：首次起播续在 45:47"
+        );
+        player.session.handle(EngineEvent::FirstFrame);
+        // 会话跑到片尾（引擎报 `Ended`）。
+        player.session.handle(EngineEvent::Ended);
+        assert_eq!(player.session.state(), SessionState::Ended);
+        assert!(player.at_end_of_media(), "用例前提：已经播完");
+        // 引擎侧的请求与目标都没了（错误卡/重连后重试的形态），
+        // `begin` 的“播完就重播”启发式因此靠不住。
+        player.request = None;
+        player.pending = None;
+        player.target = None;
+
+        player.retry();
+
+        let reopened = wait_for_open(&posted).expect("重试请求");
+        assert_eq!(
+            reopened.resume_at,
+            Duration::ZERO,
+            "停在片尾的重试必须从头起播，不能续在存储的 45:47"
         );
     }
 
