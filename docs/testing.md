@@ -124,6 +124,7 @@ CI 的 `tmdb-live` job 只在 master 的 push 上运行，从 GitHub environment
 | `nova-app` `settings::tests::key_status_quotes_the_credential_note_and_speaks_in_settings_terms` | 退化时状态行 = 设置页语义（「重启后需要重新填写」）+ note 原文；不出现「重新登录」 |
 | `nova-app` `settings::tests::settings_copy_never_contains_markdown_backticks` | 设置页的全部可见文案（`.slint` 字符串字面量 + 常量 + 运行期拼出来的错误）里没有反引号 / 代码块 |
 | `nova-app` `ui::tests::key_task_join_failure_keeps_the_previous_key` | `spawn_blocking` 的 join 失败时保留原来的 key（`key_saved == false`，错误里没有明文） |
+| `nova-app` `ui::tests::settings_focus_target_names_the_license_links` | `view.settings.focus.target` 对许可链接槽给 `settings.credit.N`（越界 / 没有链接时给 `null`） |
 | `nova-app` `settings::tests::debug_json_never_prints_the_key` | 调试快照里永远没有 key 明文（只有 `tmdb_key_set` / `tmdb_rows` / 凭证后端口径 / 许可链接） |
 | `nova-app` `settings::tests::external_urls_are_limited_to_https_on_allowlisted_hosts` | 白名单：`http`、带 userinfo、`evil-themoviedb.org`、`themoviedb.org.evil.com` 全部拒绝；白名单域与其子域放行 |
 | `nova-app` `settings::tests::allowlist_rejects_ip_literals_and_punycode_lookalikes` | IP 字面量（`https://1.2.3.4/`）与 `xn--` 同形域（显式 punycode / IDN 规范化）都拒绝 |

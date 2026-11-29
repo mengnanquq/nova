@@ -4041,17 +4041,23 @@ fn page_name(page: nova_ui::Page) -> &'static str {
 
 /// 设置页焦点槽 → 控件 id（`view.settings.focus` 用；越界返回 `null`）。
 ///
-/// 槽位与 `SettingsView::focus_rows` 同口径（固定编号）：
-/// `0` 刮削开关、`1` Key 输入框、`2` 保存、`3` 删除 key、`4` 返回。
-fn settings_focus_target(index: i32) -> Option<&'static str> {
-    match index {
-        0 => Some("settings.scrape.toggle"),
-        1 => Some("settings.key.input"),
-        2 => Some("settings.key.save"),
-        3 => Some("settings.key.delete"),
-        4 => Some("settings.back"),
-        _ => None,
-    }
+/// 槽位与 `SettingsView::focus_rows` 同口径（固定编号）：`0` 刮削开关、`1` Key
+/// 输入框、`2` 保存、`3` 删除 key、`4` 返回，`5 + i` 是第 `i` 条许可链接
+/// （`settings.credit.i`；`credits` 是当前视图里的链接数，越界返回 `null`）。
+fn settings_focus_target(index: i32, credits: usize) -> Option<String> {
+    let fixed = match index {
+        0 => "settings.scrape.toggle",
+        1 => "settings.key.input",
+        2 => "settings.key.save",
+        3 => "settings.key.delete",
+        4 => "settings.back",
+        _ => {
+            let slot = usize::try_from(index).ok()?;
+            let credit = slot.checked_sub(nova_ui::SLOT_CREDITS)?;
+            return (credit < credits).then(|| format!("settings.credit.{credit}"));
+        }
+    };
+    Some(fixed.to_owned())
 }
 
 /// 设置页的调试快照：`settings::debug_json`（本地事实）+ 焦点槽 + 错误文案。
@@ -4060,12 +4066,16 @@ fn settings_focus_target(index: i32) -> Option<&'static str> {
 fn settings_debug_json(shell: &Shell, ui: &nova_ui::AppWindow) -> serde_json::Value {
     let mut json = crate::settings::debug_json(&shell.local);
     let index = ui.get_settings_focus();
+    let credits = json
+        .get("credits")
+        .and_then(|credits| credits.as_array())
+        .map_or(0, Vec::len);
     if let Some(object) = json.as_object_mut() {
         object.insert(
             "focus".to_string(),
             serde_json::json!({
                 "index": index,
-                "target": settings_focus_target(index),
+                "target": settings_focus_target(index, credits),
             }),
         );
         object.insert(
@@ -5189,7 +5199,7 @@ mod tests {
     use super::{LibraryView, Route, Status, online_provider, recovered_session};
     use super::{
         PlayerAudio, accept_search_result, debounce_still_current, key_task_failed,
-        refresh_library_target, sweep_preserving_audio,
+        refresh_library_target, settings_focus_target, sweep_preserving_audio,
     };
     use std::cell::RefCell;
     use std::rc::Rc;
@@ -9241,5 +9251,30 @@ mod tests {
         let outcome = key_task_failed(None, "删除", "task panicked");
         assert!(outcome.key.is_none());
         assert!(!outcome.key_saved);
+    }
+
+    /// `view.settings.focus.target` 也要给许可链接槽的 id（`settings.credit.N`）：
+    /// 修复前 `5` 起一律 `null`，调试通道看不到焦点停在哪个链接上。
+    #[test]
+    fn settings_focus_target_names_the_license_links() {
+        assert_eq!(
+            settings_focus_target(0, 4).as_deref(),
+            Some("settings.scrape.toggle")
+        );
+        assert_eq!(
+            settings_focus_target(4, 4).as_deref(),
+            Some("settings.back")
+        );
+        assert_eq!(
+            settings_focus_target(5, 4).as_deref(),
+            Some("settings.credit.0")
+        );
+        assert_eq!(
+            settings_focus_target(8, 4).as_deref(),
+            Some("settings.credit.3")
+        );
+        assert_eq!(settings_focus_target(9, 4), None, "越界给 null");
+        assert_eq!(settings_focus_target(5, 0), None, "没有链接时不给假 id");
+        assert_eq!(settings_focus_target(-1, 4), None);
     }
 }
