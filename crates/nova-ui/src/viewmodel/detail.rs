@@ -191,9 +191,11 @@ impl DetailView {
 
     /// 详情页需要的**全部**图片键：海报 + 背景图 + 当前季每一集的缩略图。
     ///
-    /// 供快照 / 预取 / “解除匹配后忘掉旧图”这类“一次拿全”的场景用；页面上的
-    /// 实际请求走可见窗口（[`Self::window_image_keys`]），一季 200 集时不会
-    /// 一次请求 200 张剧照。
+    /// 只给「一次拿全」的场景用（快照 / “解除匹配后忘掉旧图”）；页面上的实际请求走
+    /// 可见窗口（[`Self::window_image_keys`]），一季 200 集时不会一次请求 200 张剧照。
+    /// **会话恢复重排预取也不用它**：那会给 200 集的季排上 `MAX_PREFETCH` 张屏幕外的
+    /// 剧照，改用 `static_image_keys` + 当前可见窗口（见 `nova-app` 的
+    /// `Shell::current_image_keys`）。
     pub fn image_keys(&self) -> Vec<ImageKey> {
         let mut keys = self.static_image_keys();
         keys.extend(self.episodes.iter().map(|episode| episode.thumb.clone()));
