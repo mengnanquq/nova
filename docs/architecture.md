@@ -345,8 +345,7 @@ v5 新增两张表，存客户端刮削（服务端缺海报 / 简介 / 剧照�
 
 v6 给 `items` 加了 `date_created`（服务端的 `DateCreated`，unix 秒）与索引
 `idx_items_date_created(server_id, date_created)`，并删掉 `idx_items_updated_at`；
-v7 又给「继续观看」加了 `resume_rank`（服务端 Resume 的返回顺序）与 `last_played_at`
-（单条详情给的 `LastPlayedDate`）：
+v7 又给「继续观看」加了 `resume_rank`（服务端 Resume 的返回顺序）：
 
 - **`updated_at` 是纯本地记账**（这一行最后一次被写进来的时间），不再是任何用户可见
   的排序键。整库同步在一次调用里写完全库，秒级时间戳全落在同一秒，
@@ -356,17 +355,26 @@ v7 又给「继续观看」加了 `resume_rank`（服务端 Resume 的返回顺�
   `ORDER BY date_created DESC, sort_title, id`。SQLite 的 `DESC` 把 NULL 排最后，
   所以“服务端没给 / 解析失败”的条目自然落在有时间的条目之后，再用标题兜底保证稳定。
 - 「继续观看」的顺序来自**服务端 Resume 列表**（`/Users/{id}/Items/Resume`，实测
-  按 `DatePlayed` 倒序）：刷新时把这个顺序写进 `resume_rank`（数值越大越靠前），
+  Emby 4.15 按 `DatePlayed` 倒序，Jellyfin 未验证）：刷新时把这个顺序写进 `resume_rank`（数值越大越靠前），
   首页按 `resume_rank DESC` 排。整库同步不写 `resume_rank`，所以刷新一次顺序不会丢。
   **不按有没有 `last_played_date` 分块**：Emby 4.x 的列表响应一律不给这个字段
   （只有单条详情给），按它排会让「打开过详情」的条目永远压在「没打开过」的前面，
   两块之间还会倒挂。没有服务端顺序的行（旧缓存 / Resume 失败 / 不支持的服务器）
   退回整体老顺序 `updated_at DESC, sort_title`，`resume_rank IS NULL` 保证有顺序的
   排在前面；过滤后只剩几十行，排序不需要 `updated_at` 索引。
-- `last_played_at` 只存服务端的真实播放时间：退出播放后回拉的单条详情有最新的
-  `LastPlayedDate`，写进这一列（`payload` 也同步更新），同时把 `resume_rank` 写成
-  当前最大值 +1——刚播完的片不需要等下一次刷新就排到第一。整库同步的列表响应里
-  这个字段是 `null`，`SQL_UPSERT_ITEM` 用 `COALESCE` 保护，不会把已有时间冲掉。
+- Resume **成功**时才整体覆盖顺序：先把该服务器所有 `resume_rank` 清成 NULL，再按
+  返回顺序编号，所以掉出「继续观看」的条目必须回到底部（否则它会带着旧编号永远卡在
+  行首）。Resume 返回空列表 → 全部清掉；Resume 失败 / 离线 / 端不支持 → 一条都不动
+  （失败表示“不知道”，不能当成“没有续播”）。只有 401 例外：它会把会话标成过期。
+- Resume 会按 `TotalRecordCount` 翻页取全（每页 200 条，总上限 2000 条，超出打 warn），
+  因为首页这一行不截断。请求只要顺序，所以带 `EnableUserData=false`、
+  `EnableImages=false`、`Fields=` 置空，把响应体压到最小。
+- 播放时间**不单独占列**：它已经在 `payload`（`MediaItem::user_data`）里，没有生产
+  代码按列读它。退出播放后回拉的单条详情会把最新的 `LastPlayedDate` 写进 payload，
+  同时把 `resume_rank` 写成当前最大值 +1——刚播完的片不需要等下一次刷新就排到第一；
+  下一次 Resume 成功后被服务端顺序整批覆盖（服务端此刻也应当把它排在第一）。
+- 已知限制：别的设备正在看、本机从没打开过详情的**集**不会进缓存（列表刷新只拉库的
+  直接子项），所以它不会出现在首页「继续观看」里；写顺序时找不到这一行会跳过。
 - 旧行的 `date_created` 是 NULL（旧 payload 里没有这个字段，没法回填）。升级后
   首次整库同步完成前，「最近添加」暂时按标题排序，同步后恢复。迁移里**不回填**：
   旧 payload 根本没有这个字段，回填结果注定全是 NULL。
@@ -421,16 +429,18 @@ TMDB 条款要求缓存不得超过 6 个月、用户删掉 key 后要把缓存�
 
 - `MediaSources`：资源的 `Size` / `Container` / `MediaStreams`（详情页的规格行）。
 - `ChildCount`：剧集的季数 / 季的集数。
-- `ProductionYear`：不请求时列表整页年份为 `null`（实测 Emby 4.x），「发行年份从新到旧」
+- `ProductionYear`：不请求时列表整页年份为 `null`（实测 Emby 4.15；Jellyfin 未验证），
+  「发行年份从新到旧」
   排序会退化成标题序。
-- `Overview`：不请求时**全库**简介为空——真机实测：修复前本地 7324 部电影 +
+- `Overview`：不请求时**全库**简介为空——实测 Emby 4.15（Jellyfin 未验证）：修复前本地 7324 部电影 +
   2500 部剧集里简介非空的 **0 条**（只有点开过详情的几条会单独补齐）；加进 `Fields`
   之后整页都有。
 - `ProviderIds`：TMDB / IMDb / TVDB 外部 id（`MediaItem::provider_ids`），同样只有
   显式请求才给；不请求时全库一条都没有。字典的键大小写不可信（Jellyfin 写 `Tmdb`，
   部分 Emby 库写 `TMDB`），所以映射层按大小写不敏感归一化（`RawProviderIds`）。
 - `DateCreated`：服务端的入库时间（`MediaItem::date_created`，unix 秒），「最近添加」
-  的排序键。列表接口不请求时是 `null`（与 `ProductionYear` 同理），整库缓存里就一条
+  的排序键。列表接口不请求时是 `null`（与 `ProductionYear` 同理，实测 Emby 4.15；
+  Jellyfin 未验证），整库缓存里就一条
   入库时间都没有，那一行只能退化成标题序。值形如 `2023-05-01T12:34:56.0000000Z`，
   由 `mapping::parse_server_date` 解析（小数位任意、带 `Z` 或时区偏移或都不带都认，
   认不出就是 `None`）。详情（`/Users/{id}/Items/{id}`）与 `/Shows/NextUp` 的 DTO

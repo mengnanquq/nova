@@ -150,7 +150,7 @@ pub(crate) const SQL_DELETE_SERVER: &str = "DELETE FROM servers WHERE id = ?1";
 // items
 // ---------------------------------------------------------------------------
 
-/// 写入条目；重复写同一条只更新内容，`updated_at` / `date_created` / `last_played_at` 另算。
+/// 写入条目；重复写同一条只更新内容，`updated_at` / `date_created` 另算。
 ///
 /// `updated_at` 是**本地记账**（这条缓存最后一次被写进来的时间），不参与任何
 /// 用户可见的排序；`date_created` 是服务端的入库时间，抄进列里只是为了能走索引
@@ -160,18 +160,13 @@ pub(crate) const SQL_DELETE_SERVER: &str = "DELETE FROM servers WHERE id = ?1";
 /// 详情 / 搜索这些端点的响应不一定带 `DateCreated`（`Fields` 没写就不给），
 /// 不能把已有的入库时间用 NULL 盖掉——那会让刚点开的片在「最近添加」里掉到最后。
 ///
-/// `last_played_at` 同理：Emby 4.x 的**列表**响应一律不带 `UserData.LastPlayedDate`
-/// （实测，连看过的条目也是 `null`），整库同步不能把单条详情已经写进来的播放时间
-/// 冲掉，所以也用 `COALESCE` 保护。
-///
 /// `resume_rank` **不在**这条语句里：它只由服务端 Resume 顺序（[`SQL_SET_RESUME_RANK`]）
 /// 与播放回拉（[`SQL_UPDATE_WATCH_STATE`]）写入，整库同步既不写也不清。
 pub(crate) const SQL_UPSERT_ITEM: &str = "
 INSERT INTO items (
     server_id, id, kind, title, sort_title, year, runtime_ms,
-    parent_id, index_number, played, resume_ms, payload, updated_at, date_created,
-    last_played_at
-) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+    parent_id, index_number, played, resume_ms, payload, updated_at, date_created
+) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
 ON CONFLICT(server_id, id) DO UPDATE SET
     kind         = excluded.kind,
     title        = excluded.title,
@@ -184,21 +179,17 @@ ON CONFLICT(server_id, id) DO UPDATE SET
     resume_ms    = excluded.resume_ms,
     payload      = excluded.payload,
     updated_at   = excluded.updated_at,
-    date_created = COALESCE(excluded.date_created, items.date_created),
-    last_played_at = COALESCE(excluded.last_played_at, items.last_played_at)
+    date_created = COALESCE(excluded.date_created, items.date_created)
 ";
 
-/// 只更新观看状态（`played` / `resume_ms` / `payload` / `last_played_at`）并把这条
-/// 排到「继续观看」最前（`resume_rank = ?7`，调用方取 [`SQL_NEXT_RESUME_RANK`]），
-/// **不动** `updated_at` / `date_created`。
+/// 只更新观看状态（`played` / `resume_ms` / `payload`）并把这条排到「继续观看」
+/// 最前（`resume_rank = ?6`，调用方取 [`SQL_NEXT_RESUME_RANK`]），**不动**
+/// `updated_at` / `date_created`。
 ///
 /// 退出播放后把服务端回拉的观看状态写回本地（续播点以服务端裁剪结果为准）。
-/// 服务端在单条详情里给的最新 `LastPlayedDate` 用 `COALESCE` 保护：回拉的结果里
-/// 没有这个字段时不能把已有的时间清掉。`updated_at` 仍是纯本地记账，
-/// 「最近添加」不会被一次播放打乱。
+/// `updated_at` 仍是纯本地记账，「最近添加」不会被一次播放打乱。
 pub(crate) const SQL_UPDATE_WATCH_STATE: &str = "
-UPDATE items SET played = ?3, resume_ms = ?4, payload = ?5,
-    last_played_at = COALESCE(?6, last_played_at), resume_rank = ?7
+UPDATE items SET played = ?3, resume_ms = ?4, payload = ?5, resume_rank = ?6
 WHERE server_id = ?1 AND id = ?2
 ";
 
@@ -212,9 +203,20 @@ pub(crate) const SQL_NEXT_RESUME_RANK: &str =
 ///
 /// 只更新缓存里已有的行（Resume 列表里的新条目会在下一次整库同步 / 详情打开时进来，
 /// 这里不做 upsert：列表响应不带 `ParentId`，整行写入会破坏库归属）。
+///
+/// 写入前调用方先跑 [`SQL_CLEAR_RESUME_RANK`]：服务端这一次没有返回的条目
+/// （已经从「继续观看」掉出去）必须失去顺序，否则它会一直带着旧编号卡在行首。
 pub(crate) const SQL_SET_RESUME_RANK: &str = "
 UPDATE items SET resume_rank = ?3 WHERE server_id = ?1 AND id = ?2
 ";
+
+/// 清掉一个服务器上所有条目的 `resume_rank`。
+///
+/// 只在 Resume **成功**之后、写新顺序之前执行：服务端没返回的条目就是不再
+/// 「继续观看」的条目，清成 NULL 后按 `updated_at` 的整体老顺序排在后面。
+/// Resume 失败 / 离线时一条都不动（见 `refresh::sync_resume_order`）。
+pub(crate) const SQL_CLEAR_RESUME_RANK: &str =
+    "UPDATE items SET resume_rank = NULL WHERE server_id = ?1 AND resume_rank IS NOT NULL";
 
 /// 读一条条目的 payload。
 pub(crate) const SQL_SELECT_ITEM: &str = "
@@ -598,23 +600,23 @@ CREATE INDEX idx_items_date_created ON items(server_id, date_created);
 DROP INDEX IF EXISTS idx_items_updated_at;
 ";
 
-/// v7：把「继续观看」的顺序与播放时间落成列。
+/// v7：把「继续观看」的顺序落成列。
 ///
 /// 背景：Emby 4.x 的**列表**响应（`/Items`、`Filters=IsResumable`）一律不带
 /// `UserData.LastPlayedDate`，只有单条详情端点给；但 `/Users/{id}/Items/Resume`
 /// 按最后播放时间倒序返回（实测：35 条续播，顺序与逐条详情的 `LastPlayedDate`
-/// 完全一致）。所以顺序只能“抄服务端的顺序”，时间只能“从详情补”。
+/// 完全一致）。所以顺序只能“抄服务端的顺序”。
 ///
-/// - `resume_rank`：服务端 Resume 顺序的编号（越大越靠前，见 [`SQL_SET_RESUME_RANK`]）。
-///   整库同步不碰这一列，所以刷新一次顺序不会丢；
-/// - `last_played_at`：单条详情给的 `LastPlayedDate`（unix 秒）。`SQL_UPSERT_ITEM` 用
-///   `COALESCE` 保护，列表响应里的 `null` 不会把它冲掉。
+/// `resume_rank`：服务端 Resume 顺序的编号（越大越靠前，见 [`SQL_SET_RESUME_RANK`]）。
+/// 整库同步不碰这一列，所以刷新一次顺序不会丢；每次 Resume 成功后整批重编号，
+/// 掉出列表的条目清成 NULL（[`SQL_CLEAR_RESUME_RANK`]）。
 ///
-/// 不回填：旧 payload 里几乎没有这个字段（真机 9991 行里 0 条），回填结果注定全是
-/// NULL，没有意义。旧行在下一次刷新的 Resume 顺序 / 打开详情后自然补齐。
+/// 不回填：旧 payload 里没有这个字段（真机 9991 行里 0 条），回填结果注定全是
+/// NULL，没有意义。旧行在下一次刷新拿到 Resume 顺序时自然补齐。
+///
+/// 播放时间**不**单独占一列：它已经在 `payload`（`MediaItem::user_data`）里，
+/// 没有任何生产代码按列读它，多一列只是多一份要同步的状态。
 pub(crate) const MIGRATION_V7: &str = "
-ALTER TABLE items ADD COLUMN last_played_at INTEGER;
-
 ALTER TABLE items ADD COLUMN resume_rank INTEGER;
 ";
 

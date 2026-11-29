@@ -40,12 +40,6 @@ use crate::status::Status;
 /// 碰巧落在第一页的那些）。200 与服务端默认页大小一致，单次响应不至于太大。
 pub const ITEMS_PER_PAGE: u32 = 200;
 
-/// 一次向服务端问多少条「继续观看」顺序。
-///
-/// 首页这一行最多几十条（真机 Emby 库 35 条续播），200 足够覆盖到本地缓存里
-/// 可能存在的全部续播条目；再多只是浪费响应体。
-const RESUME_LIMIT: u32 = 200;
-
 /// 清理缓存时每个事务删多少行。
 ///
 /// `Database` 内部是 `Mutex<Connection>`：一次删几万行会把界面线程的所有读
@@ -175,7 +169,19 @@ async fn run(local: Arc<Local>, status: Status, force: bool) -> RefreshReport {
 
     // 「继续观看」的顺序只由服务端给：列表响应不带 `LastPlayedDate`，但 Resume
     // 端点按最后播放时间倒序返回。放在整库同步之后，缓存里的条目才都在。
-    sync_resume_order(&local, provider).await;
+    //
+    // 这一步也会失败（401）：整库同步通过之后令牌仍可能被吊销，那时不能宣布
+    // 「已连接」——否则搜索 / 详情 / 图片会照旧发一堆注定 401 的请求。
+    if let Err(error) = sync_resume_order(&local, provider).await {
+        tracing::warn!(%error, "拉取继续观看顺序时令牌失效");
+        local.mark_expired();
+        return RefreshReport {
+            status: local.status(),
+            libraries,
+            item_count: local_item_count(&local).await,
+            synced,
+        };
+    }
 
     let info = provider.server_info();
     let status = Status::Connected {
@@ -484,20 +490,30 @@ fn failure_status(local: &Local, error: &ProviderError) -> Status {
 
 /// 把服务端「继续观看」的顺序写进本地缓存（`resume_rank`）。
 ///
-/// 服务端只给顺序、不给时间（真机 Emby 4.x 的 `/Items` 与 `/Items/Resume` 响应里
-/// `LastPlayedDate` 一律是 `null`），所以整批按返回顺序编号。失败只记日志：
-/// 已有顺序继续用，刷新本身不算失败（顺序是锦上添花，不能拖垮整库同步）。
-async fn sync_resume_order(local: &Arc<Local>, provider: &dyn MediaProvider) {
-    let items = match provider.resume_items(RESUME_LIMIT).await {
+/// 服务端只给顺序、不给时间（实测 Emby 4.15 的 `/Items` 与 `/Items/Resume` 响应里
+/// `LastPlayedDate` 一律是 `null`），所以整批按返回顺序编号。
+///
+/// 只有**成功**才写：`Ok(ordered)` 会整体覆盖（服务端没返回的条目清掉顺序，见
+/// [`nova_storage::Database::set_resume_order`]）。失败 / 离线 / 端不支持时一条都
+/// 不动，保留旧顺序——顺序是锦上添花，不能因为一次失败把这一行清空或拖垮整库同步。
+///
+/// 唯一例外是 401：它说明令牌真的失效了，往上返回 [`ProviderError::Unauthorized`]，
+/// 由调用方 `mark_expired()` 并把状态改写成过期（不要在这里静默吞掉）。
+async fn sync_resume_order(
+    local: &Arc<Local>,
+    provider: &dyn MediaProvider,
+) -> Result<(), ProviderError> {
+    let items = match provider.resume_items().await {
         Ok(items) => items,
-        Err(ProviderError::Unauthorized) => {
-            // 整库同步已经处理过令牌问题了；这里不重复标过期，保留已有顺序。
-            tracing::warn!("拉取继续观看顺序时令牌失效，保留已有顺序");
-            return;
+        Err(ProviderError::Unauthorized) => return Err(ProviderError::Unauthorized),
+        Err(ProviderError::Unsupported(_)) => {
+            // 这个 provider 压根没有 Resume 端点：保留已有顺序，不要当成"没有续播"。
+            tracing::debug!("服务端不支持继续观看端点，保留已有顺序");
+            return Ok(());
         }
         Err(error) => {
             tracing::warn!(%error, "拉取继续观看顺序失败，保留已有顺序");
-            return;
+            return Ok(());
         }
     };
     let ordered: Vec<ItemId> = items.into_iter().map(|item| item.id).collect();
@@ -507,6 +523,7 @@ async fn sync_resume_order(local: &Arc<Local>, provider: &dyn MediaProvider) {
         Ok(Err(error)) => tracing::warn!(%error, "写继续观看顺序失败，保留已有顺序"),
         Err(error) => tracing::warn!(%error, "继续观看顺序任务失败，保留已有顺序"),
     }
+    Ok(())
 }
 
 /// 写一页条目（调用方已用 [`nova_storage::library_items`] 纠正过库归属）。
@@ -938,6 +955,103 @@ mod paging_tests {
             vec!["zzz", "aaa"],
             "服务端 Resume 顺序（最近的在前）要原样反映到本地"
         );
+    }
+
+    /// Resume 返回 401 时刷新必须把状态改成「登录已过期」，不能照样说已连接。
+    ///
+    /// 修复前 `sync_resume_order` 把 `Unauthorized` 当成"顺序拿不到"直接吞掉，
+    /// `run()` 之后无条件构造 `Connected` 并写回 `Local`：令牌已经失效，搜索 /
+    /// 详情 / 图片却仍被当成在线继续发请求（全部 401）。
+    #[tokio::test]
+    async fn a_resume_401_marks_the_session_expired() {
+        let harness = Harness::new().await;
+        mount_views(&harness.server).await;
+        mount_page(
+            &harness.server,
+            0,
+            &[
+                resumable_movie_json("zzz", 6_000_000_000),
+                resumable_movie_json("aaa", 6_000_000_000),
+            ],
+            2,
+        )
+        .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/Users/{USER_ID}/Items/Resume")))
+            .respond_with(ResponseTemplate::new(401))
+            .expect(1)
+            .mount(&harness.server)
+            .await;
+
+        let report = harness.refresh().await;
+        harness.verify().await;
+
+        assert!(
+            matches!(report.status, Status::Expired { .. }),
+            "Resume 401 后应当是过期状态，实际 {:?}",
+            report.status
+        );
+        assert!(
+            matches!(harness.local.status(), Status::Expired { .. }),
+            "`Local` 也要过期：搜索 / 详情 / 图片的联网门读它"
+        );
+    }
+
+    /// Resume 失败（5xx / 网络）时顺序一条都不改：缓存里上一次的成功顺序保留。
+    ///
+    /// 与"空列表清空顺序"区分开：失败表示**不知道**服务端现在有什么，不能当成
+    /// "一条续播都没有"把 `resume_rank` 全清掉（掉出列表的条目会突然挤到行首）。
+    #[tokio::test]
+    async fn a_failed_resume_keeps_the_previous_order() {
+        let harness = Harness::new().await;
+        // 缓存里已有两条带续播点的电影，并且顺序是上一次成功拿到的 zzz, aaa。
+        let resumable = |id: &str| -> MediaItem {
+            let mut item = media_item(id, MediaKind::Movie, Some(LIBRARY_ID));
+            item.runtime = Some(std::time::Duration::from_secs(3600));
+            item.user_data.resume_position = std::time::Duration::from_secs(600);
+            item
+        };
+        harness.seed(&[resumable("zzz"), resumable("aaa")]);
+        harness
+            .local
+            .db
+            .set_resume_order(
+                &harness.server_id,
+                &[ItemId::new("zzz"), ItemId::new("aaa")],
+            )
+            .expect("写上次的顺序");
+
+        mount_views(&harness.server).await;
+        mount_page(
+            &harness.server,
+            0,
+            &[
+                resumable_movie_json("zzz", 6_000_000_000),
+                resumable_movie_json("aaa", 6_000_000_000),
+            ],
+            2,
+        )
+        .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/Users/{USER_ID}/Items/Resume")))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(1)
+            .mount(&harness.server)
+            .await;
+
+        let report = harness.refresh().await;
+        harness.verify().await;
+
+        assert!(report.status.is_connected(), "Resume 失败不影响连接状态");
+        let ids: Vec<String> = harness
+            .local
+            .db
+            .continue_watching(&harness.server_id, 30)
+            .expect("继续观看")
+            .into_iter()
+            .map(|entry| entry.id.into_inner())
+            .collect();
+        assert_eq!(ids, vec!["zzz", "aaa"], "Resume 失败时保留上一次成功的顺序");
     }
 
     /// 修复前：只请求 `StartIndex=0`（缓存 200 条），后两页的 mock 从未命中。

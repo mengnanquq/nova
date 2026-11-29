@@ -316,10 +316,14 @@ async fn jellyfin_flow_from_login_to_progress() {
     assert!(debug.contains("jellyfin/srv-1/token"));
 }
 
-/// 「继续观看」的顺序来自服务端 Resume，客户端要按 `DatePlayed` 倒序去问，
-/// 并且**原样保留**返回顺序（不重新排序）。
+/// 「继续观看」的顺序来自服务端 Resume：客户端要按 `DatePlayed` 倒序去问、
+/// 用最小字段集、按 `TotalRecordCount` 翻页取全，并**原样保留**返回顺序。
+///
+/// 修复前只发一次 `Limit=200` 的请求：服务端续播超过 200 条时后面的条目一条都
+/// 拿不到（首页这一行又不截断，缺了就是缺了）；请求体还带着 `UserData` / 图片
+/// 与整批 `Fields`，而这里只要顺序。
 #[tokio::test]
-async fn resume_items_are_requested_and_returned_in_date_played_order() {
+async fn resume_items_are_paged_and_request_the_minimal_fields() {
     let server = MockServer::start().await;
     let store = Arc::new(MemoryStore::new());
     let flavor = Flavor::Jellyfin;
@@ -331,38 +335,52 @@ async fn resume_items_are_requested_and_returned_in_date_played_order() {
         .await
         .expect("登录应当成功");
 
-    Mock::given(method("GET"))
-        .and(path(format!("/Users/{USER_ID}/Items/Resume")))
-        // `Recursive=true` 不能省：真机实测不带它时服务端返回空列表。
-        .and(query_param("Recursive", "true"))
-        .and(query_param("IncludeItemTypes", "Movie,Episode"))
-        .and(query_param("SortBy", "DatePlayed"))
-        .and(query_param("SortOrder", "Descending"))
-        .and(query_param("Limit", "5"))
-        .and(common::auth_header(
-            flavor.auth_header_name(),
-            Some(JELLYFIN_TOKEN),
-        ))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "Items": [
-                { "Id": "zzz", "Name": "最新看的", "Type": "Movie" },
-                { "Id": "aaa", "Name": "更早看的", "Type": "Episode" }
-            ],
-            "TotalRecordCount": 2
-        })))
-        .expect(1)
-        .mount(&server)
-        .await;
+    // 第一页 200 条（服务端页大小），第二页 2 条；总数 202。
+    let page = |start: u32, count: u32| -> serde_json::Value {
+        let items: Vec<serde_json::Value> = (start..start + count)
+            .map(|index| {
+                json!({
+                    "Id": format!("r{index:03}"),
+                    "Name": format!("第 {index} 条续播"),
+                    "Type": "Movie",
+                })
+            })
+            .collect();
+        json!({ "Items": items, "TotalRecordCount": 202, "StartIndex": start })
+    };
 
-    let items = provider.resume_items(5).await.expect("取继续观看");
-    assert_eq!(
-        items
-            .iter()
-            .map(|item| item.id.as_str())
-            .collect::<Vec<_>>(),
-        vec!["zzz", "aaa"],
-        "服务端顺序（最近播放在前）不能被客户端重排"
-    );
+    for (start, count) in [(0_u32, 200_u32), (200, 2)] {
+        Mock::given(method("GET"))
+            .and(path(format!("/Users/{USER_ID}/Items/Resume")))
+            // `Recursive=true` 不能省：真机实测不带它时服务端返回空列表。
+            .and(query_param("Recursive", "true"))
+            .and(query_param("IncludeItemTypes", "Movie,Episode"))
+            .and(query_param("SortBy", "DatePlayed"))
+            .and(query_param("SortOrder", "Descending"))
+            .and(query_param("StartIndex", start.to_string()))
+            .and(query_param("Limit", "200"))
+            // 只要顺序：不要 `UserData` / 图片 / 额外字段。
+            .and(query_param("EnableUserData", "false"))
+            .and(query_param("EnableImages", "false"))
+            .and(query_param("Fields", ""))
+            .and(common::auth_header(
+                flavor.auth_header_name(),
+                Some(JELLYFIN_TOKEN),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(page(start, count)))
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+
+    let items = provider.resume_items().await.expect("取继续观看");
+    server.verify().await;
+    let ids: Vec<&str> = items.iter().map(|item| item.id.as_str()).collect();
+    assert_eq!(ids.len(), 202, "两页都要拿到");
+    assert_eq!(ids[0], "r000");
+    assert_eq!(ids[199], "r199", "第一页末条");
+    assert_eq!(ids[200], "r200", "第二页首条接在后面");
+    assert_eq!(ids[201], "r201");
 }
 
 #[tokio::test]

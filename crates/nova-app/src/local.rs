@@ -1105,10 +1105,12 @@ impl Local {
         Ok(())
     }
 
-    /// 把服务端「继续观看」的顺序写进缓存（见 [`Database::set_resume_order`]）。
+    /// 用服务端「继续观看」的顺序整体覆盖缓存里的顺序（见
+    /// [`Database::set_resume_order`]）。
     ///
-    /// 返回更新行数；没有服务器时是空操作。顺序只影响「继续观看」一行，
-    /// 不碰 `updated_at` / `date_created`，也不改变任何条目的库归属。
+    /// 返回写入顺序的行数；没有服务器时是空操作。只在 Resume **成功**后调用：
+    /// 服务端这次没返回的条目会被清掉顺序（掉到这一行末尾）。顺序只影响
+    /// 「继续观看」一行，不碰 `updated_at` / `date_created`，也不改变任何条目的库归属。
     pub fn set_resume_order(&self, ordered: &[nova_core::ItemId]) -> Result<usize, AppError> {
         let Some(server) = self.server() else {
             return Ok(0);
@@ -1160,8 +1162,9 @@ impl Local {
     ///
     /// 只回填缓存里已有条目的观看状态（`Database::update_item_watch_state` 只读
     /// `user_data`，不会用单条详情响应覆盖 images / runtime 等字段）。排序用的列
-    /// （`date_created`）与 `updated_at` 都不动，所以「最近添加」不会被一次播放打乱。
-    /// 条目不在缓存里时是空操作。
+    /// （`date_created`）与 `updated_at` 都不动，所以「最近添加」不会被一次播放打乱；
+    /// 回拉会**置顶**（写 `resume_rank`，刚播完的排到「继续观看」第一），下一次
+    /// 刷新成功后仍以服务端 Resume 顺序为准。条目不在缓存里时是空操作。
     pub fn refresh_item_watch_state(&self, item: &MediaItem) -> Result<(), AppError> {
         let Some(server) = self.server() else {
             return Ok(());

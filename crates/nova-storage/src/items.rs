@@ -6,7 +6,7 @@
 //! 写入时双写：`payload` 列存完整 [`MediaItem`] 的 JSON（读取的唯一来源），
 //! 另外把少量查询/排序需要的字段摊平成列（`kind`、`title`、`sort_title`、`year`、
 //! `runtime_ms`、`parent_id`、`index_number`、`played`、`resume_ms`、`updated_at`、
-//! `date_created`、`last_played_at`、`resume_rank`）。
+//! `date_created`、`resume_rank`）。
 //!
 //! 这样做的收益是双向的：
 //!
@@ -59,7 +59,6 @@ impl Database {
                     codec::encode(item)?,
                     updated_at,
                     item.date_created,
-                    item.user_data.last_played_date,
                 ])?;
             }
         }
@@ -77,11 +76,13 @@ impl Database {
     /// **只回填观看状态**（`played` / 续播点 / `played_percentage` /
     /// `last_played_date`）：单条详情响应里缺的字段（`images` / `runtime` /
     /// `child_count` / 简介…）不能整行覆盖掉缓存；`played_percentage` 与
-    /// `last_played_date` 为 `None` 时保留旧值。只更新已存在的行；`updated_at` 与
-    /// `date_created` 都不动（「最近添加」的排序键不是本地写库时间）。
+    /// `last_played_date` 为 `None` 时保留旧值（payload 里的播放时间照旧更新）。
+    /// 只更新已存在的行；`updated_at` 与 `date_created` 都不动（「最近添加」的
+    /// 排序键不是本地写库时间）。
     ///
     /// 顺序：回拉发生在退出播放之后，所以这条要**排到「继续观看」最前**——把
-    /// `resume_rank` 写成当前最大值 +1（[`schema::SQL_NEXT_RESUME_RANK`]）。
+    /// `resume_rank` 写成当前最大值 +1（[`schema::SQL_NEXT_RESUME_RANK`]）。下一次
+    /// 刷新拿到服务端 Resume 顺序时会整批覆盖它（服务端此刻也应当把它排在第一）。
     ///
     /// 读与写在**同一个事务**里（与 [`Database::upsert_items`] 同一写法）：同进程的
     /// 单连接由 `Mutex<Connection>` 串行化，但事务保证 SELECT → 改 payload → UPDATE
@@ -106,8 +107,9 @@ impl Database {
         )?;
         cached.user_data.played = item.user_data.played;
         cached.user_data.resume_position = item.user_data.resume_position;
-        // 详情响应里的 `LastPlayedDate` 是服务端最新的播放时间：以前这里只覆盖
-        // `played` / 续播点，把这个字段连同排序依据一起丢掉了。
+        // 详情响应里的 `LastPlayedDate` 是服务端最新的播放时间，留在 payload 里
+        // （不再单独占列，也没有排序用途）：以前这里只覆盖 `played` / 续播点，
+        // 把这个字段丢掉了。
         if item.user_data.last_played_date.is_some() {
             cached.user_data.last_played_date = item.user_data.last_played_date;
         }
@@ -132,7 +134,6 @@ impl Database {
                 },
                 codec::millis(Some(cached.user_data.resume_position)),
                 payload,
-                cached.user_data.last_played_date,
                 next_rank,
             ],
         )?;
@@ -301,6 +302,11 @@ impl Database {
     /// 即服务端 `/Users/{id}/Items/Resume` 返回的顺序（最近播放在前）。整库同步
     /// 不会清掉 `resume_rank`，所以刷新后顺序保持；没有服务端顺序的行退回
     /// `updated_at DESC, sort_title` 的整体老顺序，**不再**按有没有播放时间分块。
+    ///
+    /// 已知限制：只有**打开过详情**的集才会进缓存（列表刷新只拉库的直接子项），
+    /// 所以别的设备正在看、本机从没点开过的那一**集**不会出现在这一行里，尽管
+    /// 服务端 Resume 会把它排出来（写 `resume_rank` 时找不到行就跳过）。
+    /// 用 `set_resume_order` 的返回值（更新行数 < 服务端条数）可以看出这种缺失。
     pub fn continue_watching(
         &self,
         server_id: &ServerId,
@@ -313,36 +319,36 @@ impl Database {
         read_items(&mut rows)
     }
 
-    /// 把服务端「继续观看」的顺序写进 `resume_rank`（数值越大越靠前），返回更新行数。
+    /// 把服务端「继续观看」的顺序整体覆盖进 `resume_rank`（数值越大越靠前），
+    /// 返回**被写入顺序**的行数。
     ///
-    /// `ordered` 是服务端 Resume 列表的原样顺序（最近播放在前）。每次刷新取一个
-    /// 比现有最大值更大的起始编号，让这一批整体落在旧顺序之上：新进入「继续观看」
-    /// 的条目确实比之前那一批更近；批内顺序与服务端逐条一致。列表里已经不在本地
-    /// 缓存中的 id 会被跳过（不做 upsert：列表响应没有 `ParentId`，整行写会破坏
-    /// 库归属），它们会在下一次整库同步 / 打开详情后进来。
+    /// `ordered` 是服务端 Resume 列表的原样顺序（最近播放在前），只能来自一次
+    /// **成功**的 Resume：调用方失败 / 离线时不要调它，那样旧顺序会保持。
+    ///
+    /// 覆盖语义：先把这个服务器所有条目的 `resume_rank` 清成 NULL
+    /// （[`schema::SQL_CLEAR_RESUME_RANK`]），再按列表顺序编号——服务端这次没返回
+    /// 的条目就是掉出「继续观看」的条目，它必须失去顺序，否则会带着旧编号一直卡在
+    /// 行首。`ordered` 为空（服务端说一条续播都没有）时全部清成 NULL。
+    ///
+    /// 列表里不在本地缓存中的 id 会被跳过（不做 upsert：列表响应没有 `ParentId`，
+    /// 整行写会破坏库归属），它们会在下一次整库同步 / 打开详情后进来；因此返回的
+    /// 行数可能小于 `ordered.len()`（别的设备正在看、本机没打开过详情的集就是这样）。
     pub fn set_resume_order(&self, server_id: &ServerId, ordered: &[ItemId]) -> Result<usize> {
-        if ordered.is_empty() {
-            return Ok(0);
-        }
         let mut conn = self.conn()?;
         let tx = conn.transaction()?;
-        let base: i64 = tx.query_row(
-            schema::SQL_NEXT_RESUME_RANK,
-            params![server_id.as_str()],
-            |row| row.get(0),
-        )?;
+        let cleared = tx.execute(schema::SQL_CLEAR_RESUME_RANK, params![server_id.as_str()])?;
         let count = i64::try_from(ordered.len()).unwrap_or(i64::MAX);
         let mut updated = 0_usize;
         {
             let mut stmt = tx.prepare(schema::SQL_SET_RESUME_RANK)?;
             for (index, id) in ordered.iter().enumerate() {
                 let index = i64::try_from(index).unwrap_or(i64::MAX);
-                let rank = base.saturating_add(count.saturating_sub(1).saturating_sub(index));
+                let rank = count.saturating_sub(1).saturating_sub(index);
                 updated += stmt.execute(params![server_id.as_str(), id.as_str(), rank])?;
             }
         }
         tx.commit()?;
-        if updated > 0 {
+        if cleared > 0 || updated > 0 {
             self.bump_content_generation();
         }
         Ok(updated)

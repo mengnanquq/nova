@@ -1019,32 +1019,73 @@ impl MediaProvider for Provider {
         })
     }
 
-    async fn resume_items(&self, limit: u32) -> Result<Vec<MediaItem>, ProviderError> {
+    async fn resume_items(&self) -> Result<Vec<MediaItem>, ProviderError> {
         let user_id = self.user_id().await?;
+        // 类型与首页「继续观看」这一行的**实际内容**一致：那一行按"有续播点"过滤，
+        // 而缓存里能同时满足 `runtime_ms > 0` 的只有电影与集（剧集 / 季是容器，
+        // 没有时长也没有续播点，永远进不了那一行）。多要类型只会多拿回一批映射层
+        // 会丢掉的条目。
         let types = [MediaKind::Movie, MediaKind::Episode]
             .into_iter()
             .map(kind_to_api)
             .collect::<Vec<_>>()
             .join(",");
-        // `Recursive=true` 不能省：真机（Emby 4.x）实测不带它 / 不带
-        // `IncludeItemTypes` 时 `/Items/Resume` 返回**空列表**，即使服务端明明有 35 条
-        // 续播（带上之后立刻返回，且顺序与逐条详情的 `LastPlayedDate` 完全一致）。
-        //
-        // `SortBy=DatePlayed&SortOrder=Descending` 是 Resume 的默认顺序，显式写出来
-        // 防止不同版本默认值漂移；实测与不写时逐条一致。
-        let params = vec![
-            ("Recursive".to_owned(), "true".to_owned()),
-            ("IncludeItemTypes".to_owned(), types),
-            ("SortBy".to_owned(), "DatePlayed".to_owned()),
-            ("SortOrder".to_owned(), "Descending".to_owned()),
-            ("Limit".to_owned(), limit.to_string()),
-        ];
-        let url = self.url(
-            &["Users", &user_id, "Items", "Resume"],
-            &Self::pairs(&params),
-        )?;
-        let response: RawItemsResponse = self.get_json(url).await?;
-        Ok(map_items(&response.items, &self.base, None))
+        let mut items: Vec<MediaItem> = Vec::new();
+        let mut start: u32 = 0;
+        loop {
+            // `Recursive=true` 不能省：真机（Emby 4.15）实测不带它 / 不带
+            // `IncludeItemTypes` 时 `/Items/Resume` 返回**空列表**，即使服务端明明有
+            // 35 条续播（带上之后立刻返回，且顺序与逐条详情的 `LastPlayedDate` 完全
+            // 一致）。
+            //
+            // `SortBy=DatePlayed&SortOrder=Descending` 是 Resume 的默认顺序，显式写
+            // 出来防止不同版本默认值漂移；实测与不写时逐条一致。
+            //
+            // 只要顺序，所以把响应体压到最小：`EnableUserData=false`（不要
+            // `UserData`，续播点这里用不到）、`EnableImages=false`（不要
+            // `ImageTags` / 图片地址）、`Fields=` 置空（不请求
+            // `MediaSources` / `Overview` 这类大字段）。这三个参数是 Emby / Jellyfin
+            // 列表端点共有的查询参数（`Fields` 为空串时等价于"不要额外字段"）。
+            let params = vec![
+                ("Recursive".to_owned(), "true".to_owned()),
+                ("IncludeItemTypes".to_owned(), types.clone()),
+                ("SortBy".to_owned(), "DatePlayed".to_owned()),
+                ("SortOrder".to_owned(), "Descending".to_owned()),
+                ("StartIndex".to_owned(), start.to_string()),
+                ("Limit".to_owned(), RESUME_PAGE.to_string()),
+                ("Fields".to_owned(), String::new()),
+                ("EnableUserData".to_owned(), "false".to_owned()),
+                ("EnableImages".to_owned(), "false".to_owned()),
+            ];
+            let url = self.url(
+                &["Users", &user_id, "Items", "Resume"],
+                &Self::pairs(&params),
+            )?;
+            let response: RawItemsResponse = self.get_json(url).await?;
+            // 用**原始**条目数推进游标：`map_items` 会丢掉不认识的类型，按映射后的
+            // 数量翻页会漏条目。
+            let returned = u32::try_from(response.items.len()).unwrap_or(u32::MAX);
+            let total = response
+                .total_record_count
+                .unwrap_or_else(|| start.saturating_add(returned));
+            items.extend(map_items(&response.items, &self.base, None));
+            start = start.saturating_add(returned);
+            if returned == 0 || start >= total {
+                break;
+            }
+            if start >= RESUME_TOTAL_LIMIT {
+                // 上限只是防止异常服务端把翻页拖成死循环 / 把内存吃满；首页那一行
+                // 远比这短，正常服务器不会走到这里。
+                tracing::warn!(
+                    total,
+                    taken = items.len(),
+                    limit = RESUME_TOTAL_LIMIT,
+                    "服务端「继续观看」超过上限，只取前一部分"
+                );
+                break;
+            }
+        }
+        Ok(items)
     }
 
     async fn item(&self, id: &ItemId) -> Result<MediaItem, ProviderError> {
@@ -1292,6 +1333,16 @@ struct ProgressReport {
     can_seek: bool,
     play_method: &'static str,
 }
+
+/// 「继续观看」每页向服务端要多少条（与服务端默认页大小一致）。
+const RESUME_PAGE: u32 = 200;
+
+/// 一次刷新最多取多少条「继续观看」。
+///
+/// 首页那一行**不截断**地显示 Refresh 拿到的全部条目，所以这里取一个远大于真实
+/// 续播规模（真机 35 条）的上限，只用来挡住异常服务端（`TotalRecordCount` 谎报成
+/// 几十万）把翻页拖成死循环。超过时打 warn 并只取前面部分。
+const RESUME_TOTAL_LIMIT: u32 = 2000;
 
 /// 调用方没指定类型时的默认过滤：这几种是界面真正能渲染的。
 ///

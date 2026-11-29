@@ -48,7 +48,7 @@
 //! 条目与资源各有一列 `payload`，存完整 `nova-core` 结构的 JSON，是**读取的唯一来源**；
 //! 同时把过滤/排序要用的字段摊平成列（`kind`、`title`、`sort_title`、`year`、
 //! `runtime_ms`、`parent_id`、`index_number`、`played`、`resume_ms`、`updated_at`、
-//! `date_created`、`last_played_at`、`resume_rank`）。
+//! `date_created`、`resume_rank`）。
 //!
 //! - `nova-core` 加字段**不需要迁移数据库**：旧 payload 缺的字段由 serde 默认值兜底，
 //!   新 payload 里的未知字段被旧代码忽略（两个方向都有测试）。

@@ -1626,32 +1626,102 @@ fn a_newer_unopened_item_is_not_pushed_below_an_older_opened_one() {
     );
 }
 
-/// 整库同步（列表响应里 `LastPlayedDate` 是 null）不能把已经拿到的播放时间冲掉。
+/// 掉出服务端 Resume 的条目必须失去顺序：排在「继续观看」最后，而不是带着旧编号
+/// 卡在前面。
+///
+/// 修复前 `set_resume_order` 只写列表里的行、从不清理没返回的行：一条已经看完 /
+/// 被服务端移出续播的电影会永远占着 `resume_rank` 的高位。
 #[test]
-fn a_full_sync_does_not_null_the_known_play_time() {
-    let dir = tempfile::tempdir().expect("临时目录");
-    let path = dir.path().join("nova.db");
-    {
-        let db = Database::open(&path).expect("建库");
-        db.upsert_server(&server_info(), 1).expect("服务器");
-        let mut seen = movie("aaa", Duration::from_secs(600), false);
-        seen.user_data.last_played_date = Some(1_700_000_000);
-        db.upsert_items(&server_id(), &[seen], 10).expect("写入");
+fn an_item_that_left_the_resume_list_goes_to_the_end() {
+    let db = Database::open_in_memory().expect("内存库");
+    db.upsert_server(&server_info(), 1).expect("服务器");
+    let ids = |items: Vec<MediaItem>| -> Vec<String> {
+        items
+            .into_iter()
+            .map(|entry| entry.id.into_inner())
+            .collect()
+    };
+    // 三条都“在继续观看”：老顺序（updated_at DESC）是 ccc, bbb, aaa。
+    db.upsert_items(
+        &server_id(),
+        &[movie("aaa", Duration::from_secs(600), false)],
+        10,
+    )
+    .expect("写入");
+    db.upsert_items(
+        &server_id(),
+        &[movie("bbb", Duration::from_secs(600), false)],
+        20,
+    )
+    .expect("写入");
+    db.upsert_items(
+        &server_id(),
+        &[movie("ccc", Duration::from_secs(600), false)],
+        30,
+    )
+    .expect("写入");
 
-        // 整库同步：列表接口不给 LastPlayedDate（实测 Emby 4.x 一律 null）。
-        let mut from_list = movie("aaa", Duration::from_secs(600), false);
-        from_list.user_data.last_played_date = None;
-        db.upsert_items(&server_id(), &[from_list], 20)
-            .expect("整库同步");
-    }
+    // 服务端 Resume：aaa 最先，bbb 次之；ccc 不在列表里（刚看完，被移出续播）。
+    assert_eq!(
+        db.set_resume_order(&server_id(), &[ItemId::new("aaa"), ItemId::new("bbb")])
+            .expect("写顺序"),
+        2,
+        "ccc 不在列表里，不写顺序"
+    );
+    assert_eq!(
+        ids(db.continue_watching(&server_id(), 30).expect("继续观看")),
+        vec!["aaa", "bbb", "ccc"],
+        "有服务端顺序的在前，掉出列表的按老顺序排在后面"
+    );
 
-    let conn = Connection::open(&path).expect("重开库");
-    let stored: Option<i64> = conn
-        .query_row(
-            "SELECT last_played_at FROM items WHERE server_id = 'server-1' AND id = 'aaa'",
-            [],
-            |row| row.get(0),
-        )
-        .expect("读取 last_played_at");
-    assert_eq!(stored, Some(1_700_000_000), "整库同步不能冲掉播放时间");
+    // 下一次 Resume 只剩 bbb：aaa 也掉出去，两条都回到老顺序（ccc 比 aaa 晚写）。
+    assert_eq!(
+        db.set_resume_order(&server_id(), &[ItemId::new("bbb")])
+            .expect("再次写顺序"),
+        1
+    );
+    assert_eq!(
+        ids(db.continue_watching(&server_id(), 30).expect("继续观看")),
+        vec!["bbb", "ccc", "aaa"],
+        "掉出列表的条目不带旧编号"
+    );
+}
+
+/// 服务端说一条续播都没有（Resume 成功但返回空列表）时，顺序全清：这一行退回
+/// 整体老顺序，而不是继续用缓存里的旧编号。
+#[test]
+fn an_empty_resume_list_clears_the_whole_order() {
+    let db = Database::open_in_memory().expect("内存库");
+    db.upsert_server(&server_info(), 1).expect("服务器");
+    let ids = |items: Vec<MediaItem>| -> Vec<String> {
+        items
+            .into_iter()
+            .map(|entry| entry.id.into_inner())
+            .collect()
+    };
+    db.upsert_items(
+        &server_id(),
+        &[movie("aaa", Duration::from_secs(600), false)],
+        10,
+    )
+    .expect("写入");
+    db.upsert_items(
+        &server_id(),
+        &[movie("zzz", Duration::from_secs(600), false)],
+        20,
+    )
+    .expect("写入");
+    db.set_resume_order(&server_id(), &[ItemId::new("aaa"), ItemId::new("zzz")])
+        .expect("写顺序");
+    assert_eq!(
+        ids(db.continue_watching(&server_id(), 30).expect("继续观看")),
+        vec!["aaa", "zzz"]
+    );
+
+    assert_eq!(db.set_resume_order(&server_id(), &[]).expect("清空顺序"), 0);
+    assert_eq!(
+        ids(db.continue_watching(&server_id(), 30).expect("继续观看")),
+        vec!["zzz", "aaa"],
+        "空列表 → 全部清成 NULL，退回老顺序"
+    );
 }

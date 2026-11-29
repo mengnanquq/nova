@@ -804,6 +804,34 @@ INSERT INTO items (
             .map(|item| item.id.into_inner())
             .collect();
         assert_eq!(ids, ["m2", "m1"], "旧行（NULL）排在后面");
+        // v7 加的 `resume_rank` 列可读可写，旧行是 NULL（旧 payload 里没有服务端
+        // Resume 顺序）。
+        let rank: Option<i64> = {
+            let conn = db.conn().expect("连接");
+            conn.query_row(
+                "SELECT resume_rank FROM items WHERE server_id = 'srv-old' AND id = 'm1'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("读 resume_rank")
+        };
+        assert_eq!(rank, None, "旧行没有服务端 Resume 顺序");
+        assert_eq!(
+            db.set_resume_order(&server_id, &[ItemId::new("m1")])
+                .expect("写顺序"),
+            1,
+            "v7 的新列可写"
+        );
+        let rank: Option<i64> = {
+            let conn = db.conn().expect("连接");
+            conn.query_row(
+                "SELECT resume_rank FROM items WHERE server_id = 'srv-old' AND id = 'm1'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("再读 resume_rank")
+        };
+        assert_eq!(rank, Some(0), "单条列表编号为 0（非 NULL）");
         // 索引就位（新库不再建 `idx_items_updated_at`，旧库升级时删掉）。
         let indexes: Vec<String> = {
             let conn = db.conn().expect("连接");
@@ -819,6 +847,174 @@ INSERT INTO items (
         };
         assert!(indexes.iter().any(|name| name == "idx_items_date_created"));
         assert!(!indexes.iter().any(|name| name == "idx_items_updated_at"));
+        // 再次打开幂等。
+        drop(db);
+        let db = Database::open(&path).expect("再次打开");
+        assert_eq!(db.schema_version().expect("读版本"), SCHEMA_VERSION);
+        assert_eq!(db.item_count(&server_id).expect("条目数"), 2);
+    }
+
+    /// v6 旧库升到 v7：`resume_rank` 列建出来、旧行是 NULL；条目一条不丢，
+    /// 新列上的两条写入路径（`set_resume_order` / `update_item_watch_state`）都能用。
+    ///
+    /// 迁移前（`SCHEMA_VERSION == 6`）：`items` 没有 `resume_rank` 列，下面的
+    /// `set_resume_order` 会报 "no such column: resume_rank"，
+    /// `update_item_watch_state` 的 `SELECT MAX(resume_rank)` 同样失败。
+    #[test]
+    fn v6_database_is_upgraded_to_latest_and_gets_resume_rank() {
+        let dir = tempfile::tempdir().expect("临时目录");
+        let path = dir.path().join("nova.db");
+        let legacy = MediaItem {
+            parent_index_number: None,
+            id: ItemId::new("m1"),
+            kind: MediaKind::Movie,
+            title: "AAA 旧库里的电影".to_owned(),
+            sort_title: "AAA 旧库里的电影".to_owned(),
+            original_title: None,
+            year: Some(2001),
+            overview: None,
+            genres: Vec::new(),
+            runtime: Some(std::time::Duration::from_secs(600)),
+            parent_id: Some(ItemId::new("lib-old")),
+            index_number: None,
+            index_number_end: None,
+            child_count: None,
+            images: ImageSet::default(),
+            user_data: UserData {
+                resume_position: std::time::Duration::from_secs(60),
+                ..UserData::default()
+            },
+            provider_ids: ProviderIds::default(),
+            date_created: Some(1_700_000_000),
+        };
+        let mut other = legacy.clone();
+        other.id = ItemId::new("m2");
+        other.title = "ZZZ 旧库里的电影".to_owned();
+        other.sort_title = "ZZZ 旧库里的电影".to_owned();
+        other.date_created = Some(1_700_000_100);
+        {
+            let conn = Connection::open(&path).expect("建旧库");
+            for migration in [
+                schema::MIGRATION_V1,
+                schema::MIGRATION_V2,
+                schema::MIGRATION_V3,
+                schema::MIGRATION_V4,
+                schema::MIGRATION_V5,
+                schema::MIGRATION_V6,
+            ] {
+                conn.execute_batch(migration).expect("建 v6");
+            }
+            conn.pragma_update(None, "user_version", 6_i64)
+                .expect("标记 v6");
+            conn.execute(
+                schema::SQL_UPSERT_SERVER,
+                params![
+                    "srv-old",
+                    codec::enum_to_text(&nova_core::ServerKind::Jellyfin).expect("服务器类型文本"),
+                    "旧服务器",
+                    "http://127.0.0.1:8096",
+                    Option::<String>::None,
+                    Option::<String>::None,
+                    "{\"state\":\"unauthorized\"}",
+                    "zh-CN",
+                    1_i64,
+                ],
+            )
+            .expect("写服务器");
+            // v6 的 `items`（有 `date_created`，没有 `resume_rank`）。
+            for (item, updated_at) in [(&legacy, 10_i64), (&other, 20_i64)] {
+                conn.execute(
+                    "INSERT INTO items (
+                        server_id, id, kind, title, sort_title, year, runtime_ms,
+                        parent_id, index_number, played, resume_ms, payload, updated_at,
+                        date_created
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                    params![
+                        "srv-old",
+                        item.id.as_str(),
+                        codec::enum_to_text(&item.kind).expect("枚举文本"),
+                        item.title.as_str(),
+                        item.sort_key(),
+                        item.year.map(i64::from),
+                        codec::millis(item.runtime),
+                        "lib-old",
+                        Option::<i64>::None,
+                        0_i64,
+                        codec::millis(Some(item.user_data.resume_position)),
+                        codec::encode(item).expect("payload"),
+                        updated_at,
+                        item.date_created,
+                    ],
+                )
+                .expect("写条目");
+            }
+        }
+
+        let server_id = ServerId::new("srv-old");
+        let db = Database::open(&path).expect("打开旧库并升级");
+        assert_eq!(db.schema_version().expect("读版本"), SCHEMA_VERSION);
+        assert_eq!(
+            db.item_count(&server_id).expect("条目数"),
+            2,
+            "条目一条不丢"
+        );
+        let ranks: Vec<Option<i64>> = {
+            let conn = db.conn().expect("连接");
+            let mut stmt = conn
+                .prepare("SELECT resume_rank FROM items WHERE server_id = 'srv-old' ORDER BY id")
+                .expect("查顺序");
+            stmt.query_map([], |row| row.get(0))
+                .expect("读顺序")
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .expect("收集顺序")
+        };
+        assert_eq!(ranks, vec![None, None], "旧行没有服务端 Resume 顺序");
+
+        let ids = |items: Vec<MediaItem>| -> Vec<String> {
+            items
+                .into_iter()
+                .map(|entry| entry.id.into_inner())
+                .collect()
+        };
+        // 没有顺序时按整体老顺序（`updated_at DESC`）：m2 后写，排在前面。
+        assert_eq!(
+            ids(db.continue_watching(&server_id, 30).expect("继续观看")),
+            vec!["m2", "m1"]
+        );
+        // 新列可写：服务端 Resume 顺序（m1 最近播放）覆盖它。
+        assert_eq!(
+            db.set_resume_order(&server_id, &[ItemId::new("m1"), ItemId::new("m2")])
+                .expect("写顺序"),
+            2
+        );
+        assert_eq!(
+            ids(db.continue_watching(&server_id, 30).expect("继续观看")),
+            vec!["m1", "m2"]
+        );
+        // 播放回拉也能用：把 m2 置顶（`resume_rank = MAX + 1`）。
+        let mut fresh = other.clone();
+        fresh.user_data.resume_position = std::time::Duration::from_secs(120);
+        assert!(
+            db.update_item_watch_state(&server_id, &fresh)
+                .expect("更新观看状态"),
+            "观看状态写入要命中旧行"
+        );
+        assert_eq!(
+            ids(db.continue_watching(&server_id, 30).expect("继续观看")),
+            vec!["m2", "m1"],
+            "刚播完的置顶"
+        );
+        // 掉出 Resume 的条目失去顺序：下一次失败前它排在最后。
+        assert_eq!(
+            db.set_resume_order(&server_id, &[ItemId::new("m1")])
+                .expect("再次写顺序"),
+            1
+        );
+        assert_eq!(
+            ids(db.continue_watching(&server_id, 30).expect("继续观看")),
+            vec!["m1", "m2"],
+            "服务端没返回的 m2 不再带着旧编号卡在前面"
+        );
         // 再次打开幂等。
         drop(db);
         let db = Database::open(&path).expect("再次打开");

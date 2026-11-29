@@ -368,15 +368,20 @@ scripts/jellyfin-dev.sh reset   # 清库（下次 up 重新初始化）
 
 ## Jellyfin 12.4 的 API 事实（实测，写代码前先看）
 
+下表的实测来源：不带版本的来自 **Jellyfin 12.4**（docker，`scripts/jellyfin-dev.sh`）；
+写着「实测 Emby 4.x / 4.15」的来自一台真实 **Emby 4.15** 服务器的只读请求。
+两边的行为**没有**逐条交叉验证：换一套服务器前按它自己的版本重新确认。
+
 | 事实 | 影响 |
 |---|---|
 | `GET /Items?Fields=MediaSources` **有效**，会带回 `MediaSources` | 列表可以直接带资源 |
 | `Overview` / `ProviderIds` 也是列表默认不返回、必须显式写进 `Fields=` 的 | 不请求时全库简介 / 外部 id 为空（真机：7324 部电影里简介非空 0 条） |
 | `DateCreated` 同样要显式请求（列表类端点），详情与 `/Shows/NextUp` 默认带 | 不请求时入库时间是 `null`，「最近添加」只能按标题排；格式实测 `2023-05-01T12:34:56.0000000Z`（七位小数 + `Z`，Emby / Jellyfin 一致），解析在 `mapping::parse_server_date` |
-| `UserData.LastPlayedDate` 在**列表**响应里可能不给：真机实测 Emby 4.x 的 `/Items`（含 `Filters=IsResumable`）与 `/Items/Resume` 一律是 `null`（连看过的也一样），单条详情端点才给 | 「继续观看」的**顺序不按它排**，按服务端 Resume 的返回顺序（`resume_rank`）；单条详情给的时间写 `items.last_played_at`，整库同步的 null 用 `COALESCE` 保护。不要拿自己的写库时间当播放时间 |
-| `/Users/{id}/Items/Resume` 默认按 `DatePlayed` 倒序返回（`SortBy=DatePlayed&SortOrder=Descending` 与默认一致；`Ascending` 被忽略） | 顺序抄它，不自己按标题 / 本地时间重排 |
-| `/Items/Resume` **不带** `Recursive=true`（或 `IncludeItemTypes`）时返回空列表，即使服务端有几十条续播 | 请求必须带 `Recursive=true` + `IncludeItemTypes=Movie,Episode`；真机实测带上后立刻返回 35 条 |
-| `/Items?Filters=IsResumable&SortBy=DatePlayed&SortOrder=Descending` 的顺序**不可靠**：真机第 9 / 10 条与逐条详情的 `LastPlayedDate` 不符 | 不要用它当顺序来源；用 `/Items/Resume`（同一台机器上与详情日期逐条一致） |
+| `UserData.LastPlayedDate` 在**列表**响应里可能不给：实测 Emby 4.15 的 `/Items`（含 `Filters=IsResumable`）与 `/Items/Resume` 一律是 `null`（连看过的也一样），单条详情端点才给（**Jellyfin 未验证**） | 「继续观看」的**顺序不按它排**，按服务端 Resume 的返回顺序（`resume_rank`）；播放时间只留在 `payload` 里，不单独占列。不要拿自己的写库时间当播放时间 |
+| `/Users/{id}/Items/Resume` 默认按 `DatePlayed` 倒序返回（`SortBy=DatePlayed&SortOrder=Descending` 与默认一致；`Ascending` 被忽略）。实测的是 **Emby 4.15 服务器；Jellyfin 未验证** | 顺序抄它，不自己按标题 / 本地时间重排 |
+| `/Items/Resume` **不带** `Recursive=true`（或 `IncludeItemTypes`）时返回空列表，即使服务端有几十条续播（Emby 4.15 实测；Jellyfin 未验证） | 请求必须带 `Recursive=true` + `IncludeItemTypes=Movie,Episode`（与首页那一行实际展示的类型一致：只有电影与集有续播点）；实测带上后立刻返回 35 条 |
+| `/Items/Resume` 支持 `EnableUserData=false` / `EnableImages=false` / 空 `Fields=`：同样 35 条续播，响应体 **278,911 → 10,847 字节**（Emby 4.15 只读实测；Jellyfin 未验证） | 只要顺序，别把 `UserData` / 图片 / `MediaSources` 拉回来（`client::resume_items` 就是这么请求的） |
+| `/Items?Filters=IsResumable&SortBy=DatePlayed&SortOrder=Descending` 的顺序**不可靠**：实测 Emby 4.15 的第 9 / 10 条与逐条详情的 `LastPlayedDate` 不符（Jellyfin 未验证） | 不要用它当顺序来源；用 `/Items/Resume`（同一台机器上与详情日期逐条一致） |
 | `RunTimeTicks` **不是** `ItemFields` 的合法值，加了会被静默忽略 | 列表拿不到时长；详情与 `PlaybackInfo` 才有 |
 | 列表响应**不含 `ParentId`** | 条目无法在列表路径上确定父项 |
 | `Limit` 数的是服务端原始记录（含 `Folder`） | `--limit 5` 可能只返回 3 个可播放条目 |
