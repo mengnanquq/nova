@@ -534,7 +534,7 @@ fn migration_is_idempotent_across_opens() {
 
     for _ in 0..3 {
         let db = Database::open(&path).expect("打开");
-        assert_eq!(db.schema_version().expect("版本"), 7);
+        assert_eq!(db.schema_version().expect("版本"), 8);
         db.upsert_server(&server_info(), 1).expect("写入");
     }
 
@@ -543,7 +543,7 @@ fn migration_is_idempotent_across_opens() {
     let version: i64 = conn
         .pragma_query_one(None, "user_version")
         .expect("读取版本");
-    assert_eq!(version, 7);
+    assert_eq!(version, 8);
 
     // 文件库必须走 WAL。
     let journal: String = conn
@@ -569,7 +569,7 @@ fn schema_newer_than_supported_is_rejected() {
             error,
             StorageError::SchemaTooNew {
                 found: 99,
-                supported: 7
+                supported: 8
             }
         ),
         "错误的变体：{error:?}"
@@ -590,7 +590,7 @@ fn migration_failure_rolls_back() {
 
     let error = Database::open(&path).expect_err("迁移应失败");
     assert!(
-        matches!(error, StorageError::Migrate { from: 0, to: 7, .. }),
+        matches!(error, StorageError::Migrate { from: 0, to: 8, .. }),
         "错误的变体：{error:?}"
     );
 
@@ -1198,6 +1198,53 @@ fn search_escapes_like_wildcards() {
         .expect("搜索");
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].id.as_str(), "slash");
+}
+
+/// 标题匹配的大小写折叠与全角折叠必须在 **SQL 预筛**里生效，不能只在 Rust 侧做。
+///
+/// 修复前：SQL 用 `LIKE` 直接匹配 `title`，而 SQLite 的 `LIKE` 只折 ASCII 大小写，
+/// 所以标题 `AMÉLIE` 用 `amélie` / `É` 搜不到，标题 `ＡＢＣ` 用 `abc` 也搜不到
+/// （Rust 侧的 `to_lowercase().contains` 永远等不到这些行）。
+#[test]
+fn search_folds_non_ascii_case_and_full_width_letters() {
+    let db = Database::open_in_memory().expect("内存库");
+    db.upsert_server(&server_info(), 1).expect("写服务器");
+    let titled = |id: &str, title: &str| {
+        let mut entry = movie(id, Duration::ZERO, false);
+        entry.title = title.into();
+        entry.sort_title = title.into();
+        entry
+    };
+    db.upsert_items(
+        &server_id(),
+        &[
+            titled("accented", "AMÉLIE"),
+            titled("wide", "ＡＢＣ 全角"),
+            titled("ascii", "abc 半角"),
+            titled("cjk", "沙丘"),
+        ],
+        10,
+    )
+    .expect("写条目");
+
+    let kinds = [MediaKind::Movie, MediaKind::Series];
+    let ids = |term: &str| -> Vec<String> {
+        let mut ids: Vec<String> = db
+            .search_items(&server_id(), &kinds, term, 10)
+            .expect("搜索")
+            .into_iter()
+            .map(|entry| entry.id.into_inner())
+            .collect();
+        ids.sort();
+        ids
+    };
+
+    assert_eq!(ids("amélie"), ["accented"], "小写重音词命中大写重音标题");
+    assert_eq!(ids("É"), ["accented"], "单个大写重音字符也要命中");
+    assert_eq!(ids("AMÉLIE"), ["accented"], "查询本身大写同样命中");
+    assert_eq!(ids("abc"), ["ascii", "wide"], "全角标题能被半角查询搜到");
+    assert_eq!(ids("ＡＢＣ"), ["ascii", "wide"], "全角查询也折成半角");
+    assert_eq!(ids("沙丘"), ["cjk"], "中文照旧按字节包含匹配");
 }
 
 /// `search_items` 与 `search_item_count` 的匹配口径必须完全一致（R6-10）：

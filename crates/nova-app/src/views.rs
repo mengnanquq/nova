@@ -1019,7 +1019,7 @@ fn non_empty(text: String) -> Option<String> {
 
 fn apply_home_search(view: &mut HomeView, search: Option<&str>) {
     let Some(term) = search else { return };
-    let needle = term.to_lowercase();
+    let needle = nova_core::fold(term);
     view.continue_watching
         .retain(|card| matches(&card.title, &needle));
     view.recently_added
@@ -1040,12 +1040,17 @@ fn apply_home_search(view: &mut HomeView, search: Option<&str>) {
 }
 
 fn retain_matching(cards: &mut Vec<CardView>, term: &str) {
-    let needle = term.to_lowercase();
+    let needle = nova_core::fold(term);
     cards.retain(|card| matches(&card.title, &needle));
 }
 
+/// 标题包含匹配：`needle` 必须是已经过 [`nova_core::fold`] 的查询词。
+///
+/// 口径与本地搜索（SQLite 的 `search_key` 列 + `LIKE` 预筛）**完全一致**：
+/// 全角 ASCII 折半角 + `to_lowercase`。以前这里直接 `title.to_lowercase()`，
+/// SQL 侧却拿 `LIKE` 匹配原串，非 ASCII 大小写与全角字母会在搜索页漏结果。
 fn matches(title: &str, needle: &str) -> bool {
-    title.to_lowercase().contains(needle)
+    nova_core::fold(title).contains(needle)
 }
 
 #[cfg(test)]
@@ -2492,6 +2497,64 @@ mod tests {
             .map(|card| card.item_id.as_str())
             .collect();
         assert_eq!(ids, vec!["under"], "`_` 不能匹配任意单字符");
+    }
+
+    /// 本地搜索的 SQL 预筛也要折非 ASCII 大小写与全角字母（与首页过滤同一口径）。
+    ///
+    /// 修复前：`search_view("amélie")` 与 `search_view("abc")` 都是 0 条
+    /// （SQLite 的 `LIKE` 只折 ASCII，全角字母根本不等于半角）。
+    #[test]
+    fn cached_search_folds_accented_and_full_width_titles() {
+        let db = Database::open_in_memory().expect("内存库");
+        let server = server("srv-1");
+        db.upsert_server(&server.info, 1).expect("写服务器");
+        let mut accented = item(
+            "a",
+            "AMÉLIE",
+            MediaKind::Movie,
+            Duration::from_secs(0),
+            Some(6000),
+        );
+        accented.parent_id = Some(ItemId::new("lib-movies"));
+        let mut wide = item(
+            "w",
+            "ＡＢＣ 全角",
+            MediaKind::Movie,
+            Duration::from_secs(0),
+            Some(6000),
+        );
+        wide.parent_id = Some(ItemId::new("lib-movies"));
+        db.upsert_items(&server.info.id, &[accented, wide], 1)
+            .expect("写条目");
+
+        let found = |term: &str| -> Vec<String> {
+            let view = search_view(
+                &db,
+                &server.info.id,
+                term,
+                SEARCH_LIMIT,
+                &ScrapeSettings::disabled(),
+            )
+            .expect("本地搜索");
+            view.cards
+                .iter()
+                .map(|card| card.item_id.as_str().to_owned())
+                .collect()
+        };
+
+        assert_eq!(found("amélie"), vec!["a"], "小写重音词命中大写重音标题");
+        assert_eq!(found("É"), vec!["a"], "单个大写重音字符也要命中");
+        assert_eq!(found("abc"), vec!["w"], "全角标题能被半角查询搜到");
+    }
+
+    /// 首页 / 媒体库的标题过滤（`matches`）与本地搜索必须同一口径：
+    /// needle 先经 `nova_core::fold` 归一化再传进来。
+    #[test]
+    fn title_match_uses_the_same_fold_as_local_search() {
+        assert!(matches("AMÉLIE", &nova_core::fold("amélie")));
+        assert!(matches("ＡＢＣ", &nova_core::fold("abc")));
+        assert!(matches("沙丘", &nova_core::fold("沙丘")));
+        assert!(!matches("沙丘", &nova_core::fold("沙丘 2")));
     }
 
     #[test]

@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
-use rusqlite::Connection;
+use rusqlite::{Connection, params};
 
 use crate::errors::{Result, StorageError};
 use crate::schema::{self, SCHEMA_VERSION};
@@ -180,12 +180,46 @@ fn migrate(conn: &mut Connection, path: Option<&Path>) -> Result<()> {
         tx.execute_batch(schema::MIGRATION_V7)
             .map_err(|source| StorageError::Migrate { from, to, source })?;
     }
+    if from < 8 {
+        tx.execute_batch(schema::MIGRATION_V8)
+            .map_err(|source| StorageError::Migrate { from, to, source })?;
+        // 回填必须在**同一个事务**里：加列和填值之间崩一下，`user_version` 不前进，
+        // 下次打开重来一遍；反过来（先提交加列再回填）就会留下一批永远搜不到的 NULL 行。
+        let rows = backfill_search_key(&tx).map_err(|source| StorageError::Migrate {
+            from,
+            to,
+            source,
+        })?;
+        tracing::debug!(rows, "已回填 items.search_key");
+    }
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)
         .map_err(|source| StorageError::Migrate { from, to, source })?;
     tx.commit()
         .map_err(|source| StorageError::Migrate { from, to, source })?;
     tracing::debug!(from, to, "已完成 SQLite schema 迁移");
     Ok(())
+}
+
+/// v8 回填：把 `items.title` 用 [`nova_core::fold`] 归一化后写进 `search_key`。
+///
+/// 不能用 SQL 的 `lower(title)`：它只折 ASCII，这次要修的正是非 ASCII 大小写与
+/// 全角字母。所以标题先读进内存（真实库 ~1 万行，几十 MB 量级的 payload 不读，
+/// 只读三列），再逐行 UPDATE——同一条语句集上边读边写会撞上未结的 SELECT。
+///
+/// 返回回填的行数（日志 / 测试用）。
+fn backfill_search_key(conn: &Connection) -> rusqlite::Result<usize> {
+    let rows: Vec<(String, String, String)> = {
+        let mut stmt = conn.prepare(schema::SQL_SELECT_TITLES)?;
+        let mapped = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+        mapped.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    {
+        let mut stmt = conn.prepare(schema::SQL_SET_SEARCH_KEY)?;
+        for (server_id, id, title) in &rows {
+            stmt.execute(params![server_id, id, nova_core::fold(title)])?;
+        }
+    }
+    Ok(rows.len())
 }
 
 fn read_user_version(conn: &Connection) -> rusqlite::Result<i64> {
@@ -761,33 +795,56 @@ INSERT INTO items (
             )
             .expect("写服务器");
             // v5 的 `items` 只有 13 个参数（没有 date_created）。
-            conn.execute(
-                "INSERT INTO items (
-                    server_id, id, kind, title, sort_title, year, runtime_ms,
-                    parent_id, index_number, played, resume_ms, payload, updated_at
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
-                params![
-                    "srv-old",
-                    "m1",
-                    codec::enum_to_text(&MediaKind::Movie).expect("枚举文本"),
-                    legacy.title.as_str(),
-                    legacy.sort_key(),
-                    legacy.year.map(i64::from),
-                    Option::<i64>::None,
-                    "lib-old",
-                    Option::<i64>::None,
-                    0_i64,
-                    0_i64,
-                    codec::encode(&legacy).expect("payload"),
-                    10_i64,
-                ],
-            )
-            .expect("写条目");
+            //
+            // 第二行带大写重音字母：v8 回填要在 v5 → v8 连跳时也把它归一化好，
+            // 而 SQLite 的 `lower()` 折不了 `É`。
+            let mut accented = legacy.clone();
+            accented.id = ItemId::new("accent");
+            accented.title = "AMÉLIE 旧库里的电影".to_owned();
+            accented.sort_title = "amélie 旧库里的电影".to_owned();
+            for (item, updated_at) in [(&legacy, 10_i64), (&accented, 30_i64)] {
+                conn.execute(
+                    "INSERT INTO items (
+                        server_id, id, kind, title, sort_title, year, runtime_ms,
+                        parent_id, index_number, played, resume_ms, payload, updated_at
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                    params![
+                        "srv-old",
+                        item.id.as_str(),
+                        codec::enum_to_text(&MediaKind::Movie).expect("枚举文本"),
+                        item.title.as_str(),
+                        item.sort_key(),
+                        item.year.map(i64::from),
+                        Option::<i64>::None,
+                        "lib-old",
+                        Option::<i64>::None,
+                        0_i64,
+                        0_i64,
+                        codec::encode(item).expect("payload"),
+                        updated_at,
+                    ],
+                )
+                .expect("写条目");
+            }
         }
 
         let server_id = ServerId::new("srv-old");
         let db = Database::open(&path).expect("打开旧库并升级");
         assert_eq!(db.schema_version().expect("读版本"), SCHEMA_VERSION);
+        // v8 的回填：v5 → v8 连跳时，旧行标题里非 ASCII 字母的大小写折叠也要在
+        // SQL 预筛里生效（`search_key` 列由 Rust 侧归一化后写回）。
+        let hits: Vec<String> = db
+            .search_items(
+                &server_id,
+                &[MediaKind::Movie, MediaKind::Series],
+                "amélie",
+                10,
+            )
+            .expect("搜回填过的旧行")
+            .into_iter()
+            .map(|item| item.id.into_inner())
+            .collect();
+        assert_eq!(hits, ["accent"], "v5 → v8 连跳后旧行也要搜得到");
         // 旧行照常读出来，入库时间是 NULL（旧 payload 里没有这个字段）。
         let old = db
             .item(&server_id, &ItemId::new("m1"))
@@ -803,7 +860,11 @@ INSERT INTO items (
             .into_iter()
             .map(|item| item.id.into_inner())
             .collect();
-        assert_eq!(ids, ["m2", "m1"], "旧行（NULL）排在后面");
+        assert_eq!(
+            ids,
+            ["m2", "m1", "accent"],
+            "旧行（NULL）排在后面，NULL 之间按标题序"
+        );
         // v7 加的 `resume_rank` 列可读可写，旧行是 NULL（旧 payload 里没有服务端
         // Resume 顺序）。
         let rank: Option<i64> = {
@@ -851,7 +912,7 @@ INSERT INTO items (
         drop(db);
         let db = Database::open(&path).expect("再次打开");
         assert_eq!(db.schema_version().expect("读版本"), SCHEMA_VERSION);
-        assert_eq!(db.item_count(&server_id).expect("条目数"), 2);
+        assert_eq!(db.item_count(&server_id).expect("条目数"), 3);
     }
 
     /// v6 旧库升到 v7：`resume_rank` 列建出来、旧行是 NULL；条目一条不丢，
@@ -1020,6 +1081,131 @@ INSERT INTO items (
         let db = Database::open(&path).expect("再次打开");
         assert_eq!(db.schema_version().expect("读版本"), SCHEMA_VERSION);
         assert_eq!(db.item_count(&server_id).expect("条目数"), 2);
+    }
+
+    /// v7 旧库升到 v8：`search_key` 列建出来后**回填**现有行，回填走 Rust 侧归一化
+    /// （`nova_core::fold`），不用 SQLite 的 `lower()`——后者只折 ASCII，`É` 折不成
+    /// `é`，回填出来的键仍然搜不到。
+    ///
+    /// 迁移前（`SCHEMA_VERSION == 7`）：没有 `search_key` 列，标题 `AMÉLIE` 用
+    /// `amélie` / `É` 搜不到（SQL 的 `LIKE` 只折 ASCII）。
+    #[test]
+    fn v7_database_backfills_search_key_for_accented_titles() {
+        let dir = tempfile::tempdir().expect("临时目录");
+        let path = dir.path().join("nova.db");
+        let entries = [(ItemId::new("m1"), "AMÉLIE"), (ItemId::new("m2"), "沙丘")];
+        {
+            let conn = Connection::open(&path).expect("建旧库");
+            for migration in [
+                schema::MIGRATION_V1,
+                schema::MIGRATION_V2,
+                schema::MIGRATION_V3,
+                schema::MIGRATION_V4,
+                schema::MIGRATION_V5,
+                schema::MIGRATION_V6,
+                schema::MIGRATION_V7,
+            ] {
+                conn.execute_batch(migration).expect("建 v7");
+            }
+            conn.pragma_update(None, "user_version", 7_i64)
+                .expect("标记 v7");
+            conn.execute(
+                schema::SQL_UPSERT_SERVER,
+                params![
+                    "srv-old",
+                    codec::enum_to_text(&nova_core::ServerKind::Jellyfin).expect("服务器类型文本"),
+                    "旧服务器",
+                    "http://127.0.0.1:8096",
+                    Option::<String>::None,
+                    Option::<String>::None,
+                    "{\"state\":\"unauthorized\"}",
+                    "zh-CN",
+                    1_i64,
+                ],
+            )
+            .expect("写服务器");
+            // v7 的 `items`（14 个参数，没有 `search_key`）。
+            for (index, (id, title)) in entries.iter().enumerate() {
+                let item = MediaItem {
+                    parent_index_number: None,
+                    id: id.clone(),
+                    kind: MediaKind::Movie,
+                    title: (*title).to_owned(),
+                    sort_title: (*title).to_owned(),
+                    original_title: None,
+                    year: Some(2001),
+                    overview: None,
+                    genres: Vec::new(),
+                    runtime: None,
+                    parent_id: Some(ItemId::new("lib-old")),
+                    index_number: None,
+                    index_number_end: None,
+                    child_count: None,
+                    images: ImageSet::default(),
+                    user_data: UserData::default(),
+                    provider_ids: ProviderIds::default(),
+                    date_created: None,
+                };
+                conn.execute(
+                    "INSERT INTO items (
+                        server_id, id, kind, title, sort_title, year, runtime_ms,
+                        parent_id, index_number, played, resume_ms, payload, updated_at,
+                        date_created
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                    params![
+                        "srv-old",
+                        item.id.as_str(),
+                        codec::enum_to_text(&item.kind).expect("枚举文本"),
+                        item.title.as_str(),
+                        item.sort_key(),
+                        item.year.map(i64::from),
+                        Option::<i64>::None,
+                        "lib-old",
+                        Option::<i64>::None,
+                        0_i64,
+                        0_i64,
+                        codec::encode(&item).expect("payload"),
+                        10_i64 + index as i64,
+                        item.date_created,
+                    ],
+                )
+                .expect("写条目");
+            }
+        }
+
+        let server_id = ServerId::new("srv-old");
+        let kinds = [MediaKind::Movie, MediaKind::Series];
+        let found = |db: &Database, term: &str| -> Vec<String> {
+            let mut ids: Vec<String> = db
+                .search_items(&server_id, &kinds, term, 10)
+                .expect("搜索")
+                .into_iter()
+                .map(|item| item.id.into_inner())
+                .collect();
+            ids.sort();
+            ids
+        };
+        let db = Database::open(&path).expect("打开旧库并升级");
+        assert_eq!(db.schema_version().expect("读版本"), SCHEMA_VERSION);
+        assert_eq!(found(&db, "amélie"), ["m1"], "回填后小写重音词命中旧行");
+        assert_eq!(found(&db, "É"), ["m1"], "单个大写重音字符也命中");
+        assert_eq!(found(&db, "沙丘"), ["m2"], "中文旧行照旧");
+        // 回填写回去的是归一化后的键（不是原样抄一份标题）。
+        let key: String = {
+            let conn = db.conn().expect("连接");
+            conn.query_row("SELECT search_key FROM items WHERE id = 'm1'", [], |row| {
+                row.get(0)
+            })
+            .expect("读 search_key")
+        };
+        assert_eq!(key, "amélie");
+        assert_eq!(db.item_count(&server_id).expect("条目数"), 2, "一条不丢");
+        // 再次打开幂等：不重复回填，搜索仍能命中。
+        drop(db);
+        let db = Database::open(&path).expect("再次打开");
+        assert_eq!(db.schema_version().expect("读版本"), SCHEMA_VERSION);
+        assert_eq!(db.item_count(&server_id).expect("条目数"), 2);
+        assert_eq!(found(&db, "amélie"), ["m1"]);
     }
 
     /// v4 旧库升到最新（v5 的刮削表 + v6 的 `date_created`）：原数据一条不丢，

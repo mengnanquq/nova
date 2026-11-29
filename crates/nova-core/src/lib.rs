@@ -24,6 +24,7 @@ mod playback;
 mod prefs;
 mod server;
 mod stream;
+mod text;
 mod track_selection;
 
 pub use ids::{ItemId, ServerId, SourceId};
@@ -35,4 +36,5 @@ pub use server::{AuthState, ServerInfo, ServerKind};
 pub use stream::{
     AudioDetails, HdrFormat, MediaSource, MediaStream, StreamKind, SubtitleDetails, VideoDetails,
 };
+pub use text::fold;
 pub use track_selection::{TrackChoice, select_audio, select_subtitle};

@@ -59,6 +59,7 @@ impl Database {
                     codec::encode(item)?,
                     updated_at,
                     item.date_created,
+                    nova_core::fold(&item.title),
                 ])?;
             }
         }
@@ -201,11 +202,11 @@ impl Database {
     ///
     /// - `%` / `_` / `\` 按字面量处理（`like_pattern` 转义），搜 `%` 不会
     ///   把所有条目都匹配出来；
-    /// - 大小写语义对齐 `views::matches`：needle 先 `to_lowercase()`，SQLite 的
-    ///   `LIKE` 对 ASCII 大小写不敏感、对中文按字节相等。**已知差异**：非 ASCII
-    ///   字母的大小写折叠只在 Rust 侧做，SQL 侧看不到（如标题 `AMÉLIE` 与小写
-    ///   查询 `é`），这类极端组合可能漏一条——为了把全表读进内存换这个边缘
-    ///   场景不值得；
+    /// - 大小写与全角语义对齐 `views::matches`：两边都走 [`nova_core::fold`]
+    ///   （全角 ASCII 折半角 + `to_lowercase`），写入时把标题折成 v8 的
+    ///   `search_key` 列，SQL 只对这个已经折好的串做 `LIKE`，Rust 侧再用同一个
+    ///   口径复核。所以标题 `AMÉLIE` 能被 `amélie` / `É` 搜到，全角 `ＡＢＣ` 能被
+    ///   `abc` 搜到；中文仍是按字节包含匹配；
     /// - 顺序是 `date_created DESC`（入库时间新的在前），与首页「最近添加」一致；
     /// - 类型过滤在 Rust 侧做（`MediaKind` 是 `nova-core` 的枚举），并且**先于**
     ///   `limit` 计数：一页里混着的季 / 集不会占掉电影 / 剧集的名额。
@@ -257,7 +258,7 @@ impl Database {
         term: &str,
         limit: usize,
     ) -> Result<(Vec<MediaItem>, usize)> {
-        let needle = term.trim().to_lowercase();
+        let needle = nova_core::fold(term.trim());
         if needle.is_empty() {
             return Ok((Vec::new(), 0));
         }
@@ -273,10 +274,12 @@ impl Database {
             if !wanted.is_empty() && !wanted.iter().any(|candidate| candidate == &kind) {
                 continue;
             }
-            // SQL 的 `LIKE` 只是预筛（ASCII 大小写不敏感）；最终语义以
-            // `to_lowercase().contains` 为准（与首页 / 媒体库共用）。
+            // SQL 的 `LIKE` 命中 `search_key`（写入时折好的），这里用**同一个**
+            // 归一化（`nova_core::fold`）在原文上复核：SQL 只是预筛，最终语义与
+            // 首页 / 媒体库的 `views::matches` 完全一致；`search_key` 意外为
+            // NULL 的旧行也因此退回按原文判定，不会凭空少结果。
             let title: String = row.get(2)?;
-            if !title.to_lowercase().contains(&needle) {
+            if !nova_core::fold(&title).contains(&needle) {
                 continue;
             }
             count += 1;

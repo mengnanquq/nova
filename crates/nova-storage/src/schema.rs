@@ -10,7 +10,7 @@
 //! - 本模块的语句都是静态字面量，不存在运行期拼装。
 
 /// 当前 schema 版本，写入 `PRAGMA user_version`。
-pub(crate) const SCHEMA_VERSION: i64 = 7;
+pub(crate) const SCHEMA_VERSION: i64 = 8;
 
 /// `preferences` 表里 [`nova_core::UserPreferences`] 的键名。
 pub(crate) const PREFERENCES_KEY: &str = "user_preferences";
@@ -165,11 +165,13 @@ pub(crate) const SQL_DELETE_SERVER: &str = "DELETE FROM servers WHERE id = ?1";
 pub(crate) const SQL_UPSERT_ITEM: &str = "
 INSERT INTO items (
     server_id, id, kind, title, sort_title, year, runtime_ms,
-    parent_id, index_number, played, resume_ms, payload, updated_at, date_created
-) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+    parent_id, index_number, played, resume_ms, payload, updated_at, date_created,
+    search_key
+) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
 ON CONFLICT(server_id, id) DO UPDATE SET
     kind         = excluded.kind,
     title        = excluded.title,
+    search_key   = excluded.search_key,
     sort_title   = excluded.sort_title,
     year         = excluded.year,
     runtime_ms   = excluded.runtime_ms,
@@ -240,8 +242,17 @@ ORDER BY index_number IS NULL, index_number, sort_title
 /// [`Database::search_items`](../items/struct.Database.html#method.search_items)），
 /// 这里的 `ESCAPE '\\'` 只是告诉 SQLite 用反斜杠做转义符。
 ///
-/// 同时下发 `title` 列：匹配超出 `limit` 之后只用它计数、不再解码 `payload`
-/// （[`Database::search_items_with_count`]）。
+/// 匹配的是 v8 的 `search_key` 列（写入时用 `nova_core::fold` 归一化过：全角折半角 +
+/// `to_lowercase`），**不是** `title`：SQLite 的 `LIKE` / `lower()` 只折 ASCII，
+/// 拿 `title` 直接匹配会漏掉 `AMÉLIE` ← `amélie` 这类非 ASCII 大小写，
+/// 以及 `ＡＢＣ` ← `abc` 这类全角 / 半角之差。
+///
+/// `COALESCE(search_key, title)` 只是兜底：回填在 v8 迁移的同一个事务里做完，正常库
+/// 不会留下 NULL（真留下了也不会让条目从搜索结果里消失，只是退回旧的 ASCII 口径）。
+///
+/// 同时下发 `title` 列：SQL 只是预筛，最终语义以 Rust 侧同一口径的
+/// `fold(title).contains(fold(term))` 为准（超出 `limit` 之后只计数、不解码 `payload`，
+/// 见 [`Database::search_items_with_count`]）。
 ///
 /// 类型过滤仍在 Rust 侧（`MediaKind` 是 `nova-core` 的枚举），索引不需要额外
 /// 加：`LIKE '%词%'` 前缀是通配符，任何索引都用不上，扫 `(server_id)` 这一段
@@ -249,7 +260,7 @@ ORDER BY index_number IS NULL, index_number, sort_title
 pub(crate) const SQL_SELECT_SEARCH: &str = "
 SELECT id, kind, title, payload FROM items
 WHERE server_id = ?1
-  AND title LIKE ?2 ESCAPE '\\'
+  AND COALESCE(search_key, title) LIKE ?2 ESCAPE '\\'
 ORDER BY date_created DESC, sort_title, id
 ";
 
@@ -619,6 +630,41 @@ DROP INDEX IF EXISTS idx_items_updated_at;
 pub(crate) const MIGRATION_V7: &str = "
 ALTER TABLE items ADD COLUMN resume_rank INTEGER;
 ";
+
+/// v8：给标题匹配加一列归一化后的搜索键。
+///
+/// 背景：本地搜索原来用 `title LIKE '%词%'` 预筛，而 SQLite 的 `LIKE` 与 `lower()`
+/// **只折 ASCII 大小写**。标题 `AMÉLIE` 存的是 `É`，查询 `amélie` 里的 `é` 在
+/// 字节上不相等，Rust 侧再精确也没用——行根本没被选出来。全角字母（`ＡＢＣ` ←
+/// `abc`）同理。
+///
+/// 所以写入时把标题折成 `search_key`（口径见 `nova_core::fold`：全角 ASCII 折半角 +
+/// `to_lowercase`），SQL 只对这个已经折好的串做 `LIKE`，Rust 侧再用同一个口径复核。
+///
+/// 为什么是**列**而不是注册 SQLite 自定义函数（`rusqlite` 的
+/// `create_scalar_function`）：
+///
+/// - 自定义函数要在**每个连接**上注册（`Database` 每次 `open` 都得记得做一遍），
+///   漏掉一处就是悄悄退回 ASCII 口径；
+/// - `LIKE` 里套函数意味着每扫一行都要跨 FFI 回调进 Rust 再折一次标题（回填之外的
+///   每一次搜索的每一行），而列只在**写入时**付一次成本；
+/// - 加列之后 SQL 侧仍然一个索引都用不上（`%词%` 前缀是通配符），但匹配字符串更短、
+///   不需要回调，全表扫的常数更小。
+///
+/// **必须回填**（`database::migrate` 在同一个事务里做）：新列默认 NULL，
+/// 不填的话所有旧行都匹配不上 `search_key`。回填走 Rust 的 `nova_core::fold`，
+/// 不能用 SQL 的 `lower(title)`——那正是这次要绕开的 ASCII 限制。
+/// 真实库 9991 行实测约 0.12s（debug 构建，含 `ALTER`；见 `docs/architecture.md`）。
+pub(crate) const MIGRATION_V8: &str = "
+ALTER TABLE items ADD COLUMN search_key TEXT;
+";
+
+/// v8 回填用：读出现有行的标题（整份先读进内存，因为同一连接上不能边读边写）。
+pub(crate) const SQL_SELECT_TITLES: &str = "SELECT server_id, id, title FROM items";
+
+/// v8 回填用：把 Rust 侧归一化好的搜索键写回一行。
+pub(crate) const SQL_SET_SEARCH_KEY: &str =
+    "UPDATE items SET search_key = ?3 WHERE server_id = ?1 AND id = ?2";
 
 // ---------------------------------------------------------------------------
 // libraries

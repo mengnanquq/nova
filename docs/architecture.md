@@ -320,9 +320,9 @@ overlay 立刻消失、**不清缓存**），再在后台把 `prefs.scrape_enabl
 | 图片缓存 | 文件系统，按内容哈希命名 | 有容量上限与 LRU 淘汰 |
 | 凭证 | 系统凭证存储 | 不落 SQLite，不落日志 |
 
-### 本地 schema 版本（v6）
+### 本地 schema 版本（v8）
 
-`PRAGMA user_version` 当前是 **6**。旧库在 `Database::open` 时按 v1→v6 顺序补齐，
+`PRAGMA user_version` 当前是 **8**。旧库在 `Database::open` 时按 v1→v8 顺序补齐，
 整个迁移在一个事务里，失败回滚、重复打开幂等，无需手动迁移（DDL 见
 `crates/nova-storage/src/schema.rs`）。
 
@@ -385,6 +385,20 @@ v7 又给「继续观看」加了 `resume_rank`（服务端 Resume 的返回顺�
   （9978 行）实测一次排序 18–20ms，加了列之后（走索引）约 5ms，而且每次首页重建都
   要跑一遍。索引只在 `(server_id, date_created)` 上，末尾的 `sort_title, id` 交给
   SQLite 的临时排序。
+
+v8 给 `items` 加了 `search_key`：标题按**本地搜索的口径**归一化之后的串（见
+`docs/ui-architecture.md` 的搜索章节）。真实库 9991 行，`ALTER` + 回填实测约 0.12s
+（debug 构建；同一库迁移后再开 5.6ms，可视为回填本身的量级）。
+
+- 为什么要这一列：SQLite 的 `LIKE` / `lower()` **只折 ASCII 大小写**，标题 `AMÉLIE`
+  用 `amélie` / `É` 查不到（`É` 与 `é` 字节不等），全角 `ＡＢＣ` 用 `abc` 也查不到。
+  把归一化搬到写入时（`upsert_items` 与迁移回填都走 `nova_core::fold`），SQL 只对
+  折好的 `search_key` 做 `LIKE`，Rust 侧再用同一口径复核，两边不会漂移。
+- **不用** SQLite 自定义函数（`rusqlite` 的 `create_scalar_function`）：那要在每个
+  连接上注册（漏一处就悄悄退回 ASCII），而且把折叠放进每行每次搜索的 FFI 回调里；
+  列只在写入时付一次成本。`LIKE '%词%'` 本来就吃不到索引，全表扫的常数反而更小。
+- **必须回填**，且回填走 Rust 而不是 SQL（SQL 的 `lower()` 正是要绕开的限制）。回填
+  与 `ALTER TABLE` 在同一个迁移事务里：要么都生效，要么都回滚。
 
 ### 刮削缓存的清除（TMDB 条款 / 删 key）
 
