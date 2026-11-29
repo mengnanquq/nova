@@ -30,11 +30,11 @@
 | 行间距 | 40px；首行距 billboard 底 24px |
 | 行内卡 | 横版图区 327×184（≥1280）；竖版图区按断点 150×210（≥960）/ 184×257.6（≥1280）/ 240×336（≥1920）；间距 `Theme.card-gap` 12px。**卡片总高 = 图区高 + 卡下标题块**（见下行） |
 | 卡下标题 | 官方卡片结构是「海报在上、一行标题在**卡片下方**」：`p{color:#fff;font-weight:400;text-align:center}`，`margin-top` 4px（1280–1919）/ 8px（≥1920）、`line-height` 21px / 24px、字号 14px / 16px → 标题块高 25px / **32px**。竖向合计（≥1920）= 10.4 + 336 + 32 + 10.4 = **388.8** = 官方 `li` 实测高（`Theme.card-caption-*`） |
-| 卡片圆角 | 竖版卡按官方三档：<960 → 8px、960–1919 → 12px、≥1920 → 16px；放大卡沿用同一圆角（不再改成 6px：官方放大只是 `scale`，不改圆角） |
+| 卡片圆角 | 竖版卡按官方三档：<960 → 8px、960–1919 → 12px、≥1920 → 16px；放大卡沿用同一圆角（不改成 6px：官方放大只是 `scale`，不改圆角） |
 | 卡片放大 | **官方 `scale(1.05)`**（原为 1.35），延迟 400ms 触发，过渡 `Theme.motion-zoom`（200ms）`ease-in-out`，**无位移**、**无悬停信息面板**；放大镜像 = 图区宽 ×1.05、卡片总高 ×1.05 |
 | 放大余量 | 1.05 在官方 240×336 上多 12×16.8px；官方兜住它的就是 `li` 的 padding（左右 6px、上下 10.4px）。我们落成 `zoom-allowance-x: 12px` / `zoom-allowance-y: 20px`（原 1.35 面板时代是 `zoom-allowance: 96px`），并当成行距 / 卡间距的下限：放大卡每边只溢出 6px / 10px，12px 的间距够用 |
 | 进度条 | 高 3px，`#E50914`，距卡底 6px，左右各 6px |
-| 行左右箭头 | 官方 24×80 胶囊（`width:1.5rem;height:5rem;border-radius:16rem`）、底色 `rgba(128,128,128,.4)`，垂直居中于卡区；行被点亮（悬停放大 / 悬停在箭头上 / 键盘焦点行）**且该方向还能滚**时出现（行起点无左箭头、行尾无右箭头，R8-C3） |
+| 行左右箭头 | 官方 24×80 胶囊（`width:1.5rem;height:5rem;border-radius:16rem`）、底色 `rgba(128,128,128,.4)`，垂直居中于卡区；行被点亮（悬停放大 / 悬停在箭头上 / 键盘焦点行）**且该方向还能滚**时出现 |
 
 ## 2. 顶栏行为
 
@@ -105,7 +105,7 @@
 | 正文列宽 | 1520px（1920 − 200×2） | 同上 |
 | section 间距 | 40px | `Theme.section-gap: 40px` |
 | 区块标题 | 32px / 700 / 行高 46px / 下距 12px | `Theme.text-h4-size`(32px) + `Theme.text-h4-weight`(700)；媒体库标题用同一对，行标题用 `Theme.row-title-*` 三级断点 |
-| 主标题 | 48px / 900（官方 `Text-TextFontWeight` 最大档是 900；48px 本身不在官方 10 档里，见 §10.3） | `Theme.font-48` + `Theme.weight-black`(900)；标题块高度**自适应**（`min-height: 56px` + 换行，不再 160px 固定高度） |
+| 主标题 | 48px / 900（官方 `Text-TextFontWeight` 最大档是 900；48px 本身不在官方 10 档里，见 §10.3） | `Theme.font-48` + `Theme.weight-black`(900)；标题块高度**自适应**（`min-height: 56px` + 换行，不 160px 固定高度） |
 | 元信息 | 14px / 500 / 项间距 30px（`margin-left: 30px`）/ 分隔点 `rgba(255,255,255,.4)` | 字号 14px、字重 `Theme.weight-medium` 已对齐；**项间距与点色在数据层字符串内**（`detail_meta_line` 用 `·` 拼成一串），Slint 侧不能逐项调间距 / 逐字上色，`Theme.detail-meta-dot: #FFFFFF66` 先立 token |
 | 简介 | 16px / 行高 24px / 宽 696.95px（≈697）/ 不限行数 | 宽 697px、`wrap: word-wrap`、去掉 `elide` 与 90px 固定高（Slint 无 `line-height`，行距用字体默认） |
 | 集数（横版）卡 | 327×322（容器）；缩略图 307×173 | `Theme.card-landscape-w` = 327px（≥1280，含 1920；447px 只属于「预告」行，我们没有那种行）；`card-landscape-h = w × 9/16` |
@@ -328,7 +328,7 @@ Button-BorderRadius: 0.25rem;             Button-TextFontWeight: 500;
 | `search-results.png` | 同上区域（y 232–472） | 同上 |
 | `search-active.png` | 顶栏搜索框（x 933–1165, y 18–53） | 之前搜索框宽度动画冻在起始帧（窄），现在结算到展开的 240px |
 | `home-scrolled.png` | 顶部 0–127px 全宽 | 之前顶栏实底过渡冻在起始帧（透明），现在结算到 `Theme.surface` 实底 |
-| `add-server-empty.png` / `add-server-error.png` | 禁用态的"连接"按钮（x 646–753, y 549–592）+ 光标列（x 472） | 禁用按钮底色改为官方 `Button-SurfaceDisabled`（不再用 opacity 0.5）；光标闪烁相位随推时变化 |
+| `add-server-empty.png` / `add-server-error.png` | 禁用态的"连接"按钮（x 646–753, y 549–592）+ 光标列（x 472） | 禁用按钮底色改为官方 `Button-SurfaceDisabled`（不用 opacity 0.5）；光标闪烁相位随推时变化 |
 | `add-server-plaintext-warning.png` | 光标列（x 472，16 个像素） | 同上，纯光标相位 |
 
 ### 9.8 真机验证（`--screenshot`）
@@ -659,7 +659,7 @@ magick identify /tmp/bp-1280.png /tmp/bp-1600.png /tmp/bp-1920.png
 
 为什么顶端百分比不是官方那个 34.7%：官方内容块高 440px（含我们没做的徽章 / 匹配度 /
 更多元信息行），我们只有 282–301px，底端锚定就只能把顶端推下去。1280 + 有简介时
-33.8% ≈ 官方；1920 视口更高而内容不再变高，百分比自然变大。要贴近官方得先把**内容做高**
+33.8% ≈ 官方；1920 视口更高而内容不变高，百分比自然变大。要贴近官方得先把**内容做高**
 （补区块），不是再回去调 y。
 
 真机验证（`--debug-socket /tmp/nf.sock` + `{"cmd":"open","item":"324029"}` + `screenshot`，
@@ -966,7 +966,7 @@ loading 层（顶部渐变 / 标题 / 返回，本轮照它取的值）：
 | 项 | 官方 | 我们 | 理由 |
 |---|---|---|---|
 | **基数** | `watch-video-root` 10px（1920×1080）/ `container-*` 18–24px | `player-unit: 16px` | 见 11.1；16px 是我们选的，**不是官方值**，同样的 em 比例我们会整体大 1.6 倍 |
-| 控制行两种来源 | 播放器底栏：无底色无描边（`background:transparent`）；hero 视频圆钮：`rgba(22,22,22,.7)` 底 + `1px solid rgba(128,128,128,.7)` | 只用前者；后者**不再用在播放器里** | 这两条来自**不同来源**（§7 的实测是 hero 上的浮层圆钮），上一轮误把它套到了控制行，本轮按用户反馈改回官方底栏样式 |
+| 控制行两种来源 | 播放器底栏：无底色无描边（`background:transparent`）；hero 视频圆钮：`rgba(22,22,22,.7)` 底 + `1px solid rgba(128,128,128,.7)` | 只用前者；后者**不用在播放器里** | 这两条来自**不同来源**（§7 的实测是 hero 上的浮层圆钮），上一轮误把它套到了控制行，本轮按用户反馈改回官方底栏样式 |
 | 底部渐变的 stop 位置 | 纯线性 `0deg`（从底到顶线性淡出） | `#00000086`（0.525）在底部 **75%** 保持不降，上面 25% 才淡出（第二层 `.3` 同样） | 我们的控制块（标题在顶、进度条、按钮）比官方高，标题会正好压在渐变的透明端点上；颜色与两层结构仍是官方的，只把 stop 下移（亮画面上标题/副标题要可读） |
 | 底部渐变的高度 | `height:20%` | `max(视口高×0.2, 控制块 + 2×player-gutter)`（1280×800 → 322px） | 20% 在 800 高的窗口上只有 160px，装不下 178px 的控制块 |
 | 边距 | `.core-controls .top-left-controls{margin:4em}`、进度行 `padding:0 3em`、按钮行 `padding:0 4em` | 统一 4.5em（72px） | 任务书口径（取 loading 层的 `4.5em`）；三处官方值不一致，统一成一个 token 避免“进度条和按钮左右不对齐” |
@@ -1045,7 +1045,7 @@ loading 层（顶部渐变 / 标题 / 返回，本轮照它取的值）：
 | `player.png` / `player-controls.png` | 全图 | 633 740 | 同一帧两存：① 底部换成官方两层渐变（顶部 45% 变透明、底部更暗）+ 新增顶部渐变；② 标题 22/600 → 32/500、副标题 14 → 21.3/`#ADADAD`，右侧三条常驻诊断（`直连`/硬解/引擎行）**整块删除**；③ 进度条 4px 半透明白胶囊 → 8px `#5b5b5b` 方头 + 36.8px 红把手常驻 + 缓冲段改为叠加；④ 返回钮 44px 圆钮 → 22.4px icon；⑤ **控制行统一**：红底播放圆钮 / 深色音量胶囊 + 描边 → 全部透明底白色图标/文字，音量改成图标 + 悬停滑杆，按钮从 `space-3` 改成 `space-2` 间距；⑥ 时间码从左侧 `12:34 / 2:18:00` 挪到**最右**并默认显示剩余 `-2:05:26`；⑦ 音量百分比数字从界面移除 |
 | `player-controls-bright.png` | 全图 | 638 720 | 同上；另外这是唯一验证“亮画面上文字可读”的帧：官方两层渐变（0.525 + 0.3）+ 底部 75% 平台后，米白画面上的实测对比度 = 标题 3.9–5.2:1、时间码/按钮 8.3:1、副标题（官方 `#adadad`）2.3–3.7:1（比旧的两段式 0.94 平台低；副标题偏淡是官方颜色 + 官方渐变叠加的必然结果，要更黑就得偏离官方）|
 | `player-buffering.png` | 全图 | 633 740 | 同 `player-controls` + 缓冲角标从 (right−gutter, 24px) 移到官方 `top-right-controls` 的 `margin:4.5em` 位置（72,72），高度改用 `player-badge-height`（2.25em = 36px，外观不变） |
-| `player-volume-hint.png` | 全图 | 638 720 | 同 `player-controls`。这张的**语义变了**：以前验证“短时音量数字”，现在数字已从界面移除，验证的是“静音态下喇叭换成静音字形 + 控制行统一形态”（`volume-text` / `volume-hint` 数据仍在 viewmodel，只是没有元素读它） |
+| `player-volume-hint.png` | 全图 | 638 720 | 同 `player-controls`。这张的**语义变了**：验证的是“静音态下喇叭换成静音字形 + 控制行统一形态”（`volume-text` / `volume-hint` 数据仍在 viewmodel，只是没有元素读它） |
 | `player-error.png` | 全图 | 699 889 | 同 `player-controls` + 错误卡底 `#141414` → `#262626`（官方 `.popup-content` 底色）、重试按钮跟着变 |
 | `player-audio-menu.png` | 全图 | 650 956 | 同 `player-controls` + 菜单底 `#141414` → `#262626`、行高 52 → 51.6、菜单右边距 `Theme.gutter`(51) → `player-gutter`(72)、锚点跟着进度条变、`音轨` 按钮多一圈 3px 白描边（= `:focus` 环）；按钮从胶囊底色改成无底色后，菜单附近的像素也一起变 |
 | `player-subtitle-menu.png` | 全图 | 714 761 | 同 `player-audio-menu` + 字幕菜单多 3 行动作行（`字幕延迟 ±0.5s` / `加载外挂字幕…`，字号 14 → **12**、行高 44px），行高变化被 5 行放大 |
@@ -1059,7 +1059,7 @@ loading 层（顶部渐变 / 标题 / 返回，本轮照它取的值）：
 
 删除三条常驻诊断**没有**再动布局高度：它们和标题在同一行（`HorizontalLayout`），
 行高由标题的 2em 行高撑开，所以控制块高度、进度条与按钮的 y 坐标都没变，
-差别只是标题行右侧那三个文本块不再画（见 `player-controls*.png` 的标题行）。
+差别只是标题行右侧那三个文本块不画（见 `player-controls*.png` 的标题行）。
 
 ### 11.10 真机验证（1920×1080）
 

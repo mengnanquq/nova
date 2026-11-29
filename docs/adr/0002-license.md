@@ -53,5 +53,5 @@
 
 ### 与引擎选型的关系
 
-引擎已定为 libmpv（ADR-0001），因此不再需要为许可证去自建 `-Dgpl=false` 的 LGPL 版 libmpv
+引擎已定为 libmpv（ADR-0001），因此不需要为许可证去自建 `-Dgpl=false` 的 LGPL 版 libmpv
 ——这是选 GPL 之后省下的实质成本。但仍需在分发时提供 libmpv 与 FFmpeg 的源码获取方式。

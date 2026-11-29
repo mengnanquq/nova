@@ -134,7 +134,7 @@ TLS：`reqwest` 使用 `rustls-tls-native-roots`，默认校验证书与主机�
   并把 `Local::status()` 与界面一起置为 `Status::Connected`。
 - **刷新失败**（网络 / 5xx / 响应不合规）：刷新模块内的 `failure_status` 把
   `Status::RefreshFailed` 回写 `Local`。`Status::is_connected()` 只有 `Connected` 为真，
-  所以 `ui::online_provider` 之后不再给搜索 / 详情 / 图片发请求，一律只读缓存
+  所以 `ui::online_provider` 之后不给搜索 / 详情 / 图片发请求，一律只读缓存
   （搜索失败页也不会再覆盖本地命中结果）。
 - **回到在线**：横幅上的「重试」调 `refresh::refresh_forced`（`force = true`，当前不是
   `Connected` 也照发）；下次启动也会重新刷新。
@@ -250,7 +250,7 @@ overlay 立刻消失、**不清缓存**），再在后台把 `prefs.scrape_enabl
   清掉全部 TMDB 行与图片文件；**内置 key 变化不 purge**（进程里没有可比的旧内置 key）。
 - **已「解除匹配」的条目整条不参与**：`plan` 不发请求，`Overlay` 也不显示。
   `scrape_dismissed` 只给详情页的调试通道读（`Overlay::load_detail`）；列表页的
-  `Overlay::load` 不再额外查这张表（dismiss 时行已经删掉，列表本来就不会显示）。
+  `Overlay::load` 不额外查这张表（dismiss 时行已经删掉，列表本来就不会显示）。
 - **关闭功能 ⇒ 连已缓存的刮削内容也不显示**（方案 §12.1）：用户关掉功能时期望界面回到
   纯服务端数据；真机验收会往真实库里写 `scrape_cache`，下次正常启动（prefs=false）不能看到。
 
@@ -278,8 +278,7 @@ overlay 立刻消失、**不清缓存**），再在后台把 `prefs.scrape_enabl
 - **后台慢补**：一次视图落地后 1 秒（去抖）取图片服务的**可见窗口并集**，挑服务端缺图的
   条目，每轮最多 4 条（`MAX_SLOWFILL_PER_PASS`）、并发 2（`SLOWFILL_CONCURRENCY`）。
 - **按来源记账**：`Scraper::scrape_with_attempts` 返回每个真正访问过的站点的
-  `ScrapeReport`（`Vec<ScrapeAttempt>`）。TVmaze 404、Wikipedia 成功时两行都写——
-  以前只拿最终结果，TVmaze 的失败被 Wikipedia 盖掉，它永远没有退避行、每次打开都重来。
+  `ScrapeReport`（`Vec<ScrapeAttempt>`）。TVmaze 404、Wikipedia 成功时两行都写。
 - **失败只写退避行，不推消息**：`NotFound` / `NoMatch` → `no_match`（30 天），其余
   （含 `RateLimited`）→ `error`（1h → 6h → 24h → 7d）。429 带 `Retry-After` 时
   `next_retry_at = max(退避表, now + min(Retry-After, 30 天))`（存储层
@@ -295,7 +294,7 @@ overlay 立刻消失、**不清缓存**），再在后台把 `prefs.scrape_enabl
 50–150 KiB），列表只需要海报 / 简介：`Overlay::load` 用
 `Database::scrape_rows_summary_for`（该列固定成 NULL），详情页才用 `scrape_rows_for` 读全行。
 详情页的 `Overlay` 在装载时把每行 JSON **解析一次**成 `(季, 集) → 条目` 的内存索引
-（`CachedRow.episodes`）；`still` / `episode_overview` 直接查表，不再逐集反序列化
+（`CachedRow.episodes`）；`still` / `episode_overview` 直接查表，不逐集反序列化
 （327 集 × 每集一次 = O(n²) 已修）。
 
 **清理时机。** TMDB 条款要求缓存不超过 6 个月：
@@ -316,7 +315,7 @@ overlay 立刻消失、**不清缓存**），再在后台把 `prefs.scrape_enabl
 | 配置与偏好 | SQLite `preferences` | 见 `UserPreferences`；客户端刮削开关 `scrape_enabled` 默认关 |
 | 媒体索引缓存 | SQLite `items` / `sources` / `streams` | 可整表重建，服务端是唯一事实来源 |
 | 刮削缓存 | SQLite `scrape_cache` | 客户端刮削结果，每个条目每个来源一行；可重建，默认关闭 |
-| 刮削解除标记 | SQLite `scrape_dismissed` | 用户「解除匹配」的条目：不再显示刮削结果，也不再拉取 |
+| 刮削解除标记 | SQLite `scrape_dismissed` | 用户「解除匹配」的条目：不显示刮削结果，也不拉取 |
 | 图片缓存 | 文件系统，按内容哈希命名 | 有容量上限与 LRU 淘汰 |
 | 凭证 | 系统凭证存储 | 不落 SQLite，不落日志 |
 
@@ -350,7 +349,7 @@ v6 给 `items` 加了 `date_created`（服务端的 `DateCreated`，unix 秒）�
 `idx_items_date_created(server_id, date_created)`，并删掉 `idx_items_updated_at`；
 v7 又给「继续观看」加了 `resume_rank`（服务端 Resume 的返回顺序）：
 
-- **`updated_at` 是纯本地记账**（这一行最后一次被写进来的时间），不再是任何用户可见
+- **`updated_at` 是纯本地记账**（这一行最后一次被写进来的时间），不是任何用户可见
   的排序键。整库同步在一次调用里写完全库，秒级时间戳全落在同一秒，
   `ORDER BY updated_at DESC` 实际退化成标题序；详情刷新 / 搜索命中 / `NextUp` 补条目
   又各自写 `unix_now()`，点开过详情的片会跳到「最近添加」最前。
@@ -435,7 +434,7 @@ TMDB 条款要求缓存不得超过 6 个月、用户删掉 key 后要把缓存�
 - `ProductionYear`：不请求时列表整页年份为 `null`（实测 Emby 4.15；Jellyfin 未验证），
   「发行年份从新到旧」
   排序会退化成标题序。
-- `Overview`：不请求时**全库**简介为空——实测 Emby 4.15（Jellyfin 未验证）：修复前本地 7324 部电影 +
+- `Overview`：不请求时**全库**简介为空——实测 Emby 4.15（Jellyfin 未验证）：7324 部电影 +
   2500 部剧集里简介非空的 **0 条**（只有点开过详情的几条会单独补齐）；加进 `Fields`
   之后整页都有。
 - `ProviderIds`：TMDB / IMDb / TVDB 外部 id（`MediaItem::provider_ids`），同样只有
@@ -462,7 +461,7 @@ TMDB 条款要求缓存不得超过 6 个月、用户删掉 key 后要把缓存�
 947 B → 1214 B（简介平均 195 字节，外部 id 额外几十字节），全库 `items.payload`
 合计约 +2.6 MB（≈11.96 MB）；一页 200 条约 200–300 KB 响应，远低于 30 秒的单请求
 超时（`DEFAULT_REQUEST_TIMEOUT`）。所以分页策略（`ITEMS_PER_PAGE`）、超时、重试都
-不需要改。同一台服务器上整库刷新的耗时：修复前 15 s / 修复后 19 s（同一台机器、
+不需要改。同一台服务器上整库刷新的耗时：约 19 s（同一台机器、
 同一天、同一命令行，单次采样）。
 
 修复后仍为空的部分是**服务端真的没有数据**，不是同步漏字段：6 部电影没有简介、

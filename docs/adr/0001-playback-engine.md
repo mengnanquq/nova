@@ -96,7 +96,7 @@ load ≈ 3–4。数字为 3 次运行 p50 中位数，单位 ms/帧。素材为
 
 **主引擎选 libmpv，走 OpenGL render API 零拷贝路径；GStreamer 保留为备选；libVLC 排除。**
 
-主路径已经真机跑通，不再只是推断：
+主路径已经真机跑通，不只是推断：
 
 ```
 mpv (vo=libmpv, hwdec=vaapi) → 我们的 FBO + GL_RGBA8 纹理
@@ -184,7 +184,7 @@ PNG 里能同时看到 mpv 的彩条、mpv 烤进纹理的 OSD 时间码、以�
 | `sys.rs:181` | `MPV_EVENT_END_FILE` 分支直接解引用 `ev.data` | 同上 |
 | `sys.rs:349` / `438` | `render_into` 不校验 `stride >= width*4`；`AlignedImage::new` 的 `stride*height` 未做溢出检查 | `checked_mul` + 入口断言，`AlignedImage` 字段私有化 |
 
-这几条已经写进阶段 1 出口条件，不再重复列在会上。
+这几条已经写进阶段 1 出口条件，不重复列在会上。
 
 ## 后果
 

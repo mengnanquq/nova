@@ -188,7 +188,7 @@ exec "$APPDIR/usr/bin/nova-desktop" "$@"
    我们只捆 `libva*` / `libvdpau*` / `libvpl` 这层 API，不捆驱动。没驱动时自动回落软解。
 4. **只支持 Wayland（X11 不在支持范围）**：项目决定不做 X11 后端。在只有 `DISPLAY` 的环境里
    启动会在 `mpv_render_context_create()` 里 SIGSEGV（`MpvEngine::attach_gl` 首次渲染），
-   这是已知的、**不再修**的路径。若要强制 Wayland 后端，可设 `WAYLAND_DISPLAY`；
+   这是已知的、**不修**的路径。若要强制 Wayland 后端，可设 `WAYLAND_DISPLAY`；
    X11 会话用户请使用 Wayland 会话。
 5. 运行需要 FUSE；没有 FUSE 的环境（容器、精简系统）用：
 

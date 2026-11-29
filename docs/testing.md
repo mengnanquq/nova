@@ -82,10 +82,10 @@ CI 的 `tmdb-live` job 只在 master 的 push 上运行，从 GitHub environment
 | `failure_records_backoff_and_retries_later` | 404 → `no_match` 行、`fetched_at = 0`、退避期间不到期 |
 | `stale_result_is_dropped` | 详情代次 / 路由不匹配的刮削结果丢弃（`ui::accept_detail`） |
 | `nova-app` `local::settings_toggle_tests::stale_scrape_write_result_is_dropped` | 连点开关两个写库请求并发时，旧序号的 `actual` 整份丢弃，不覆盖新值 |
-| `episode_stills_come_from_the_series_row` | 一次剧集请求写完整部剧的剧照；读回不再发请求 |
+| `episode_stills_come_from_the_series_row` | 一次剧集请求写完整部剧的剧照；读回不发请求 |
 | `purge_runs_at_startup_and_keeps_fresh_rows` | 过期 TMDB 行与**图片文件**一起删，新鲜行留着 |
 | `purge_removes_images_written_by_the_image_service` | 走 `ImageService` 真实落盘路径种图，purge 后文件与索引都不在 |
-| `tvmaze_failure_is_recorded_alongside_wikipedia_success` | TVmaze 404 + Wikipedia 成功时两行都落库，第二次 plan 不再请求 |
+| `tvmaze_failure_is_recorded_alongside_wikipedia_success` | TVmaze 404 + Wikipedia 成功时两行都落库，第二次 plan 不请求 |
 | `tvmaze_backoff_stops_repeated_requests_after_total_failure` | 两来源都失败后 TVmaze 进入退避，第二次一个请求都不发 |
 | `rate_limited_retry_after_extends_the_backoff` | 429 的 `Retry-After` 覆盖退避表 |
 | `overview_credit_follows_the_source_that_actually_displayed` | 正文来自 TMDB 时署名 TMDB 并带 notice |
@@ -108,18 +108,18 @@ CI 的 `tmdb-live` job 只在 master 的 push 上运行，从 GitHub environment
 
 | 用例 | 钉住什么 |
 |---|---|
-| `nova-ui` `tests/image_window.rs::detail_episode_thumbnails_follow_the_visible_window` | 200 集的季打开时只请求可见行 ± 预取行的剧照（修复前 200 张），滚到底部才请求最后几集 |
+| `nova-ui` `tests/image_window.rs::detail_episode_thumbnails_follow_the_visible_window` | 200 集的季打开时只请求可见行 ± 预取行的剧照，滚到底部才请求最后几集 |
 | `nova-ui` `tests/image_window.rs::detail_window_follows_keyboard_focus` | 键盘 `↓` 换集后焦点那一集的剧照进入请求集合 |
-| `nova-ui` `tests/image_window.rs::switching_seasons_reports_only_the_new_season_thumbnails` | 切季后请求集合整个换成新一季，旧季的不再出现 |
+| `nova-ui` `tests/image_window.rs::switching_seasons_reports_only_the_new_season_thumbnails` | 切季后请求集合整个换成新一季，旧季的不出现 |
 | `nova-app` `ui::tests::opening_a_200_episode_season_requests_only_the_visible_thumbnails` | 走真实 `Shell::open_detail`：`ImageScope::Detail` 的可见集合 ≤ 12 张剧照，滚到底部后最后一集进来 |
-| `nova-app` `images::tests::switching_seasons_drops_queued_thumbnails_of_the_old_season` | 切季后旧季还没开始的剧照请求一张都不再下载，且「已请求」标记被解除 |
-| `nova-ui` `tests/image_window.rs::off_screen_detail_reports_an_empty_window` | 离开详情页后的延迟上报是**整份空集**（修复前还带着海报 / 背景图，会把 2 个键塞回刚释放的 scope） |
+| `nova-app` `images::tests::switching_seasons_drops_queued_thumbnails_of_the_old_season` | 切季后旧季还没开始的剧照请求一张都不下载，且「已请求」标记被解除 |
+| `nova-ui` `tests/image_window.rs::off_screen_detail_reports_an_empty_window` | 离开详情页后的延迟上报是**整份空集** |
 | `nova-app` `ui::tests::leaving_detail_does_not_repopulate_the_released_scope` | 同上，走真实 `Shell`：`release_images_for_page` 之后 `ImageScope::Detail` 保持空 |
 | `nova-ui` `tests/image_window.rs::movie_detail_requests_poster_and_backdrop_without_thumbnails` | 电影没有集行（窗口恒空）时仍请求海报 + 背景图，且一张剧照都不请求（补覆盖） |
 | `nova-ui` `tests/image_window.rs::empty_season_requests_poster_and_backdrop_without_thumbnails` | 0 集的季同上：只剩常驻键，不请求任何剧照（补覆盖） |
 | `nova-ui` `tests/detail_episodes.rs::episode_rows_top_matches_the_first_row_position` | 选集面板的几何不变量：`episode-rows-top`（「内容块下沿 − 集行总高」反推）== 第一条集行的真实 y（±1px），覆盖季菜单展开 / 简介折行 / 800 宽；集行后面加 footer 或改行高即变红 |
 | `nova-ui` `tests/image_window.rs::detail_window_at_a_mid_scroll_position_covers_exactly_the_visible_rows` | 滚到第 ~50 行时请求的剧照**正好**是「可见行 ± 3」那一段（按 `episode-rows-top` + `detail-scroll-y` + `detail-viewport-h` 复算后逐行对账；off-by-one 或预取行数改了都变红） |
-| `nova-app` `ui::tests::session_recovery_prefetch_does_not_queue_the_whole_season` | 会话恢复重排预取时详情页只带「海报 / 背景图 + 可见窗口的剧照」（修复前整季 200 张 → 被 `MAX_PREFETCH` 截成 120 张排队） |
+| `nova-app` `ui::tests::session_recovery_prefetch_does_not_queue_the_whole_season` | 会话恢复重排预取时详情页只带「海报 / 背景图 + 可见窗口的剧照」 |
 
 ## 性能取舍的计时口径（库页卡片简介）
 
@@ -253,7 +253,7 @@ cargo test -p nova-app --lib library_overview_timing -- --ignored --nocapture
   等 / 断言依赖消息的副作用 B（比如 wiremock 真的收到重新刮削的请求），那个轮询的**每
   一轮**都要先 `channel_drain` 再取值（`ui::tests::drain_until_value` /
   `drain_expecting_nothing`），不能只问 wiremock 收到了几个请求。
-- 反面教材：`restore_clears_the_flag_and_reschedules_the_scrape` 以前等完库标记
+- 反面教材：`restore_clears_the_flag_and_reschedules_the_scrape` 等完库标记
   就只轮询 mock 请求数，重新调度刮削的那条消息一直没人处理，CI 上偶发红灯。
 - “零请求 / 零消息 / 没写缓存”这类负面断言只能靠时间窗证明：每轮同样先排空消息，
   再检查有没有“坏事”发生（`QUIET_WINDOW`）；能用可观察的“已处理”信号时就别用窗口。
@@ -330,7 +330,7 @@ const KNOWN_DEAD: &[(&str, &str, &str)] = &[
     （`library.nav.tab.N`）就是这种：写死 id 的 `KNOWN_DEAD` 装不下它，改由
     `App::sweep` 识别：**按库 id**（不是 id 里的下标，标签顺序一变下标就指到别的库；
     库 id 由 targets 登记信息里的标签文字反查）比当前路由的库 id，且只在状态确实
-    没变时才标（体检 R9-C10）。
+    没变时才标。
 - 加条目之前先问一句"这真的是设计如此，还是功能没写完？"——排序按钮当初
   就是"回调空实现"，它应该被修掉，而不是写进白名单。
 - 真机上的完整清单用 `--debug-socket` 的 `sweep` / `dead` 命令拿（见 `docs/debugging.md`）。

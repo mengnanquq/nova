@@ -19,7 +19,7 @@ Unix socket，**行分隔 JSON**，一问一答。用 `socat`/`nc -U` 每次连�
 printf '{"cmd":"view"}\n' | socat - UNIX-CONNECT:/tmp/nova.sock
 ```
 
-**流水线发送时要逐条读回应答**（体检 R9-A1）：服务端读一行 → 执行 → 回一行，再读下一行；
+**流水线发送时要逐条读回应答**：服务端读一行 → 执行 → 回一行，再读下一行；
 回写失败（客户端已经把连接关了）就 `break`，**还没读到的后续命令一条都不会执行**。
 所以 `printf '{...}\n{...}\n' | socat ...` 只会在你读完回包的情况下才可靠：要么
 一条命令开一个连接（推荐），要么把多条粘在同一个连接里但务必把每行回包都读掉。
@@ -32,7 +32,7 @@ printf '{"cmd":"view"}\n' | socat - UNIX-CONNECT:/tmp/nova.sock
 | `{"cmd":"open","item":"<id>"}` | 打开条目详情（走界面导航，会切页并拉数据） |
 | `{"cmd":"route","value":"home"\|"library"}` | 切到首页 / 第一个媒体库 |
 | `{"cmd":"route","value":"detail","item":"<id>"}` | 同上，直达详情 |
-| `{"cmd":"tab","library":"<id>"}` | 切媒体库标签；`"library":"@home"` = 首页，空串 / 缺省也按首页处理（R6-12，合成「全部」库不再能从这条命令直达） |
+| `{"cmd":"tab","library":"<id>"}` | 切媒体库标签；`"library":"@home"` = 首页，空串 / 缺省也按首页处理 |
 | `{"cmd":"search","term":"..."}` | 用本地缓存过滤首页（旧行为，兼容保留） |
 | `{"cmd":"search","term":"...","page":true}` | 进搜索页并把查询词填好（本地缓存立即出结果，同时打一次服务端搜索） |
 | `{"cmd":"scrape","enable":true}` | 打开 / 关闭客户端刮削（`enable` 必填）。**只写内存**：不动 `preferences`、不碰密钥环、不产生文件，所以可以在真实数据目录上开。界面上的开关入口已经存在（首页 / 媒体库顶栏右侧「设置」→ 客户端刮削），这条命令保留作**只读调试路径**：它不写偏好，进程退出就回到偏好里的值。回包 `{"ok":true,"enabled":…,"override":…}`；开关真的变了时按当前路由从缓存重贴一次（关掉立刻回到纯服务端数据）。**release 构建直接返回 `{"ok":false,"error":"release 不支持"}`**，不会静默生效 |
@@ -94,7 +94,7 @@ printf '{"cmd":"scroll","x":400,"y":300,"dy":360}\n' | socat - UNIX-CONNECT:/tmp
 ### `view` 里的几何探针：焦点矩形是**视口相对**坐标
 
 `view` 的 `library_geometry` / `search_geometry` / `home_geometry` 里的焦点矩形一律是
-**视口相对**坐标（相对结果区 / 首页内容区的可见窗口左上角，体检 R3-2 统一口径）：
+**视口相对**坐标（相对结果区 / 首页内容区的可见窗口左上角）：
 
 | 字段 | 含义 |
 |---|---|
@@ -104,7 +104,7 @@ printf '{"cmd":"scroll","x":400,"y":300,"dy":360}\n' | socat - UNIX-CONNECT:/tmp
 | `home_geometry.focus_left/focus_right` | 焦点卡左右沿（相对**焦点行自己的**横向 Flickable 视口） |
 
 首页的这四个字段只覆盖**继续观看 / 最近添加**两行：库行是 `for` 重复元素，页面拿不到
-它们的 `y` / `flick`（R7-2 之后库行也有键盘焦点了）。焦点不在前两行时
+它们的 `y` / `flick`。焦点不在前两行时
 `home_geometry.focus_top/bottom/left/right` 与 `row_scroll_x` / `row_viewport_w`
 **一律返回 `-1`**（与 `probe-focus-left` 同一口径，不能拿库行下标去点亮前两行的几何）。
 焦点在库行时用 `targets` 里的 `home.row.lib.N.card.M` 矩形（窗口坐标）判断可见性。
@@ -117,8 +117,7 @@ printf '{"cmd":"scroll","x":400,"y":300,"dy":360}\n' | socat - UNIX-CONNECT:/tmp
 
 `scroll_y` / `row_scroll_x` 仍然报滚动偏移本身（向下 / 向右为负），只用来看"滚没滚、
 滚了多少"。注意首页的「最近添加」是**一整条很长的横向行**（不是嵌套网格）：行内滚动
-只体现在 `row_scroll_x` / `focus_left/right` 上，`scroll_y` 可以一直不变。以前这里报的是
-内容坐标，行内滚出一屏后焦点矩形看起来仍在视口里，很容易误判成"不滚动"（R3-2）。
+只体现在 `row_scroll_x` / `focus_left/right` 上，`scroll_y` 可以一直不变。内容坐标会使行内滚出一屏后焦点矩形看起来仍在视口里，很容易误判成"不滚动"。
 
 快速连按方向键时，键盘跟随（`scroll-to-index`）是**直接写** `content-y` / `content-x`，
 没有平滑动画；但一次注入多个按键时渲染帧可能还没跟上（`targets` 里的坐标会短暂落后）。
@@ -133,8 +132,7 @@ printf '{"cmd":"scroll","x":400,"y":300,"dy":360}\n' | socat - UNIX-CONNECT:/tmp
 
 悬停还会把**键盘焦点对齐到鼠标下的那张卡**：`hover` 之后的方向键从这张卡继续。
 这条规则在放大覆盖层（`CardZoom`，接管命中区）上同样生效——包括“指针本来就停在
-这张卡上、同一坐标再 `hover` 一次”（体检 R2-3：以前只有 `has-hover` 的边沿才同步，
-重复悬停是空操作，`Right` 就从键盘旧位置 +1）。判断焦点看 `view.focus_ui`（即时的
+这张卡上、同一坐标再 `hover` 一次”。判断焦点看 `view.focus_ui`（即时的
 UI 属性）；`view.focus` 是 Rust 侧镜像，只在键盘移动 / 确认时更新，悬停后可能是旧值。
 
 - **清单是两路合并的**：页面里固定摆放的控件写在 `.slint` 的 `targets` 数组里（活绑定，
@@ -152,10 +150,10 @@ UI 属性）；`view.focus` 是 Rust 侧镜像，只在键盘移动 / 确认时�
 | 字段 | 含义 |
 |---|---|
 | `page` | 当前页面名：`home` / `library` / `detail` / `player` / `search` / `settings`（与 `targets` 回包的 `page` 同一口径；设置页就是 `settings`） |
-| `route` | 路由栈**顶**（`Some(Home)` / `Some(Library { id, title })` / …）。它跟随真实导航：`tab` 换库是**替换栈顶**，所以切库后这里就是新库的 id / 标题；`route` 还停在旧库 id 就是路由栈没更新（体检 R8-A2，已修） |
+| `route` | 路由栈**顶**（`Some(Home)` / `Some(Library { id, title })` / …）。它跟随真实导航：`tab` 换库是**替换栈顶**，所以切库后这里就是新库的 id / 标题；`route` 还停在旧库 id 就是路由栈没更新 |
 | `status` | 连接状态（`nova_app::status::Status` 的 `Debug` 输出）：`Connected { … }` / `NoServer` / `MissingToken { … }` / `Expired { … }` / `RefreshFailed { … }`。横幅背后真正的状态，离线排查先看它 |
 | `search_focused` | 顶栏搜索框是否真的持有焦点（Ctrl+F / 点击搜索后的交接态） |
-| `focus_layer` | 键盘焦点层：`content` / `hero` / `navbar`（体检 R2-2b）。纯键盘 / 遥控器能不能到顶栏与 hero 按钮看它 |
+| `focus_layer` | 键盘焦点层：`content` / `hero` / `navbar`。纯键盘 / 遥控器能不能到顶栏与 hero 按钮看它 |
 | `nav_focus` | 顶栏焦点下标：`0..nav_tabs-1` = 库标签，`nav_tabs` = 搜索按钮，`-1` = 不在顶栏 |
 | `hero_focus` | hero 按钮行的焦点：`0` = 「▶ 播放」，`1` = 「更多信息」（只在 `focus_layer == "hero"` 时有意义）；主推是剧集且缓存里算不出一集时没有播放入口，只剩「更多信息」，它占 `0`。数据刷新后槽位会跟着走：有播放入口 → 没有时退回 `0`，反过来「更多信息」从 `0` 挪到 `1`、焦点也跟到 `1`（同一份视图重贴不动它） |
 | `nav_tabs` / `home.hero_item` / `home.hero_overview_len` | 顶栏标签个数；hero 的条目 id 与简介字符数（简介为 0 时 hero 没有按钮行，`↑` 会跳过 hero 层直接去顶栏——不是 bug） |
@@ -170,7 +168,7 @@ UI 属性）；`view.focus` 是 Rust 侧镜像，只在键盘移动 / 确认时�
 | `settings` | 设置页：`scrape_enabled`（实际生效 = 偏好 \|\| 调试覆盖）/ `pref_scrape_enabled`（落库真值，也就是开关显示的值）/ `override`（是否来自 `{"cmd":"scrape"}`）/ `tmdb_key_set`（有没有生效的 TMDB key，**永不输出 key**；`state_digest` 也只放输入框的长度指纹）/ `tmdb_key_source`（生效 key 的来源：`builtin`（发布包内置）/ `user`（设置页自填、存密钥环）/ `none`；**永不输出 key 本身、长度或前缀**；`builtin` 时设置页没有 key 输入区）/ `tmdb_rows`（缓存里还有多少行 TMDB 刮削结果；删 / 换 key 后应归零）/ `credentials_persistent`（`NOVA_CREDENTIALS=memory` / 密钥环不可用时是 `false`）/ `credential_note`（凭证后端的退化说明）/ `key_status`（key 区的状态行原文）/ `credits`（来源许可链接，`[[文字, URL], …]`，与界面上的行一一对应）/ `focus`（`{index, target}`：焦点槽下标 + 控件 id；槽号由视图模型算——`0` 开关，有 key 区时 `1` Key 输入框 / `2` 保存 / `3` 删除 key / `4` 返回，**内置 key 时没有 key 区、返回是 `1`**，许可链接从返回的下一槽起（`target` 给 `settings.credit.i`），不存在的槽被跳过）/ `error`（开关写库失败的文案）/ `key_error`（保存 / 删除 key 失败的文案，**不含明文**）。核对“开关真的写进偏好没有”“key 存进去了没有”“删 key 有没有清掉 TMDB 行”先读它 |
 | `dialog.open` / `address` / `user` / `password_len` / `error` | 「添加服务器」对话框的字段与错误文案；**密码只报字符长度**，不回显明文 |
 | `player.playing` / `player.buffering` / `player.ended` / `player.position_ms` / `player.error` / `player.volume` / `player.muted` | 播放页即时状态。`ended` 是**引擎侧**的“已播完”（`SessionState::Ended` 直传，不靠“位置 ≥ 时长”猜）；界面侧的播完判定是 `ended && !playing`。要确认“是不是真的播完了”就看这三个字段，或看日志。播完后 `Enter` / 播放键 / 拖动进度条都已生效：重播会把 `position_ms` 拉回 0（新会话），拖动会落到目标位置并回到 `playing: true`。**从片尾往回拖之后必须仍是 `playing: true` 且位置在中段**；如果拖完立刻变回 `playing: false` + 位置到底，就是引擎又把旧 `eof-reached=true` 当成了一次新片尾（日志里会有一条 `忽略重复 / 过期的 eof-reached=true`）。片尾后**直接拖到 100%**（或 `→` 连按到片尾）时 `ended` 可能仍是 `false`（mpv 不会为“seek 到时长”再报一次 `Ended`），但 `position_ms` 会钉在时长上：宿主按“停在片尾”处理（`Player::at_end_of_media`：位置距时长一帧以内，**或**引擎自己已报到 `eof-reached`——后者兜底“元数据时长比真实文件长”，这时 `position_ms` 会停在真实 EOF、离元数据时长还差一截；但引擎报的 EOF 只在“位置仍在它记下的片尾附近”时算数，而且 seek **不清**这份引擎侧记账：拖回中段后 `eof-reached=false` 还没到的窗口里不会再被当成播完，拖到 100% 时位置正好落在记下的片尾上、仍算播完；过期的 `eof-reached=true` 不会再报一次 `Ended`，也不会写回引擎状态），所以此时按播放 / `Enter` 仍是**从头重播**而不是从片尾恢复一秒 |
-| `player.controls_visible` | 控制层当前是否可见。**隐藏时 `targets` 里绝大多数 `player.*` 会消失**（控制块不再布局，只剩 `player.mute` 这类登记总线的快照），按 id 点它们会得到 `unknown target`：先发一个唤醒键（例如 `{"cmd":"key","key":"Down"}`，控制层可见时 `↑` / `↓` 才是音量键）或一次 `hover` / `click` 再点。验证“片尾 / 隐藏控制层”的分支时先读这个字段，别靠猜 |
+| `player.controls_visible` | 控制层当前是否可见。**隐藏时 `targets` 里绝大多数 `player.*` 会消失**（控制块不布局，只剩 `player.mute` 这类登记总线的快照），按 id 点它们会得到 `unknown target`：先发一个唤醒键（例如 `{"cmd":"key","key":"Down"}`，控制层可见时 `↑` / `↓` 才是音量键）或一次 `hover` / `click` 再点。验证“片尾 / 隐藏控制层”的分支时先读这个字段，别靠猜 |
 | `player.fullscreen` | 窗口**真实**的全屏状态（`Window::is_fullscreen()`，不是 nova-ui 侧“想切”的标记）。点 `player.fullscreen` 或用 `F` 后应变成 `true`，再点一次（先唤醒控制层）变回 `false`。若点击后一直是 `false`，就是窗口全屏没生效，而不是界面状态没跟上 |
 | `player.audio_track` / `player.subtitle_track` | 当前选中的音轨 / 字幕轨：`{"index": <mpv aid/sid>, "label": "…"}`；`null` = 字幕「关闭」或引擎还没枚举到轨道 |
 
@@ -268,9 +266,9 @@ player 的每拍（8ms）先问 `Progress::tick_due`，不到上报间隔（默�
 暂停或缓冲期间被去重 / 被取走的 Tick 会让门控一直往后顺延，所以**恢复播放**（`Paused` /
 `Buffering` → `Playing`）的那个边沿显式放行一次：player 调 `Progress::release_tick`，
 界面侧门控（`TickGate::release`）与上报 worker 里的 `ProgressReporter::release_once` 各放行一条。
-恢复后的第一条定时上报就在下一拍（约 8ms，远小于 1 秒）发出，不再等满一个间隔
+恢复后的第一条定时上报就在下一拍（约 8ms，远小于 1 秒）发出，不等满一个间隔
 （若那一拍的进度与上一条完全相同会被去重，放行随之作废——服务端已有这个位置）；
-所以“恢复播放后、下一次上报前进程被强杀”丢掉的不再是一个间隔的播放进度。
+所以“恢复播放后、下一次上报前进程被强杀”丢掉的不是一个间隔的播放进度。
 放行只作用于一条：一次暂停 + 恢复是 `Pause` 一条加恢复后 `Tick` 一条，反复暂停 / 恢复时请求数随轮次线性增加、但不会每拍一条；恢复后本次打开还没出过画面时
 （`Session::reportable_position()` 为 `None`）那一拍一条都不发、放行留到出画之后——
 不会为了补这一条发出 `Progress@0`。间隔与去重的判据仍然只在 `ProgressReporter` 一份。
@@ -318,20 +316,18 @@ player 的每拍（8ms）先问 `Progress::tick_due`，不到上报间隔（默�
    - 每条都带 `kind` / `label`，方便人工核对；
    - `restored:false` 表示点击把应用带到了回不去的状态（页面或路由回不到扫描前），
      扫描会提前收尾（`aborted:true`），并在 `abort_reason` 里写明**是在哪一项之后**、
-     扫描前是什么 `page`/`route`、现在错位成了什么（体检 R9-C2）——这时先对着
+     扫描前是什么 `page`/`route`、现在错位成了什么——这时先对着
      `abort_reason` 手动 `route` 回原页再继续；
    - `dead` 命令的回包是同一结构的过滤版：`dead` 列表与 `results` 都**只留真正的
      死目标**（`skipped` 与 `no_op` 两项既不算 dead、也不出现在 `results` 里，“故意
      不点 / 预期空操作”不是失败，不必在 CI 里再看一遍）；
    - `skipped:true`：**故意不点**的目标，见下面「不点击清单」。它既不判 dead，也不代表
      控件有行为；`changed` 恒为 `false`（因为根本没点）；
-   - `no_op:true`：点了、状态也没变，但是**预期内的空操作**（点当前所在的库标签，
-     体检 R9-C6）——重建的是同一份视图，不该记成 dead。它只在**状态确实没变**时才标
+   - `no_op:true`：点了、状态也没变，但是**预期内的空操作**——重建的是同一份视图，不该记成 dead。它只在**状态确实没变**时才标
      （真的改了状态就是有行为）；
    - 恢复器除了路由 / 页面 / 对话框，还会把**视图模型**放回扫描前的那一份：点顶栏标签
      会换库（栈顶被替换）、点 `search.clear` 会清空查询词并回首页，这两类点击现在都能
-     回到被扫描的页面（R8-C2；以前 `library.nav.tab.*` / `search.clear` 之后
-     `restored:false`，后半清单根本没扫到）。视图模型**只在真的变了时**才写回：
+     回到被扫描的页面。视图模型**只在真的变了时**才写回：
      否则每个目标都会重建一次网格、清掉图片窗口、换库时还会把滚动归零。恢复完会把
      本层的搜索结果镜像用 `App::search_view()` 同步回填，否则点过 `search.clear` 之后
      扫描结束明明回到了搜索页，`view.search` 摘要还是 `null`；
@@ -342,7 +338,7 @@ player 的每拍（8ms）先问 `Progress::tick_due`，不到上报间隔（默�
      `home-row-scroll-targets` 数组属性一次写整份快照、再推一档 `home-row-scroll-gen`
      代次，每行按 `row-key` 取自己那一格执行 `ScrollBehavior.instant`（顺带停掉进行中
      的平滑滚动）。代次让“目标值与当前值相同、但动画还没走完”的情况也能写回；整轮
-     恢复最多 flush 一次，不再逐行 flush（也不再依赖 `changed` 的合并语义）。
+     恢复最多 flush 一次，不逐行 flush（也不依赖 `changed` 的合并语义）。
    - 行箭头（`home.row.*.left` / `*.right`）走平滑滚动：点击那一刻 `flick.content-x`
      还没变（动画要等 tick），所以判定它们是否 dead 时看的是**箭头所在行的点击计数**
      （`CardRow.scroll-requests`，在箭头的 `clicked` 处理器里同帧 +1，随
@@ -353,7 +349,7 @@ player 的每拍（8ms）先问 `Progress::tick_due`，不到上报间隔（默�
      也不当作交出了滚动请求。边界：箭头本身显示不显示已经由 `can-scroll`
      控制（`arrow-left-on` / `arrow-right-on`，不可滚动的箭头不登记进 `targets`），
      所以这一项只能识别出“回调断了”那种真死，看不到滚动方向 / 距离是否合理；
-   - `audio_restored`：**扫描结束时音量 / 静音与扫描前一致**（体检 R9-C3）。扫描会点到
+   - `audio_restored`：**扫描结束时音量 / 静音与扫描前一致**。扫描会点到
      音量 / 静音，扫完会把两者改回去；`true` = 一致（包括根本没改过、无需恢复的
      库页 / 搜索页 / 详情页），`false` = 扫描结束后仍与扫描前不同（真机上出现就是 bug，
      同时日志里会有一条 `交互扫描改了音量 / 静音，恢复后仍与扫描前不同` 的 warn）。
@@ -372,13 +368,13 @@ player 的每拍（8ms）先问 `Progress::tick_due`，不到上报间隔（默�
   seek 后的位置（点进度条 / `player.seek-*`）、倍速（`player.rate`）扫完就停在点击后
   的状态。它们只影响本次观看，不写服务端记录，所以不进不点击清单（但体检完要自己
   把暂停 / 位置 / 倍速调回去）。
-- 播放页不会重开会话（体检 R9-C9）：恢复的判据仍是「页面**与路由**都回到扫描前」，
+- 播放页不会重开会话：恢复的判据仍是「页面**与路由**都回到扫描前」，
   但 `player.back` 在「不点击清单」里（点它就必然离开会话，而唯一的“恢复”是重新
   `play`：替用户结束旧会话、重新取直链、重开 mpv、按服务端续播点起播、上报 Started，
   全写进服务端记录）。不点就永远不需要恢复，也就不会重开；万一页面 / 路由还是
   错位了，恢复器**不重开播放**，直接报 `aborted:true` + `abort_reason`（原因里会写明
-  “不会重开播放会话”），不在错位状态上继续扫。以前播放页靠“外壳回到播放页就算恢复”，
-  路由却留在下层（`page=3;route=Some(Home)`），后半目标全在错位状态上点——扫出一堆
+  “不会重开播放会话”），不在错位状态上继续扫。播放页不能靠“外壳回到播放页就算恢复”：
+  路由可能留在下层（`page=3;route=Some(Home)`），后半目标全在错位状态上点——扫出一堆
   假 dead（progress / seek-forward / subtitles / time / fullscreen），而报告里
   `aborted:false`、`restored:false` 一个也没有。扫描期间从别处（首页 hero / 详情页）
   点开的播放器由上层（`nova-app`）在扫描结束后收掉；音量 / 静音另由 `audio_restored` 报告。
@@ -397,7 +393,7 @@ player 的每拍（8ms）先问 `Progress::tick_due`，不到上报间隔（默�
    ```
 
 **空表单不会真的联网**：用户名为空时手动点 `dialog.connect` 只会在错误区留下
-「请填写用户名」（本地校验，R8-C4）；地址为空 / 不合规时按钮本身是禁用态、不在
+「请填写用户名」；地址为空 / 不合规时按钮本身是禁用态、不在
 `targets` 里，也就不会被点到。这条提示会在**用户名改成有效值后立刻消失**（用户编辑回调清掉
 `MissingUser`），不用再点一次「连接」；把名字删空 / 只剩空格时提示会**留着**；密码留空是
 合法输入（Emby / Jellyfin 允许空密码账号）。
@@ -446,8 +442,7 @@ player 的每拍（8ms）先问 `Progress::tick_due`，不到上报间隔（默�
 结果里它们照样出现，带 `skipped:true`、`changed:false`，不算 dead、也不进 `dead` 命令的
 `results`。要验证行为，请手动 `click {"target":"..."}`（或者直接用人点）。
 
-**错误卡状态下，会触发重试的目标一律跳过**（`SWEEP_SKIP_ON_PLAYER_ERROR`，体检
-R9-C11）。播放页处于错误卡（`player.error` 非空）时，`player.play-pause` 与
+**错误卡状态下，会触发重试的目标一律跳过**。播放页处于错误卡（`player.error` 非空）时，`player.play-pause` 与
 `player.center-play` 都走 `player_play_pause`，而它在错误态下**直接转
 `player_retry`**：`Player::retry` 在 `request == None` 时先 `end_session(Switch)`、
 `session_seq+1`，再重新上报 Started——点一下「播放」就是「结束会话 + 重开会话」，
@@ -463,15 +458,14 @@ R9-C11）。播放页处于错误卡（`player.error` 非空）时，`player.pla
 正在看的会话、改轨道会写偏好并上报，只能由人决定。新增目标时如果它也不可撤销，就加进
 这份清单，并在文档里写明理由。
 
-**对话框开关状态保证一致，字段在每轮恢复时复位**（体检 R9-C4）：扫描前开着就扫完还开着
+**对话框开关状态保证一致，字段在每轮恢复时复位**：扫描前开着就扫完还开着
 （每轮恢复都按快照重开，字段 / 焦点 / 状态机复位），扫描前没开就扫完仍然关着——提前
-收尾 / 点击失败的路径跳过了某一轮恢复时，`sweep` 收尾会再对齐一次。以前 sweep 结束时会
+收尾 / 点击失败的路径跳过了某一轮恢复时，`sweep` 收尾会再对齐一次。sweep 结束时可能
 留下一个“没人打开却开着、带预填与上次错误文案”的对话框：它点了 `dialog.connect` 发起
 真实登录，失败结果在扫描**结束之后**落地，`set_add_server_error` 把错误写进恢复出来的
 那个开着的对话框（`AddServerView::fail` 不改 `open`）——于是下一次 `sweep` 扫到的全是
 `dialog.*`，还会再点一次「连接」。现在这两条都断了：不点 connect（不产生登录）+ 收尾
-对齐开关状态；**对话框关着时收到的连接失败会被静默丢弃，只记日志**（体检 R9-C10：
-`set_add_server_error` 先看 `open`，关着就不写视图模型，由 `nova-app` 记一条 warn），
+对齐开关状态；**对话框关着时收到的连接失败会被静默丢弃，只记日志**，
 不会点亮一个没人打开的框，也不会把错误留给下一次扫描。
 
 **`sweep` 还是会点「播放」「全屏」这类有副作用的按钮**（播放页的 `player.back` /
@@ -515,7 +509,7 @@ printf '{"cmd":"click","x":101,"y":619}\n'                            | socat - 
 ```
 
 用 `key Down` 唤醒是安全的：控制层**隐藏时**第一下 `↑` / `↓` **只唤醒、不改音量**
-（之前它同时走音量 −5%，每次唤醒都无声地降一档，体检 R2-5）。控制层**可见时**
+。控制层**可见时**
 `↑` / `↓` 才是音量 ±5%。`←` / `→` 的快进快退、`Space` 的暂停在隐藏时仍直接生效，
 所以拿它们唤醒会**带**上 seek / 暂停副作用——只想唤醒就用 `Down`（或 `Up`）。
 
@@ -531,7 +525,7 @@ printf '{"cmd":"key","key":"Down"}\n{"cmd":"hover","target":"player.mute"}\n{"cm
 ### 判断"有没有生效"要用即时状态，不要读 `state.player`
 
 `view` 里的 `player` 字段现在读的是**即时视图**（`Player::live_view`）。
-它以前读的是 `UiState.player`，而那个值受 `VIEW_INTERVAL` 节流、只在
+`UiState.player` 受 `VIEW_INTERVAL` 节流、只在
 `set_player` 时更新——播放中读它会得到 `playing: false`，据此下结论会得到
 **完全相反**的判断（我就因此误判过"播放器所有按钮点不动"）。
 
