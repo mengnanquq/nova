@@ -3,6 +3,8 @@
 
 //! 合并层 / 触发 / 清理的回归测试（方案 §7 + §12）。
 
+use std::sync::Arc;
+
 use nova_core::{
     AuthState, ImageSet, ItemId, Language, MediaKind, ProviderIds, ServerId, ServerInfo, ServerKind,
 };
@@ -607,7 +609,7 @@ async fn disabled_scrape_makes_zero_requests() {
 
     let dir = tempfile::tempdir().expect("临时目录");
     let series = scrape_series();
-    let db = database(dir.path(), std::slice::from_ref(&series));
+    let db = Arc::new(database(dir.path(), std::slice::from_ref(&series)));
     let bases = BaseUrls::all(&mock.uri());
     let disabled = ScrapeSettings::disabled().with_bases(bases.clone());
     let outcome = scrape_item(&db, &server_id(), &series, &disabled, 100, true).await;
@@ -640,7 +642,7 @@ async fn no_external_id_makes_zero_requests() {
     let dir = tempfile::tempdir().expect("临时目录");
     // 没有 IMDb / TVDB / TMDB id 的剧集：无从匹配，一个请求都不该发。
     let movie = item(MediaKind::Movie, "m-noid");
-    let db = database(dir.path(), std::slice::from_ref(&movie));
+    let db = Arc::new(database(dir.path(), std::slice::from_ref(&movie)));
     let settings = ScrapeSettings::default()
         .with_enabled()
         .with_bases(BaseUrls::all(&mock.uri()));
@@ -667,7 +669,7 @@ async fn tvmaze_failure_is_recorded_alongside_wikipedia_success() {
 
     let dir = tempfile::tempdir().expect("临时目录");
     let series = scrape_series();
-    let db = database(dir.path(), std::slice::from_ref(&series));
+    let db = Arc::new(database(dir.path(), std::slice::from_ref(&series)));
     let settings = settings_for(&mock.uri());
     let now = 1_000_000;
     let outcome = scrape_item(&db, &server_id(), &series, &settings, now, false).await;
@@ -717,7 +719,7 @@ async fn tvmaze_backoff_stops_repeated_requests_after_total_failure() {
     // 所有来源都 404（没有 mount 时 wiremock 就是 404）。
     let dir = tempfile::tempdir().expect("临时目录");
     let series = scrape_series();
-    let db = database(dir.path(), std::slice::from_ref(&series));
+    let db = Arc::new(database(dir.path(), std::slice::from_ref(&series)));
     let settings = settings_for(&mock.uri());
     let now = 1_000_000;
     assert!(
@@ -760,7 +762,7 @@ async fn rate_limited_retry_after_extends_the_backoff() {
         .await;
     let dir = tempfile::tempdir().expect("临时目录");
     let series = scrape_series();
-    let db = database(dir.path(), std::slice::from_ref(&series));
+    let db = Arc::new(database(dir.path(), std::slice::from_ref(&series)));
     let settings = settings_for(&mock.uri());
     let now = 1_000_000;
     let _ = scrape_item(&db, &server_id(), &series, &settings, now, false).await;
@@ -790,7 +792,7 @@ async fn failure_records_backoff_and_retries_later() {
     let dir = tempfile::tempdir().expect("临时目录");
     let mut movie = item(MediaKind::Movie, "m1");
     movie.provider_ids.imdb = Some("tt2271315".to_owned());
-    let db = database(dir.path(), std::slice::from_ref(&movie));
+    let db = Arc::new(database(dir.path(), std::slice::from_ref(&movie)));
     let settings = ScrapeSettings::default()
         .with_enabled()
         .with_bases(BaseUrls::all(&mock.uri()));
@@ -885,7 +887,7 @@ async fn episode_stills_come_from_the_series_row() {
 
     let dir = tempfile::tempdir().expect("临时目录");
     let series = scrape_series();
-    let db = database(dir.path(), std::slice::from_ref(&series));
+    let db = Arc::new(database(dir.path(), std::slice::from_ref(&series)));
     let settings = ScrapeSettings::default()
         .with_enabled()
         .with_bases(BaseUrls::all(&mock.uri()));
@@ -982,6 +984,57 @@ fn overlay_parses_the_episode_json_once() {
         parse_calls(),
         1,
         "逐集查询不能再解析 JSON（修复前是 1 + 327 次）"
+    );
+}
+
+/// 327 集 JSON 的序列化要在 `spawn_blocking` 里做，不能占着 async 工作线程。
+///
+/// 探针：`episodes_to_json` 记录带 `thread-probe` 标记的序列化线程；current_thread
+/// runtime 的测试线程与 blocking 线程池不是同一个线程。
+#[tokio::test]
+async fn episode_json_serialization_runs_on_a_blocking_thread() {
+    let mock = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/tvmaze/lookup/shows"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": 18,
+            "url": "https://www.tvmaze.com/shows/18/supernatural",
+            "summary": "<p>英文简介</p>",
+            "image": {"medium": "https://img/tvmaze-medium.jpg"}
+        })))
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/tvmaze/shows/18/episodes"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+            {"season": 1, "number": 1, "summary": "<p>thread-probe</p>", "image": null}
+        ])))
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/tvmaze/shows/18/images"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+        .mount(&mock)
+        .await;
+
+    let dir = tempfile::tempdir().expect("临时目录");
+    let series = scrape_series();
+    let db = Arc::new(database(dir.path(), std::slice::from_ref(&series)));
+    let settings = ScrapeSettings::default()
+        .with_enabled()
+        .with_bases(BaseUrls::all(&mock.uri()));
+    assert!(
+        scrape_item(&db, &server_id(), &series, &settings, 100, true)
+            .await
+            .is_some()
+    );
+
+    let threads = serialize_threads_for("thread-probe");
+    assert_eq!(threads.len(), 1, "只应序列化一次");
+    assert_ne!(
+        threads[0],
+        std::thread::current().id(),
+        "序列化不能发生在 async 工作线程上（要进 spawn_blocking）"
     );
 }
 

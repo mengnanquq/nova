@@ -38,6 +38,7 @@
 //! 第一个任意语言的。没有 TMDB key 时 TMDB 行完全不参与（连已缓存的也不用）。
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 
 use nova_core::{ItemId, MediaItem, MediaKind, ServerId};
 use nova_images::ImageCache;
@@ -137,6 +138,25 @@ pub(crate) fn reset_parse_calls() {
 #[cfg(test)]
 pub(crate) fn parse_calls() -> usize {
     PARSE_CALLS.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+static SERIALIZE_EVENTS: std::sync::Mutex<Vec<(String, std::thread::ThreadId)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// 测试用：某个标记的 `episodes` JSON 序列化发生在哪些线程。
+#[cfg(test)]
+pub(crate) fn serialize_threads_for(marker: &str) -> Vec<std::thread::ThreadId> {
+    SERIALIZE_EVENTS
+        .lock()
+        .map(|events| {
+            events
+                .iter()
+                .filter(|(text, _)| text.starts_with(marker))
+                .map(|(_, thread)| *thread)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// 合并层：某个服务器上一批条目的刮削结果。
@@ -608,6 +628,20 @@ fn credit_from_json(value: Option<&serde_json::Value>) -> Option<Credit> {
 
 /// 单集映射 → JSON：键是 `"<季>:<集>"`。
 fn episodes_to_json(episodes: &BTreeMap<(u32, u32), EpisodeInfo>) -> Option<serde_json::Value> {
+    #[cfg(test)]
+    {
+        // 测试探针：只记录带 `thread-probe` 标记的序列化发生在哪个线程
+        // （用来断言 327 集 JSON 的序列化确实在 spawn_blocking 里做）。
+        let marker = episodes
+            .values()
+            .find_map(|info| info.overview.as_deref())
+            .unwrap_or("");
+        if marker.starts_with("thread-probe") {
+            if let Ok(mut events) = SERIALIZE_EVENTS.lock() {
+                events.push((marker.to_owned(), std::thread::current().id()));
+            }
+        }
+    }
     if episodes.is_empty() {
         return None;
     }
@@ -915,15 +949,45 @@ pub struct ScrapeOutcome {
 /// 返回 `Some` 表示真的拿到了结果且**写进了库**；`None` 表示不该拉、拉失败、
 /// 或者条目在请求期间被「解除匹配」了（晚到的结果被 SQL 层丢弃，界面不该重建）。
 pub async fn scrape_item(
-    db: &Database,
+    db: &Arc<Database>,
     server: &ServerId,
     item: &MediaItem,
     settings: &ScrapeSettings,
     now: i64,
     needs_stills: bool,
 ) -> Option<ScrapeOutcome> {
-    let plan = plan(db, server, item, settings, now, needs_stills)?;
-    let report = match scrape_target(settings, &plan.target).await {
+    // 计划只读 SQLite：放到阻塞线程池，别卡住 tokio 工作线程。
+    let scrape_plan = {
+        let db = Arc::clone(db);
+        let server = server.clone();
+        let item = item.clone();
+        let settings = settings.clone();
+        tokio::task::spawn_blocking(move || plan(&db, &server, &item, &settings, now, needs_stills))
+            .await
+            .ok()??
+    };
+    let report = scrape_target(settings, &scrape_plan.target).await;
+
+    // 结果落库同样在阻塞线程：327 集 JSON 的序列化 + SQLite 写都是同步 CPU / IO。
+    let db = Arc::clone(db);
+    let server = server.clone();
+    tokio::task::spawn_blocking(move || commit_report(&db, &server, &scrape_plan, report, now))
+        .await
+        .ok()?
+}
+
+/// 把一次抓取过程写进缓存（成功行 + 每个失败来源的退避行）。
+///
+/// 在 `spawn_blocking` 里跑：SQLite 读写与 `episodes` JSON 序列化都不该占着
+/// async 工作线程。
+fn commit_report(
+    db: &Database,
+    server: &ServerId,
+    plan: &ScrapePlan,
+    report: Result<ScrapeReport, ScrapeError>,
+    now: i64,
+) -> Option<ScrapeOutcome> {
+    let report = match report {
         Ok(report) => report,
         Err(error) => {
             // 连客户端都没建起来（例如 TMDB key 格式不对）：只记主来源的退避。
@@ -965,7 +1029,7 @@ pub async fn scrape_item(
                 "刮削结果已写入缓存"
             );
             Some(ScrapeOutcome {
-                item_id: plan.item_id,
+                item_id: plan.item_id.clone(),
                 result,
             })
         }

@@ -81,6 +81,7 @@ CI 的 `tmdb-live` job 只在 master 的 push 上运行，从 GitHub environment
 | `debug_json_reports_dismissed_even_when_disabled` | 关闭刮削时 `view.detail.scrape.dismissed` 如实反映 |
 | `slowfill_batch_is_capped_and_deduplicated` | 慢补每轮 ≤4、同一条目不重复 |
 | `disabled_scrape_orchestration_makes_zero_requests` | `scrape_enabled=false` 时按需 / 慢补 / 每日清理入口零请求 |
+| `episode_json_serialization_runs_on_a_blocking_thread` | 327 集 JSON 序列化确实在 spawn_blocking 线程上 |
 | `debug_override_does_not_write_prefs` | `{"cmd":"scrape"}` 只写内存，prefs 仍是关 |
 | `debug_json_reports_sources_fields_and_credits` | `view.detail.scrape` 的字段与署名行 |
 | `episode_numbers_walk_up_to_the_series` | 集 → 季 → 剧集的季号 / 集号解析 |

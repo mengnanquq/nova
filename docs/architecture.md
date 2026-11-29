@@ -274,6 +274,9 @@ TVmaze ≤2 次/秒、Wikimedia 串行 ≤1 次/秒、TMDB ≤4 次/秒；
   已被解除匹配的写入被 SQL 层跳过，界面不重建。
 - 结果落地走 `UiMessage::Scrape` → `Shell::apply_scrape`：详情页重贴（保留选中季），列表页
   按当前路由重建；代次 / 路由不匹配的晚到结果丢弃并打一条 debug 日志。
+- **SQLite 与 JSON 不占 async 线程**：`scrape_item` 的 `plan`（读库）和写回
+  （`commit_report`：退避行 / 成功行 + 327 集 JSON 序列化）都放进 `spawn_blocking`；
+  网络请求仍走 async。
 
 **列表页不读 `episodes`。** 剧集行的 `episodes` 是整份「（季,集）→ 剧照」JSON（327 集实测
 50–150 KiB），列表只需要海报 / 简介：`Overlay::load` 用
