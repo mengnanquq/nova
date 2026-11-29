@@ -277,6 +277,24 @@ fn apply_polled_eof(
     }
 }
 
+/// 位置守卫的采样：只有 `eof-reached` 已经是 `Some(true)` 时才去读 `time-pos` /
+/// `duration`。
+///
+/// 这两个值是给轮询兜底的**位置守卫**用的，只在“已经读到片尾”的那一拍才有意义。
+/// 轮询是 250ms 一拍，不为别的目的一直每拍多读两个字符串属性（`get_string` 会分配 +
+/// `mpv_free`）没有意义：`false` / `None` 分支根本不会用到它们。
+fn eof_guard_samples(
+    eof_now: Option<bool>,
+    read_time_pos: impl FnOnce() -> Option<f64>,
+    read_duration: impl FnOnce() -> Option<f64>,
+) -> (Option<f64>, Option<f64>) {
+    if eof_now == Some(true) {
+        (read_time_pos(), read_duration())
+    } else {
+        (None, None)
+    }
+}
+
 /// 轮询的片尾判据：这一拍读到的位置已经贴到这一拍读到的时长。
 fn polled_position_is_at_the_end(time_pos: Option<f64>, duration: Option<f64>) -> bool {
     match (time_pos, duration) {
@@ -850,8 +868,9 @@ impl Worker {
         // `poll_properties` 除了 250ms 定时一拍，还会被 `FileLoaded` 和
         // `PlaybackRestart` 调用。
         let eof_now = self.read_eof();
-        let time_pos = self.read_time_pos();
-        let duration = self.read_duration();
+        // 只在已经读到片尾那一拍才采样位置与时长（位置守卫专用）。
+        let (time_pos, duration) =
+            eof_guard_samples(eof_now, || self.read_time_pos(), || self.read_duration());
         if apply_polled_eof(
             &self.shared,
             &mut self.ended,
@@ -1602,6 +1621,51 @@ mod tests {
         ));
         assert!(!ended.reported, "片尾前 1 秒的暂停不能被当成播完");
         assert_eq!(lock_shared_state(&shared).eof_position, None);
+    }
+
+    /// 位置守卫的采样只在 `eof-reached == Some(true)` 时读 `time-pos` / `duration`。
+    ///
+    /// 轮询是 250ms 一拍：没到片尾（`false` / 读不到）时这两次 `get_string` 全是白花
+    /// （分配 + `mpv_free`），而 `poll_properties` 还有别的活要干。修复前每拍都读。
+    #[test]
+    fn eof_guard_reads_the_position_only_when_mpv_reports_the_end() {
+        use std::cell::Cell;
+
+        for eof_now in [None, Some(false)] {
+            let reads = Cell::new(0_u32);
+            let (time_pos, duration) = eof_guard_samples(
+                eof_now,
+                || {
+                    reads.set(reads.get() + 1);
+                    Some(120.0)
+                },
+                || {
+                    reads.set(reads.get() + 1);
+                    Some(121.0)
+                },
+            );
+            assert_eq!((time_pos, duration), (None, None));
+            assert_eq!(
+                reads.get(),
+                0,
+                "eof_now={eof_now:?} 时不能读 time-pos / duration"
+            );
+        }
+
+        let reads = Cell::new(0_u32);
+        let (time_pos, duration) = eof_guard_samples(
+            Some(true),
+            || {
+                reads.set(reads.get() + 1);
+                Some(120.0)
+            },
+            || {
+                reads.set(reads.get() + 1);
+                Some(121.0)
+            },
+        );
+        assert_eq!((time_pos, duration), (Some(120.0), Some(121.0)));
+        assert_eq!(reads.get(), 2, "读到片尾时两个值都要读（位置守卫要用）");
     }
 
     /// 读不到这一拍的 `time-pos` / `duration` 时，轮询的 `true` 一律不落地：

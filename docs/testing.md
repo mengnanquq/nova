@@ -38,7 +38,8 @@ GL 上下文用 `libEGL` 的 surfaceless 平台建，音轨固定 `ao=null`（**
 “属性通知丢失时轮询兜底生效”（那个场景在真机上无法稳定复现）。轮询的语义由单测
 锁住（`worker::tests::polled_eof_*` / `file_loaded_order_keeps_the_eof_position`）：
 `false` 直接落地；`true` 只在**同一拍实时读**的 `time-pos` 与 `duration` 满足
-`time_pos + 40ms >= duration` 时才落地（`poll_properties` 除 250ms 定时一拍，另在
+`time_pos + 40ms >= duration` 时才落地（这两个值**只在 `eof-reached` 已经是 `true` 的
+那一拍才读**，其余拍不采样；`poll_properties` 除 250ms 定时一拍，另在
 `FileLoaded` 与 `PlaybackRestart` 各调一次）。`live_polled_eof_guard_*` 用真 mpv
 钉住“不误报”那半边：片尾前 1 秒暂停、片尾后拖回中段都不许报 `Ended`，而拖到 100%
 与真的播到片尾仍然要报。
