@@ -164,7 +164,7 @@ TLS：`reqwest` 使用 `rustls-tls-native-roots`，默认校验证书与主机�
 | `GET /Users/{id}/Items?ParentId=…`（`children()`） | `ChildCount,ProductionYear,Overview,ProviderIds` |
 | `GET /Shows/NextUp` / 单条详情 | 详情与 NextUp 本身就是完整 DTO（详情不带 `Fields`），NextUp 只额外要 `Overview` |
 
-为什么要这五个：
+为什么要这些字段（`children()` 不要 `MediaSources`，其余相同）：
 
 - `MediaSources`：资源的 `Size` / `Container` / `MediaStreams`（详情页的规格行）。
 - `ChildCount`：剧集的季数 / 季的集数。

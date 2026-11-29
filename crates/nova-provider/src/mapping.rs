@@ -344,12 +344,17 @@ pub(crate) struct RawProviderIds {
     pub(crate) tvdb: Option<String>,
 }
 
-/// `ProviderIds` 缺失 / 为 `null` 时退化成空字典。
+/// `ProviderIds` 缺失、为 `null`，或者根本不是对象（数组 / 字符串 / 数字 / 布尔）时
+/// 退化成空字典。
+///
+/// 非对象值由 [`RawProviderIds`] 的 visitor 直接当成“没给”：只按 map 反序列化时，服务端
+/// 给一个非对象值会让整条 `RawItem` 失败，进而整页 `RawItemsResponse` 失败、整个库的刷新
+/// 中止。（不先读成 `serde_json::Value`：它的对象按键名排序，会改掉“保留第一个出现的”。）
 fn optional_provider_ids<'de, D>(deserializer: D) -> Result<RawProviderIds, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    Ok(Option::<RawProviderIds>::deserialize(deserializer)?.unwrap_or_default())
+    RawProviderIds::deserialize(deserializer)
 }
 
 impl<'de> Deserialize<'de> for RawProviderIds {
@@ -393,9 +398,46 @@ impl<'de> Deserialize<'de> for RawProviderIds {
                 }
                 Ok(ids)
             }
+
+            // 以下都不是字典：当成“没给”，不让整条条目解析失败。
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(RawProviderIds::default())
+            }
+
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(RawProviderIds::default())
+            }
+
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(RawProviderIds::default())
+            }
+
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(RawProviderIds::default())
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(RawProviderIds::default())
+            }
+
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(RawProviderIds::default())
+            }
+
+            fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(RawProviderIds::default())
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(RawProviderIds::default())
+            }
         }
 
-        deserializer.deserialize_map(IdsVisitor)
+        deserializer.deserialize_any(IdsVisitor)
     }
 }
 
@@ -870,7 +912,7 @@ pub(crate) fn map_items(
     items
 }
 
-/// 外部 id：空串 / 空白串一律当“没给”（服务端偶尔写 `""`）。
+/// 外部 id：空串 / 空白串在反序列化时（[`RawProviderIds`] 的 visitor）就已经当“没给”丢掉了，这里只做搬运。
 pub(crate) fn map_provider_ids(raw: &RawProviderIds) -> ProviderIds {
     ProviderIds {
         tmdb: raw.tmdb.clone(),
@@ -1697,6 +1739,23 @@ mod tests {
             ),
             (
                 r#"{"Id":"m6","Type":"Movie","ProviderIds":null}"#,
+                [None, None, None],
+            ),
+            // 根本不是对象：整条照常解析，只是没有外部 id（不能拖垮整页刷新）。
+            (
+                r#"{"Id":"m8","Type":"Movie","ProviderIds":[]}"#,
+                [None, None, None],
+            ),
+            (
+                r#"{"Id":"m9","Type":"Movie","ProviderIds":"tt123"}"#,
+                [None, None, None],
+            ),
+            (
+                r#"{"Id":"m10","Type":"Movie","ProviderIds":5}"#,
+                [None, None, None],
+            ),
+            (
+                r#"{"Id":"m11","Type":"Movie","ProviderIds":true}"#,
                 [None, None, None],
             ),
         ];
