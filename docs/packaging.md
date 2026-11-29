@@ -33,10 +33,16 @@ NOVA_SKIP_BUILD=1 packaging/appimage/build.sh   # 复用 target/release/nova-des
   仓库，也不会写进 `.dev/` / `dist/` 之外的新文件——但**编译产物里一定有明文**：详见
   「内置 key 与 target/」一节；
 - 开发构建（`cargo build -p nova-app` / `cargo test`）不需要这个变量：没有内置 key
-  时设置页保留 key 输入框，CI 也照常构建（CI 里没有 `NOVA_TMDB_KEY`）。
+  时设置页保留 key 输入框。两个工作流要分开看：`.github/workflows/ci.yml` **没有**
+  `NOVA_TMDB_KEY`（PR 拿不到 secret，跑的都是不需要内置 key 的检查）；只有
+  `.github/workflows/release.yml` 会从 environment `TMDB key` 读 `TMDB_KEY` 传给
+  `build.sh`，见下面的「GitHub 构建」一节。
 
-脚本 `set -euo pipefail`，幂等（每次先 `rm -rf` AppDir）。依赖 `cargo`、`mksquashfs`
-（squashfs-tools，appimagetool 内部用）、`curl`（首次下载 appimagetool）。
+脚本 `set -euo pipefail`，幂等（每次先 `rm -rf` AppDir）。依赖 `cargo`、`mksquashfs`、
+`curl`（首次下载 appimagetool）、`file`（appimagetool 自检要求）。`mksquashfs` 与
+`desktop-file-validate` 都由 appimagetool **自带**（解包后的 `squashfs-root/usr/bin/`，
+`AppRun` 把它前置到 `PATH`，且 `mksquashfs` 是静态链接的），所以系统里没装
+squashfs-tools 也能打包。
 **不需要 sudo**：appimagetool 从 GitHub `AppImage/appimagetool` 的 continuous 构建下载后
 `--appimage-extract` 解包，用 `squashfs-root/AppRun` 调用，避免依赖 FUSE。
 
@@ -58,6 +64,69 @@ NOVA_SKIP_BUILD=1 packaging/appimage/build.sh   # 复用 target/release/nova-des
 所以 `target/` **不能外发、不能备份**到共享位置，也不能当构建缓存打包给别人；同样不要
 把 `NOVA_TMDB_KEY` 写进 `.cargo/config.toml` 或 shell 启动脚本。仓库（git）、`.dev/`
 与 `dist/` 里只有内嵌了 key 的二进制，没有单独的 key 文件。
+
+## GitHub 构建
+
+`.github/workflows/release.yml` 在 GitHub 上打 AppImage，用的是仓库 secret 里的真 key。
+
+**怎么触发**
+
+- Actions 页面手动运行（`workflow_dispatch`）：只上传 artifact，不建 Release；
+- 推 `v*` tag：上传 artifact，并用 runner 自带的 `gh` + `GITHUB_TOKEN` 建一个
+  **草稿**（draft）Release，附 AppImage 与 `.sha256`，**不自动发布**（发布是人工点的）。
+  没有第三方 release action。
+
+**产物在哪**
+
+- workflow artifact `Nova-x86_64`：`dist/*.AppImage` + `dist/*.sha256`（只传这两个模式，
+  绝不传 `target/`、`.dev/`）；
+- 打 `v*` tag 时，同一份文件同时挂到该 tag 的草稿 Release 上。
+
+**key 从哪来**
+
+environment `TMDB key`（Settings → Environments）里的 `TMDB_KEY`。工作流在 job 级别挂
+`environment: TMDB key`，但 key **只在需要它的那几步**用 `env:` 逐级传入（检查非空、
+调用 `build.sh`、复核解包后的二进制），不放 job / workflow 级别；缺失或只有空白时先一步
+`::error::`「environment TMDB key 缺少 TMDB_KEY」失败，不 echo 值、长度或前缀。
+
+> **建议**：给 environment `TMDB key` 设置部署分支策略，只允许 `master` 与 `v*` tag
+> 使用它。该 environment 目前没有保护规则、也没有分支策略，等于任何能往仓库推分支的
+> 人都能让它跑出内置了真 key 的包。具体由仓库所有者在 Settings → Environments 里设置。
+
+**为什么不缓存 `target/`**
+
+`Swatinem/rust-cache`、`actions/cache` 一律不用（`target/` 里的 fingerprint/dep-info
+存着 `env-dep:NOVA_TMDB_KEY=<明文>`，见上一节）。这是公开仓库：PR（包括 fork PR）的
+工作流可以恢复基线分支上的缓存，等于把 key 交给任何人。所以每次全量编译，慢一点换
+key 不外泄；这条约束也写在 `release.yml` 顶部的注释里。
+
+**runner 基线与 glibc 下限**
+
+`runs-on` 固定写 `ubuntu-26.04`（不用 `ubuntu-latest`，免得镜像升级悄悄改变捆绑进包的
+库）。理由：这个基线上捆绑的 libmpv 是 **0.41**，最接近本地实测的 0.42；换更老的基线
+mpv 版本差得更多，而播放行为没测过。由此决定的 **glibc 下限**同样是这个基线的函数
+（构建机 glibc + 捆绑库引用的最高 `GLIBC_*` 符号）：具体版本号由工作流用 `objdump`
+统计后写进 job summary（只写版本号），每次运行以那次的数字为准。想压低 glibc 下限就得
+换更老的基线，代价是 mpv 行为未验证——所以先钉住 26.04（见「已知限制」1 与「待办」）。
+
+**打包后自检**（同一个 job）
+
+1. `./dist/Nova-x86_64.AppImage --appimage-extract-and-run --version`：退出码 0，且输出里
+   含 `Cargo.toml` 的版本号（指向临时 `NOVA_DATA_DIR`）；
+2. `--appimage-extract` 后，在 `LD_LIBRARY_PATH=squashfs-root/usr/lib` 下
+   `ldd squashfs-root/usr/bin/nova-desktop`：输出不得出现 `not found`；
+3. 用 `grep -qF -f <(printf %s …)` 复核解包后的二进制里含当前 key（沿用 `build.sh` 的
+   做法：key 走文件描述符，不进 argv、不回显）；
+4. `objdump` 统计 glibc 下限、`sha256sum` 算哈希，写进 job summary。
+
+**权限**：workflow 顶层 `permissions: contents: read`；只有建 Release 的那个 job 给
+`contents: write`，它只下载 artifact，不接触 key、不跑构建。`actions/checkout` 设
+`persist-credentials: false`，`concurrency` 按 ref 分组防止重复打包。
+
+系统依赖与 `ci.yml` 同一份（去掉 `libgstreamer*`：那是 `spikes/playback-proto` 的依赖，
+`cargo build -p nova-app` 用不到），另加 `file`（appimagetool 自检要求）、
+`ocl-icd-libopencl1`（包里的 `libavfilter`/`libavutil` 要 `libOpenCL.so.1`，而白名单不捆
+它，宿主没有就起不来）与 `binutils`（`objdump` 统计 glibc 下限）。
 
 ## 目录结构
 
@@ -174,7 +243,8 @@ exec "$APPDIR/usr/bin/nova-desktop" "$@"
    也就是说这个包**只能在 glibc ≥ 2.44、GCC 15/16 级别的发行版上跑**
    （Arch 滚动、最新 Fedora 等），Debian stable / Ubuntu LTS 会报
    `version 'GLIBC_2.44' not found`。要广谱兼容，必须在更老的基线环境构建
-   （例如 Debian/Ubuntu 容器里跑同一份 `build.sh`，或走 CI 容器构建）。
+   （例如 Debian/Ubuntu 容器里跑同一份 `build.sh`，或走 CI 容器构建）。GitHub Actions
+   打包目前钉在 `ubuntu-26.04`（理由与实测下限见「GitHub 构建」一节）。
    核对：
 
    ```bash

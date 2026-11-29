@@ -1,0 +1,200 @@
+name: Release
+
+# 用仓库 secret 里的真 TMDB key 打 AppImage。
+#
+# 触发：
+#   - workflow_dispatch：手动跑，只上传 artifact；
+#   - push `v*` tag：上传 artifact，并用 runner 自带的 `gh` 建**草稿** Release
+#     （附 AppImage 与 .sha256，不自动发布）。刻意不用第三方 release action。
+#
+# 防泄漏三条硬约束（改动这个文件前先读 docs/packaging.md 的「GitHub 构建」一节）：
+#   1. **不缓存 target/**：`Swatinem/rust-cache`、`actions/cache` 一律不用。`target/` 里的
+#      fingerprint/dep-info 记着 `env-dep:NOVA_TMDB_KEY=<明文>`，而公开仓库的 PR（含 fork
+#      PR）工作流能恢复基线分支的缓存——等于把 key 交给任何人。慢一点换 key 不外泄。
+#   2. artifact 只传 `dist/*.AppImage` 与 `dist/*.sha256`，绝不传 `target/` 或 `.dev/`。
+#   3. key 只在需要它的那几步用 `env:` 逐级传入（不放 job / workflow 级别），不 echo、
+#      不 `set -x`、不打印长度或前缀；缺失时先一步 `::error::` 失败。
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+# 按 ref 分组：同一 ref 的重复触发不会并行打两份包（后一次排队/取消前一次）。
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
+
+# 最小权限：只有建 Release 的 job 才要 contents: write（见下面的 release job）。
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: build AppImage
+    # 固定 ubuntu-26.04，与 ci.yml 同基线（不用 ubuntu-latest，免得镜像升级悄悄改变
+    # 捆绑进包的 libmpv / glibc 下限）：捆绑的 libmpv 0.41 最接近本地实测的 0.42，
+    # 更老的基线 mpv 版本差得更多，播放行为没测过。由此决定的 glibc 下限见 docs。
+    runs-on: ubuntu-26.04
+    # key 从 environment 拿；environment 没有保护规则/分支策略时任何能推仓库的人都能用，
+    # 建议给它配部署分支策略（只允许 master 与 v* tag），见 docs/packaging.md。
+    environment: TMDB key
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      # 与 ci.yml 同一份系统依赖（去掉 libgstreamer*：那是 spikes/playback-proto 的依赖，
+      # `cargo build -p nova-app` 用不到）。另加的三个都查过：
+      #   - `file`：appimagetool 自己会检查「file command is missing but required」；
+      #   - `ocl-icd-libopencl1`：包里的 `libavfilter`/`libavutil` NEEDED `libOpenCL.so.1`，
+      #     而 build.sh 的白名单（`^libOpenCL`）**不捆**它 → 宿主必须提供，否则自检的
+      #     ldd 会报 `not found`、用户机器上包直接起不来；
+      #   - `binutils`（objdump）：下面统计 glibc 下限要用（runner 镜像本来就有，写明即可）。
+      # squashfs-tools 不用装：appimagetool 的 AppRun 把自带的**静态** mksquashfs 前置到
+      # PATH（build.sh 就是走 AppRun 调它），desktop-file-validate 同样自带。
+      - name: Install system packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libmpv-dev libclang-dev libdbus-1-dev \
+            libfontconfig1-dev libxkbcommon-dev libwayland-dev \
+            file ocl-icd-libopencl1 binutils
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      # 先确认 secret 真的存在（environment 里没配 TMDB_KEY、或配成了空白/纯空白），
+      # 再进 build.sh。只判断空/非空，不打印值、长度、前缀。
+      - name: Check TMDB key
+        env:
+          NOVA_TMDB_KEY: ${{ secrets.TMDB_KEY }}
+        shell: bash
+        run: |
+          key="${NOVA_TMDB_KEY:-}"
+          # 只去首尾空白，与 build.sh / Rust `str::trim()` 同口径。
+          key="${key#"${key%%[![:space:]]*}"}"
+          key="${key%"${key##*[![:space:]]}"}"
+          if [ -z "$key" ]; then
+            echo "::error::environment TMDB key 缺少 TMDB_KEY"
+            exit 1
+          fi
+          unset key
+
+      # key 只在这一步经 env 传给 build.sh（它自己也会再检查一次，不回显）。
+      - name: Build AppImage
+        env:
+          NOVA_TMDB_KEY: ${{ secrets.TMDB_KEY }}
+        shell: bash
+        run: packaging/appimage/build.sh
+
+      - name: Self-check (version + dynamic libs)
+        shell: bash
+        run: |
+          # (a) 跑一次包本身：退出码必须 0，输出里要有 Cargo 的版本号。
+          version="$(awk -F'"' '/^\[workspace\.package\]$/{f=1} f && /^version = /{print $2; exit}' Cargo.toml)"
+          if [ -z "$version" ]; then
+            echo "::error::读不到 Cargo.toml 的 workspace.package.version"
+            exit 1
+          fi
+          data_dir="$(mktemp -d)"
+          out="$(NOVA_DATA_DIR="$data_dir" ./dist/Nova-x86_64.AppImage --appimage-extract-and-run --version)"
+          printf '%s\n' "$out"
+          case "$out" in
+            *"nova-desktop $version"*) ;;
+            *)
+              echo "::error::--version 输出里没有 Cargo 版本号 $version"
+              exit 1
+              ;;
+          esac
+          rm -rf "$data_dir"
+
+          # (b) 解包后核对包内库闭包：包内二进制在只用包内库时不得有未解析的依赖。
+          rm -rf squashfs-root
+          ./dist/Nova-x86_64.AppImage --appimage-extract
+          ldd_out="$(LD_LIBRARY_PATH="$PWD/squashfs-root/usr/lib" ldd squashfs-root/usr/bin/nova-desktop)"
+          printf '%s\n' "$ldd_out"
+          case "$ldd_out" in
+            *"not found"*)
+              echo "::error::包内二进制有未解析的动态库（见上面的 ldd 输出）"
+              exit 1
+              ;;
+          esac
+
+      # 解包后的二进制里必须含当前 key：沿用 build.sh 的做法，key 只经进程替换喂给
+      # grep（文件描述符），不进 argv、不回显。
+      - name: Verify key in AppImage
+        env:
+          NOVA_TMDB_KEY: ${{ secrets.TMDB_KEY }}
+        shell: bash
+        run: |
+          key="${NOVA_TMDB_KEY:-}"
+          key="${key#"${key%%[![:space:]]*}"}"
+          key="${key%"${key##*[![:space:]]}"}"
+          if ! grep -qF -f <(printf '%s' "$key") squashfs-root/usr/bin/nova-desktop; then
+            echo "::error::解包后的二进制里没有当前的 TMDB_KEY"
+            exit 1
+          fi
+          unset key
+
+      # glibc 下限 + 大小 + sha256 写进 job summary；只写版本号/哈希，不写库名以外的
+      # 构建细节，更不写 key。
+      - name: Report glibc floor and sha256
+        shell: bash
+        run: |
+          glibc_floor="$(
+            for f in squashfs-root/usr/lib/* squashfs-root/usr/bin/*; do
+              objdump -p "$f" 2>/dev/null | grep -o 'GLIBC_[0-9.]*'
+            done | sort -uV | tail -n 1
+          )"
+          glibc_floor="${glibc_floor#GLIBC_}"
+          size="$(stat -c %s dist/Nova-x86_64.AppImage)"
+          (cd dist && sha256sum Nova-x86_64.AppImage > Nova-x86_64.AppImage.sha256)
+          hash="$(awk '{print $1}' dist/Nova-x86_64.AppImage.sha256)"
+          {
+            echo "### Release 自检"
+            echo ""
+            echo "- glibc 下限: ${glibc_floor:-未知}"
+            echo "- AppImage 字节数: $size"
+            echo "- sha256: $hash"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # 只传这两个模式：target/（含明文 key）与 .dev/ 绝不进 artifact。
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Nova-x86_64
+          path: |
+            dist/*.AppImage
+            dist/*.sha256
+          if-no-files-found: error
+
+  # 只在 push `v*` tag 时跑：下载上面的 artifact，用 runner 自带的 gh 建草稿 Release。
+  # 不拿 environment、不接触 key；单独给 write 权限。
+  release:
+    name: draft GitHub Release
+    needs: build
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download AppImage
+        uses: actions/download-artifact@v4
+        with:
+          name: Nova-x86_64
+          path: dist
+
+      - name: Create draft release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" \
+            dist/Nova-x86_64.AppImage \
+            dist/Nova-x86_64.AppImage.sha256 \
+            --repo "$GITHUB_REPOSITORY" \
+            --draft \
+            --verify-tag \
+            --title "Nova $GITHUB_REF_NAME"
