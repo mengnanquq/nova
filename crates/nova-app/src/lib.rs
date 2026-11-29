@@ -61,6 +61,7 @@ pub mod player;
 pub mod print;
 pub mod refresh;
 pub mod scrape;
+pub mod settings;
 pub mod snapshot;
 pub mod status;
 pub mod ui;

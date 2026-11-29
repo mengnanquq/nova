@@ -148,6 +148,10 @@ enum UiMessage {
     ///
     /// 失败时开关回滚到库里的真值，并把原因写进页面的错误区。
     Settings(Box<SettingsOutcome>),
+    /// 设置页保存 / 删除 TMDB key 的**后台结果**（密钥环 + TMDB 缓存清理）。
+    ///
+    /// 与开关写库一样带序号：连点保存 / 删除时旧请求可能后到，落地时按序号丢弃。
+    SettingsKey(Box<SettingsKeyOutcome>),
     /// 详情页刮削纠错的**写库结果**（`db.dismiss` / `db.clear_scrape` 已在后台线程完成）。
     ///
     /// 回主线程后重贴详情（保留选中季），并在「重新自动匹配 / 恢复匹配」时
@@ -182,6 +186,14 @@ struct SettingsOutcome {
     pref_scrape_enabled: bool,
     /// 失败文案；`None` 表示成功。
     error: Option<String>,
+}
+
+/// 设置页保存 / 删除 TMDB key 的后台结果（见 [`UiMessage::SettingsKey`]）。
+struct SettingsKeyOutcome {
+    /// 发起这次操作时的序号（[`Local::begin_key_write`]）。
+    write_seq: u64,
+    /// 密钥环 / 缓存清理的结果（明文只在 `outcome.key` 里，`Debug` 脱敏）。
+    outcome: crate::settings::KeyOutcome,
 }
 
 /// 挂起的一次窗口自截。
@@ -328,6 +340,8 @@ pub(crate) struct Shell {
     scrape_inflight: Arc<Mutex<HashSet<String>>>,
     /// 设置页的内联错误（写库失败时回滚开关并显示；下次成功 / 打开设置页时清空）。
     settings_error: RefCell<Option<String>>,
+    /// 设置页 key 区的错误（写密钥环失败 / 形状不合法；同样在打开设置页时清空）。
+    settings_key_error: RefCell<Option<String>>,
     /// 测试：替换退出播放后回拉观看状态用的 provider（生产走 `Local` 的 provider）。
     ///
     /// 回拉要求“`Exit` 已确认送达”，顺序与失败分支都要能用假 provider 断言，
@@ -476,6 +490,7 @@ pub fn run_window(
         slowfill_pending: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         scrape_inflight: Arc::new(Mutex::new(HashSet::new())),
         settings_error: RefCell::new(None),
+        settings_key_error: RefCell::new(None),
         #[cfg(test)]
         refetch_provider: RefCell::new(None),
     });
@@ -1395,20 +1410,10 @@ impl Shell {
                         "audio_track": selected_track_probe(&view.audio_tracks),
                         "subtitle_track": selected_track_probe(&view.subtitle_tracks),
                     })),
-                    // 设置页（S4a）：开关的两个口径 + 调试覆盖 + key 占位 +
-                    // 焦点槽（下标 + 控件 id）+ 错误文案。**永不输出 key 本身**
-                    // （S4b 接密钥环后也只报 `tmdb_key_set`）。
-                    "settings": serde_json::json!({
-                        "scrape_enabled": shell.local.scrape_enabled(),
-                        "pref_scrape_enabled": shell.local.pref_scrape_enabled(),
-                        "override": shell.local.scrape_override(),
-                        "tmdb_key_set": false,
-                        "focus": {
-                            "index": ui.get_settings_focus(),
-                            "target": settings_focus_target(ui.get_settings_focus()),
-                        },
-                        "error": shell.settings_error.borrow().clone(),
-                    }),
+                    // 设置页：开关的两个口径 + 调试覆盖 + TMDB key 状态 + 凭证后端 +
+                    // 许可链接 + 焦点槽（下标 + 控件 id）+ 错误文案。**永不输出 key
+                    // 本身**：只有 `tmdb_key_set`（`settings::debug_json` 只给这些字段）。
+                    "settings": settings_debug_json(shell, ui),
                     // 「添加服务器」对话框：密码只给长度，不回显明文。
                     "dialog": dialog_probe(
                         ui.get_add_server_open(),
@@ -1791,6 +1796,7 @@ impl Shell {
             slowfill_pending: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             scrape_inflight: Arc::new(Mutex::new(HashSet::new())),
             settings_error: RefCell::new(None),
+            settings_key_error: RefCell::new(None),
             #[cfg(test)]
             refetch_provider: RefCell::new(None),
         }
@@ -3298,18 +3304,140 @@ impl Shell {
 
     /// 设置页视图落地（nova-ui 已经压好路由并切页）。
     ///
-    /// 进设置页先清掉上一次的错误：它描述的是上一次写库尝试。
+    /// 进设置页先清掉上一次的错误：它们描述的是上一次写库 / 写密钥环尝试。
     fn open_settings(&self) {
         *self.settings_error.borrow_mut() = None;
+        *self.settings_key_error.borrow_mut() = None;
+        self.repaste_settings();
+    }
+
+    /// 当前设置页视图（`local` 的开关 / key 口径 + 本层持有的错误文案）。
+    fn settings_view(&self) -> SettingsView {
+        let mut view = self.local.settings_view();
+        view.error = self.settings_error.borrow().clone();
+        view.key_error = self.settings_key_error.borrow().clone();
+        view
+    }
+
+    /// 重贴设置页视图（错误文案 / key 状态变化后调）。
+    fn repaste_settings(&self) {
         let view = self.settings_view();
         self.app.set_settings(&view);
     }
 
-    /// 当前设置页视图（`local` 的开关口径 + 本层持有的错误文案）。
-    fn settings_view(&self) -> SettingsView {
-        let mut view = self.local.settings_view();
-        view.error = self.settings_error.borrow().clone();
-        view
+    /// 保存 TMDB key：形状校验在 UI 线程先做，写密钥环与清缓存都在后台。
+    ///
+    /// 顺序是硬要求：
+    /// 1. 形状不合法 → 一个字节都不写，错误立刻显示（明文不回显、不进日志）；
+    /// 2. 合法 → 取序号、把明文包进 `SecretString`，交给 `spawn_blocking` 写密钥环；
+    ///    换成**不同的** key 时连清 TMDB 刮削行（连同图片文件）；
+    /// 3. 结果经 [`UiMessage::SettingsKey`] 回主线程，按序号落地（见
+    ///    [`Local::apply_key_result`]）。
+    fn save_tmdb_key(&self, raw: &str) {
+        *self.settings_key_error.borrow_mut() = None;
+        if let Err(error) = crate::settings::validate_tmdb_key(raw) {
+            tracing::info!("TMDB key 形状不合法，未写入密钥环");
+            *self.settings_key_error.borrow_mut() = Some(error);
+            self.repaste_settings();
+            return;
+        }
+        let write_seq = self.local.begin_key_write();
+        let previous = self.local.tmdb_key().map(SecretString::new);
+        let secret = SecretString::new(raw.trim());
+        let local = Arc::clone(&self.local);
+        let channel = Arc::clone(&self.channel);
+        let requested = write_seq;
+        self.runtime.spawn(async move {
+            let result = tokio::task::spawn_blocking(move || {
+                // 序号已被更新的请求取代：旧意图作废，不写密钥环。
+                if local.key_write_seq() != requested {
+                    return None;
+                }
+                Some(crate::settings::save_key(
+                    &local.db,
+                    &local.image_cache,
+                    local.credentials.as_ref(),
+                    previous.as_ref(),
+                    secret.expose(),
+                ))
+            })
+            .await;
+            let outcome = match result {
+                Ok(Some(outcome)) => outcome,
+                Ok(None) => return,
+                Err(error) => crate::settings::KeyOutcome {
+                    key: None,
+                    purged_tmdb_rows: 0,
+                    error: Some(format!("保存 key 的后台任务失败：{error}")),
+                },
+            };
+            channel.post(UiMessage::SettingsKey(Box::new(SettingsKeyOutcome {
+                write_seq,
+                outcome,
+            })));
+        });
+    }
+
+    /// 删除 TMDB key：后台删密钥环 + 清 TMDB 缓存，结果同样按序号落地。
+    fn delete_tmdb_key(&self) {
+        *self.settings_key_error.borrow_mut() = None;
+        let write_seq = self.local.begin_key_write();
+        let local = Arc::clone(&self.local);
+        let channel = Arc::clone(&self.channel);
+        let requested = write_seq;
+        self.runtime.spawn(async move {
+            let result = tokio::task::spawn_blocking(move || {
+                if local.key_write_seq() != requested {
+                    return None;
+                }
+                Some(crate::settings::delete_key(
+                    &local.db,
+                    &local.image_cache,
+                    local.credentials.as_ref(),
+                ))
+            })
+            .await;
+            let outcome = match result {
+                Ok(Some(outcome)) => outcome,
+                Ok(None) => return,
+                Err(error) => crate::settings::KeyOutcome {
+                    key: None,
+                    purged_tmdb_rows: 0,
+                    error: Some(format!("删除 key 的后台任务失败：{error}")),
+                },
+            };
+            channel.post(UiMessage::SettingsKey(Box::new(SettingsKeyOutcome {
+                write_seq,
+                outcome,
+            })));
+        });
+    }
+
+    /// 保存 / 删除 key 的后台结果落地：只有最近一次请求算数。
+    ///
+    /// 落地后重贴设置页与「下面那层路由」的数据：删 / 换 key 已经清掉 TMDB 行，
+    /// 详情 / 首页要回到纯服务端内容；重贴前先解除刮削图片的「已请求」标记
+    /// （同一个图片键之后可能换成服务端图，照 S3b 的 `apply_scrape_action`）。
+    fn apply_key_outcome(&self, write_seq: u64, mut outcome: crate::settings::KeyOutcome) {
+        if !self.local.apply_key_result(write_seq, outcome.key.take()) {
+            tracing::debug!("丢弃过期 / 乱序的 TMDB key 结果");
+            return;
+        }
+        if outcome.purged_tmdb_rows > 0 {
+            tracing::info!(
+                rows = outcome.purged_tmdb_rows,
+                "删 / 换 TMDB key 后已清理刮削缓存"
+            );
+        }
+        *self.settings_key_error.borrow_mut() = outcome.error;
+        self.images.forget(&self.scraped_image_keys());
+        self.repaste_settings();
+        self.refresh_scrape_views();
+    }
+
+    /// 打开一个署名 / 许可链接（https + 白名单由 `settings::open_external` 校验）。
+    fn open_credit(&self, url: &str) {
+        crate::settings::open_external(url);
     }
 
     /// 设置页的刮削开关：**运行值立刻生效**，写库在后台。
@@ -3404,8 +3532,9 @@ impl Shell {
                     .and_then(|series| series.selected.clone());
                 self.show_cached_detail(&item_id, season.as_deref());
             }
-            // 播放页没有缓存视图可重贴（S4b 才需要处理 key 变更后的播放页）；
-            // 设置页自己的视图由 `set_settings` 贴。
+            // 播放页没有缓存视图可重贴：会话已经拿到的直链 / 片源不受刮削缓存
+            // 清理影响（删 / 换 key 只影响之后打开详情的显示）。设置页自己的视图由
+            // `set_settings` 贴。
             Some(Route::Player { .. }) | Some(Route::Settings) => {}
         }
     }
@@ -3694,6 +3823,32 @@ fn install_callbacks(shell: &Rc<Shell>) {
         });
     }
     {
+        // 设置页「保存」：明文只经这一次调用（nova-ui 随后立刻清空输入框）。
+        let weak = Rc::downgrade(shell);
+        shell.app.on_settings_key_save(move |text| {
+            if let Some(shell) = weak.upgrade() {
+                shell.save_tmdb_key(text);
+            }
+        });
+    }
+    {
+        let weak = Rc::downgrade(shell);
+        shell.app.on_settings_key_delete(move || {
+            if let Some(shell) = weak.upgrade() {
+                shell.delete_tmdb_key();
+            }
+        });
+    }
+    {
+        // 署名 / 许可链接：白名单与 https 校验在 `settings::open_external` 里。
+        let weak = Rc::downgrade(shell);
+        shell.app.on_credit_open(move |url| {
+            if let Some(shell) = weak.upgrade() {
+                shell.open_credit(url);
+            }
+        });
+    }
+    {
         // 提交：把表单交给后台连接流程；密码立即包进 SecretString。
         let weak = Rc::downgrade(shell);
         shell
@@ -3869,13 +4024,43 @@ fn page_name(page: nova_ui::Page) -> &'static str {
 
 /// 设置页焦点槽 → 控件 id（`view.settings.focus` 用；越界返回 `null`）。
 ///
-/// 槽位与 `SettingsView::focus_rows` 同口径：0 = 刮削开关、1 = 返回。
+/// 槽位与 `SettingsView::focus_rows` 同口径（固定编号）：
+/// `0` 刮削开关、`1` Key 输入框、`2` 保存、`3` 删除 key、`4` 返回。
 fn settings_focus_target(index: i32) -> Option<&'static str> {
     match index {
         0 => Some("settings.scrape.toggle"),
-        1 => Some("settings.back"),
+        1 => Some("settings.key.input"),
+        2 => Some("settings.key.save"),
+        3 => Some("settings.key.delete"),
+        4 => Some("settings.back"),
         _ => None,
     }
+}
+
+/// 设置页的调试快照：`settings::debug_json`（本地事实）+ 焦点槽 + 错误文案。
+///
+/// 两段错误分开给：`error` 是开关写库的，`key_error` 是保存 / 删除 key 的。
+fn settings_debug_json(shell: &Shell, ui: &nova_ui::AppWindow) -> serde_json::Value {
+    let mut json = crate::settings::debug_json(&shell.local);
+    let index = ui.get_settings_focus();
+    if let Some(object) = json.as_object_mut() {
+        object.insert(
+            "focus".to_string(),
+            serde_json::json!({
+                "index": index,
+                "target": settings_focus_target(index),
+            }),
+        );
+        object.insert(
+            "error".to_string(),
+            serde_json::json!(shell.settings_error.borrow().clone()),
+        );
+        object.insert(
+            "key_error".to_string(),
+            serde_json::json!(shell.settings_key_error.borrow().clone()),
+        );
+    }
+    json
 }
 
 /// 一个目标 → 调试回信里的 JSON（字段名与任务书一致：`w` / `h`）。
@@ -4150,6 +4335,9 @@ fn apply_message(message: UiMessage) {
         } => shell.apply_scrape(generation, item_id),
         UiMessage::SlowFill => shell.slowfill_visible(),
         UiMessage::Settings(outcome) => shell.apply_settings(*outcome),
+        UiMessage::SettingsKey(outcome) => {
+            shell.apply_key_outcome(outcome.write_seq, outcome.outcome);
+        }
         UiMessage::ScrapeAction {
             generation,
             item_id,

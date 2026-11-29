@@ -1,13 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Nova contributors
 
-//! 设置页（S4a：骨架 + 客户端刮削开关）。
+//! 设置页：客户端刮削开关、TMDB API Key、来源与许可。
 //!
-//! 这一片只放**真的有作用**的控件：返回、刮削开关、说明文字与错误区。
-//! TMDB key 输入与来源许可（含 logo / 条款原文）属于 S4b，这里不留占位控件。
+//! 这一页只放**真的有作用**的控件：返回、刮削开关、Key 输入框与保存 / 删除、
+//! 说明文字、来源许可链接与错误区。写给谁、写到哪里都在 `nova-app`（写库、
+//! 写密钥环、清缓存、打开外部链接）；这里只摆放与焦点。
+//!
+//! 焦点槽（与 `SettingsView::slot_present` 同口径）：`0` 开关、`1` Key 输入框、
+//! `2` 保存（有输入才有）、`3` 删除 key（已保存才有）、`4` 返回（栈不止一层才有）。
 
 import { Theme } from "theme.slint";
-import { TabData, Target, TargetBus } from "models.slint";
+import { CreditLineData, TabData, Target, TargetBus } from "models.slint";
 import { Navbar } from "navbar.slint";
 import { FocusRing } from "focus_ring.slint";
 
@@ -18,11 +22,20 @@ export component SettingsPage inherits Rectangle {
     in property <bool> scrape-enabled: false;
     // 调试通道的覆盖开关（只写内存、仅本次运行）：打开时显示一行只读说明。
     in property <bool> override-enabled: false;
-    // 内联错误（写库失败时开关回滚到真实值，并把原因写在这里）。
+    // 开关写库失败时回滚到真实值，并把原因写在这里。
     in property <string> error: "";
+    // ---- TMDB key ----
+    // 输入框内容：**明文只活在这一次输入里**，保存后上层立刻清空。
+    in-out property <string> key-text: "";
+    in property <bool> tmdb-key-set: false;
+    in property <string> key-status: "";
+    in property <string> key-error: "";
+    in property <string> tmdb-notice: "";
+    // ---- 数据来源与许可 ----
+    in property <[CreditLineData]> credits;
     // 返回按钮只在导航栈不止一层时实例化。
     in property <bool> back-available: false;
-    // 键盘焦点（0 = 开关、1 = 返回）与 chrome 层状态。
+    // 键盘焦点与 chrome 层状态。
     in property <bool> nav-active: false;
     in property <bool> content-focused: true;
     in property <int> nav-focus: -1;
@@ -31,9 +44,26 @@ export component SettingsPage inherits Rectangle {
     callback back();
     callback toggle();
     callback tab-activated(string);
+    // 保存 / 删除 key（明文只经这条回调出去一次）。
+    callback key-save(string);
+    callback key-delete();
+    // 输入框里按 Esc / 方向键：把焦点还给全局键盘层。
+    callback key-blur();
+    // 输入框里按 ↑ / ↓（`dy` = -1 / 1）：交给 Rust 在焦点槽之间移动。
+    callback key-move(int);
+    // 许可 / 署名链接：点是打开浏览器（白名单在上层）。
+    callback credit-open(string);
+
+    // 焦点槽常量（与 `nova-ui/src/viewmodel/settings.rs` 一致）。
+    property <int> slot-toggle: 0;
+    property <int> slot-key-input: 1;
+    property <int> slot-key-save: 2;
+    property <int> slot-key-delete: 3;
+    property <int> slot-back: 4;
 
     // ---- 调试通道：可交互目标（见 docs/ui-architecture.md）----
-    // 开关是常驻的直接子控件 → 声明式列出；返回按钮是条件子树 → `TargetBus` 登记。
+    // 开关与 Key 输入框是常驻的直接子控件 → 声明式列出；保存 / 删除 / 返回与
+    // 许可链接是条件子树或重复元素 → `TargetBus` 登记。
     out property <[Target]> targets: [
         {
             id: "settings.scrape.toggle",
@@ -43,6 +73,15 @@ export component SettingsPage inherits Rectangle {
             y: toggle-area.absolute-position.y,
             width: toggle-area.width,
             height: toggle-area.height,
+        },
+        {
+            id: "settings.key.input",
+            kind: "input",
+            label: "TMDB API Key",
+            x: key-input.absolute-position.x,
+            y: key-input.absolute-position.y,
+            width: key-input.width,
+            height: key-input.height,
         },
     ];
 
@@ -56,6 +95,12 @@ export component SettingsPage inherits Rectangle {
                 TargetBus.register(target);
             }
         }
+    }
+
+    /// 把键盘焦点交给 Key 输入框（`Enter` 落在槽 `1` 上时由上层调用）。
+    public function focus-key-input() {
+        root.focus-index = 1;
+        key-input.focus();
     }
 
     background: Theme.bg;
@@ -100,7 +145,7 @@ export component SettingsPage inherits Rectangle {
                     back-area := TouchArea {
                         clicked => {
                             // 鼠标点击也算焦点到了这个按钮（与详情页的返回同一口径）。
-                            root.focus-index = 1;
+                            root.focus-index = root.slot-back;
                             root.back();
                         }
                     }
@@ -112,7 +157,7 @@ export component SettingsPage inherits Rectangle {
                         height: parent.height + Theme.focus-offset * 2;
                         ring-radius: Theme.radius-button + Theme.focus-offset;
                         active: root.nav-active && root.content-focused
-                            && root.focus-index == 1;
+                            && root.focus-index == root.slot-back;
                     }
 
                     // 条件子树，自己登记目标（父作用域看不到未实例化的元素名）。
@@ -198,7 +243,7 @@ export component SettingsPage inherits Rectangle {
                             toggle-area := TouchArea {
                                 clicked => {
                                     // 鼠标点击把焦点也带到这里（方向键从这一格继续）。
-                                    root.focus-index = 0;
+                                    root.focus-index = root.slot-toggle;
                                     root.toggle();
                                 }
                             }
@@ -210,7 +255,7 @@ export component SettingsPage inherits Rectangle {
                                 height: parent.height + Theme.focus-offset * 2;
                                 ring-radius: (parent.height + Theme.focus-offset * 2) / 2;
                                 active: root.nav-active && root.content-focused
-                                    && root.focus-index == 0;
+                                    && root.focus-index == root.slot-toggle;
                             }
                         }
                     }
@@ -250,6 +295,231 @@ export component SettingsPage inherits Rectangle {
                 }
             }
 
+            // ---- TMDB API Key ----
+            Rectangle {
+                width: parent.width;
+                height: key-section.preferred-height;
+                background: transparent;
+
+                key-section := VerticalLayout {
+                    width: parent.width;
+                    spacing: Theme.space-3;
+
+                    Text {
+                        text: "TMDB API Key（选填）";
+                        color: Theme.text;
+                        font-family: Theme.font-family;
+                        font-size: Theme.text-h6-size;
+                        font-weight: Theme.text-h6-weight;
+                    }
+
+                    Text {
+                        text: "填了才会用 TMDB 补电影 / 剧集的元数据。支持 v4 读取令牌（`eyJ` 开头）或 v3 api_key（32 位十六进制）。key 只存进系统密钥环，不写进本地数据库。";
+                        color: Theme.text-muted;
+                        font-family: Theme.font-family;
+                        font-size: Theme.font-14;
+                        wrap: word-wrap;
+                    }
+
+                    HorizontalLayout {
+                        spacing: Theme.space-3;
+
+                        // 打码输入框：`input-type: password`（掩码由 Slint 画）。
+                        Rectangle {
+                            height: 36px;
+                            horizontal-stretch: 1;
+                            border-radius: Theme.radius-input;
+                            background: Theme.surface-raised;
+                            border-width: Theme.input-border-width;
+                            border-color: key-input.has-focus ? Theme.accent : Theme.input-border;
+
+                            key-input := TextInput {
+                                x: Theme.space-3;
+                                width: parent.width - Theme.space-3 * 2;
+                                height: parent.height;
+                                text <=> root.key-text;
+                                color: Theme.text;
+                                font-family: Theme.font-family;
+                                font-size: Theme.font-14;
+                                vertical-alignment: center;
+                                single-line: true;
+                                input-type: InputType.password;
+
+                                // 点进 / 用键盘进输入框都算焦点落在槽 `1`。
+                                changed has-focus => {
+                                    if (self.has-focus) {
+                                        root.focus-index = root.slot-key-input;
+                                    }
+                                }
+
+                                accepted => {
+                                    if (root.key-text != "") {
+                                        root.key-save(self.text);
+                                    }
+                                }
+
+                                key-pressed(event) => {
+                                    // Esc：交还焦点（输入框握着键盘时方向键与 Esc
+                                    // 都到不了页面）。
+                                    if (event.text == Key.Escape) {
+                                        key-input.clear-focus();
+                                        root.key-blur();
+                                        return accept;
+                                    }
+                                    // ↑ / ↓：先交还焦点，再按那个方向移动一格。
+                                    if (event.text == Key.UpArrow) {
+                                        key-input.clear-focus();
+                                        root.key-blur();
+                                        root.key-move(-1);
+                                        return accept;
+                                    }
+                                    if (event.text == Key.DownArrow) {
+                                        key-input.clear-focus();
+                                        root.key-blur();
+                                        root.key-move(1);
+                                        return accept;
+                                    }
+                                    return reject;
+                                }
+                            }
+
+                            FocusRing {
+                                x: -Theme.focus-offset;
+                                y: -Theme.focus-offset;
+                                width: parent.width + Theme.focus-offset * 2;
+                                height: parent.height + Theme.focus-offset * 2;
+                                ring-radius: Theme.radius-input + Theme.focus-offset;
+                                active: root.nav-active && root.content-focused
+                                    && root.focus-index == root.slot-key-input
+                                    && !key-input.has-focus;
+                            }
+                        }
+
+                        // 「保存」只在输入框非空时出现（空输入没有可保存的东西）。
+                        if (root.key-text != "") : Rectangle {
+                            width: save-label.preferred-width + Theme.space-5;
+                            height: 36px;
+                            border-radius: Theme.radius-button;
+                            background: Theme.btn-secondary-bg;
+
+                            save-label := Text {
+                                width: parent.width;
+                                height: parent.height;
+                                text: "保存";
+                                color: Theme.text;
+                                font-family: Theme.font-family;
+                                font-size: Theme.font-14;
+                                font-weight: Theme.weight-medium;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+
+                            save-area := TouchArea {
+                                clicked => {
+                                    root.focus-index = root.slot-key-save;
+                                    root.key-save(root.key-text);
+                                }
+                            }
+
+                            FocusRing {
+                                x: -Theme.focus-offset;
+                                y: -Theme.focus-offset;
+                                width: parent.width + Theme.focus-offset * 2;
+                                height: parent.height + Theme.focus-offset * 2;
+                                ring-radius: Theme.radius-button + Theme.focus-offset;
+                                active: root.nav-active && root.content-focused
+                                    && root.focus-index == root.slot-key-save;
+                            }
+
+                            property <int> target-gen: TargetBus.gen;
+                            changed target-gen => {
+                                if (root.visible) {
+                                    TargetBus.register({
+                                        id: "settings.key.save",
+                                        kind: "button",
+                                        label: "保存",
+                                        x: save-area.absolute-position.x,
+                                        y: save-area.absolute-position.y,
+                                        width: save-area.width,
+                                        height: save-area.height,
+                                    });
+                                }
+                            }
+                        }
+
+                        // 「删除 key」只在已经存了 key 时出现。
+                        if (root.tmdb-key-set) : Rectangle {
+                            width: delete-label.preferred-width + Theme.space-5;
+                            height: 36px;
+                            border-radius: Theme.radius-button;
+                            background: Theme.btn-secondary-bg;
+
+                            delete-label := Text {
+                                width: parent.width;
+                                height: parent.height;
+                                text: "删除 key";
+                                color: Theme.text;
+                                font-family: Theme.font-family;
+                                font-size: Theme.font-14;
+                                font-weight: Theme.weight-medium;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+
+                            delete-area := TouchArea {
+                                clicked => {
+                                    root.focus-index = root.slot-key-delete;
+                                    root.key-delete();
+                                }
+                            }
+
+                            FocusRing {
+                                x: -Theme.focus-offset;
+                                y: -Theme.focus-offset;
+                                width: parent.width + Theme.focus-offset * 2;
+                                height: parent.height + Theme.focus-offset * 2;
+                                ring-radius: Theme.radius-button + Theme.focus-offset;
+                                active: root.nav-active && root.content-focused
+                                    && root.focus-index == root.slot-key-delete;
+                            }
+
+                            property <int> target-gen: TargetBus.gen;
+                            changed target-gen => {
+                                if (root.visible) {
+                                    TargetBus.register({
+                                        id: "settings.key.delete",
+                                        kind: "button",
+                                        label: "删除 key",
+                                        x: delete-area.absolute-position.x,
+                                        y: delete-area.absolute-position.y,
+                                        width: delete-area.width,
+                                        height: delete-area.height,
+                                    });
+                                }
+                            }
+                        }
+                    }
+
+                    // 状态行：未设置 / 已保存 / 本次运行内有效（凭证后端退化时写明）。
+                    Text {
+                        text: root.key-status;
+                        color: Theme.text-muted;
+                        font-family: Theme.font-family;
+                        font-size: Theme.font-12;
+                        wrap: word-wrap;
+                    }
+
+                    if (root.key-error != "") :
+                        Text {
+                            text: root.key-error;
+                            color: Theme.danger;
+                            font-family: Theme.font-family;
+                            font-size: Theme.font-14;
+                            wrap: word-wrap;
+                        }
+                }
+            }
+
             // ---- 隐私 ----
             Rectangle {
                 width: parent.width;
@@ -275,6 +545,92 @@ export component SettingsPage inherits Rectangle {
                         font-size: Theme.font-14;
                         wrap: word-wrap;
                     }
+                }
+            }
+
+            // ---- 数据来源与许可 ----
+            Rectangle {
+                width: parent.width;
+                height: licenses.preferred-height;
+                background: transparent;
+
+                licenses := VerticalLayout {
+                    width: parent.width;
+                    spacing: Theme.space-3;
+
+                    Text {
+                        text: "数据来源与许可";
+                        color: Theme.text;
+                        font-family: Theme.font-family;
+                        font-size: Theme.text-h6-size;
+                        font-weight: Theme.text-h6-weight;
+                    }
+
+                    // TMDB 官方 logo（`ui/assets/tmdb-logo.svg`，原样嵌入、不改色不裁切）。
+                    // 高 18px、最宽 130px：比顶栏的 NOVA 字标（20px bold）更不显眼。
+                    // 文件级许可说明见 `ui/assets/tmdb-logo.NOTICE`。
+                    Image {
+                        width: 130px;
+                        height: 18px;
+                        image-fit: contain;
+                        source: @image-url("assets/tmdb-logo.svg");
+                    }
+
+                    // 每一行来源 / 许可都是可点击的链接（目标 `settings.credit.N`）：
+                    // 拉起浏览器，白名单与 https 校验在上层（`nova-app`）。
+                    for credit[i] in root.credits : Rectangle {
+                        width: parent.width;
+                        height: credit-text.preferred-height;
+                        background: transparent;
+
+                        credit-text := Text {
+                            width: parent.width;
+                            text: credit.text;
+                            color: Theme.text-muted;
+                            font-family: Theme.font-family;
+                            font-size: Theme.font-12;
+                            wrap: word-wrap;
+                        }
+
+                        if (credit.url != "") : Rectangle {
+                            width: parent.width;
+                            height: parent.height;
+                            background: transparent;
+
+                            credit-area := TouchArea {
+                                clicked => {
+                                    root.credit-open(credit.url);
+                                }
+                            }
+
+                            // 重复元素：只能自己登记目标（数组无法在父组件里拼接）。
+                            property <int> target-gen: TargetBus.gen;
+                            changed target-gen => {
+                                if (root.visible) {
+                                    TargetBus.register({
+                                        id: "settings.credit." + i,
+                                        kind: "button",
+                                        label: credit.text,
+                                        x: credit-area.absolute-position.x,
+                                        y: credit-area.absolute-position.y,
+                                        width: credit-area.width,
+                                        height: credit-area.height,
+                                    });
+                                }
+                            }
+                        }
+                    }
+
+                    // TMDB 条款要求的 notice（现行原文，方括号已换成 `application`）。
+                    if (root.tmdb-notice != "") :
+                        Text {
+                            width: parent.width;
+                            text: root.tmdb-notice;
+                            color: Theme.text-faint;
+                            font-family: Theme.font-family;
+                            font-size: Theme.font-12;
+                            wrap: word-wrap;
+                        }
                 }
             }
         }

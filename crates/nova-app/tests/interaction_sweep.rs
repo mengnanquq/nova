@@ -1125,19 +1125,28 @@ fn sweep_keeps_the_dialog_closed_when_it_started_closed() {
     );
 }
 
-/// §9-17：设置页的 sweep 覆盖入口与返回按钮，**跳过**写偏好的开关。
+/// §9-17：设置页的 sweep 覆盖入口、返回按钮与许可链接，**跳过三个写操作**
+/// （刮削开关写偏好，保存 / 删除 key 写密钥环 + 删 TMDB 缓存）。
 ///
-/// 开关会写 `prefs.scrape_enabled`，恢复器撤不回来（与 `dialog.connect` /
-/// `detail.scrape.*` 同类），所以它在 `SWEEP_NEVER_CLICK` 里：结果里标 `skipped`，
-/// 不判 dead。返回按钮与顶栏标签照常扫，扫完必须回到设置页。
+/// 这三条恢复器都撤不回来（与 `dialog.connect` / `detail.scrape.*` 同类），
+/// 所以它们在 `SWEEP_NEVER_CLICK` 里：结果里标 `skipped`，不判 dead；许可链接按
+/// 前缀跳过（会拉起浏览器）。返回按钮与顶栏标签照常扫，扫完必须回到设置页。
 #[test]
-fn settings_page_sweep_skips_the_pref_writing_targets() {
+fn settings_page_sweep_skips_the_three_writing_targets() {
     let dir = tempfile::tempdir().expect("临时目录");
     let local = seeded_local(dir.path());
     let app = build_app(&local, Page::Home, 0.88);
     // 走真实的导航入口：栈变成「首页 → 设置」，返回按钮这才存在。
     app.open_settings();
     i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(200));
+
+    // 造出「保存」/「删除 key」两个条件目标：已保存 key + 输入框里有待保存的内容。
+    let mut view = app.settings_view();
+    view.tmdb_key_set = true;
+    app.set_settings(&view);
+    app.ui()
+        .set_settings_key_text("0123456789abcdef0123456789abcdef".into());
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(120));
 
     let scan = scan(&app);
     assert_eq!(scan.page, "settings");
@@ -1152,9 +1161,27 @@ fn settings_page_sweep_skips_the_pref_writing_targets() {
         "返回按钮必须在清单里：{:?}",
         scan.ids
     );
+    for id in [
+        "settings.scrape.toggle",
+        "settings.key.save",
+        "settings.key.delete",
+    ] {
+        assert!(
+            scan.ids.iter().any(|target| target == id),
+            "{id} 必须在清单里：{:?}",
+            scan.ids
+        );
+        assert!(
+            scan.skipped.iter().any(|target| target == id),
+            "{id} 会写偏好 / 写密钥环，必须跳过点击：{:?}",
+            scan.skipped
+        );
+    }
     assert!(
-        scan.skipped.iter().any(|id| id == "settings.scrape.toggle"),
-        "写偏好的开关必须跳过点击：{:?}",
+        scan.skipped
+            .iter()
+            .any(|id| id.starts_with("settings.credit.")),
+        "许可链接会拉起浏览器，必须跳过点击：{:?}",
         scan.skipped
     );
     assert!(

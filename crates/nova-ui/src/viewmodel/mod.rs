@@ -41,7 +41,10 @@ pub use player::{
     AUTO_HIDE_DELAY, PlayerView, TimeMode, TrackItem, VOLUME_HINT_DURATION, VOLUME_STEP, clock_text,
 };
 pub use search::{SearchState, SearchView};
-pub use settings::{SLOT_BACK, SLOT_SCRAPE_TOGGLE, SettingsView};
+pub use settings::{
+    CreditLink, SLOT_BACK, SLOT_KEY_DELETE, SLOT_KEY_INPUT, SLOT_KEY_SAVE, SLOT_SCRAPE_TOGGLE,
+    SettingsView, credit_links,
+};
 pub use targets::{TARGET_KINDS, TargetInfo};
 
 /// 阶段 3 的旧名字，保留给 `nova-app` 的存量调用点。

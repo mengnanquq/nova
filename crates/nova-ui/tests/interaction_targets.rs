@@ -63,7 +63,7 @@ struct Case {
 
 /// 所有 `TouchArea` 的登记表。新增控件必须在这里留一行。
 const TOUCH_AREAS: &[Case] = &[
-    // ---- 设置页（S4a）----
+    // ---- 设置页 ----
     Case {
         file: "settings.slint",
         component: "SettingsPage",
@@ -77,6 +77,30 @@ const TOUCH_AREAS: &[Case] = &[
         entry: "back-area",
         pages: &["settings"],
         coverage: Coverage::Targets(&["settings.back"]),
+    },
+    // 「保存」/「删除 key」只在条件子树里实例化（有输入 / 已保存 key），
+    // 由 `settings-key` 场景断言（见 `settings_key_and_credit_targets_are_registered`）。
+    Case {
+        file: "settings.slint",
+        component: "SettingsPage",
+        entry: "save-area",
+        pages: &["settings-key"],
+        coverage: Coverage::Targets(&["settings.key.save"]),
+    },
+    Case {
+        file: "settings.slint",
+        component: "SettingsPage",
+        entry: "delete-area",
+        pages: &["settings-key"],
+        coverage: Coverage::Targets(&["settings.key.delete"]),
+    },
+    // 来源许可：重复元素，每行一个 `settings.credit.N`。
+    Case {
+        file: "settings.slint",
+        component: "SettingsPage",
+        entry: "credit-area",
+        pages: &["settings-key"],
+        coverage: Coverage::AnyPrefix(&["settings.credit."]),
     },
     // ---- 空态 ----
     Case {
@@ -307,6 +331,14 @@ const TOUCH_AREAS: &[Case] = &[
         entry: "episode-area",
         pages: &["detail-episodes"],
         coverage: Coverage::AnyPrefix(&["detail.episode."]),
+    },
+    // 署名行里的来源页链接（S4b）：只有带 `url` 的行才实例化 TouchArea。
+    Case {
+        file: "detail.slint",
+        component: "DetailPage",
+        entry: "credit-area",
+        pages: &["detail-scrape"],
+        coverage: Coverage::AnyPrefix(&["detail.credit."]),
     },
     // 刮削纠错（S3b）：两个按钮都只在「有刮削内容 / 已解除匹配」时实例化，
     // 所以用单独的场景（`detail-scrape` / `detail-scrape-dismissed`）。
@@ -1208,7 +1240,10 @@ fn detail_scrape_buttons_follow_the_view_model() {
     let app = window();
     install_backdrops(&app, &["dune"]);
     let mut view = detail_view();
-    view.credit_lines = vec!["简介：TVmaze".to_string()];
+    view.credit_lines = vec![nova_ui::CreditLink::new(
+        "简介：TVmaze",
+        "https://www.tvmaze.com/shows/18",
+    )];
     view.show_unmatch = true;
     view.show_rematch = true;
     app.set_detail(&view);
@@ -1660,8 +1695,10 @@ fn a_vanished_conditional_target_is_gone_after_one_refresh() {
     );
 }
 
-/// 设置页（S4a）：目标清单可点、`TouchArea` 登记完整；设置页不给自己挂入口，
-/// 也没有 S4b 才有的 key 输入框（界面上不能有没有功能的控件）。
+/// 设置页：目标清单可点、`TouchArea` 登记完整；设置页不给自己挂入口。
+///
+/// key 输入框常驻；「保存」/「删除 key」是条件子树（有输入 / 已保存才实例化），
+/// 许可链接是重复元素——它们不在这里断言，见 `settings_page.rs` 的对应用例。
 #[test]
 fn settings_page_has_its_controls_registered() {
     let app = window();
@@ -1682,7 +1719,47 @@ fn settings_page_has_its_controls_registered() {
         "设置页顶栏不该有「设置」入口（清单：{ids:?}）"
     );
     assert!(
-        !ids.iter().any(|id| id.starts_with("settings.key.")),
-        "S4a 不放 key 控件（清单：{ids:?}）"
+        ids.contains("settings.key.input"),
+        "缺少 TMDB key 输入框（清单：{ids:?}）"
+    );
+}
+
+/// 设置页的 key 区与来源许可（S4b）：有输入时「保存」、已保存 key 时「删除 key」
+/// 与每一行许可链接都会登记成目标，矩形可点、id 唯一。
+#[test]
+fn settings_key_and_credit_targets_are_registered() {
+    let app = window();
+    app.set_home(&home_filled());
+    app.show_home();
+    app.open_settings();
+    app.ui().show().expect("显示窗口");
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(1200));
+
+    // 模拟「已保存 key + 输入框里有待保存的内容」。
+    let mut view = app.settings_view();
+    view.tmdb_key_set = true;
+    app.set_settings(&view);
+    app.ui()
+        .set_settings_key_text("0123456789abcdef0123456789abcdef".into());
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(120));
+
+    let targets = settle(&app, 80);
+    assert_invariants("settings-key", &targets);
+    assert_coverage("settings-key", &targets);
+    let ids: BTreeSet<&str> = targets.iter().map(|target| target.id.as_str()).collect();
+    for id in [
+        "settings.key.input",
+        "settings.key.save",
+        "settings.key.delete",
+        "settings.credit.0",
+    ] {
+        assert!(ids.contains(id), "缺少目标 {id}（清单：{ids:?}）");
+    }
+    // 输入的明文不能出现在目标的 label 里（那是界面上看得见的文字，这里只有按钮名）。
+    assert!(
+        !targets
+            .iter()
+            .any(|target| target.label.contains("0123456789abcdef")),
+        "目标 label 不能带出 key 明文"
     );
 }

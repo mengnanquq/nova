@@ -81,11 +81,22 @@ fn click(app: &App, x: f32, y: f32) {
     i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(40));
 }
 
+/// 界面上那几行署名的文字（`CreditLineData.text`）。
 fn credit_lines(app: &App) -> Vec<String> {
     let model = app.ui().get_detail().credit_lines;
     (0..model.row_count())
         .filter_map(|index| model.row_data(index))
-        .map(|line| line.to_string())
+        .map(|line| line.text.to_string())
+        .collect()
+}
+
+/// 可点击的那些署名行（`url` 非空）的 (文字, 链接)。
+fn credit_links(app: &App) -> Vec<(String, String)> {
+    let model = app.ui().get_detail().credit_lines;
+    (0..model.row_count())
+        .filter_map(|index| model.row_data(index))
+        .filter(|line| !line.url.is_empty())
+        .map(|line| (line.text.to_string(), line.url.to_string()))
         .collect()
 }
 
@@ -96,19 +107,28 @@ fn scraped_movie() -> DetailView {
     view.overview = Some("保罗·厄崔迪走上复仇之路。".to_string());
     view.play_label = "播放".to_string();
     view.credit_lines = vec![
-        "简介：维基百科（CC BY-SA 4.0）".to_string(),
-        "图片：TVmaze".to_string(),
-        "This product uses the TMDB API but is not endorsed or certified by TMDB.".to_string(),
+        nova_ui::CreditLink::new(
+            "简介：维基百科（CC BY-SA 4.0）",
+            "https://zh.wikipedia.org/wiki/沙丘",
+        ),
+        nova_ui::CreditLink::new("图片：TVmaze", "https://www.tvmaze.com/shows/18"),
+        nova_ui::CreditLink::new(
+            "This application uses TMDB and the TMDB APIs but is not endorsed, certified, or otherwise approved by TMDB.",
+            "",
+        ),
     ];
     view.show_unmatch = true;
     view.show_rematch = true;
     view
 }
 
-/// 新功能测试：署名逐行渲染（每条一行，末尾是 TMDB notice），且**不可点击**——
-/// 它不该出现在可交互目标清单里（程序没有打开外部链接的能力）。
+/// 新功能测试：署名逐行渲染（每条一行，末尾是 TMDB notice）；**有来源页的行**
+/// 可点击并登记成 `detail.credit.N`，notice 行（没有 url）不可点击。
+///
+/// 点击会拉起浏览器，所以这个目标在 `SWEEP_NEVER_CLICK_PREFIXES` 里；
+/// 这里只断言回调拿到的 URL（CI 不真的开浏览器）。
 #[test]
-fn credits_render_one_line_each_and_are_not_clickable() {
+fn credits_render_one_line_each_and_only_link_the_rows_with_a_page() {
     let app = window();
     show(&app, &scraped_movie(), "dune");
     settle(&app);
@@ -118,14 +138,52 @@ fn credits_render_one_line_each_and_are_not_clickable() {
         vec![
             "简介：维基百科（CC BY-SA 4.0）",
             "图片：TVmaze",
-            "This product uses the TMDB API but is not endorsed or certified by TMDB.",
+            "This application uses TMDB and the TMDB APIs but is not endorsed, certified, or otherwise approved by TMDB.",
         ],
         "署名必须按视图模型逐行渲染（最后一行是 TMDB notice）"
     );
+    assert_eq!(
+        credit_links(&app),
+        vec![
+            (
+                "简介：维基百科（CC BY-SA 4.0）".to_string(),
+                "https://zh.wikipedia.org/wiki/沙丘".to_string()
+            ),
+            (
+                "图片：TVmaze".to_string(),
+                "https://www.tvmaze.com/shows/18".to_string()
+            ),
+        ],
+        "只有带来源页的行才有链接"
+    );
+
     let ids: Vec<String> = app.targets().into_iter().map(|target| target.id).collect();
     assert!(
-        !ids.iter().any(|id| id.starts_with("detail.credit")),
-        "署名文字不可点击，不能登记成交互目标：{ids:?}"
+        ids.iter().any(|id| id == "detail.credit.0"),
+        "有来源页的署名行必须登记成可点目标：{ids:?}"
+    );
+    assert!(
+        ids.iter().any(|id| id == "detail.credit.1"),
+        "第二行（TVmaze）也要可点：{ids:?}"
+    );
+    assert!(
+        !ids.iter().any(|id| id == "detail.credit.2"),
+        "TMDB notice 行没有 url，不该登记成目标：{ids:?}"
+    );
+
+    // 点第一行：回调拿到的是那个 URL（测试只记录，不打开浏览器）。
+    let opened = Rc::new(RefCell::new(Vec::<String>::new()));
+    let sink = Rc::clone(&opened);
+    app.on_credit_open(move |url| sink.borrow_mut().push(url.to_string()));
+    let target = app.target("detail.credit.0").expect("第一行可点");
+    click(
+        &app,
+        target.x + target.width / 2.0,
+        target.y + target.height / 2.0,
+    );
+    assert_eq!(
+        opened.borrow().as_slice(),
+        ["https://zh.wikipedia.org/wiki/沙丘"]
     );
 }
 
@@ -242,7 +300,10 @@ fn arrows_reach_the_scrape_buttons_and_enter_activates_them() {
     let mut view = series_detail_view();
     view.playable = true;
     view.play_target = Some("s1-1-1".to_string());
-    view.credit_lines = vec!["简介：TVmaze".to_string()];
+    view.credit_lines = vec![nova_ui::CreditLink::new(
+        "简介：TVmaze",
+        "https://www.tvmaze.com/shows/18",
+    )];
     view.show_unmatch = true;
     view.show_rematch = true;
     show(&app, &view, "s1");
@@ -350,7 +411,10 @@ fn repasting_after_rematch_keeps_focus_on_the_hero_row_and_enter_does_not_play()
     let app = window();
     let mut view = series_detail_view();
     view.playable = false;
-    view.credit_lines = vec!["简介：TVmaze".to_string()];
+    view.credit_lines = vec![nova_ui::CreditLink::new(
+        "简介：TVmaze",
+        "https://www.tvmaze.com/shows/18",
+    )];
     view.show_unmatch = true;
     view.show_rematch = true;
     show(&app, &view, "s1");
@@ -442,7 +506,10 @@ fn multi_version_row_keeps_the_scrape_slots_after_the_versions() {
     let app = window();
     let mut view = detail_view();
     assert_eq!(view.sources.len(), 3, "前提：多版本");
-    view.credit_lines = vec!["简介：TVmaze".to_string()];
+    view.credit_lines = vec![nova_ui::CreditLink::new(
+        "简介：TVmaze",
+        "https://www.tvmaze.com/shows/18",
+    )];
     view.show_unmatch = true;
     view.show_rematch = true;
     show(&app, &view, "dune");

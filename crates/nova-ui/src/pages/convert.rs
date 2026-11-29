@@ -5,12 +5,12 @@
 
 use crate::pages::assets::ImageStore;
 use crate::viewmodel::{
-    CardView, DetailView, EpisodeRow, HomeView, LibraryTab, LibraryView, PlayerView, SearchView,
-    SeasonRow, SourceOption, TrackItem,
+    CardView, CreditLink, DetailView, EpisodeRow, HomeView, LibraryTab, LibraryView, PlayerView,
+    SearchView, SeasonRow, SourceOption, TrackItem,
 };
 use crate::{
-    CardData, DetailData, EpisodeData, HomeData, LibraryData, PlayerData, RowData, SearchData,
-    SeasonData, SourceData, TabData, TrackData,
+    CardData, CreditLineData, DetailData, EpisodeData, HomeData, LibraryData, PlayerData, RowData,
+    SearchData, SeasonData, SourceData, TabData, TrackData,
 };
 use slint::Model as _;
 
@@ -18,7 +18,7 @@ fn image_or_empty(images: &ImageStore, key: &crate::viewmodel::ImageKey) -> slin
     images.get(key)
 }
 
-fn model<T: Clone + 'static>(items: Vec<T>) -> slint::ModelRc<T> {
+pub(crate) fn model<T: Clone + 'static>(items: Vec<T>) -> slint::ModelRc<T> {
     slint::ModelRc::new(slint::VecModel::from(items))
 }
 
@@ -329,12 +329,7 @@ pub fn detail_data(view: &DetailView, images: &ImageStore) -> DetailData {
         ),
         // 刮削（S3b）：署名逐行、纠错按钮的存在与**焦点槽下标**都由视图模型决定；
         // 界面只渲染与比较（`unmatch-index == -1` 表示按钮不存在）。
-        credit_lines: model(
-            view.credit_lines
-                .iter()
-                .map(|line| line.as_str().into())
-                .collect(),
-        ),
+        credit_lines: model(view.credit_lines.iter().map(credit_line_data).collect()),
         show_unmatch: view.show_unmatch,
         show_rematch: view.show_rematch,
         rematch_label: view.rematch_label.clone().into(),
@@ -347,6 +342,14 @@ pub fn detail_data(view: &DetailView, images: &ImageStore) -> DetailData {
 /// 焦点槽下标 → Slint（`-1` = 那个控件不存在）。
 fn index_or_absent(index: Option<usize>) -> i32 {
     index.map_or(-1, |index| index as i32)
+}
+
+/// 一行署名 / 许可 → Slint（`url` 为空串 = 不可点击的纯文字行）。
+pub fn credit_line_data(credit: &CreditLink) -> CreditLineData {
+    CreditLineData {
+        text: credit.text.clone().into(),
+        url: credit.url.clone().into(),
+    }
 }
 
 /// 选集面板的一季。

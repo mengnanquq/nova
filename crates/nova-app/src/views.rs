@@ -1292,11 +1292,11 @@ mod tests {
             .expect("构建详情")
             .expect("条目存在");
         assert_eq!(
-            view.credit_lines,
-            vec![
-                "简介：维基百科（CC BY-SA 4.0）".to_owned(),
-                "图片：甲 / CC BY 4.0".to_owned(),
-            ],
+            view.credit_lines
+                .iter()
+                .map(|line| line.text.as_str())
+                .collect::<Vec<&str>>(),
+            vec!["简介：维基百科（CC BY-SA 4.0）", "图片：甲 / CC BY 4.0"],
             "署名行逐条对应展示的字段（只用了维基，没有 TMDB notice）"
         );
         assert!(view.show_unmatch, "有刮削内容时应有「解除匹配」");
@@ -1372,13 +1372,15 @@ mod tests {
             .expect("构建详情")
             .expect("条目存在");
         assert_eq!(
-            view.credit_lines.last().map(String::as_str),
+            view.credit_lines.last().map(|line| line.text.as_str()),
             Some(crate::scrape::TMDB_NOTICE),
             "用了 TMDB 字段就必须带上 notice：{:?}",
             view.credit_lines
         );
         assert!(
-            view.credit_lines.iter().any(|line| line == "简介：TMDB"),
+            view.credit_lines
+                .iter()
+                .any(|line| line.text == "简介：TMDB"),
             "正文来自 TMDB，署名也只能写 TMDB"
         );
 
@@ -1395,7 +1397,7 @@ mod tests {
             !view
                 .credit_lines
                 .iter()
-                .any(|line| line == crate::scrape::TMDB_NOTICE),
+                .any(|line| line.text == crate::scrape::TMDB_NOTICE),
             "没有显示任何 TMDB 字段时不该出现 notice：{:?}",
             view.credit_lines
         );

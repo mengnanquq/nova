@@ -69,6 +69,14 @@ pub use crate::model::{Credit, ScrapeSource};
 pub use crate::rate::RateLimiter;
 pub use nova_core::Language as Lang;
 
+/// 校验用户输入的 TMDB key 形状（v4 读取令牌 `eyJ…` / v3 32 位十六进制）。
+///
+/// 只做形状判断，**不发任何请求**；判断规则与真正建客户端时是同一份实现
+/// （[`TmdbKey::parse`]），设置页据此决定能不能把 key 写进密钥环。
+pub fn validate_tmdb_key(raw: &str) -> Result<(), ScrapeError> {
+    TmdbKey::parse(raw).map(|_| ())
+}
+
 /// 一次刮削里对某个站点的尝试结果。
 #[derive(Clone, Debug)]
 pub struct ScrapeAttempt {

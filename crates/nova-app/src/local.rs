@@ -24,7 +24,7 @@ use nova_core::{
 };
 use nova_images::ImageCache;
 use nova_provider::{DeviceInfo, Flavor, Library, MediaProvider, Provider, ProviderConfig};
-use nova_secrets::CredentialStore;
+use nova_secrets::{CredentialStore, SecretString};
 
 /// 「首页」标签的哨兵 id（与真实库 id 不会冲突）。
 pub const HOME_TAB_ID: &str = "@home";
@@ -111,6 +111,13 @@ pub struct Local {
     scrape_override: AtomicBool,
     /// 刮削来源地址（生产用 [`nova_scrape::BaseUrls::default`]，测试注入 wiremock）。
     scrape_bases: nova_scrape::BaseUrls,
+    /// TMDB key 的内存副本（启动时从密钥环读一次，之后读它）。
+    ///
+    /// 写密钥环在后台、由 UI 线程按序号落地（[`Local::apply_key_result`]），
+    /// 明文只在这个 `SecretString` 里：`Debug` 脱敏，日志 / 视图 / 调试快照都拿不到。
+    tmdb_key: Mutex<Option<SecretString>>,
+    /// key 写入请求的**最近序号**（乱序返回时以它为准，同刮削开关的序号）。
+    key_write_seq: AtomicU64,
 }
 
 /// 状态变化回调：参数是刚刚生效的 [`Status`]。
@@ -132,6 +139,10 @@ impl Local {
         if let Some(note) = &credentials.note {
             tracing::info!(note, "凭证存储退化");
         }
+        // TMDB key 只在启动时读一次：之后 `tmdb_key()` 读缓存，写密钥环由设置页的
+        // 后台任务 + [`Local::apply_key_result`] 更新它（`Scraper` 每次现建，
+        // `ScrapeSettings` 每次现取，没有要失效的缓存）。
+        let tmdb_key = crate::settings::read_tmdb_key(credentials.store.as_ref());
         let servers = db.servers()?;
         let (server, mut status) = select_server(servers, requested_server)?;
 
@@ -235,6 +246,8 @@ impl Local {
             scrape_write_seq: AtomicU64::new(0),
             scrape_override: AtomicBool::new(false),
             scrape_bases: nova_scrape::BaseUrls::default(),
+            tmdb_key: Mutex::new(tmdb_key),
+            key_write_seq: AtomicU64::new(0),
         })
     }
 
@@ -854,25 +867,28 @@ impl Local {
 
     /// 把刮削偏好写进本地库（后台线程调用；不碰 `Local.preferences` 启动快照）。
     pub fn persist_scrape_enabled(&self, enabled: bool) -> Result<(), AppError> {
-        let mut preferences = self.db.preferences()?;
-        if preferences.scrape_enabled == enabled {
-            return Ok(());
-        }
-        preferences.scrape_enabled = enabled;
-        self.db.set_preferences(&preferences)?;
-        Ok(())
+        crate::settings::set_scrape_enabled(&self.db, enabled).map(|_preferences| ())
     }
 
-    /// 设置页视图（S4a：只有开关；`tmdb_key_set` 固定 `false` 占位，S4b 接密钥环）。
+    /// 设置页视图：开关的两个口径 + TMDB key 状态 + 凭证后端 + 来源许可。
     ///
-    /// 不碰 `server()`：离线也能打开设置页。
+    /// 不碰 `server()`：离线也能打开设置页。`error` 由 `ui.rs` 补（它持有上一次
+    /// 写库 / 写密钥环的失败文案）。
     pub fn settings_view(&self) -> SettingsView {
+        let tmdb_key_set = self.tmdb_key_set();
         SettingsView {
             scrape_enabled: self.scrape_enabled(),
             pref_scrape_enabled: self.pref_scrape_enabled(),
             override_enabled: self.scrape_override(),
-            tmdb_key_set: false,
+            tmdb_key_set,
+            tmdb_rows: crate::settings::tmdb_rows(&self.db),
+            credentials_persistent: self.credentials_persistent,
+            credential_note: self.credential_note.clone(),
+            key_status: crate::settings::key_status(tmdb_key_set, self.credentials_persistent),
+            tmdb_notice: crate::scrape::TMDB_NOTICE.to_owned(),
+            credits: nova_ui::credit_links(),
             error: None,
+            key_error: None,
         }
     }
 
@@ -913,12 +929,58 @@ impl Local {
         }
     }
 
-    /// TMDB key。
+    /// TMDB key 的明文（拼 `ScrapeSettings` 用；只在这一处取明文）。
     ///
-    /// **S4 才接密钥环**：在那之前恒为 `None`，于是 TMDB 来源既不请求也不参与显示
-    /// （免 key 的 TVmaze / 维基照常工作）。
+    /// 缓存为空 = 没设置 key：TMDB 来源既不请求也不参与显示（免 key 的 TVmaze /
+    /// 维基照常工作）。
     pub fn tmdb_key(&self) -> Option<String> {
-        None
+        lock(&self.tmdb_key)
+            .as_ref()
+            .map(|key| key.expose().to_owned())
+    }
+
+    /// 密钥环里有没有 TMDB key（**不带明文**，设置页 / 调试快照用它）。
+    pub fn tmdb_key_set(&self) -> bool {
+        lock(&self.tmdb_key).is_some()
+    }
+
+    /// 换内存里的 TMDB key（`None` = 没有）。返回是否真的变了。
+    ///
+    /// 只改缓存，**不写密钥环**：写操作在后台（`crate::settings::save_key` /
+    /// `delete_key`），结果由 [`Local::apply_key_result`] 在 UI 线程上落地。
+    pub fn set_tmdb_key(&self, key: Option<SecretString>) -> bool {
+        let mut cached = lock(&self.tmdb_key);
+        let changed =
+            cached.as_ref().map(SecretString::expose) != key.as_ref().map(SecretString::expose);
+        *cached = key;
+        changed
+    }
+
+    /// 清掉内存里的 TMDB key（删除流程的落地动作）。
+    pub fn clear_tmdb_key(&self) -> bool {
+        self.set_tmdb_key(None)
+    }
+
+    /// 取一个 key 写入请求序号（发后台任务前调用）。序号单调递增。
+    pub fn begin_key_write(&self) -> u64 {
+        self.key_write_seq.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// 最近一次 key 写入请求的序号。
+    pub fn key_write_seq(&self) -> u64 {
+        self.key_write_seq.load(Ordering::SeqCst)
+    }
+
+    /// 把一次后台 key 操作的结果落地：只有**最近一次**请求的结果算数。
+    ///
+    /// 连点保存 / 删除时旧请求可能后到，它的 `key` 会把新状态盖回去；乱序的旧结果
+    /// 返回 `false` 且不改缓存（`Shell` 也就不重贴）。
+    pub fn apply_key_result(&self, seq: u64, key: Option<SecretString>) -> bool {
+        if seq != self.key_write_seq() {
+            return false;
+        }
+        self.set_tmdb_key(key);
+        true
     }
 
     /// 一批条目 → 去重后的 id（刮削 overlay 的查询参数）。
@@ -2205,7 +2267,7 @@ mod tests {
     }
 }
 
-/// 设置页开关（S4a）的持久化 / 运行时语义。
+/// 设置页开关的持久化 / 运行时语义。
 ///
 /// 单独成模块：这几条要同时碰 `Local`、SQLite 与 wiremock，与上面的纯视图测试分开。
 #[cfg(test)]
@@ -2309,7 +2371,10 @@ mod settings_toggle_tests {
             let local = Local::open(&env(dir.path()), None).expect("打开状态目录");
             assert!(!local.scrape_enabled(), "默认关");
             assert!(!local.pref_scrape_enabled());
-            assert!(!local.settings_view().tmdb_key_set, "S4a 固定 false 占位");
+            assert!(
+                !local.settings_view().tmdb_key_set,
+                "没存过 key：密钥环里没有 tmdb/api-key"
+            );
 
             assert!(local.set_scrape_pref(true), "运行时值应当变了");
             local.persist_scrape_enabled(true).expect("写偏好");

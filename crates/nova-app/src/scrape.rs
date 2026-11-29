@@ -67,7 +67,8 @@ pub const MAX_CACHE_AGE_SECONDS: i64 = 180 * 24 * 60 * 60;
 /// 刮削的运行配置。
 ///
 /// `bases` 可注入是为了测试（wiremock 指向本机），生产路径永远是
-/// [`BaseUrls::default`]。`tmdb_key` 在 S4 之前恒为 `None`（用户 key 还没接密钥环）。
+/// [`BaseUrls::default`]。`tmdb_key` 来自密钥环（`Local::tmdb_key()`，启动读一次、
+/// 之后读内存缓存）；`None` 时 TMDB 完全不参与。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ScrapeSettings {
     /// 是否启用（`prefs.scrape_enabled`，debug 构建下还可能来自调试开关）。
@@ -494,14 +495,22 @@ impl Overlay {
     /// 署名行（S3b 展示；S3a 已产出到 `view.detail.scrape`）。
     ///
     /// 只对**实际展示**的刮削字段署名：服务端有简介 / 海报时那几行不出现。
-    pub fn credits(&self, item: &MediaItem) -> Vec<String> {
+    ///
+    /// 每一行带上**来源页面**（`scrape_cache.page_url`）：TVmaze 的条款点明
+    /// 「linking back to TVmaze」即满足署名，维基的正文署名也链回条目页，所以
+    /// 有来源页的行在界面上是可点击的（目标 `detail.credit.N`）。TMDB 的 notice
+    /// 行是条款原文，不带链接（`url` 为空串）。
+    pub fn credits(&self, item: &MediaItem) -> Vec<nova_ui::CreditLink> {
         let mut lines = Vec::new();
         let mut uses_tmdb = false;
         if is_blank(&item.overview) {
             // 与 `apply` / 界面显示走同一次选择：正文来自哪个来源，署名就写哪个。
             if let Some((_text, source, _lang)) = self.overview(&item.id, item.kind) {
                 uses_tmdb |= source == ScrapeSource::Tmdb;
-                lines.push(overview_credit(source));
+                lines.push(nova_ui::CreditLink::new(
+                    overview_credit(source),
+                    self.page_url(&item.id, source),
+                ));
             }
         }
         if is_blank(&item.images.poster) {
@@ -509,7 +518,10 @@ impl Overlay {
                 row.poster_url.as_deref().filter(|url| !url.is_empty())
             }) {
                 uses_tmdb |= row.source == ScrapeSource::Tmdb;
-                lines.push(image_credit(row));
+                lines.push(nova_ui::CreditLink::new(
+                    image_credit(row),
+                    row.page_url.clone().unwrap_or_default(),
+                ));
             }
         }
         // 集剧照同样是「图片」，一样要署名（TVmaze 需要链接回来源页）。
@@ -520,13 +532,23 @@ impl Overlay {
                 ScrapeSource::Tmdb => "图片：TMDB".to_string(),
                 ScrapeSource::Wikipedia => "图片：Wikimedia Commons".to_string(),
             };
-            lines.push(line);
+            lines.push(nova_ui::CreditLink::new(
+                line,
+                self.page_url(&item.id, source),
+            ));
         }
         if uses_tmdb {
-            lines.push(TMDB_NOTICE.to_string());
+            lines.push(nova_ui::CreditLink::new(TMDB_NOTICE, ""));
         }
         lines.dedup();
         lines
+    }
+
+    /// 某个来源这一条目的来源页面（没有就空串 = 不可点击）。
+    fn page_url(&self, item_id: &ItemId, source: ScrapeSource) -> String {
+        self.row(item_id, source)
+            .and_then(|row| row.page_url.clone())
+            .unwrap_or_default()
     }
 
     /// 详情页要显示哪些刮削纠错按钮（S3b）：`(解除匹配, 匹配按钮, 匹配按钮文案)`。
@@ -564,9 +586,11 @@ impl Overlay {
     }
 }
 
-/// TMDB 条款要求的署名句（S3 只有文字；logo 素材许可 S4 再核）。
-pub const TMDB_NOTICE: &str =
-    "This product uses the TMDB API but is not endorsed or certified by TMDB.";
+/// TMDB 条款要求的 notice（条款原文，只把方括号换成 `application`）。
+///
+/// 详情页的署名行与设置页「数据来源与许可」区共用这一段；logo 与文件级说明
+/// 见 `crates/nova-ui/ui/assets/tmdb-logo.NOTICE`。
+pub const TMDB_NOTICE: &str = "This application uses TMDB and the TMDB APIs but is not endorsed, certified, or otherwise approved by TMDB.";
 
 /// 详情页「重新自动匹配」按钮的文案（有刮削内容、未解除匹配）。
 pub const REMATCH_LABEL: &str = "重新自动匹配";
@@ -1318,9 +1342,17 @@ pub fn debug_json(
         .as_ref()
         .map(|item| overlay.fields_from_scrape(item))
         .unwrap_or_default();
+    // 署名行按 `[text, url]` 给：界面上带 url 的行可点击（`detail.credit.N`），
+    // 调试通道如实反映同一份数据（`url` 为空串 = 纯文字行）。
     let credits = item
         .as_ref()
-        .map(|item| overlay.credits(item))
+        .map(|item| {
+            overlay
+                .credits(item)
+                .into_iter()
+                .map(|line| [line.text, line.url])
+                .collect::<Vec<_>>()
+        })
         .unwrap_or_default();
     let sources = overlay
         .sources(&id)

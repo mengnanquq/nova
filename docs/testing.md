@@ -111,6 +111,31 @@ CI 的 `tmdb-live` job 只在 master 的 push 上运行，从 GitHub environment
 | `nova-ui` `tests/settings_page.rs::returning_from_settings_restores_the_navbar_focus` | 返回设置前的顶栏槽位 + `nav-active` 与 `focus-layer` 门控（焦点环真的画得出来） |
 | `nova-ui` `pages::app::tests::home_tab_no_op_requires_the_home_route` | `home.nav.tab.0` 的空操作豁免只认 `Route::Home`（栈为空 / 停在别的页时不豁免） |
 
+## 设置页的 TMDB key 与来源许可（S4b）
+
+| 用例 | 钉住什么 |
+|---|---|
+| `nova-app` `settings::tests::tmdb_key_round_trips_through_the_store` | key 存进密钥环（条目名 `tmdb/api-key`）、读得出来、删掉就没了 |
+| `nova-app` `settings::tests::invalid_tmdb_key_is_rejected_before_writing` | 形状不合法（空串 / 长度不对 / 非十六进制）时**一个字节都不写**，错误文案不含输入 |
+| `nova-app` `settings::tests::key_save_failure_keeps_previous_key_and_reports_error` | 注入的 `FailingStore` 写失败：保留旧 key、错误里没有明文、不清缓存 |
+| `nova-app` `settings::tests::deleting_the_key_purges_tmdb_rows_and_images` | 删 key 清掉 TMDB 行**和**图片文件（种一行 + 一个缓存文件，两者都不在） |
+| `nova-app` `settings::tests::replacing_the_key_also_purges_tmdb_rows` | 换成不同的 key 也清；重存同一个 key 不清 |
+| `nova-app` `settings::tests::memory_credentials_mode_reports_not_persistent` | `NOVA_CREDENTIALS=memory` 时状态行写明「本次运行内有效」 |
+| `nova-app` `settings::tests::debug_json_never_prints_the_key` | 调试快照里永远没有 key 明文（只有 `tmdb_key_set` / `tmdb_rows` / 凭证后端口径 / 许可链接） |
+| `nova-app` `settings::tests::external_urls_are_limited_to_https_on_allowlisted_hosts` | 白名单：`http`、带 userinfo、`evil-themoviedb.org`、`themoviedb.org.evil.com` 全部拒绝；白名单域与其子域放行 |
+| `nova-app` `settings::tests::open_external_uses_the_injected_opener_and_skips_rejected_urls` | 注入的 opener：只记录调用、被拒的 URL 一次都不打开、opener 失败只记 warn |
+| `nova-ui` `tests/settings_page.rs::arrows_walk_the_settings_rows_and_enter_activates_each` | 固定槽位 `0..4`，不存在的槽被跳过；`Enter` 各触发**恰好一次**回调 |
+| `nova-ui` `tests/settings_page.rs::save_and_delete_buttons_follow_the_input_and_the_saved_key` | 「保存」只在输入非空时出现、「删除 key」只在已保存时出现（目标清单） |
+| `nova-ui` `tests/settings_page.rs::enter_on_the_key_rows_saves_and_deletes_once` | `Enter` 在保存 / 删除上各只触发一个回调；保存后输入框清空、焦点回到输入槽 |
+| `nova-ui` `tests/settings_page.rs::key_input_is_masked_and_clears_after_save` | 输入框打码（源码断言 `input-type: InputType.password`）、`state_digest` 只有长度指纹、保存后清空 |
+| `nova-ui` `tests/settings_page.rs::credit_links_are_registered_and_click_opens_the_url` | 每行许可链接一个 `settings.credit.N`，点击把 URL 交给上层（不打开浏览器） |
+| `nova-ui` `tests/detail_scrape.rs::credits_render_one_line_each_and_only_link_the_rows_with_a_page` | 详情页只有带来源页的署名行可点（`detail.credit.N`），TMDB notice 行不可点 |
+| `nova-ui` `tests/interaction_targets.rs::settings_key_and_credit_targets_are_registered` | key 区的条件目标与许可链接都登记、`TouchArea` 覆盖率不漏项 |
+| `nova-app` `tests/interaction_sweep.rs::settings_page_sweep_skips_the_three_writing_targets` | 扫描跳过开关 / 保存 / 删除（写偏好、写密钥环）与许可链接（开浏览器），无 dead，扫完回设置页 |
+
+真机上的 key 全链路（填非法 key → 假 key → 删 key 清 TMDB 行）用副本 +
+`NOVA_CREDENTIALS=memory` 走两段式流程，见「真机测试用真实数据」。
+
 ## 详情页刮削纠错与署名（S3b 复审）
 
 | 用例 | 钉住什么 |
@@ -228,6 +253,17 @@ const KNOWN_DEAD: &[(&str, &str, &str)] = &[
   不调用任何改写服务端观看记录的接口（标记已看 / 未看等）；
 - 会改变 schema 或批量删写缓存的改动，测试前先 `sqlite3 nova.db ".backup /tmp/…"` 备份；
   断网、过期、无令牌这类破坏性场景只在副本上做（`.backup` 数据库 + 复制 `images/`）。
+
+**设置页的 TMDB key 走两段式**（key 存取不能落进真实密钥环）：
+
+- **A 段（真实目录 + 默认凭证 + `flock`，只读）**：进设置页，读 `view.settings` 核对
+  `tmdb_key_set` 反映真实情况（没存过就是 `false`），截一张 960 宽的设置页图确认
+  logo / notice / 许可行；**不点** key 控件与外链；
+- **B 段（副本 + `NOVA_CREDENTIALS=memory`）**：`.backup` 数据库 + `cp -a images`，
+  在副本里种一行 `source='tmdb'` 的 `scrape_cache` 行，然后：填形状非法的 key → 报错、
+  `tmdb_key_set=false`；填形状合法的**假** 32 位十六进制 key → 保存成功、
+  `credentials_persistent=false`；点「删除 key」→ `tmdb_key_set=false`、`tmdb_rows=0`。
+  用完删掉副本。**不使用任何真实 TMDB key。**
 
 ## 并行开发：一个任务一个分支
 

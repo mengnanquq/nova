@@ -19,7 +19,8 @@ use crate::pages::{
 };
 use crate::viewmodel::{
     AddServerError, AddServerErrorKind, AddServerView, BannerData, DetailView, HomeView, ImageKey,
-    LibraryView, Navigator, PlayerView, Route, SearchView, SettingsView, TargetInfo, grid_window,
+    LibraryView, Navigator, PlayerView, Route, SLOT_BACK, SLOT_KEY_DELETE, SLOT_KEY_INPUT,
+    SLOT_KEY_SAVE, SLOT_SCRAPE_TOGGLE, SearchView, SettingsView, TargetInfo, grid_window,
     move_focus, rebase_focus, rebase_home_focus,
 };
 use crate::{AppWindow, Target, TargetBus};
@@ -37,7 +38,7 @@ pub enum Page {
     Player = 3,
     /// 搜索页（独立结果页）。
     Search = 4,
-    /// 设置页（客户端刮削开关；S4b 再接 TMDB key 与来源许可）。
+    /// 设置页（客户端刮削开关、TMDB API Key、数据来源许可）。
     Settings = 5,
 }
 
@@ -272,6 +273,12 @@ struct Callbacks {
     settings_open: Option<VoidHandler>,
     /// 设置页的刮削开关：写库在后台，结果经上层消息回主线程。
     settings_toggle: Option<VoidHandler>,
+    /// 设置页「保存」TMDB key：明文只活在这条回调里（上层立刻包 `SecretString`）。
+    settings_key_save: Option<StrHandler>,
+    /// 设置页「删除 key」。
+    settings_key_delete: Option<VoidHandler>,
+    /// 署名 / 许可链接：上层按 https + 白名单校验后打开浏览器。
+    credit_open: Option<StrHandler>,
     // 添加服务器：参数是（地址，用户名，密码明文）——密码只在这一次函数调用里存在。
     add_server_submit: Option<SubmitHandler>,
     add_server_close: Option<VoidHandler>,
@@ -390,7 +397,7 @@ impl Default for State {
             detail: DetailView::default(),
             player: PlayerView::default(),
             search: SearchView::default(),
-            settings: SettingsView::default(),
+            settings: SettingsView::new(),
             settings_return: None,
             player_fullscreen: false,
             banner: None,
@@ -575,6 +582,10 @@ const SWEEP_NEVER_CLICK: &[&str] = &[
     // 设置页的刮削开关会**写用户偏好**（`prefs.scrape_enabled`）：恢复器撤不回来，
     // 而扫描不该替用户改设置。手动 `click` 与真机验收照常可用。
     "settings.scrape.toggle",
+    // 「保存」/「删除 key」会**写密钥环**（`nova/tmdb/api-key`），删除还会清掉全部
+    // TMDB 刮削行与图片文件：两条都是恢复器撤不回来的写操作，扫描不该替用户做。
+    "settings.key.save",
+    "settings.key.delete",
 ];
 
 /// [`SWEEP_NEVER_CLICK`] 里按**前缀**匹配的部分：播放页菜单行带轨道下标
@@ -589,6 +600,10 @@ const SWEEP_NEVER_CLICK_PREFIXES: &[&str] = &[
     "detail.season.option.",
     "player.menu.audio.",
     "player.menu.subtitle.",
+    // 署名 / 许可链接（S4b）：点下去会拉起浏览器（`xdg-open`）。它不会改任何
+    // 持久状态，但扫描不该在体检时给用户开一堆窗口，而且恢复器也关不掉它们。
+    "detail.credit.",
+    "settings.credit.",
 ];
 
 /// 这个目标是否在「不点击清单」里（精确 id + 前缀两段）。
@@ -934,17 +949,23 @@ impl App {
             state.search.state,
             state.search.cards.len()
         );
-        // 设置页：开关的两个口径 + 调试覆盖 + key 占位 + 焦点 + 错误。
+        // 设置页：开关的两个口径 + 调试覆盖 + key 状态 + 焦点 + 错误。
         // 开关切换后 `enabled` / `pref` 至少一项会变，`sweep` 不会把开关误判成 dead；
-        // 点开关本身在 `SWEEP_NEVER_CLICK` 里（会写库），这里只给手动 click 与真机用。
+        // 点开关 / 保存 / 删除都在 `SWEEP_NEVER_CLICK` 里（写库、写密钥环），这里只给
+        // 手动 click 与真机用。
+        //
+        // 输入框里的 TMDB key 明文**绝不**进摘要：只放指纹（长度），与对话框密码同一
+        // 口径（见 `password_fingerprint`）。
         let settings_line = format!(
-            "enabled={};pref={};override={};key_set={};focus={};error={}",
+            "enabled={};pref={};override={};key_set={};key_fp={};focus={};error={};key_error={}",
             state.settings.scrape_enabled,
             state.settings.pref_scrape_enabled,
             state.settings.override_enabled,
             state.settings.tmdb_key_set,
+            password_fingerprint(ui.get_settings_key_text().as_str()),
             ui.get_settings_focus(),
-            state.settings.error.as_deref().unwrap_or("")
+            state.settings.error.as_deref().unwrap_or(""),
+            state.settings.key_error.as_deref().unwrap_or("")
         );
         let player = &state.player;
         let player_line = format!(
@@ -1653,9 +1674,27 @@ impl App {
     }
 
     /// 设置设置页视图并刷新界面。
+    ///
+    /// 重贴会把焦点夹到**仍然存在**的槽上：刚清空输入 / 刚删掉 key 时，「保存」/
+    /// 「删除 key」整个不实例化，焦点不能停在画不出来的控件上（与详情页重贴的
+    /// `rebase_focus` 同一思路）。
     pub fn set_settings(&self, view: &SettingsView) {
+        let (back_available, key_input_filled, current) = {
+            let state = self.state.borrow();
+            (
+                state.nav.len() > 1,
+                !self.ui.get_settings_key_text().is_empty(),
+                self.ui.get_settings_focus().max(0) as usize,
+            )
+        };
+        let focus = view.clamp_focus(current, back_available, key_input_filled);
         settings::apply(&self.ui, view);
-        self.state.borrow_mut().settings = view.clone();
+        {
+            let mut state = self.state.borrow_mut();
+            state.settings = view.clone();
+            state.focus.settings = focus;
+        }
+        self.ui.set_settings_focus(focus as i32);
     }
 
     /// 当前设置页视图模型的快照。
@@ -2192,6 +2231,21 @@ impl App {
         self.state.borrow_mut().callbacks.settings_toggle = Some(Rc::new(handler));
     }
 
+    /// 设置页「保存」TMDB key。参数是输入框明文，**只在这条回调里存在**。
+    pub fn on_settings_key_save(&self, handler: impl Fn(&str) + 'static) {
+        self.state.borrow_mut().callbacks.settings_key_save = Some(Rc::new(handler));
+    }
+
+    /// 设置页「删除 key」。
+    pub fn on_settings_key_delete(&self, handler: impl Fn() + 'static) {
+        self.state.borrow_mut().callbacks.settings_key_delete = Some(Rc::new(handler));
+    }
+
+    /// 署名 / 许可链接被点击（已通过白名单校验的 URL）。
+    pub fn on_credit_open(&self, handler: impl Fn(&str) + 'static) {
+        self.state.borrow_mut().callbacks.credit_open = Some(Rc::new(handler));
+    }
+
     /// 页面切换回调：`set_page` 真正换页后调用，参数是**新页面**。
     ///
     /// 上层用它释放离开页面的图片可见窗口（否则 `ImageScope::HomeRow(n)` 的
@@ -2357,6 +2411,50 @@ fn wire(ui: &AppWindow, state: &Rc<RefCell<State>>) {
             let handler = state.borrow().callbacks.settings_toggle.clone();
             if let Some(handler) = handler {
                 handler();
+            }
+        });
+    }
+    {
+        // 保存 key：明文只经这一次调用出去，随后立刻清空输入框并把焦点放回输入槽
+        // （「保存」按钮随输入框一起消失，焦点不能停在画不出来的控件上）。
+        let weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_settings_key_save(move |text| {
+            let handler = state.borrow().callbacks.settings_key_save.clone();
+            if let Some(handler) = handler {
+                handler(text.as_str());
+            }
+            if let Some(ui) = weak.upgrade() {
+                ui.set_settings_key_text(slint::SharedString::default());
+                set_focus(&ui, &state, Page::Settings, SLOT_KEY_INPUT);
+            }
+        });
+    }
+    {
+        let state = state.clone();
+        ui.on_settings_key_delete(move || {
+            let handler = state.borrow().callbacks.settings_key_delete.clone();
+            if let Some(handler) = handler {
+                handler();
+            }
+        });
+    }
+    {
+        // Key 输入框里的 ↑ / ↓：先把焦点交还全局键盘层，再按那个方向移动一格。
+        let weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_settings_key_move(move |dy| {
+            if let Some(ui) = weak.upgrade() {
+                move_focus_by(&ui, &state, Page::Settings, 0, dy);
+            }
+        });
+    }
+    {
+        let state = state.clone();
+        ui.on_credit_open(move |url| {
+            let handler = state.borrow().callbacks.credit_open.clone();
+            if let Some(handler) = handler {
+                handler(url.as_str());
             }
         });
     }
@@ -2872,7 +2970,9 @@ fn focus_rows(ui: &AppWindow, state: &Rc<RefCell<State>>, page: Page) -> Vec<usi
         Page::Library => library::focus_rows(&state.library, columns),
         Page::Detail => detail::focus_rows(&state.detail),
         Page::Search => search::focus_rows(&state.search, columns),
-        Page::Settings => state.settings.focus_rows(state.nav.len() > 1),
+        Page::Settings => state
+            .settings
+            .focus_rows(state.nav.len() > 1, !ui.get_settings_key_text().is_empty()),
         Page::Player => Vec::new(),
     }
 }
@@ -3087,7 +3187,19 @@ fn move_focus_by(ui: &AppWindow, state: &Rc<RefCell<State>>, page: Page, dx: i32
         return false;
     }
     let current = current_focus(ui, state, page);
-    let next = move_focus(&rows, current, dx, dy);
+    // 设置页的槽位是**固定编号**（0 开关 / 1 输入框 / 2 保存 / 3 删除 / 4 返回），
+    // 不存在的槽宽度为 0：通用的 `move_focus` 会把扁平下标与行起点混在一起，
+    // 这里改用设置页自己的「在现存槽之间移动」。
+    let next = if page == Page::Settings {
+        let back_available = state.borrow().nav.len() > 1;
+        let key_input_filled = !ui.get_settings_key_text().is_empty();
+        state
+            .borrow()
+            .settings
+            .move_focus(current, dy, back_available, key_input_filled)
+    } else {
+        move_focus(&rows, current, dx, dy)
+    };
     if next != current {
         set_focus(ui, state, page, next);
     }
@@ -3561,18 +3673,37 @@ fn activate(ui: &AppWindow, state: &Rc<RefCell<State>>) -> bool {
     false
 }
 
-/// 设置页 Enter：开关 / 返回（与鼠标点击同一条回调链）。
+/// 设置页 Enter：开关 / Key 输入框 / 保存 / 删除 / 返回（与鼠标点击同一条回调链）。
 ///
-/// 开关走 `AppWindow.settings-toggle`（上层写库在后台），返回就是 `go_back`
-/// （页面上的返回按钮也在 `app.slint` 里接到同一个 `back` 回调）。
+/// - 开关走 `AppWindow.settings-toggle`（上层写库在后台）；
+/// - 输入框只是**把键盘焦点交给它**（`focus-settings-key`），保存走
+///   `settings-key-save`（明文经这一条回调出去）；删除走 `settings-key-delete`
+///   （上层写密钥环 + 清 TMDB 缓存）；
+/// - 返回就是 `go_back`（页面上的返回按钮也在 `app.slint` 里接到同一个 `back` 回调）。
 fn activate_settings(ui: &AppWindow, state: &Rc<RefCell<State>>) -> bool {
     let focus = current_focus(ui, state, Page::Settings);
     match focus {
-        crate::viewmodel::SLOT_SCRAPE_TOGGLE => {
+        SLOT_SCRAPE_TOGGLE => {
             ui.invoke_settings_toggle();
             true
         }
-        crate::viewmodel::SLOT_BACK => go_back(ui, state),
+        SLOT_KEY_INPUT => {
+            ui.invoke_focus_settings_key();
+            true
+        }
+        SLOT_KEY_SAVE => {
+            let text = ui.get_settings_key_text();
+            if text.is_empty() {
+                return false;
+            }
+            ui.invoke_settings_key_save(text);
+            true
+        }
+        SLOT_KEY_DELETE => {
+            ui.invoke_settings_key_delete();
+            true
+        }
+        SLOT_BACK => go_back(ui, state),
         _ => false,
     }
 }

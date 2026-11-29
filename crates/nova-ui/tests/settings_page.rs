@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Nova contributors
 
-//! 设置页（S4a：骨架 + 客户端刮削开关）的界面回归。
+//! 设置页（刮削开关、TMDB key、来源许可）的界面回归。
 //!
 //! 断言用 `App::targets()` / `App::handle_key()`（与调试通道 `targets` / 键盘事件
 //! 同一条实现），所以这里绿了就说明真机上点得到、键盘走得到。
 
 mod common;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -133,12 +133,21 @@ fn settings_page_targets_are_registered_and_unique() {
         "设置页顶栏没有搜索框"
     );
     assert!(
-        !seen.contains("settings.key.input"),
-        "S4a 不放 key 输入框（没有功能的控件不能上界面）"
+        seen.contains("settings.key.input"),
+        "缺少 TMDB key 输入框（清单：{seen:?}）"
+    );
+    // 「保存」/「删除 key」是条件子树：空输入 + 没有 key 时一个都不该在清单里。
+    assert!(
+        !seen.contains("settings.key.save") && !seen.contains("settings.key.delete"),
+        "`空输入 + 未保存 key` 时不该有保存 / 删除按钮（清单：{seen:?}）"
     );
 }
 
-/// §9-12（toggle 部分）：`↑` / `↓` 在设置页两行之间移动，`Enter` 各激活一次。
+/// §9-12（toggle / 返回部分）：`↑` / `↓` 在设置页的焦点槽之间移动（跳过不存在的
+/// 槽），`Enter` 各激活一次。
+///
+/// 槽位固定：`0` 开关、`1` Key 输入框、`2` 保存、`3` 删除 key、`4` 返回。
+/// 没有输入、没有 key 时 `2` / `3` 不存在，`↓` 从输入框直接落到「返回」。
 #[test]
 fn arrows_walk_the_settings_rows_and_enter_activates_each() {
     let app = setup_settings();
@@ -161,7 +170,15 @@ fn arrows_walk_the_settings_rows_and_enter_activates_each() {
 
     press(&app, Key::DownArrow);
     assert!(app.ui().get_nav_active(), "按过方向键后键盘导航态打开");
-    assert_eq!(app.ui().get_settings_focus(), 1, "↓ 走到「返回」");
+    assert_eq!(app.ui().get_settings_focus(), 1, "↓ 走到 Key 输入框");
+    press(&app, Key::DownArrow);
+    assert_eq!(
+        app.ui().get_settings_focus(),
+        4,
+        "空输入 + 没有 key：↓ 跳过「保存」/「删除 key」直接到「返回」"
+    );
+    press(&app, Key::UpArrow);
+    assert_eq!(app.ui().get_settings_focus(), 1, "↑ 跳回输入框");
     press(&app, Key::UpArrow);
     assert_eq!(app.ui().get_settings_focus(), 0, "↑ 走回开关");
 
@@ -175,10 +192,196 @@ fn arrows_walk_the_settings_rows_and_enter_activates_each() {
     );
 
     press(&app, Key::DownArrow);
+    press(&app, Key::DownArrow);
     press(&app, Key::Return);
     assert_eq!(toggles.get(), 1, "「返回」上的 Enter 不该再触发开关回调");
     assert_eq!(app.page(), Page::Home, "「返回」回到进入设置前的页面");
     assert_eq!(app.current_route(), Some(Route::Home));
+}
+
+/// 让设置页认为「已经有 key」（`tmdb_key_set` 由上层 / 密钥环决定）。
+fn with_saved_key(app: &App) {
+    let mut view = app.settings_view();
+    view.tmdb_key_set = true;
+    view.key_status = "已保存到系统密钥环".to_string();
+    app.set_settings(&view);
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(120));
+}
+
+/// §9-11：「保存」只在输入框非空时出现，「删除 key」只在已保存 key 时出现。
+#[test]
+fn save_and_delete_buttons_follow_the_input_and_the_saved_key() {
+    let app = setup_settings();
+    let targets = settle(&app);
+    let ids: Vec<String> = targets.into_iter().map(|target| target.id).collect();
+    assert!(!ids.iter().any(|id| id == "settings.key.save"), "{ids:?}");
+    assert!(!ids.iter().any(|id| id == "settings.key.delete"), "{ids:?}");
+
+    // 输入一个字：只有「保存」出现。
+    app.ui().set_settings_key_text("0".into());
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(120));
+    let ids: Vec<String> = settle(&app).into_iter().map(|t| t.id).collect();
+    assert!(ids.iter().any(|id| id == "settings.key.save"), "{ids:?}");
+    assert!(!ids.iter().any(|id| id == "settings.key.delete"), "{ids:?}");
+
+    // 输入清空 + 已保存 key：只有「删除 key」。
+    app.ui().set_settings_key_text("".into());
+    with_saved_key(&app);
+    let ids: Vec<String> = settle(&app).into_iter().map(|t| t.id).collect();
+    assert!(!ids.iter().any(|id| id == "settings.key.save"), "{ids:?}");
+    assert!(ids.iter().any(|id| id == "settings.key.delete"), "{ids:?}");
+
+    // 两个条件都成立：两个都在，而且都在清单里唯一的坐标上。
+    app.ui()
+        .set_settings_key_text("0123456789abcdef0123456789abcdef".into());
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(120));
+    let ids: Vec<String> = settle(&app).into_iter().map(|t| t.id).collect();
+    assert!(ids.iter().any(|id| id == "settings.key.save"), "{ids:?}");
+    assert!(ids.iter().any(|id| id == "settings.key.delete"), "{ids:?}");
+}
+
+/// §9-12（保存 / 删除）：`Enter` 在「保存」「删除 key」上各触发**恰好一个**回调。
+#[test]
+fn enter_on_the_key_rows_saves_and_deletes_once() {
+    let app = setup_settings();
+    let saved = Rc::new(RefCell::new(Vec::<String>::new()));
+    let deleted = Rc::new(Cell::new(0));
+    {
+        let saved = Rc::clone(&saved);
+        app.on_settings_key_save(move |text| saved.borrow_mut().push(text.to_string()));
+    }
+    {
+        let deleted = Rc::clone(&deleted);
+        app.on_settings_key_delete(move || deleted.set(deleted.get() + 1));
+    }
+    with_saved_key(&app);
+    app.ui()
+        .set_settings_key_text("0123456789abcdef0123456789abcdef".into());
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(120));
+
+    // 0 开关 → 1 输入框 → 2 保存。
+    press(&app, Key::DownArrow);
+    assert_eq!(app.ui().get_settings_focus(), 1);
+    press(&app, Key::DownArrow);
+    assert_eq!(app.ui().get_settings_focus(), 2, "↓ 落到「保存」");
+    press(&app, Key::Return);
+    assert_eq!(
+        saved.borrow().as_slice(),
+        ["0123456789abcdef0123456789abcdef"],
+        "保存回调必须**恰好一次**，并且拿到输入框里的明文"
+    );
+    assert_eq!(deleted.get(), 0, "保存不该触发删除");
+    assert_eq!(
+        app.ui().get_settings_key_text(),
+        "",
+        "保存后输入框立刻清空（明文只活在一次调用里）"
+    );
+    assert_eq!(
+        app.ui().get_settings_focus(),
+        1,
+        "「保存」随输入消失，焦点回到输入框（不能停在画不出来的控件上）"
+    );
+
+    // 再 ↓：输入框空了、key 还在 → 直接落到「删除 key」（槽 3）。
+    press(&app, Key::DownArrow);
+    assert_eq!(
+        app.ui().get_settings_focus(),
+        3,
+        "↓ 跳过「保存」到「删除 key」"
+    );
+    press(&app, Key::Return);
+    assert_eq!(deleted.get(), 1, "删除回调必须**恰好一次**");
+    assert_eq!(saved.borrow().len(), 1, "删除不该触发保存");
+}
+
+/// §9-14：输入框打码、明文只出现在输入框属性里（`state_digest` 只有指纹），
+/// 且保存之后立刻清空。
+///
+/// Slint 的 `TextInput.input-type` 没有运行时可读的探针，所以「打码」这一条用
+/// 源码断言（与 `interaction_targets.rs` 扫 `TouchArea` 同一做法）：
+/// `settings.slint` 里 Key 输入框必须是 `input-type: InputType.password`。
+#[test]
+fn key_input_is_masked_and_clears_after_save() {
+    let source = include_str!("../ui/settings.slint");
+    assert!(
+        source.contains("input-type: InputType.password"),
+        "Key 输入框必须打码（input-type: InputType.password）"
+    );
+    assert!(
+        source.contains("text <=> root.key-text"),
+        "输入框的文本要能被上层读写（保存后由上层清空）"
+    );
+
+    let app = setup_settings();
+    settle(&app);
+    let secret = "0123456789abcdef0123456789abcdef";
+    app.ui().set_settings_key_text(secret.into());
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(120));
+    assert_eq!(
+        app.ui().get_settings_key_text(),
+        secret,
+        "前提：明文在输入框里"
+    );
+    let digest = app.state_digest();
+    assert!(
+        !digest.contains(secret),
+        "状态摘要里不能出现 key 明文：{digest}"
+    );
+    assert!(
+        digest.contains("key_fp=len=32"),
+        "状态摘要只放指纹（长度）：{digest}"
+    );
+
+    let saved = Rc::new(Cell::new(0));
+    {
+        let saved = Rc::clone(&saved);
+        app.on_settings_key_save(move |_| saved.set(saved.get() + 1));
+    }
+    press(&app, Key::DownArrow);
+    press(&app, Key::DownArrow);
+    press(&app, Key::Return);
+    assert_eq!(saved.get(), 1);
+    assert_eq!(app.ui().get_settings_key_text(), "", "保存后立刻清空");
+}
+
+/// 来源许可：每行一个 `settings.credit.N` 目标，点它把 URL 交给上层（拉起浏览器
+/// 由上层做，测试只记录），并显示 TMDB 的 logo / notice 文案。
+#[test]
+fn credit_links_are_registered_and_click_opens_the_url() {
+    let app = setup_settings();
+    let mut view = app.settings_view();
+    view.tmdb_notice = "This application uses TMDB and the TMDB APIs but is not endorsed, certified, or otherwise approved by TMDB.".to_string();
+    view.key_status = "未设置（留空则完全不使用 TMDB）".to_string();
+    app.set_settings(&view);
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(120));
+    assert_eq!(
+        app.ui().get_settings_tmdb_notice(),
+        view.tmdb_notice,
+        "notice 要显示条款原文"
+    );
+    assert_eq!(app.ui().get_settings_key_status(), view.key_status);
+
+    let targets = settle(&app);
+    for index in 0..view.credits.len() {
+        assert!(
+            targets
+                .iter()
+                .any(|target| target.id == format!("settings.credit.{index}")),
+            "缺少第 {index} 行许可链接：{targets:?}"
+        );
+    }
+
+    let opened = Rc::new(RefCell::new(Vec::<String>::new()));
+    let sink = Rc::clone(&opened);
+    app.on_credit_open(move |url| sink.borrow_mut().push(url.to_string()));
+    let target = app.target("settings.credit.0").expect("第一行许可链接");
+    let (x, y) = target.center();
+    app.click_at(x, y).expect("点第一行许可链接");
+    assert_eq!(
+        opened.borrow().as_slice(),
+        [view.credits[0].url.clone()],
+        "点击要把这一行的 URL 交给上层"
+    );
 }
 
 /// §9-13：页面上的返回按钮与 `Esc` 都回到进入设置页之前的路由。

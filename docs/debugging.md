@@ -164,10 +164,10 @@ UI 属性）；`view.focus` 是 Rust 侧镜像，只在键盘移动 / 确认时�
 | `detail.play_target` / `detail.play_label` / `detail.playable` | hero 播放按钮：`play_target` 是起播条目（电影 / 单集是自身 id，剧集是**下一集**的 id，没有可播的集时是 `null`），`play_label` 是按钮文案（`"播放 第1季第1集"` / `"继续 第1季第2集"` / 电影的 `"播放"` / `"从 12:34 继续"`），`playable` 是按钮是否实例化。打开剧集详情后核对“按钮指向哪一集”先读这三项 |
 | `detail.play_source` | hero 播放目标的来源：`next_up`（服务端 `NextUp` 给的下一集）/ `local`（拿不到结论或服务端回空列表 → 本地规则：续播点 → 第一个未看完 → 本季第 1 集）。与 `detail.play_target` / `detail.play_label` 一起核对“hero 到底按哪个口径算”；`null` 表示不是剧集（电影 / 单集的入口就是自身） |
 | `detail.seasons` / `detail.selected_season` / `detail.episodes_count` | 剧集的选集数据（`nova-app` 侧 `views::SeriesEpisodes`）：`seasons` 是 `[{index, episodes}]`（季号 + 该季集数，**特别篇排最后**），`selected_season` 是默认 / 选中季的季号，`episodes_count` 是选中季已缓存的集数。核对“季数 / 默认季 / 集数是否和服务端一致”看这三项；不一致先看日志里 `拉取季 / 集失败`（失败时季 / 集为空，不会弹错误卡） |
-| `detail.scrape` | 客户端刮削状态（详情页才有）：`enabled`（实际生效，含调试覆盖）/ `override`（是否来自 `{"cmd":"scrape"}`）/ `dismissed`（已解除匹配）/ `sources`（`[{source,status,fetched_at,fail_count,next_retry_at}]`）/ `fields_from_scrape`（实际补到的字段：`overview` / `poster` / `backdrop` / `episode_stills`）/ `credits`（署名行，逐行就是界面上那几行）/ `buttons`（详情页此刻**存在**的纠错按钮：有刮削内容且未解除时是 `["unmatch","rematch"]`，解除后只剩 `["rematch"]`（文案变「恢复匹配」，目标 id 不变），关闭刮削 / 没有刮削内容时是 `[]`）。核对“开关是否生效、哪个来源成功、补了哪些字段、按钮该不该在”先读它 |
+| `detail.scrape` | 客户端刮削状态（详情页才有）：`enabled`（实际生效，含调试覆盖）/ `override`（是否来自 `{"cmd":"scrape"}`）/ `dismissed`（已解除匹配）/ `sources`（`[{source,status,fetched_at,fail_count,next_retry_at}]`）/ `fields_from_scrape`（实际补到的字段：`overview` / `poster` / `backdrop` / `episode_stills`）/ `credits`（署名行，`[[文字, URL], …]`；`URL` 为空串的行（TMDB notice）不可点击）/ `buttons`（详情页此刻**存在**的纠错按钮：有刮削内容且未解除时是 `["unmatch","rematch"]`，解除后只剩 `["rematch"]`（文案变「恢复匹配」，目标 id 不变），关闭刮削 / 没有刮削内容时是 `[]`）。核对“开关是否生效、哪个来源成功、补了哪些字段、按钮该不该在”先读它 |
 | `detail.season_open` / `detail.season_cursor` | 季菜单是否展开、菜单光标停在第几季（下标）。核对“切季后焦点停在季选择器上”“Enter 重新打开菜单”“没误播第一集”时先读这两个值（真机事故后加的探针） |
 | `detail.episodes` | 选集面板**实际渲染**的集：`[{id, number, progress}]`（集 id / 集号 / 进度，没有进度时 `progress` 是 `null`）。核对“真机 18778 有 16 集”“点第 3 集播的是第 3 集”“进度条只在 progress > 0 时出现”用它 |
-| `settings` | 设置页（S4a）：`scrape_enabled`（实际生效 = 偏好 \|\| 调试覆盖）/ `pref_scrape_enabled`（落库真值，也就是开关显示的值）/ `override`（是否来自 `{"cmd":"scrape"}`）/ `tmdb_key_set`（密钥环里有没有 TMDB key，S4a 恒为 `false`，**永不输出 key**）/ `focus`（`{index, target}`：焦点槽下标 + 控件 id，槽位见 `SettingsView::focus_rows`）/ `error`（写库失败时回滚开关后的错误文案，`null` = 无错误）。核对“开关真的写进偏好没有”“关掉后 overlay 有没有消失”先读它 |
+| `settings` | 设置页：`scrape_enabled`（实际生效 = 偏好 \|\| 调试覆盖）/ `pref_scrape_enabled`（落库真值，也就是开关显示的值）/ `override`（是否来自 `{"cmd":"scrape"}`）/ `tmdb_key_set`（密钥环里有没有 TMDB key，**永不输出 key**，`state_digest` 也只放长度指纹）/ `tmdb_rows`（缓存里还有多少行 TMDB 刮削结果；删 / 换 key 后应归零）/ `credentials_persistent`（`NOVA_CREDENTIALS=memory` / 密钥环不可用时是 `false`）/ `credential_note`（凭证后端的退化说明）/ `key_status`（key 区的状态行原文）/ `credits`（来源许可链接，`[[文字, URL], …]`，与界面上的行一一对应）/ `focus`（`{index, target}`：焦点槽下标 + 控件 id，固定槽位 `0` 开关、`1` Key 输入框、`2` 保存、`3` 删除 key、`4` 返回，不存在的槽被跳过）/ `error`（开关写库失败的文案）/ `key_error`（保存 / 删除 key 失败的文案，**不含明文**）。核对“开关真的写进偏好没有”“key 存进去了没有”“删 key 有没有清掉 TMDB 行”先读它 |
 | `dialog.open` / `address` / `user` / `password_len` / `error` | 「添加服务器」对话框的字段与错误文案；**密码只报字符长度**，不回显明文 |
 | `player.playing` / `player.buffering` / `player.ended` / `player.position_ms` / `player.error` / `player.volume` / `player.muted` | 播放页即时状态。`ended` 是**引擎侧**的“已播完”（`SessionState::Ended` 直传，不靠“位置 ≥ 时长”猜）；界面侧的播完判定是 `ended && !playing`。要确认“是不是真的播完了”就看这三个字段，或看日志。播完后 `Enter` / 播放键 / 拖动进度条都已生效：重播会把 `position_ms` 拉回 0（新会话），拖动会落到目标位置并回到 `playing: true`。**从片尾往回拖之后必须仍是 `playing: true` 且位置在中段**；如果拖完立刻变回 `playing: false` + 位置到底，就是引擎又把旧 `eof-reached=true` 当成了一次新片尾（日志里会有一条 `忽略重复 / 过期的 eof-reached=true`）。片尾后**直接拖到 100%**（或 `→` 连按到片尾）时 `ended` 可能仍是 `false`（mpv 不会为“seek 到时长”再报一次 `Ended`），但 `position_ms` 会钉在时长上：宿主按“停在片尾”处理（`Player::at_end_of_media`：位置距时长一帧以内，**或**引擎自己已报到 `eof-reached`——后者兜底“元数据时长比真实文件长”，这时 `position_ms` 会停在真实 EOF、离元数据时长还差一截；但引擎报的 EOF 只在“位置仍在它记下的片尾附近”时算数，而且 seek **不清**这份引擎侧记账：拖回中段后 `eof-reached=false` 还没到的窗口里不会再被当成播完，拖到 100% 时位置正好落在记下的片尾上、仍算播完；过期的 `eof-reached=true` 不会再报一次 `Ended`，也不会写回引擎状态），所以此时按播放 / `Enter` 仍是**从头重播**而不是从片尾恢复一秒 |
 | `player.controls_visible` | 控制层当前是否可见。**隐藏时 `targets` 里绝大多数 `player.*` 会消失**（控制块不再布局，只剩 `player.mute` 这类登记总线的快照），按 id 点它们会得到 `unknown target`：先发一个唤醒键（例如 `{"cmd":"key","key":"Down"}`，控制层可见时 `↑` / `↓` 才是音量键）或一次 `hover` / `click` 再点。验证“片尾 / 隐藏控制层”的分支时先读这个字段，别靠猜 |
@@ -402,9 +402,9 @@ player 的每拍（8ms）先问 `Progress::tick_due`，不到上报间隔（默�
 `MissingUser`），不用再点一次「连接」；把名字删空 / 只剩空格时提示会**留着**；密码留空是
 合法输入（Emby / Jellyfin 允许空密码账号）。
 
-**不点击清单**（`SWEEP_NEVER_CLICK`，体检 R9-C8 / R9-C9）：里面列的目标 `sweep` 一律
-**跳过不点**。目前有五类静态条目（另有一条**按状态**判断的规则，见下面的「错误卡
-状态」），理由不同：
+**不点击清单**（`SWEEP_NEVER_CLICK`）：里面列的目标 `sweep` 一律
+**跳过不点**。静态条目按「精确 id」与「前缀」两段登记（另有一条**按状态**判断的
+规则，见下面的「错误卡状态」），理由不同：
 
 - `dialog.connect`：提交回调在上层（`nova-app` 的 `Shell::submit_add_server`）是真的去连
   `address` 指向的服务器；对话框用 Ctrl+N 打开时会预填最近服务器的地址 / 用户名（密码
@@ -422,6 +422,14 @@ player 的每拍（8ms）先问 `Progress::tick_due`，不到上报间隔（默�
   `close_menus()`，选中某条轨道还会写偏好（`remember_language` / `remember_subtitle_off`）
   并上报一次 `TrackChange`，三件都撤不回来；而且菜单一关，清单里后面那些菜单行的坐标
   就落到画面上，扫出一堆假 dead。
+- `settings.scrape.toggle`：设置页的刮削开关会写用户偏好（`prefs.scrape_enabled`），
+  恢复器撤不回来，扫描不该替用户改设置；手动 `click` 与真机验收照常可用；
+- `settings.key.save` / `settings.key.delete`（精确 id）：写系统密钥环（`tmdb/api-key`），
+  删除还会清掉全部 TMDB 刮削行与图片文件——两条都是不可撤销的写操作，
+  **不要**在 `sweep` 里点；手动验证见 `docs/testing.md` 的两段式真机流程；
+- `detail.credit.*` / `settings.credit.*`（按**前缀**匹配）：署名 / 许可链接点下去会
+  拉起浏览器（`xdg-open`）。它不改任何持久状态，但扫描不该在体检时给用户开一堆窗口，
+  而且恢复器也关不掉它们；
 - `detail.episode.*`（按**前缀**匹配）：选集面板里的集行，点下去**直接起播这一集**
   （`play_episode` → `Shell::play`：取直链、开 mpv、按续播点起播、上报 Started），
   同样撤不回来——恢复器没法把会话“退回”到没播过。集行可以在详情页上手动

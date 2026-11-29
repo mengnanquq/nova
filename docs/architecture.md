@@ -208,7 +208,7 @@ TVmaze ≤2 次/秒、Wikimedia 串行 ≤1 次/秒、TMDB ≤4 次/秒；
 
 **开关与零请求。** 唯一的开关读取点是 `Local::scrape_enabled()` =
 `Local::pref_scrape_enabled()`（默认 false，`Local` 内的 `AtomicBool`，启动时由偏好播种）
-`||` debug 构建下的调试开关。设置页（S4a）切开关时先改这个原子值（立即生效、关掉时
+`||` debug 构建下的调试开关。设置页切开关时先改这个原子值（立即生效、关掉时
 overlay 立刻消失、**不清缓存**），再在后台把 `prefs.scrape_enabled` 写进 SQLite；
 写失败则回滚到库里的真值并在页面上显示错误。唯一的网络入口是
 `scrape::scrape_target`，它第一件事就是检查开关（关闭 → `ScrapeError::NoMatch`，不发请求）；
@@ -236,8 +236,10 @@ overlay 立刻消失、**不清缓存**），再在后台把 `prefs.scrape_enabl
   语言的（例：TVmaze 英文 + TMDB 中文 → 用 TMDB 的中文）。`Overlay::overview` 把
   实际取用的来源一起返回，署名（`Overlay::credits`）与界面显示同源：正文来自 TMDB
   就署 TMDB 并带 TMDB notice，不会按优先级重新猜成 TVmaze。
-- **没有 TMDB key 时 TMDB 行完全不参与**（连已缓存的也不用；S4 之前 `Local::tmdb_key()`
-  恒为 `None`）。
+- **没有 TMDB key 时 TMDB 行完全不参与**（连已缓存的也不用）。key 来自密钥环
+  `tmdb/api-key`（`Local::tmdb_key()`：启动读一次、之后读内存缓存；设置页保存 / 删除
+  在后台写，结果按序号落地）。删 key 或换成不同的 key 时
+  `purge_scrape(Tmdb, None)` 清掉全部 TMDB 行与图片文件。
 - **已「解除匹配」的条目整条不参与**：`plan` 不发请求，`Overlay` 也不显示。
   `scrape_dismissed` 只给详情页的调试通道读（`Overlay::load_detail`）；列表页的
   `Overlay::load` 不再额外查这张表（dismiss 时行已经删掉，列表本来就不会显示）。

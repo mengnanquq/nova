@@ -495,17 +495,22 @@ fn overview_credit_follows_the_source_that_actually_displayed() {
     );
 
     let credits = overlay.credits(&series);
+    let texts: Vec<&str> = credits.iter().map(|line| line.text.as_str()).collect();
     assert!(
-        credits.iter().any(|line| line == "简介：TMDB"),
-        "署名必须跟着实际正文：{credits:?}"
+        texts.contains(&"简介：TMDB"),
+        "署名必须跟着实际正文：{texts:?}"
     );
     assert!(
-        !credits.iter().any(|line| line == "简介：TVmaze"),
-        "不能把 TVmaze 署给 TMDB 的正文：{credits:?}"
+        !texts.contains(&"简介：TVmaze"),
+        "不能把 TVmaze 署给 TMDB 的正文：{texts:?}"
     );
     assert!(
-        credits.iter().any(|line| line == TMDB_NOTICE),
-        "显示了 TMDB 字段就要带 notice：{credits:?}"
+        texts.contains(&TMDB_NOTICE),
+        "显示了 TMDB 字段就要带 notice：{texts:?}"
+    );
+    assert!(
+        credits.iter().all(|line| line.url.is_empty()),
+        "测试行里没有 page_url：不可点击"
     );
 }
 
@@ -1381,10 +1386,10 @@ fn debug_json_reports_sources_fields_and_credits() {
         serde_json::json!(["overview", "poster", "episode_stills"])
     );
     assert!(
-        json["credits"]
-            .as_array()
-            .is_some_and(|lines| lines.iter().any(|line| line == "简介：TVmaze")),
-        "署名行要说明简介来自 TVmaze"
+        json["credits"].as_array().is_some_and(|lines| lines
+            .iter()
+            .any(|line| line[0] == serde_json::json!("简介：TVmaze"))),
+        "署名行要说明简介来自 TVmaze（`[text, url]`）"
     );
     assert_eq!(
         json["buttons"],

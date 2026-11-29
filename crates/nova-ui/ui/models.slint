@@ -48,6 +48,13 @@ export struct SearchData {
     error: string,
 }
 
+// 刮削署名 / 来源许可的一行（`DetailData.credit-lines` 与设置页「数据来源与许可」
+// 共用）。`url` 为空串 = 不可点击的纯文字行（例如 TMDB 的 notice）。
+export struct CreditLineData {
+    text: string,
+    url: string,
+}
+
 export struct SourceData {
     id: string,
     title: string,
@@ -148,9 +155,9 @@ export struct DetailData {
     selected-season-label: string,
     episodes: [EpisodeData],
     // ---- 客户端刮削（S3b）----
-    // 刮削内容的署名行：每条一行，已包含 TMDB 的 notice 行。**不可点击**
-    // （程序没有打开外部链接的能力，所以不登记成交互目标）。
-    credit-lines: [string],
+    // 刮削内容的署名行：每条一行，已包含 TMDB 的 notice 行。`url` 非空的行可点击
+    // （目标 id `detail.credit.N`，点击会让上层打开浏览器）。
+    credit-lines: [CreditLineData],
     // 「解除匹配」/「重新自动匹配 / 恢复匹配」两个次要按钮：是否存在由 Rust 决定，
     // 不成立时整个按钮**不实例化**（不是 `visible: false`：不可见的元素仍有宽高，
     // 仍会被命中测试判为可点）。

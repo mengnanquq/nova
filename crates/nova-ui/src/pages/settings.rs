@@ -4,14 +4,25 @@
 //! 设置页绑定层：视图模型 → Slint 属性。
 
 use crate::AppWindow;
+use crate::pages::convert;
 use crate::viewmodel::SettingsView;
 
 /// 把设置页视图写进 Slint。
 ///
 /// 开关显示的是**落库真值**（`pref_scrape_enabled`）：调试通道的覆盖开关只影响
 /// 实际生效值，不冒充用户偏好（打开时页面上会有一行只读说明）。
+///
+/// **不写 `settings-key-text`**：输入框里的明文只由用户输入与「保存后清空」改动，
+/// 重贴视图不能拿视图模型里的字段覆盖它（视图模型里根本没有明文）。
 pub fn apply(ui: &AppWindow, view: &SettingsView) {
     ui.set_settings_scrape_enabled(view.pref_scrape_enabled);
     ui.set_settings_override(view.override_enabled);
     ui.set_settings_error(view.error.clone().unwrap_or_default().into());
+    ui.set_settings_tmdb_key_set(view.tmdb_key_set);
+    ui.set_settings_key_status(view.key_status.clone().into());
+    ui.set_settings_key_error(view.key_error.clone().unwrap_or_default().into());
+    ui.set_settings_tmdb_notice(view.tmdb_notice.clone().into());
+    ui.set_settings_credits(convert::model(
+        view.credits.iter().map(convert::credit_line_data).collect(),
+    ));
 }

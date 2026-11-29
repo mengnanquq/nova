@@ -4,6 +4,7 @@
 //! 详情页视图模型与多版本播放源。
 
 use crate::viewmodel::image::{ImageKey, ImageKind};
+use crate::viewmodel::settings::CreditLink;
 
 /// 一个可播放版本（同一部片子的不同分辨率/编码/音轨）。
 #[derive(Clone, Debug, PartialEq)]
@@ -137,9 +138,9 @@ pub struct DetailView {
     /// 刮削内容的署名行（每条一行，已包含 TMDB 的 notice 行）。
     ///
     /// 由 `nova-app` 按 `scrape::Overlay::credits` 填：只给**实际展示**的刮削字段
-    /// 署名（服务端有简介 / 海报时那几行不出现）。界面逐行渲染成小字次要文字，
-    /// **不可点击**——程序没有打开外部链接的能力，所以也不登记成交互目标。
-    pub credit_lines: Vec<String>,
+    /// 署名（服务端有简介 / 海报时那几行不出现）。界面逐行渲染成小字次要文字；
+    /// `url` 非空的行可点击（目标 id `detail.credit.N`，点击会拉起浏览器）。
+    pub credit_lines: Vec<CreditLink>,
     /// 「解除匹配」是否存在：有刮削内容且没有解除过（`has_scrape_data && !dismissed`）。
     pub show_unmatch: bool,
     /// 「重新自动匹配 / 恢复匹配」是否存在：有刮削内容或已解除匹配。

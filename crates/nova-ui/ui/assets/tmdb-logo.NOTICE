@@ -1,0 +1,11 @@
+TMDB logo（tmdb-logo.svg，文件原样嵌入，不改色、不裁切、不修改内容）
+
+  © TMDB。按 TMDB 的 Logos & Attribution 条款在应用内使用（条款要求用它的 logo
+  标识"用了 TMDB"）：
+  https://www.themoviedb.org/about/logos-attribution
+
+  来源（2026-02 下载，HTTP 200，2 065 B，sha256 与文件名里的哈希一致）：
+  https://www.themoviedb.org/assets/v4/logos/v2/blue_short-8e7b30f73a4020692ccca9c88bafe5dcb6f8a62a4c6bc55cd9ba82bb2cd95f6c.svg
+
+  这个文件不在本项目的 GPL-3.0-or-later 授权范围内；GPL 只覆盖 Nova 自己的代码与
+  其他随包文件。TMDB 商标的使用不表示 TMDB 对 Nova 的认可或认证。

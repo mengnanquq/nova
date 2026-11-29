@@ -6,7 +6,7 @@
 //! .slint 只做“按键 → 意图编号”的映射与页面切换；焦点索引、导航栈都在 Rust 里。
 
 import { Theme } from "theme.slint";
-import { HomeData, LibraryData, DetailData, PlayerData, SearchData, Target, TargetBus } from "models.slint";
+import { CreditLineData, HomeData, LibraryData, DetailData, PlayerData, SearchData, Target, TargetBus } from "models.slint";
 import { HomePage } from "home.slint";
 import { LibraryPage } from "library.slint";
 import { DetailPage } from "detail.slint";
@@ -126,12 +126,21 @@ export component AppWindow inherits Window {
     in-out property <int> detail-focus: 0;
     in-out property <int> search-focus: 0;
     in-out property <int> settings-focus: 0;
-    // ---- 设置页（S4a：骨架 + 客户端刮削开关）----
+    // ---- 设置页（刮削开关、TMDB key、来源许可）----
     // 开关显示的是**落库真值**（`pref_scrape_enabled`）；`settings-override` 是调试
     // 通道的覆盖开关（只写内存），打开时页面上只显示一行说明，不冒充用户偏好。
     in-out property <bool> settings-scrape-enabled: false;
     in property <bool> settings-override: false;
     in property <string> settings-error: "";
+    // ---- 设置页：TMDB key 与来源许可（S4b）----
+    // 输入框明文只在这一次输入里：保存回调发出后 Rust 立刻把它清空。
+    // `settings-key-save` 的参数就是明文——它不经视图模型、不进状态摘要。
+    in-out property <string> settings-key-text: "";
+    in property <bool> settings-tmdb-key-set: false;
+    in property <string> settings-key-status: "";
+    in property <string> settings-key-error: "";
+    in property <string> settings-tmdb-notice: "";
+    in property <[CreditLineData]> settings-credits;
     // 返回按钮只在导航栈不止一层时实例化（否则点了没反应）。
     in property <bool> settings-back-available: false;
     // 设置页返回时由 Rust 置真：`changed page` 的延迟处理器据此**保留** `nav-active`，
@@ -269,6 +278,13 @@ export component AppWindow inherits Window {
     // 顶栏「设置」入口 / 设置页的刮削开关（业务判断在 Rust）。
     callback settings-open();
     callback settings-toggle();
+    // 设置页：保存 / 删除 TMDB key（明文只经 `settings-key-save` 出去一次）。
+    callback settings-key-save(string);
+    callback settings-key-delete();
+    // 设置页 Key 输入框里的 ↑ / ↓（把焦点交还全局键盘层后再移一格）。
+    callback settings-key-move(int);
+    // 署名 / 许可链接：点是打开浏览器（https + 白名单在上层校验）。
+    callback credit-open(string);
     callback banner-action();
     callback connect-server();
     callback add-server-close();
@@ -631,6 +647,9 @@ export component AppWindow inherits Window {
                     root.focus-global();
                     root.detail-scrape-rematch();
                 }
+                credit-open(url) => {
+                    root.credit-open(url);
+                }
                 back => {
                     root.focus-global();
                     root.back();
@@ -732,6 +751,12 @@ export component AppWindow inherits Window {
                 scrape-enabled: root.settings-scrape-enabled;
                 override-enabled: root.settings-override;
                 error: root.settings-error;
+                key-text <=> root.settings-key-text;
+                tmdb-key-set: root.settings-tmdb-key-set;
+                key-status: root.settings-key-status;
+                key-error: root.settings-key-error;
+                tmdb-notice: root.settings-tmdb-notice;
+                credits: root.settings-credits;
                 back-available: root.settings-back-available;
                 focus-index <=> root.settings-focus;
                 nav-active: root.nav-active;
@@ -744,6 +769,23 @@ export component AppWindow inherits Window {
                 toggle => {
                     root.focus-global();
                     root.settings-toggle();
+                }
+                key-save(text) => {
+                    root.focus-global();
+                    root.settings-key-save(text);
+                }
+                key-delete => {
+                    root.focus-global();
+                    root.settings-key-delete();
+                }
+                key-blur => {
+                    root.focus-global();
+                }
+                key-move(dy) => {
+                    root.settings-key-move(dy);
+                }
+                credit-open(url) => {
+                    root.credit-open(url);
                 }
                 tab-activated(id) => {
                     root.focus-global();
@@ -871,6 +913,10 @@ export component AppWindow inherits Window {
     /// 这是 `focus-global()` 的反方向：属性 `search-focused` 必须始终等于
     /// "搜索输入框当前是按键目标"。`set_search` 靠它决定要不要回填旧查询词
     /// （打字过程中回填会重置光标，见 `search_page.rs` 的回归用例）。
+    public function focus-settings-key() {
+        settings-page.focus-key-input();
+    }
+
     public function focus-search-input() {
         if (root.page == 0 || root.page == 1 || root.page == 4) {
             root.search-focused = true;

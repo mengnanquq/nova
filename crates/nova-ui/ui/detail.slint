@@ -26,6 +26,8 @@ export component DetailPage inherits Rectangle {
     // 具体做哪件事由 Rust 侧按库里的状态决定，界面只报「点了匹配按钮」）。
     callback scrape-unmatch();
     callback scrape-rematch();
+    // 署名行里的链接（有来源页的那几行）：点是打开浏览器，白名单在上层。
+    callback credit-open(string);
 
     // ---- 调试通道：可交互目标（见 docs/ui-architecture.md）----
     // 返回 / 我的列表是页面直接摆放的常驻控件 → 声明式列出；
@@ -353,10 +355,10 @@ export component DetailPage inherits Rectangle {
 
                 // 刮削署名（S3b）：小字次要样式，每条一行，位置在简介之后。
                 //
-                // **不可点击**：程序没有打开外部链接的能力（slint 默认特性关着，
-                // 全仓无 `open-url`），所以这里不挂 `TouchArea`、不登记成交互目标。
-                // 行文本全部由 `nova-app` 的 `Overlay::credits` 算好（已包含
-                // TMDB 的 notice 行），界面不自己拼署名。
+                // 行文本全部由 `nova-app` 的 `Overlay::credits` 算好（已包含 TMDB
+                // 的 notice 行），界面不自己拼署名。带 `url` 的行（TVmaze / 维基 /
+                // TMDB 的来源页）可点击：点是拉起浏览器（目标 `detail.credit.N`，
+                // https + 域名白名单在上层校验）；notice 行没有 url，是纯文字。
                 if (root.data.credit-lines.length > 0) : credit-lines := VerticalLayout {
                     // 与 `overview-wrap` 同一写法：**不定宽**，跟着内容列走，每行
                     // `width: parent.width`，左沿与标题 / 简介齐平（给内层布局定宽会被
@@ -371,13 +373,49 @@ export component DetailPage inherits Rectangle {
                         root.probe-credit-left = self.absolute-position.x;
                     }
 
-                    for line in root.data.credit-lines : Text {
+                    for line[i] in root.data.credit-lines : Rectangle {
                         width: parent.width;
-                        text: line;
-                        color: Theme.text-muted;
-                        font-family: Theme.font-family;
-                        font-size: Theme.font-12;
-                        wrap: word-wrap;
+                        height: line-text.preferred-height;
+                        background: transparent;
+
+                        line-text := Text {
+                            width: parent.width;
+                            text: line.text;
+                            color: Theme.text-muted;
+                            font-family: Theme.font-family;
+                            font-size: Theme.font-12;
+                            wrap: word-wrap;
+                        }
+
+                        // 有来源页的行整行可点（鼠标；键盘焦点不占槽位，见
+                        // `docs/ui-architecture.md` 的署名一节）。
+                        if (line.url != "") : Rectangle {
+                            width: parent.width;
+                            height: parent.height;
+                            background: transparent;
+
+                            credit-area := TouchArea {
+                                clicked => {
+                                    root.credit-open(line.url);
+                                }
+                            }
+
+                            // 重复元素：只能自己登记目标（数组无法在父组件里拼接）。
+                            property <int> target-gen: TargetBus.gen;
+                            changed target-gen => {
+                                if (root.visible) {
+                                    TargetBus.register({
+                                        id: "detail.credit." + i,
+                                        kind: "button",
+                                        label: line.text,
+                                        x: credit-area.absolute-position.x,
+                                        y: credit-area.absolute-position.y,
+                                        width: credit-area.width,
+                                        height: credit-area.height,
+                                    });
+                                }
+                            }
+                        }
                     }
                 }
 

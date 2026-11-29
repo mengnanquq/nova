@@ -42,13 +42,21 @@ Nova 是一个开源的 Linux 桌面媒体中心，用来浏览和播放你自�
   详情页与首页（续播点以服务端裁剪后的值为准）。离线播放的进度要等下次联网刷新才显示，
   补发队列照常重试。
 - **我的列表**：在详情页把影片加入本地列表。
+- **客户端元数据补全（默认关闭）**：服务端缺海报 / 简介 / 剧照时，按外部 id 从
+  TVmaze（剧集）、Wikidata → 维基百科（电影）补空缺，服务端已有的一律优先；填了
+  TMDB API Key 时才额外用 TMDB。开关与 key 在设置页，关闭时不发任何第三方请求、
+  也不显示之前抓到的内容。
 - **离线浏览**：媒体库索引和海报缓存在本地，连不上服务器时仍可浏览和搜索已缓存的内容；横幅上的「重试」会重新刷新服务器数据。
 - **键盘 / 遥控器**：所有页面都能只用键盘走完，焦点有清晰的描边提示。
 
 ## 隐私与安全
 
-- 没有账号体系，没有遥测，不向第三方发送任何数据。
-- 访问令牌只存进系统密钥环（Secret Service），本地数据库里只记录键名；密码不落盘。
+- 没有账号体系，没有遥测。默认不发任何第三方请求。
+- 打开「客户端刮削」后，只把条目的外部 id（TMDB id / IMDb id / TVDB id）发给
+  TVmaze、Wikimedia（以及填了 key 时的 TMDB），不发送片名、简介、服务器地址、
+  访问令牌、观看记录或账号信息；抓到的图片会下载到本地缓存。
+- 访问令牌与 TMDB API Key 只存进系统密钥环（Secret Service），本地数据库里只记录
+  键名；密码不落盘。用 `NOVA_CREDENTIALS=memory` 时凭证只在本次运行内有效。
 - HTTPS 始终校验证书，不提供"跳过证书校验"的开关。
 - 本地数据位于 `~/.local/share/nova`（可用 `NOVA_DATA_DIR` 改），删掉它只会丢缓存，
   下次连接服务器会重新同步。
@@ -160,3 +168,7 @@ cargo fmt --all -- --check
 
 [GPL-3.0-or-later](LICENSE)。界面库 Slint 的开源版采用 GPLv3，Nova 因此使用同一许可证，
 理由见 [`docs/adr/0002-license.md`](docs/adr/0002-license.md)。
+
+设置页里的 TMDB logo 是 TMDB 的商标，按 TMDB 的 Logos & Attribution 条款原样嵌入
+（不改色、不裁切），**不在** GPL-3.0-or-later 的授权范围内，详见
+[`crates/nova-ui/ui/assets/tmdb-logo.NOTICE`](crates/nova-ui/ui/assets/tmdb-logo.NOTICE)。

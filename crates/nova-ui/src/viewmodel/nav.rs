@@ -30,7 +30,7 @@ pub enum Route {
         /// 条目标识。
         item_id: String,
     },
-    /// 设置页（客户端刮削开关；S4b 再加 TMDB key 与来源许可）。
+    /// 设置页（客户端刮削开关、TMDB API Key、数据来源许可）。
     Settings,
 }
 
