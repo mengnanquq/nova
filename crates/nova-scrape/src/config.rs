@@ -102,6 +102,14 @@ pub struct ScrapeConfig {
     /// 来源地址（生产用默认值，测试注入 wiremock）。
     pub bases: BaseUrls,
     /// TMDB API key；`None` 表示不参与刮削（免 key 来源照常工作）。
+    ///
+    /// 两种都支持，按格式自动选通道：
+    ///
+    /// - v4 读取令牌（`eyJ` 开头的 JWT）→ `Authorization: Bearer`；
+    /// - v3 `api_key`（32 位十六进制）→ 查询串的 `api_key`。
+    ///
+    /// 两种都不像时 [`Scraper::new`](crate::Scraper::new) 返回
+    /// [`ScrapeError::KeyInvalid`](crate::ScrapeError::KeyInvalid)，不会发出任何请求。
     pub tmdb_api_key: Option<String>,
     /// 剧集结果是否顺带请求 `/shows/{id}/images` 取背景图。
     ///
@@ -134,6 +142,9 @@ impl ScrapeConfig {
     }
 
     /// 带 TMDB key（其他都用默认）。
+    ///
+    /// key 的两种格式（v4 读取令牌 / 32 位 v3 `api_key`）都接受，通道由
+    /// [`Scraper::new`](crate::Scraper::new) 按格式选；格式不对时报 `KeyInvalid`。
     pub fn with_tmdb_key(key: impl Into<String>) -> Self {
         Self {
             tmdb_api_key: Some(key.into()),

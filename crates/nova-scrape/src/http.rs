@@ -22,7 +22,7 @@
 
 use std::time::{Duration, SystemTime};
 
-use reqwest::header::RETRY_AFTER;
+use reqwest::header::{AUTHORIZATION, RETRY_AFTER};
 use serde_json::Value;
 use tokio::sync::{Semaphore, SemaphorePermit};
 use url::Url;
@@ -185,7 +185,12 @@ impl HttpClient {
         }
     }
 
-    /// GET 一个 JSON 响应。
+    /// GET 一个 JSON 响应（不带额外头）。
+    pub(crate) async fn get_json(&self, source: Source, url: Url) -> Result<Value, ScrapeError> {
+        self.get_json_with(source, url, None).await
+    }
+
+    /// GET 一个 JSON 响应，可选带一个 `Authorization` 头（TMDB v4 令牌走 Bearer）。
     ///
     /// 只用于幂等 GET：传输错误与 5xx 最多重试 [`MAX_RETRIES`] 次。
     ///
@@ -198,7 +203,13 @@ impl HttpClient {
     /// - 没有 `Retry-After`：按指数退避。
     ///
     /// 等待期间不持有本来源的串行闸门与限流槽位：一次退避不该卡住同来源的其它请求。
-    pub(crate) async fn get_json(&self, source: Source, url: Url) -> Result<Value, ScrapeError> {
+    /// 请求头只在为 `Some` 时加上；跳转策略已经保证不会跟着 `Location` 发给别的 host。
+    pub(crate) async fn get_json_with(
+        &self,
+        source: Source,
+        url: Url,
+        authorization: Option<String>,
+    ) -> Result<Value, ScrapeError> {
         let paced = self.paced(source);
         let mut attempt: u32 = 0;
         loop {
@@ -215,7 +226,11 @@ impl HttpClient {
                     None => None,
                 };
                 paced.limiter.acquire().await;
-                match paced.client.get(url.clone()).send().await {
+                let mut request = paced.client.get(url.clone());
+                if let Some(value) = authorization.as_deref() {
+                    request = request.header(AUTHORIZATION, value);
+                }
+                match request.send().await {
                     Ok(response) => Sent::Response(response),
                     Err(error) => Sent::Transport(error),
                 }

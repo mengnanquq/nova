@@ -58,7 +58,7 @@ pub use crate::config::{BaseUrls, ScrapeConfig};
 pub use crate::error::{ScrapeError, Source};
 use crate::http::HttpClient;
 pub use crate::model::{EpisodeInfo, ImageRef, ScrapeResult, ScrapeTarget};
-use crate::tmdb::{ImageConfig, TmdbClient};
+use crate::tmdb::{ImageConfig, TmdbClient, TmdbKey};
 
 pub use crate::config::{DEFAULT_RETRY_AFTER_CAP, RateLimits};
 pub use crate::http::USER_AGENT;
@@ -70,19 +70,27 @@ pub use nova_core::Language as Lang;
 pub struct Scraper {
     http: HttpClient,
     bases: BaseUrls,
-    tmdb_api_key: Option<String>,
+    tmdb_key: Option<TmdbKey>,
     fetch_series_backdrop: bool,
     images: OnceCell<ImageConfig>,
 }
 
 impl Scraper {
-    /// 按配置构造。失败只可能是 HTTP 客户端建不起来（证书库 / TLS 后端）。
+    /// 按配置构造。
+    ///
+    /// 失败只有两种：HTTP 客户端建不起来（证书库 / TLS 后端），或者
+    /// TMDB key 的格式既不像 v4 读取令牌也不像 32 位 v3 `api_key`（那就在
+    /// [`ScrapeError::KeyInvalid`] 里返回，**一个请求都不发**）。
     pub fn new(config: ScrapeConfig) -> Result<Self, ScrapeError> {
+        let tmdb_key = match config.tmdb_api_key.as_deref() {
+            Some(raw) => Some(TmdbKey::parse(raw)?),
+            None => None,
+        };
         let http = HttpClient::new(config.rate_limits, config.retry_after_cap)?;
         Ok(Self {
             http,
             bases: config.bases,
-            tmdb_api_key: config.tmdb_api_key,
+            tmdb_key,
             fetch_series_backdrop: config.fetch_series_backdrop,
             images: OnceCell::new(),
         })
@@ -199,7 +207,7 @@ impl Scraper {
     /// 让调用方继续回退到免 key 来源。
     async fn try_tmdb(&self, target: &ScrapeTarget) -> Result<Option<ScrapeResult>, ScrapeError> {
         let (Some(key), true) = (
-            self.tmdb_api_key.as_deref(),
+            self.tmdb_key.as_ref(),
             target.tmdb().is_some() || target.imdb().is_some(),
         ) else {
             return Ok(None);

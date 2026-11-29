@@ -15,7 +15,7 @@ use nova_scrape::{
     USER_AGENT,
 };
 use serde_json::json;
-use wiremock::matchers::{method, path, query_param};
+use wiremock::matchers::{header, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 fn ids(imdb: Option<&str>, tvdb: Option<&str>, tmdb: Option<&str>) -> ProviderIds {
@@ -895,9 +895,14 @@ async fn mount_tmdb_configuration(server: &MockServer) {
         .await;
 }
 
+/// v3 `api_key` 的形状：32 位十六进制（`TmdbKey::parse` 只认这种或 `eyJ` 令牌）。
+const TMDB_V3_KEY: &str = "0123456789abcdef0123456789abcdef";
+/// v4 读取令牌的形状：`eyJ` 开头的 JWT。
+const TMDB_V4_TOKEN: &str = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJub3ZhIn0.c2ln";
+
 fn tmdb_config(server: &MockServer) -> ScrapeConfig {
     ScrapeConfig {
-        tmdb_api_key: Some("test-key".to_string()),
+        tmdb_api_key: Some(TMDB_V3_KEY.to_string()),
         ..config(server)
     }
 }
@@ -907,7 +912,7 @@ async fn tmdb_movie_uses_zh_overview_and_image_sizes() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/tmdb/movie/603"))
-        .and(query_param("api_key", "test-key"))
+        .and(query_param("api_key", TMDB_V3_KEY))
         .and(query_param("language", "zh-CN"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "id": 603,
@@ -939,6 +944,79 @@ async fn tmdb_movie_uses_zh_overview_and_image_sizes() {
     assert_eq!(
         result.page_url,
         Some(format!("{}/web/movie/603", server.uri()))
+    );
+    // v3 key 只走查询串，不该出现在 Authorization 头里。
+    for request in received(&server).await {
+        assert!(
+            request.headers.get("authorization").is_none(),
+            "v3 key 不该带 Authorization 头"
+        );
+    }
+}
+
+#[tokio::test]
+async fn tmdb_v4_token_is_sent_as_bearer_header() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/tmdb/movie/603"))
+        .and(header("authorization", format!("Bearer {TMDB_V4_TOKEN}")))
+        .and(query_param("language", "zh-CN"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": 603,
+            "overview": "中文简介",
+            "poster_path": null,
+            "backdrop_path": null
+        })))
+        .mount(&server)
+        .await;
+    mount_tmdb_configuration(&server).await;
+
+    let result = Scraper::new(ScrapeConfig {
+        tmdb_api_key: Some(TMDB_V4_TOKEN.to_string()),
+        ..config(&server)
+    })
+    .expect("应能构造")
+    .scrape(&ScrapeTarget::movie(ids(None, None, Some("603"))))
+    .await
+    .expect("应匹配到 TMDB");
+    assert_eq!(result.source, ScrapeSource::Tmdb);
+
+    // v4 令牌只在请求头里：查询串里一个 key 参数都不该有。
+    for request in received(&server).await {
+        assert!(
+            !request.url.query_pairs().any(|(key, _)| key == "api_key"),
+            "v4 令牌不该进查询串：{}",
+            request.url
+        );
+        assert_eq!(
+            request
+                .headers
+                .get("authorization")
+                .and_then(|value| value.to_str().ok()),
+            Some(format!("Bearer {TMDB_V4_TOKEN}").as_str()),
+            "每个 TMDB 请求都该带 Authorization"
+        );
+    }
+}
+
+#[tokio::test]
+async fn tmdb_malformed_key_is_key_invalid_without_requests() {
+    let server = MockServer::start().await;
+
+    let error = match Scraper::new(ScrapeConfig {
+        tmdb_api_key: Some("test-key".to_string()),
+        ..config(&server)
+    }) {
+        Ok(_) => panic!("格式不对的 key 不该构造出 Scraper"),
+        Err(error) => error,
+    };
+    assert!(
+        matches!(error, ScrapeError::KeyInvalid { .. }),
+        "实际 {error:?}"
+    );
+    assert!(
+        received(&server).await.is_empty(),
+        "key 格式不对时一个请求都不发"
     );
 }
 

@@ -11,9 +11,13 @@
 //!
 //! 没设置 `NOVA_TMDB_LIVE_KEY` 时直接返回（测试算通过），本地默认就是这种情况。
 //!
+//! `NOVA_TMDB_LIVE_KEY` 的两种格式都行：v4 读取令牌（`eyJ` 开头）走
+//! `Authorization: Bearer`，v3 `api_key`（32 位十六进制）走查询串，通道由
+//! `Scraper::new` 按格式自动选。
+//!
 //! 请求数上限 3：有效 key 一次 `/movie/{id}` + 一次 `/configuration`，假 key 一次
-//! `/movie/{id}`。**key 只出现在查询串里**，错误类型本身不带地址；本文件打印/断言
-//! 前还会再脱敏一次，避免将来错误信息里混进 URL。
+//! `/movie/{id}`。错误类型本身不带地址；本文件打印/断言前还会再脱敏一次，避免将来
+//! 错误信息里混进 URL。
 
 use nova_core::ProviderIds;
 use nova_scrape::{ScrapeConfig, ScrapeError, ScrapeSource, ScrapeTarget, Scraper};
@@ -77,7 +81,10 @@ async fn tmdb_live_lookup_by_id_and_invalid_key_mapping() {
     );
 
     // 2) 假 key：验证 `status_code 7` → KeyInvalid。假 key 不打印。
-    let fake_key = "nova-live-invalid-key";
+    //    形状要是合法的 v3 key（32 位十六进制），否则 `Scraper::new` 在发请求之前
+    //    就报 KeyInvalid（那条路径由 tests/scrape.rs 的
+    //    `tmdb_malformed_key_is_key_invalid_without_requests` 覆盖）。
+    let fake_key = "ffffffffffffffffffffffffffffffff";
     let invalid = match Scraper::new(ScrapeConfig::with_tmdb_key(fake_key)) {
         Ok(scraper) => scraper,
         Err(error) => panic!(

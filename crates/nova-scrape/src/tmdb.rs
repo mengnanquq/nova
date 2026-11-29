@@ -9,8 +9,12 @@
 //!   尺寸优先 w500 / w1280，没有就挑宽度最接近的；configuration 在进程内缓存一次；
 //! - 错误码：`status_code 7` → [`ScrapeError::KeyInvalid`]，`34` → [`ScrapeError::NotFound`]。
 //!
-//! 本 crate 不读密钥环，key 由调用方（应用层）传入；错误与日志里不含 key
-//! （它只在查询串里，而查询串不进错误）。
+//! key 的通道按格式自动选：v4 读取令牌（`eyJ` 开头的 JWT）走
+//! `Authorization: Bearer`，v3 `api_key`（32 位十六进制）留在查询串；两种都不像时
+//! [`TmdbKey::parse`] 直接返回 `KeyInvalid`（一个请求都不发）。
+//!
+//! 本 crate 不读密钥环，key 由调用方（应用层）传入；错误与日志里不含 key（v3 在
+//! 查询串、v4 在请求头，两者都不进错误文案）。
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -86,12 +90,71 @@ struct RawFind {
     tv_results: Vec<RawDetails>,
 }
 
+/// TMDB 的 key 通道。
+///
+/// 两种 key 不能混用通道：v4 读取令牌是 JWT，放查询串会被当成无效 key；v3 `api_key`
+/// 放 `Authorization` 头也不认。形状足够区分（JWT 一定是 `eyJ` 开头的 base64url 段），
+/// 所以调用方不必告诉本 crate 是哪种。
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) enum TmdbKey {
+    /// v4 读取令牌（JWT），走 `Authorization: Bearer`。
+    Bearer(String),
+    /// v3 `api_key`，走查询串。
+    Query(String),
+}
+
+impl TmdbKey {
+    /// 按形状选通道；两种都不像就报 `KeyInvalid`（调用方不应发出任何请求）。
+    pub(crate) fn parse(raw: &str) -> Result<Self, ScrapeError> {
+        let key = raw.trim();
+        // JWT：`eyJ` 开头，由 base64url 字符与 `.` 组成（不容空白）。
+        let is_bearer = key.starts_with("eyJ")
+            && key.len() > 3
+            && key
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'));
+        if is_bearer {
+            return Ok(Self::Bearer(key.to_string()));
+        }
+        // v3 api_key：32 位十六进制。
+        if key.len() == 32 && key.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Ok(Self::Query(key.to_string()));
+        }
+        Err(ScrapeError::KeyInvalid {
+            origin: Source::Tmdb,
+        })
+    }
+
+    /// `Authorization` 头的值（只有 v4 通道有）。
+    fn authorization(&self) -> Option<String> {
+        match self {
+            Self::Bearer(token) => Some(format!("Bearer {token}")),
+            Self::Query(_) => None,
+        }
+    }
+
+    /// 查询串里的值（只有 v3 通道有）。
+    fn query_value(&self) -> Option<&str> {
+        match self {
+            Self::Bearer(_) => None,
+            Self::Query(key) => Some(key),
+        }
+    }
+}
+
+impl std::fmt::Debug for TmdbKey {
+    /// 不把 key 打进调试输出。
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TmdbKey(<已设置>)")
+    }
+}
+
 /// 一次 TMDB 查询用的客户端（借用 `Scraper` 的组成部分）。
 pub(crate) struct TmdbClient<'a> {
     http: &'a HttpClient,
     base: &'a str,
     web: &'a str,
-    key: &'a str,
+    key: &'a TmdbKey,
     images: &'a OnceCell<ImageConfig>,
 }
 
@@ -100,7 +163,7 @@ impl<'a> TmdbClient<'a> {
         http: &'a HttpClient,
         base: &'a str,
         web: &'a str,
-        key: &'a str,
+        key: &'a TmdbKey,
         images: &'a OnceCell<ImageConfig>,
     ) -> Self {
         Self {
@@ -221,12 +284,17 @@ impl<'a> TmdbClient<'a> {
         let mut url = endpoint(Source::Tmdb, self.base, path)?;
         {
             let mut query = url.query_pairs_mut();
-            query.append_pair("api_key", self.key);
+            if let Some(key) = self.key.query_value() {
+                query.append_pair("api_key", key);
+            }
             for (key, value) in params {
                 query.append_pair(key, value);
             }
         }
-        let value: Value = self.http.get_json(Source::Tmdb, url).await?;
+        let value: Value = self
+            .http
+            .get_json_with(Source::Tmdb, url, self.key.authorization())
+            .await?;
         if let Some(status) = value.get("status_code").and_then(Value::as_i64) {
             if let Some(error) = status_error(Source::Tmdb, status) {
                 return Err(error);

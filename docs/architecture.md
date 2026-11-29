@@ -166,7 +166,9 @@ TLS：`reqwest` 使用 `rustls-tls-native-roots`，默认校验证书与主机�
 
 发给第三方的只有外部 id：TVmaze 的 `imdb` / `thetvdb` 查询参数、Wikimedia 的
 `haswbstatement:P345=…`、TMDB 的 `/find/{imdb}`。**不发片名、不发媒体服务器地址、不发任何令牌**；
-TMDB key 只在查询串里，错误类型不含地址，错误文案与日志也不会带出 key。
+TMDB key 按格式走两条通道：v4 读取令牌（`eyJ` 开头的 JWT）放 `Authorization: Bearer`，
+v3 `api_key`（32 位十六进制）放查询串；两种都不像时 `Scraper::new` 返回 `KeyInvalid`，
+一个请求都不发。错误类型不含地址，错误文案与日志也不会带出 key。
 
 图片署名：
 
