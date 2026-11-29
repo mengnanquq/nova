@@ -117,8 +117,8 @@ pub fn open_credentials(mode: CredentialMode) -> Credentials {
             store: shared_memory_store(),
             persistent: false,
             note: Some(
-                "已按 NOVA_CREDENTIALS=memory 使用进程内存储：令牌不会持久化，\
-                 每次启动都需要重新登录（Ctrl+N，或首页「连接服务器」）"
+                "已按 NOVA_CREDENTIALS=memory 使用进程内存储：令牌只在本次运行内有效，\
+                 重启后需要重新填写（Ctrl+N，或首页「连接服务器」）"
                     .to_owned(),
             ),
         },
@@ -141,7 +141,7 @@ pub fn open_credentials(mode: CredentialMode) -> Credentials {
                     persistent: false,
                     note: Some(format!(
                         "{reason} → 已退化为进程内存储：令牌只在本次运行内有效，\
-                         需要先在应用内重新登录（Ctrl+N，或首页「连接服务器」）"
+                         重启后需要重新填写（Ctrl+N，或首页「连接服务器」）"
                     )),
                 }
             }

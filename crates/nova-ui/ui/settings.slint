@@ -8,7 +8,8 @@
 //! 写密钥环、清缓存、打开外部链接）；这里只摆放与焦点。
 //!
 //! 焦点槽（与 `SettingsView::slot_present` 同口径）：`0` 开关、`1` Key 输入框、
-//! `2` 保存（有输入才有）、`3` 删除 key（已保存才有）、`4` 返回（栈不止一层才有）。
+//! `2` 保存（有输入才有）、`3` 删除 key（已保存才有）、`4` 返回（栈不止一层才有），
+//! `5` 起是「数据来源与许可」里的可点链接（`settings.credit.N`，顺序与 `credits` 一致）。
 
 import { Theme } from "theme.slint";
 import { CreditLineData, TabData, Target, TargetBus } from "models.slint";
@@ -60,6 +61,8 @@ export component SettingsPage inherits Rectangle {
     property <int> slot-key-save: 2;
     property <int> slot-key-delete: 3;
     property <int> slot-back: 4;
+    // 许可链接的起始槽号：第 `i` 行 = `slot-credits + i`。
+    property <int> slot-credits: 5;
 
     // ---- 调试通道：可交互目标（见 docs/ui-architecture.md）----
     // 开关与 Key 输入框是常驻的直接子控件 → 声明式列出；保存 / 删除 / 返回与
@@ -108,7 +111,42 @@ export component SettingsPage inherits Rectangle {
     // 内容从顶栏下 `space-6` 开始，左右用正文列留白。
     property <length> body-y: Theme.navbar-height + Theme.space-6;
 
-    Flickable {
+    // ---- 键盘滚动跟随 ----
+    //
+    // 焦点移到底下的许可链接时，滚的是这一页的 `Flickable`（内容是单列，一屏放不
+    // 下）。做法与详情页选集 / 库页网格一致：焦点数学在 Rust，滚动几何在 `.slint`。
+    // `for` 重复元素与条件子树拿不到名字，所以下发的是「请求序号 + 目标槽号」，
+    // 命中的那一行自己按 `absolute-position` 算几何并滚（见 `follow-focus`）。
+    property <int> scroll-request: 0;
+    property <int> scroll-target: -1;
+
+    /// 把第 `slot` 个焦点槽滚进视口（Rust 在每次方向键移动后调用）。
+    public function scroll-to-index(slot: int) {
+        root.scroll-target = slot;
+        root.scroll-request = root.scroll-request + 1;
+    }
+
+    /// 让一行完整可见（`top` 是它相对 `Flickable` 上沿的位置，已含当前滚动量）。
+    ///
+    /// 与 `detail.slint` 的 `scroll-into-view` 同一套上下沿算法：上下各留
+    /// `Theme.space-2`，`content-y` 向下滚为负。槽号不等于本次目标时直接返回，
+    /// 所以每个可聚焦元素都可以无条件调一次。
+    function follow-focus(slot: int, top: length, row-height: length) {
+        if (root.scroll-target != slot) {
+            return;
+        }
+        let pad = Theme.space-2;
+        let view-height = flick.height;
+        let row-y = top - flick.content-y;
+        let max-y = max(0px, flick.content-height - flick.height);
+        if (top - pad < 0px) {
+            flick.content-y = -clamp(row-y - pad, 0px, max-y);
+        } else if (top + row-height + pad > view-height) {
+            flick.content-y = -clamp(row-y + row-height + pad - view-height, 0px, max-y);
+        }
+    }
+
+    flick := Flickable {
         x: Theme.content-gutter;
         y: root.body-y;
         width: parent.width - Theme.content-gutter * 2;
@@ -128,9 +166,15 @@ export component SettingsPage inherits Rectangle {
             if (root.back-available) :
                 Rectangle {
                     width: back-label.preferred-width + Theme.space-5;
-                    height: 36px;
+                    height: Theme.input-height;
                     border-radius: Theme.radius-button;
                     background: back-area.has-hover ? Theme.wash : transparent;
+
+                    property <int> scroll-seq: root.scroll-request;
+                    changed scroll-seq => {
+                        root.follow-focus(root.slot-back,
+                            self.absolute-position.y - flick.absolute-position.y, self.height);
+                    }
 
                     back-label := Text {
                         x: Theme.space-3;
@@ -196,8 +240,14 @@ export component SettingsPage inherits Rectangle {
                     width: parent.width;
                     spacing: Theme.space-3;
 
-                    HorizontalLayout {
+                    toggle-row := HorizontalLayout {
                         spacing: Theme.space-4;
+
+                        property <int> scroll-seq: root.scroll-request;
+                        changed scroll-seq => {
+                            root.follow-focus(root.slot-toggle,
+                                self.absolute-position.y - flick.absolute-position.y, self.height);
+                        }
 
                         Text {
                             text: "客户端刮削";
@@ -314,7 +364,7 @@ export component SettingsPage inherits Rectangle {
                     }
 
                     Text {
-                        text: "填了才会用 TMDB 补电影 / 剧集的元数据。支持 v4 读取令牌（`eyJ` 开头）或 v3 api_key（32 位十六进制）。key 只存进系统密钥环，不写进本地数据库。";
+                        text: "填了才会用 TMDB 补电影 / 剧集的元数据。支持 v4 读取令牌（eyJ 开头）或 v3 api_key（32 位十六进制）。key 只存进系统密钥环，不写进本地数据库。";
                         color: Theme.text-muted;
                         font-family: Theme.font-family;
                         font-size: Theme.font-14;
@@ -326,8 +376,14 @@ export component SettingsPage inherits Rectangle {
 
                         // 打码输入框：`input-type: password`（掩码由 Slint 画）。
                         Rectangle {
-                            height: 36px;
+                            height: Theme.input-height;
                             horizontal-stretch: 1;
+
+                            property <int> scroll-seq: root.scroll-request;
+                            changed scroll-seq => {
+                                root.follow-focus(root.slot-key-input,
+                                    self.absolute-position.y - flick.absolute-position.y, self.height);
+                            }
                             border-radius: Theme.radius-input;
                             background: Theme.surface-raised;
                             border-width: Theme.input-border-width;
@@ -398,9 +454,15 @@ export component SettingsPage inherits Rectangle {
                         // 「保存」只在输入框非空时出现（空输入没有可保存的东西）。
                         if (root.key-text != "") : Rectangle {
                             width: save-label.preferred-width + Theme.space-5;
-                            height: 36px;
+                            height: Theme.input-height;
                             border-radius: Theme.radius-button;
                             background: Theme.btn-secondary-bg;
+
+                            property <int> scroll-seq: root.scroll-request;
+                            changed scroll-seq => {
+                                root.follow-focus(root.slot-key-save,
+                                    self.absolute-position.y - flick.absolute-position.y, self.height);
+                            }
 
                             save-label := Text {
                                 width: parent.width;
@@ -450,9 +512,15 @@ export component SettingsPage inherits Rectangle {
                         // 「删除 key」只在已经存了 key 时出现。
                         if (root.tmdb-key-set) : Rectangle {
                             width: delete-label.preferred-width + Theme.space-5;
-                            height: 36px;
+                            height: Theme.input-height;
                             border-radius: Theme.radius-button;
                             background: Theme.btn-secondary-bg;
+
+                            property <int> scroll-seq: root.scroll-request;
+                            changed scroll-seq => {
+                                root.follow-focus(root.slot-key-delete,
+                                    self.absolute-position.y - flick.absolute-position.y, self.height);
+                            }
 
                             delete-label := Text {
                                 width: parent.width;
@@ -566,22 +634,25 @@ export component SettingsPage inherits Rectangle {
                         font-weight: Theme.text-h6-weight;
                     }
 
-                    // TMDB 官方 logo（`ui/assets/tmdb-logo.svg`，原样嵌入、不改色不裁切）。
-                    // 高 18px、最宽 130px：比顶栏的 NOVA 字标（20px bold）更不显眼。
-                    // 文件级许可说明见 `ui/assets/tmdb-logo.NOTICE`。
-                    Image {
-                        width: 130px;
-                        height: 18px;
-                        image-fit: contain;
-                        source: @image-url("assets/tmdb-logo.svg");
-                    }
-
                     // 每一行来源 / 许可都是可点击的链接（目标 `settings.credit.N`）：
                     // 拉起浏览器，白名单与 https 校验在上层（`nova-app`）。
                     for credit[i] in root.credits : Rectangle {
                         width: parent.width;
                         height: credit-text.preferred-height;
                         background: transparent;
+
+                        // 焦点落在这一行时跟着滚（见 `scroll-to-index`）。
+                        // 最后一条链接把下面的 logo + notice 一起带进视口：键盘走到底时
+                        // 条款要求的 notice 原文必须完整可见（不要求用户再滚动）。
+                        property <int> scroll-seq: root.scroll-request;
+                        changed scroll-seq => {
+                            let reveal = i == root.credits.length - 1
+                                ? licenses.absolute-position.y + licenses.preferred-height
+                                    - self.absolute-position.y
+                                : self.height;
+                            root.follow-focus(root.slot-credits + i,
+                                self.absolute-position.y - flick.absolute-position.y, reveal);
+                        }
 
                         credit-text := Text {
                             width: parent.width;
@@ -599,8 +670,20 @@ export component SettingsPage inherits Rectangle {
 
                             credit-area := TouchArea {
                                 clicked => {
+                                    // 鼠标点也算焦点到了这一行（方向键从这里继续）。
+                                    root.focus-index = root.slot-credits + i;
                                     root.credit-open(credit.url);
                                 }
+                            }
+
+                            FocusRing {
+                                x: -Theme.focus-offset;
+                                y: -Theme.focus-offset;
+                                width: parent.width + Theme.focus-offset * 2;
+                                height: parent.height + Theme.focus-offset * 2;
+                                ring-radius: Theme.radius-badge + Theme.focus-offset;
+                                active: root.nav-active && root.content-focused
+                                    && root.focus-index == root.slot-credits + i;
                             }
 
                             // 重复元素：只能自己登记目标（数组无法在父组件里拼接）。
@@ -621,16 +704,30 @@ export component SettingsPage inherits Rectangle {
                         }
                     }
 
+                    // TMDB 归属块：官方 logo 紧挨着条款要求的 notice（现行原文，方括号
+                    // 已换成 `application`），排在许可行之后，不跟第一条（TVmaze）走——
+                    // 以前 logo 在「数据来源与许可」标题下第一行，读起来像 TVmaze 的标识。
+                    //
+                    // logo 原样嵌入（`ui/assets/tmdb-logo.svg`），不改色不裁切；尺寸走
+                    // `Theme.attribution-logo-*`，比顶栏的 NOVA 字标（20px bold）更不显眼。
+                    // 文件级许可说明见 `ui/assets/tmdb-logo.NOTICE`。
+                    license-logo := Image {
+                        width: Theme.attribution-logo-width;
+                        height: Theme.attribution-logo-height;
+                        image-fit: contain;
+                        source: @image-url("assets/tmdb-logo.svg");
+                    }
+
                     // TMDB 条款要求的 notice（现行原文，方括号已换成 `application`）。
-                    if (root.tmdb-notice != "") :
-                        Text {
-                            width: parent.width;
-                            text: root.tmdb-notice;
-                            color: Theme.text-faint;
-                            font-family: Theme.font-family;
-                            font-size: Theme.font-12;
-                            wrap: word-wrap;
-                        }
+                    // 空串时高度为 0（上层没给 notice 的测试路径），真实应用总会有。
+                    license-notice := Text {
+                        width: parent.width;
+                        text: root.tmdb-notice;
+                        color: Theme.text-faint;
+                        font-family: Theme.font-family;
+                        font-size: Theme.font-12;
+                        wrap: word-wrap;
+                    }
                 }
             }
         }
@@ -640,6 +737,17 @@ export component SettingsPage inherits Rectangle {
     out property <length> probe-tabs-viewport-right: nav.probe-tabs-viewport-right;
     out property <length> probe-right-group-left: nav.probe-right-group-left;
     out property <int> probe-current-index: nav.probe-current-index;
+
+    // 焦点滚动探针（测试断言「焦点行在视口内」与「滚到底时 notice 完整可见」）：
+    // 视口就是内容 `Flickable` 的范围，logo / notice 不是可点目标，量不到 `TargetBus`。
+    out property <length> probe-viewport-top: root.body-y;
+    out property <length> probe-viewport-bottom: root.body-y + flick.height;
+    out property <length> probe-license-logo-top: license-logo.absolute-position.y;
+    out property <length> probe-license-logo-bottom: license-logo.absolute-position.y
+        + license-logo.height;
+    out property <length> probe-notice-top: license-notice.absolute-position.y;
+    out property <length> probe-notice-bottom: license-notice.absolute-position.y
+        + license-notice.height;
 
     // 顶栏最后绘制：与首页 / 媒体库同一份组件，但藏起搜索框与「设置」入口
     // （本页不给自已再挂一个入口）。

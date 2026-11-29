@@ -120,14 +120,21 @@ CI 的 `tmdb-live` job 只在 master 的 push 上运行，从 GitHub environment
 | `nova-app` `settings::tests::key_save_failure_keeps_previous_key_and_reports_error` | 注入的 `FailingStore` 写失败：保留旧 key、错误里没有明文、不清缓存 |
 | `nova-app` `settings::tests::deleting_the_key_purges_tmdb_rows_and_images` | 删 key 清掉 TMDB 行**和**图片文件（种一行 + 一个缓存文件，两者都不在） |
 | `nova-app` `settings::tests::replacing_the_key_also_purges_tmdb_rows` | 换成不同的 key 也清；重存同一个 key 不清 |
-| `nova-app` `settings::tests::memory_credentials_mode_reports_not_persistent` | `NOVA_CREDENTIALS=memory` 时状态行写明「本次运行内有效」 |
+| `nova-app` `settings::tests::memory_credentials_mode_reports_not_persistent` | `NOVA_CREDENTIALS=memory` 时状态行写明「本次运行内有效」并带上 `credential_note` 原文 |
+| `nova-app` `settings::tests::key_status_quotes_the_credential_note_and_speaks_in_settings_terms` | 退化时状态行 = 设置页语义（「重启后需要重新填写」）+ note 原文；不出现「重新登录」 |
+| `nova-app` `settings::tests::settings_copy_never_contains_markdown_backticks` | 设置页的全部可见文案（`.slint` 字符串字面量 + 常量 + 运行期拼出来的错误）里没有反引号 / 代码块 |
 | `nova-app` `settings::tests::debug_json_never_prints_the_key` | 调试快照里永远没有 key 明文（只有 `tmdb_key_set` / `tmdb_rows` / 凭证后端口径 / 许可链接） |
 | `nova-app` `settings::tests::external_urls_are_limited_to_https_on_allowlisted_hosts` | 白名单：`http`、带 userinfo、`evil-themoviedb.org`、`themoviedb.org.evil.com` 全部拒绝；白名单域与其子域放行 |
 | `nova-app` `settings::tests::open_external_uses_the_injected_opener_and_skips_rejected_urls` | 注入的 opener：只记录调用、被拒的 URL 一次都不打开、opener 失败只记 warn |
 | `nova-ui` `tests/settings_page.rs::arrows_walk_the_settings_rows_and_enter_activates_each` | 固定槽位 `0..4`，不存在的槽被跳过；`Enter` 各触发**恰好一次**回调 |
 | `nova-ui` `tests/settings_page.rs::save_and_delete_buttons_follow_the_input_and_the_saved_key` | 「保存」只在输入非空时出现、「删除 key」只在已保存时出现（目标清单） |
-| `nova-ui` `tests/settings_page.rs::enter_on_the_key_rows_saves_and_deletes_once` | `Enter` 在保存 / 删除上各只触发一个回调；保存后输入框清空、焦点回到输入槽 |
-| `nova-ui` `tests/settings_page.rs::key_input_is_masked_and_clears_after_save` | 输入框打码（源码断言 `input-type: InputType.password`）、`state_digest` 只有长度指纹、保存后清空 |
+| `nova-ui` `tests/settings_page.rs::enter_on_the_key_rows_saves_and_deletes_once` | `Enter` 在保存 / 删除上各只触发一个回调；保存回调本身不清空输入，成功落地后 `clear_settings_key_input` 清空、焦点回到输入槽 |
+| `nova-ui` `tests/settings_page.rs::key_input_is_masked_and_clears_after_save` | 输入框打码（源码断言 `input-type: InputType.password`）、`state_digest` 只有长度指纹、保存成功后清空 |
+| `nova-ui` `tests/settings_page.rs::key_input_is_kept_until_the_save_actually_succeeds` | 形状校验失败 / 写密钥环失败都保留输入内容并显示错误，只有成功才清空 |
+| `nova-ui` `tests/settings_page.rs::keyboard_walks_to_the_last_license_link_and_scrolls_it_into_view` | 800×600 下从开关一路 `↓` 到**最后一条许可链接**：每一步的焦点控件都在视口里，走到底时 notice 原文完整可见，`Enter` 只触发 opener |
+| `nova-ui` `tests/settings_page.rs::tmdb_logo_sits_with_the_notice_not_with_the_tvmaze_line` | TMDB logo 排在许可行之后、紧挨 notice（与 notice 的间距小于与 TVmaze 行的距离） |
+| `nova-ui` `tests/settings_page.rs::credit_rows_grow_when_the_text_wraps_at_800px` | 800 宽下许可行折行时行高跟着 `preferred-height` 长（最后一行不会被裁） |
+| `nova-ui` `tests/detail_scrape.rs::credit_rows_grow_when_the_text_wraps_at_800px` | 同上，详情页署名行 |
 | `nova-ui` `tests/settings_page.rs::credit_links_are_registered_and_click_opens_the_url` | 每行许可链接一个 `settings.credit.N`，点击把 URL 交给上层（不打开浏览器） |
 | `nova-ui` `tests/detail_scrape.rs::credits_render_one_line_each_and_only_link_the_rows_with_a_page` | 详情页只有带来源页的署名行可点（`detail.credit.N`），TMDB notice 行不可点 |
 | `nova-ui` `tests/interaction_targets.rs::settings_key_and_credit_targets_are_registered` | key 区的条件目标与许可链接都登记、`TouchArea` 覆盖率不漏项 |

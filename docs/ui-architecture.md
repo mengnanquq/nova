@@ -340,11 +340,27 @@ export struct Target {
 | `2` | 「保存」 | **输入框非空** | 保存（形状校验 → 写密钥环 → 必要时清 TMDB 缓存） |
 | `3` | 「删除 key」 | **已保存 key** | 删除（删密钥环条目 + 清 TMDB 缓存） |
 | `4` | 「返回」 | **导航栈不止一层** | 返回进入设置前的页面 |
+| `5 + i` | 第 `i` 条许可链接 | `credits[i].url` 非空 | 打开那一行的外链（见下文「外部链接」） |
 
 `↑` / `↓` 在存在的槽之间移动（`SettingsView::move_focus`），`←` / `→` 不动（每槽一行）；
 Key 输入框里的 `↑` / `↓` / `Esc` 先把焦点还给全局键盘层再移动 / 退出。说明与来源
 许可（TVmaze / Wikidata / 维基 / Creative Commons）在开关与 key 区之后，每一行来源
-许可都是可点击链接（`settings.credit.N`，见下文「外部链接」）。它的顶栏只有标签
+许可都是可点击链接（`settings.credit.N`，见下文「外部链接」）**并且占一个焦点槽**
+（`5` 起，顺序与 `credits` 一致，`url` 为空的行不占槽）：`↓` 从「返回」一路能走到
+最后一条，`Enter` 与鼠标点击走同一条 `credit-open` 回调。
+
+内容区是单列 `Flickable`，800×600 下「数据来源与许可」整段落在折叠线以下，所以焦点
+移动要**滚动跟随**（与详情页选集 / 库页网格同一套做法：焦点数学在 Rust，滚动几何在
+`.slint`）。`pages/app.rs` 的 `scroll_focus_into_view` 对设置页下发
+`AppWindow.scroll-settings-to-index(slot)`，`settings.slint` 用「请求序号 + 目标槽号」
+让命中的那一行按 `absolute-position` 自己滚（`for` 重复元素与条件子树拿不到名字）；
+上下各留 `Theme.space-2`，最后一条许可链接还会把下面的 TMDB logo + notice 一起带进
+视口——条款要求的 notice 原文必须完整可见，不能要求用户再滚动一次。
+
+TMDB logo（`Theme.attribution-logo-width` / `-height`，原样嵌入 `ui/assets/tmdb-logo.svg`）
+排在许可行之后、notice 正上方，与 notice 同属一个归属块：放在「数据来源与许可」标题
+下第一行会让它读起来像 TVmaze 的标识（回归见 `tests/settings_page.rs` 的
+`tmdb_logo_sits_with_the_notice_not_with_the_tvmaze_line`）。它的顶栏只有标签
 （`show-search: false` + `show-settings: false`），既没有搜索槽也没有设置槽，
 `↑` 从内容第一行进顶栏、`Esc` 在顶栏只退层。顶栏的 `current-index` 是 `-1`：
 设置页不属于任何库，不高亮任何标签（与搜索页同一口径）。从设置页点标签 / `Ctrl+F`
@@ -352,9 +368,9 @@ Key 输入框里的 `↑` / `↓` / `Esc` 先把焦点还给全局键盘层再�
 进入设置页之前的页面，不会先落回设置页。调试通道的 `view.settings` 给开关的两个口径、
 key 状态、凭证后端、焦点槽与两段错误文案（见 `docs/debugging.md`）。
 
-**TMDB key 的三条硬规则**：
+**TMDB key 的五条硬规则**：
 
-1. **明文只活在输入框属性里**：保存回调把明文交出去一次，`nova-ui` 立刻清空
+1. **明文只活在输入框属性里**：保存回调把明文交出去一次，写进密钥环之后由上层清空
    `settings-key-text` 并把焦点放回输入槽；`state_digest` 只放长度指纹
    （`key_fp=len=N`，与对话框密码同一口径），`view.settings` 只有 `tmdb_key_set`。
 2. **形状不合法一个字节都不写**：保存前先走 `nova_scrape::validate_tmdb_key`
@@ -362,8 +378,15 @@ key 状态、凭证后端、焦点槽与两段错误文案（见 `docs/debugging
 3. **删 / 换 key 清 TMDB 缓存**：删除、或者换成**不同**的 key 时清掉全部 TMDB 刮削行
    （连同图片文件）；换回同一个 key 不清。写密钥环、清缓存都在后台，结果经
    `UiMessage::SettingsKey` 回主线程，按 `Local::begin_key_write` 的序号丢弃乱序旧结果。
-   `NOVA_CREDENTIALS=memory`（或密钥环不可用）时状态行写明「本次运行内有效」。
-4. **开关写库按序号丢弃乱序结果**：连点两次时，旧请求的 `actual` 不能覆盖后发请求的
+4. **输入框只在保存成功后才清空**：保存回调只把明文交出去一次，结果回来之前输入内容
+   留着——形状校验失败（`validate_tmdb_key`）与写密钥环失败都保留输入框内容、只在 key
+   区显示错误，用户改一个字符就能重试。写进密钥环之后由 `nova-app` 调
+   `App::clear_settings_key_input()` 清空并把焦点收回输入槽（`KeyOutcome::key_saved`
+   是唯一的判据，删除不算保存成功）。
+   `NOVA_CREDENTIALS=memory`（或密钥环不可用）时状态行写明「本次运行内有效，重启后
+   需要重新填写」，并把 `credential_note` 的**原文**另起一行照原样显示（为什么退化）；
+   设置页不谈「重新登录」——那是服务器的登录流程。
+5. **开关写库按序号丢弃乱序结果**：连点两次时，旧请求的 `actual` 不能覆盖后发请求的
    乐观值 / 新真值（`Local::apply_scrape_result`）。
 
 ## 外部链接（署名 / 许可）
@@ -380,7 +403,11 @@ key 状态、凭证后端、焦点槽与两段错误文案（见 `docs/debugging
 
 打开方式是 `xdg-open` + `spawn`（不等待子进程、失败只 `warn`），不引入新 crate。
 链接的目标 id 是 `settings.credit.N` / `detail.credit.N`，都按前缀进
-`SWEEP_NEVER_CLICK_PREFIXES`（扫描不该给人开浏览器窗口）。测试用注入的 opener
+`SWEEP_NEVER_CLICK_PREFIXES`（扫描不该给人开浏览器窗口）。
+
+键盘可达性：**设置页**的许可链接各占一个焦点槽（`5` 起，见上文设置页的槽表），
+`Enter` 与鼠标点击走同一条回调；**详情页**的署名行仍只有鼠标能点（它们不进焦点槽，
+不是操作详情页所必需的入口）。测试用注入的 opener
 （`open_external_with`）只记录调用，CI 不会真的拉起浏览器。
 
 详情页没有顶栏（页内就是 hero + 按钮行 + 选集面板），它的按钮行、季选择器与每一集
@@ -752,7 +779,9 @@ hero 按钮行只剩「更多信息」；`pages::app` 的 `hero_slots` 随之变
 - **带来源页的行可点击**：`url` 非空的那几行（TVmaze / 维基 / TMDB 的条目页）整行挂
   `TouchArea` 并登记成 `detail.credit.N`（`kind: "button"`，`label` 是那一行文字），
   点击只把 URL 交给上层；notice 行没有 `url`，是纯文字、不登记。这些目标**不进键盘
-  焦点槽**（只能鼠标点），并按前缀进 `SWEEP_NEVER_CLICK_PREFIXES`（会拉起浏览器）。
+  焦点槽**（只能鼠标点；设置页「数据来源与许可」的链接是另一回事，它们 `5` 起各占
+  一个焦点槽，见上文设置页的槽表），并按前缀进 `SWEEP_NEVER_CLICK_PREFIXES`
+  （会拉起浏览器）。
 
 纠错按钮（同一个按钮行的末尾，次要按钮样式，与「我的列表」同款）：
 

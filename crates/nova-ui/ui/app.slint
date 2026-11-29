@@ -975,6 +975,14 @@ export component AppWindow inherits Window {
         detail-page.scroll-to-season();
     }
 
+    /// 设置页：把第 `index` 个焦点槽滚进视口（方向键移动后由 Rust 调用）。
+    ///
+    /// 设置页是单列内容页，「数据来源与许可」的链接在 800×600 下折在折叠线以下，
+    /// 焦点走到那里就要跟着滚（与详情页选集同一做法）。
+    public function scroll-settings-to-index(index: int) {
+        settings-page.scroll-to-index(index);
+    }
+
     out property <length> home-scroll-y: home-page.scroll-y;
     // 测试 / 调试用：首页焦点行的纵向可见性 + 焦点卡的横向可见性
     // （方向键把焦点移出可视区时必须跟随滚动，断言见 `tests/home_focus_scroll.rs`）。
@@ -1056,6 +1064,13 @@ export component AppWindow inherits Window {
         : root.page == 4 ? search-page.probe-current-index
         : root.page == 5 ? settings-page.probe-current-index
         : home-page.probe-current-index;
+    // 设置页内容区探针（焦点滚动跟随 / logo 位置）：只在设置页有意义。
+    out property <length> settings-viewport-top: settings-page.probe-viewport-top;
+    out property <length> settings-viewport-bottom: settings-page.probe-viewport-bottom;
+    out property <length> settings-license-logo-top: settings-page.probe-license-logo-top;
+    out property <length> settings-license-logo-bottom: settings-page.probe-license-logo-bottom;
+    out property <length> settings-notice-top: settings-page.probe-notice-top;
+    out property <length> settings-notice-bottom: settings-page.probe-notice-bottom;
 
     // “添加服务器”对话框：绝对定位覆盖层（不进布局器，关闭后零残留）。
     add-server := AddServerDialog {

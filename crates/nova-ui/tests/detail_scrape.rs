@@ -553,3 +553,32 @@ fn multi_version_row_keeps_the_scrape_slots_after_the_versions() {
         "两个纠错按钮上的 Enter 不能起播"
     );
 }
+
+/// 800 宽下署名行折行时行高要跟着长（`detail.slint` 用 `preferred-height`）：
+/// 长文案必须明显比单行高，否则最后一行会被裁掉。
+#[test]
+fn credit_rows_grow_when_the_text_wraps_at_800px() {
+    init_backend();
+    let app = App::new_with(AppWindow::new().expect("创建窗口"));
+    app.ui().set_window_w(800.0);
+    app.ui().set_window_h(900.0);
+    app.ui()
+        .window()
+        .set_size(slint::LogicalSize::new(800.0, 900.0));
+    let mut view = detail_view();
+    view.credit_lines = vec![
+        nova_ui::CreditLink::new("短", "https://www.tvmaze.com/shows/18"),
+        nova_ui::CreditLink::new("许可说明".repeat(40), "https://www.tvmaze.com/shows/18"),
+    ];
+    show(&app, &view, "dune");
+    settle(&app);
+
+    let short = app.target("detail.credit.0").expect("短行");
+    let long = app.target("detail.credit.1").expect("长行");
+    assert!(
+        long.height >= short.height * 2.5,
+        "800 宽折行后行高要跟着长（短 {:.1} / 长 {:.1}）",
+        short.height,
+        long.height
+    );
+}

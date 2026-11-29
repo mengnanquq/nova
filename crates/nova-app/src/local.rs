@@ -884,7 +884,11 @@ impl Local {
             tmdb_rows: crate::settings::tmdb_rows(&self.db),
             credentials_persistent: self.credentials_persistent,
             credential_note: self.credential_note.clone(),
-            key_status: crate::settings::key_status(tmdb_key_set, self.credentials_persistent),
+            key_status: crate::settings::key_status(
+                tmdb_key_set,
+                self.credentials_persistent,
+                self.credential_note.as_deref(),
+            ),
             tmdb_notice: crate::scrape::TMDB_NOTICE.to_owned(),
             credits: nova_ui::credit_links(),
             error: None,

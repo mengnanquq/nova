@@ -361,6 +361,13 @@ export global Theme {
     // 顶栏搜索框：展开宽度 / 高度。
     in property <length> search-box-width: 240px;
     in property <length> search-box-height: 36px;
+    // 一行表单控件的高（输入框与同一行的次级按钮：保存 / 删除 / 返回）。
+    // 设置页的 Key 输入框与三个按钮、添加服务器对话框的三个输入框共用这一档。
+    in property <length> input-height: 36px;
+    // 设置页「数据来源与许可」里的 TMDB logo：原样嵌入（`ui/assets/tmdb-logo.svg`），
+    // 不改色不裁切。比顶栏的 NOVA 字标（20px bold）更不显眼。
+    in property <length> attribution-logo-width: 130px;
+    in property <length> attribution-logo-height: 18px;
     // 搜索页顶部的大搜索框：高 48px（比顶栏的 240×36 大一档，字号用官方
     // `Text` 的 1.5rem/500 —— 即 `text-h5-size`，已从原来的 22px 正过来）。
     // 页内无 navbar，输入框本身就是页面头，所以尺寸不跟顶栏联动。

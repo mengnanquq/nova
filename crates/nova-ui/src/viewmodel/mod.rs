@@ -42,8 +42,8 @@ pub use player::{
 };
 pub use search::{SearchState, SearchView};
 pub use settings::{
-    CreditLink, SLOT_BACK, SLOT_KEY_DELETE, SLOT_KEY_INPUT, SLOT_KEY_SAVE, SLOT_SCRAPE_TOGGLE,
-    SettingsView, credit_links,
+    CreditLink, SLOT_BACK, SLOT_CREDITS, SLOT_KEY_DELETE, SLOT_KEY_INPUT, SLOT_KEY_SAVE,
+    SLOT_SCRAPE_TOGGLE, SettingsView, credit_links, credit_slot,
 };
 pub use targets::{TARGET_KINDS, TargetInfo};
 

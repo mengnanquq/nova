@@ -19,9 +19,9 @@ use crate::pages::{
 };
 use crate::viewmodel::{
     AddServerError, AddServerErrorKind, AddServerView, BannerData, DetailView, HomeView, ImageKey,
-    LibraryView, Navigator, PlayerView, Route, SLOT_BACK, SLOT_KEY_DELETE, SLOT_KEY_INPUT,
-    SLOT_KEY_SAVE, SLOT_SCRAPE_TOGGLE, SearchView, SettingsView, TargetInfo, grid_window,
-    move_focus, rebase_focus, rebase_home_focus,
+    LibraryView, Navigator, PlayerView, Route, SLOT_BACK, SLOT_CREDITS, SLOT_KEY_DELETE,
+    SLOT_KEY_INPUT, SLOT_KEY_SAVE, SLOT_SCRAPE_TOGGLE, SearchView, SettingsView, TargetInfo,
+    grid_window, move_focus, rebase_focus, rebase_home_focus,
 };
 use crate::{AppWindow, Target, TargetBus};
 
@@ -1702,6 +1702,25 @@ impl App {
         self.state.borrow().settings.clone()
     }
 
+    /// 保存成功之后清空 Key 输入框，并把焦点收回输入槽。
+    ///
+    /// **只在写进密钥环之后调**（`nova-app` 在成功结果落地时调）：形状校验失败 /
+    /// 写密钥环失败时输入内容必须保留，用户可以改一个字符重试，不用重新粘贴。
+    /// 「保存」按钮随输入框一起消失，焦点不能停在画不出来的控件上，所以顺手把焦点
+    /// 夹回输入槽（与 `set_settings` 夹焦点的口径一致）。
+    pub fn clear_settings_key_input(&self) {
+        self.ui
+            .set_settings_key_text(slint::SharedString::default());
+        let back_available = self.state.borrow().nav.len() > 1;
+        let focus = self.state.borrow().settings.clamp_focus(
+            self.ui.get_settings_focus().max(0) as usize,
+            back_available,
+            false,
+        );
+        self.state.borrow_mut().focus.settings = focus;
+        self.ui.set_settings_focus(focus as i32);
+    }
+
     /// 进入设置页之前的路由（上层据此重贴“当前和之前路由”的数据）。
     ///
     /// 只在设置页期间有值；`go_back` 离开设置页时消费掉它。
@@ -2415,18 +2434,14 @@ fn wire(ui: &AppWindow, state: &Rc<RefCell<State>>) {
         });
     }
     {
-        // 保存 key：明文只经这一次调用出去，随后立刻清空输入框并把焦点放回输入槽
-        // （「保存」按钮随输入框一起消失，焦点不能停在画不出来的控件上）。
-        let weak = ui.as_weak();
+        // 保存 key：明文只经这一次调用出去。输入框**只有真的写进密钥环之后**才
+        // 清空（`nova-app` 在成功结果落地时调 `clear_settings_key_input`）：形状校验
+        // 失败 / 写密钥环失败时保留内容，用户改一个字符就能重试，不用重新粘贴。
         let state = state.clone();
         ui.on_settings_key_save(move |text| {
             let handler = state.borrow().callbacks.settings_key_save.clone();
             if let Some(handler) = handler {
                 handler(text.as_str());
-            }
-            if let Some(ui) = weak.upgrade() {
-                ui.set_settings_key_text(slint::SharedString::default());
-                set_focus(&ui, &state, Page::Settings, SLOT_KEY_INPUT);
             }
         });
     }
@@ -3247,8 +3262,10 @@ fn scroll_focus_into_view(ui: &AppWindow, state: &Rc<RefCell<State>>, page: Page
                 ui.invoke_scroll_detail_to_season();
             }
         }
-        // 设置页只有两行，全部在一屏内：不需要滚动。
-        Page::Settings | Page::Player => {}
+        // 设置页是单列内容页，800×600 下「数据来源与许可」的链接折在折叠线以下：
+        // 焦点走到那里就跟着滚（几何在 `settings.slint` 的 `scroll-to-index`）。
+        Page::Settings => ui.invoke_scroll_settings_to_index(index as i32),
+        Page::Player => {}
     }
 }
 
@@ -3704,6 +3721,25 @@ fn activate_settings(ui: &AppWindow, state: &Rc<RefCell<State>>) -> bool {
             true
         }
         SLOT_BACK => go_back(ui, state),
+        _ if focus >= SLOT_CREDITS => {
+            // 许可链接：`Enter` 与鼠标点击走同一条回调（`settings.credit-open`），
+            // URL 的白名单 / https 校验在上层（`nova-app` 的 `open_external`）。
+            let url = {
+                let state = state.borrow();
+                state
+                    .settings
+                    .credits
+                    .get(focus - SLOT_CREDITS)
+                    .map(|credit| credit.url.clone())
+            };
+            match url {
+                Some(url) if !url.is_empty() => {
+                    ui.invoke_credit_open(url.into());
+                    true
+                }
+                _ => false,
+            }
+        }
         _ => false,
     }
 }

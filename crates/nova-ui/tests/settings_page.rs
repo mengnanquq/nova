@@ -18,13 +18,18 @@ use slint::ComponentHandle;
 use slint::platform::Key;
 
 fn setup() -> App {
+    setup_window(1280.0, 800.0)
+}
+
+/// 指定窗口尺寸的首页（真机复验里的 800×600 / 1280×800 两档）。
+fn setup_window(width: f32, height: f32) -> App {
     init_backend();
     let app = App::new_with(AppWindow::new().expect("创建窗口"));
     app.ui()
         .window()
-        .set_size(slint::LogicalSize::new(1280.0, 800.0));
-    app.ui().set_window_w(1280.0);
-    app.ui().set_window_h(800.0);
+        .set_size(slint::LogicalSize::new(width, height));
+    app.ui().set_window_w(width);
+    app.ui().set_window_h(height);
     app.set_home(&home_filled());
     app.show_home();
     app.ui().show().expect("显示窗口");
@@ -48,7 +53,10 @@ fn press(app: &App, key: Key) {
 
 /// 从首页打开设置页（导航栈：首页 → 设置）。
 fn setup_settings() -> App {
-    let app = setup();
+    open_settings_from(setup())
+}
+
+fn open_settings_from(app: App) -> App {
     app.open_settings();
     i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(200));
     app
@@ -273,13 +281,23 @@ fn enter_on_the_key_rows_saves_and_deletes_once() {
     assert_eq!(deleted.get(), 0, "保存不该触发删除");
     assert_eq!(
         app.ui().get_settings_key_text(),
+        "0123456789abcdef0123456789abcdef",
+        "保存回调本身**不清空**输入框（只有写进密钥环之后由上层清）"
+    );
+
+    // 写进密钥环之后 `nova-app` 调 `clear_settings_key_input`：输入清空、
+    // 焦点收回输入槽（「保存」随输入一起消失，焦点不能停在画不出来的控件上）。
+    app.clear_settings_key_input();
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(120));
+    assert_eq!(
+        app.ui().get_settings_key_text(),
         "",
-        "保存后输入框立刻清空（明文只活在一次调用里）"
+        "保存成功后输入框立刻清空（明文只活在一次调用里）"
     );
     assert_eq!(
         app.ui().get_settings_focus(),
         1,
-        "「保存」随输入消失，焦点回到输入框（不能停在画不出来的控件上）"
+        "「保存」随输入消失，焦点回到输入框"
     );
 
     // 再 ↓：输入框空了、key 还在 → 直接落到「删除 key」（槽 3）。
@@ -341,7 +359,14 @@ fn key_input_is_masked_and_clears_after_save() {
     press(&app, Key::DownArrow);
     press(&app, Key::Return);
     assert_eq!(saved.get(), 1);
-    assert_eq!(app.ui().get_settings_key_text(), "", "保存后立刻清空");
+    assert_eq!(
+        app.ui().get_settings_key_text(),
+        secret,
+        "保存回调不清空输入框（写密钥环是后台任务，结果还没回来）"
+    );
+    // 成功结果落地（`nova-app` 的 `apply_key_outcome`）才清空。
+    app.clear_settings_key_input();
+    assert_eq!(app.ui().get_settings_key_text(), "", "保存成功后清空");
 }
 
 /// 来源许可：每行一个 `settings.credit.N` 目标，点它把 URL 交给上层（拉起浏览器
@@ -528,4 +553,267 @@ fn leaving_settings_by_tab_replaces_the_settings_route() {
     i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(300));
     assert_eq!(app.page(), Page::Home, "Esc 回到进入设置页之前的首页");
     assert_eq!(app.current_route(), Some(Route::Home));
+}
+
+/// TMDB 条款要求的 notice 原文（与 `nova-app` 的 `scrape::TMDB_NOTICE` 同一段）。
+const TMDB_NOTICE: &str = "This application uses TMDB and the TMDB APIs but is not \
+endorsed, certified, or otherwise approved by TMDB.";
+
+/// 内容区视口（`SettingsPage` 的 Flickable 上下沿，测试只读探针）。
+fn viewport(app: &App) -> (f32, f32) {
+    (
+        app.ui().get_settings_viewport_top(),
+        app.ui().get_settings_viewport_bottom(),
+    )
+}
+
+/// 焦点槽 → 目标 id（顺序与 `SettingsView::present_slots` 一致）。
+fn focus_path(credits: usize) -> Vec<String> {
+    let mut path: Vec<String> = [
+        "settings.scrape.toggle",
+        "settings.key.input",
+        "settings.key.save",
+        "settings.key.delete",
+        "settings.back",
+    ]
+    .iter()
+    .map(|id| (*id).to_owned())
+    .collect();
+    for index in 0..credits {
+        path.push(format!("settings.credit.{index}"));
+    }
+    path
+}
+
+/// 800×600 下从开关一路 `↓` 走到**最后一条许可链接**：焦点每一步都在视口里，
+/// 走到最后一条时 notice 原文完整可见，`Enter` 只触发 opener。
+///
+/// 修复前：许可链接没有焦点槽（`↓` 停在「返回」上），页面也从不滚动，
+/// 800×600 下「数据来源与许可」整段在折叠线以下、键盘到不了也看不见。
+#[test]
+fn keyboard_walks_to_the_last_license_link_and_scrolls_it_into_view() {
+    let app = open_settings_from(setup_window(800.0, 600.0));
+    let mut view = app.settings_view();
+    view.tmdb_key_set = true;
+    view.key_status = "已保存到系统密钥环".to_string();
+    view.tmdb_notice = TMDB_NOTICE.to_string();
+    app.set_settings(&view);
+    app.ui()
+        .set_settings_key_text("0123456789abcdef0123456789abcdef".into());
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(120));
+    settle(&app);
+
+    let (viewport_top, viewport_bottom) = viewport(&app);
+    assert!(
+        viewport_bottom > viewport_top,
+        "探针前提：内容视口有高度（{viewport_top}..{viewport_bottom}）"
+    );
+    // 前提：一进页面时 notice 在折叠线以下——不滚动就看不见，这条用例才有意义。
+    assert!(
+        app.ui().get_settings_notice_bottom() > viewport_bottom,
+        "800×600 下 notice 应当在折叠线以下（探针：{} / 视口底 {viewport_bottom}）",
+        app.ui().get_settings_notice_bottom()
+    );
+
+    let opened = Rc::new(RefCell::new(Vec::<String>::new()));
+    let sink = Rc::clone(&opened);
+    app.on_credit_open(move |url| sink.borrow_mut().push(url.to_string()));
+    let toggles = Rc::new(Cell::new(0));
+    {
+        let toggles = Rc::clone(&toggles);
+        app.on_settings_toggle(move || toggles.set(toggles.get() + 1));
+    }
+    let saved = Rc::new(Cell::new(0));
+    {
+        let saved = Rc::clone(&saved);
+        app.on_settings_key_save(move |_| saved.set(saved.get() + 1));
+    }
+    let deleted = Rc::new(Cell::new(0));
+    {
+        let deleted = Rc::clone(&deleted);
+        app.on_settings_key_delete(move || deleted.set(deleted.get() + 1));
+    }
+
+    let path = focus_path(view.credits.len());
+    assert_eq!(app.ui().get_settings_focus(), 0, "进入设置页焦点在开关上");
+    for (step, id) in path.iter().enumerate() {
+        if step > 0 {
+            press(&app, Key::DownArrow);
+            settle(&app);
+        }
+        assert_eq!(
+            app.ui().get_settings_focus(),
+            step as i32,
+            "第 {step} 步应当停在 {id}"
+        );
+        let target = app
+            .target(id)
+            .unwrap_or_else(|| panic!("第 {step} 步的目标 {id} 不在清单里"));
+        assert!(
+            target.y >= viewport_top - 0.5,
+            "第 {step} 步（{id}）的上沿在视口外：{} < {viewport_top}",
+            target.y
+        );
+        assert!(
+            target.y + target.height <= viewport_bottom + 0.5,
+            "第 {step} 步（{id}）的下沿在视口外：{} > {viewport_bottom}",
+            target.y + target.height
+        );
+        assert!(
+            opened.borrow().is_empty(),
+            "只是移动焦点，不能打开任何链接：{:?}",
+            opened.borrow()
+        );
+    }
+
+    // 最后一条许可链接上 `Enter`：只走 opener，不碰开关 / 保存 / 删除。
+    let last = path.last().expect("至少有一条许可链接").clone();
+    let index = view.credits.len() - 1;
+    press(&app, Key::Return);
+    assert_eq!(
+        opened.borrow().as_slice(),
+        [view.credits[index].url.clone()],
+        "Enter 要把最后一条链接的 URL 交给上层（恰好一次）"
+    );
+    assert_eq!(toggles.get(), 0, "Enter 落在链接上不该切开关");
+    assert_eq!(saved.get(), 0, "Enter 落在链接上不该保存");
+    assert_eq!(deleted.get(), 0, "Enter 落在链接上不该删除");
+    assert_eq!(app.page(), Page::Settings, "打开链接不离开设置页");
+
+    // 走到底时 notice 原文完整可见（上下沿都在视口里，且真的有高度）。
+    let notice_top = app.ui().get_settings_notice_top();
+    let notice_bottom = app.ui().get_settings_notice_bottom();
+    assert!(
+        notice_bottom > notice_top,
+        "notice 应当有文字（{notice_top}..{notice_bottom}）"
+    );
+    assert!(
+        notice_top >= viewport_top - 0.5 && notice_bottom <= viewport_bottom + 0.5,
+        "走到最后一条链接后 notice 要被完整滚进视口：{notice_top}..{notice_bottom} \
+         vs 视口 {viewport_top}..{viewport_bottom}（最后一条是 {last}）"
+    );
+}
+
+/// TMDB logo 紧挨着 notice，排在许可行之后——不再像 TVmaze 的标识。
+///
+/// 修复前 logo 是「数据来源与许可」标题下的第一行，紧贴 TVmaze 那一行。
+#[test]
+fn tmdb_logo_sits_with_the_notice_not_with_the_tvmaze_line() {
+    let app = setup_settings();
+    let mut view = app.settings_view();
+    view.tmdb_notice = TMDB_NOTICE.to_string();
+    app.set_settings(&view);
+    settle(&app);
+
+    let logo_top = app.ui().get_settings_license_logo_top();
+    let logo_bottom = app.ui().get_settings_license_logo_bottom();
+    let notice_top = app.ui().get_settings_notice_top();
+    assert!(
+        logo_bottom > logo_top,
+        "探针前提：logo 有高度（{logo_top}..{logo_bottom}）"
+    );
+
+    let tvmaze = app.target("settings.credit.0").expect("TVmaze 那一行");
+    let last_id = format!("settings.credit.{}", view.credits.len() - 1);
+    let last = app.target(&last_id).expect("最后一条许可链接");
+
+    assert!(
+        logo_top >= last.y + last.height - 0.5,
+        "logo 要排在最后一条许可行之后：logo {logo_top}，{last_id} 下沿 {}",
+        last.y + last.height
+    );
+    let to_notice = notice_top - logo_bottom;
+    let to_tvmaze = logo_top - (tvmaze.y + tvmaze.height);
+    assert!(to_notice >= 0.0, "logo 在 notice 上面（间距 {to_notice}）");
+    assert!(
+        to_notice < to_tvmaze,
+        "logo 与 notice 的垂直间距（{to_notice}）必须小于与 TVmaze 行的距离（{to_tvmaze}）"
+    );
+}
+
+/// 保存失败（形状校验 / 写密钥环）时输入内容必须留着，只有真的写进密钥环才清空。
+///
+/// 修复前：`on_settings_key_save` 回调一返回就无条件清空输入框并把焦点放回输入槽，
+/// 形状不对或者密钥环写失败时用户已经看不到自己填的内容了。
+#[test]
+fn key_input_is_kept_until_the_save_actually_succeeds() {
+    let app = setup_settings();
+    let saved = Rc::new(RefCell::new(Vec::<String>::new()));
+    {
+        let saved = Rc::clone(&saved);
+        app.on_settings_key_save(move |text| saved.borrow_mut().push(text.to_string()));
+    }
+    let secret = "0123456789abcdef0123456789abcdef";
+    app.ui().set_settings_key_text(secret.into());
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(120));
+    settle(&app);
+    press(&app, Key::DownArrow);
+    press(&app, Key::DownArrow);
+    assert_eq!(app.ui().get_settings_focus(), 2, "↓ 落到「保存」");
+    press(&app, Key::Return);
+    assert_eq!(saved.borrow().as_slice(), [secret], "保存回调恰好一次");
+    assert_eq!(
+        app.ui().get_settings_key_text(),
+        secret,
+        "回调只是把明文交出去，结果还没回来：输入框不能清空"
+    );
+
+    // 形状校验失败：`nova-app` 只贴一条错误文案（明文不回显）。
+    let mut view = app.settings_view();
+    let shape_error =
+        "TMDB key 格式不对：需要 v4 读取令牌（eyJ 开头）或 32 位十六进制的 v3 api_key。没有写入。";
+    view.key_error = Some(shape_error.to_string());
+    app.set_settings(&view);
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(120));
+    assert_eq!(app.ui().get_settings_key_error(), shape_error);
+    assert_eq!(
+        app.ui().get_settings_key_text(),
+        secret,
+        "形状校验失败：输入内容要留着（改一个字符就能重试）"
+    );
+
+    // 写密钥环失败：同样保留输入，只换错误文案。
+    let keyring_error = "无法写入密钥环：测试注入的写入失败（本次运行内不会使用这个 key）";
+    view.key_error = Some(keyring_error.to_string());
+    app.set_settings(&view);
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(120));
+    assert_eq!(app.ui().get_settings_key_error(), keyring_error);
+    assert_eq!(
+        app.ui().get_settings_key_text(),
+        secret,
+        "写密钥环失败：输入内容要留着"
+    );
+
+    // 写进密钥环之后：`nova-app` 调 `clear_settings_key_input` 清空并把焦点收回输入槽。
+    app.clear_settings_key_input();
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(120));
+    assert_eq!(app.ui().get_settings_key_text(), "", "成功后清空");
+    assert_eq!(app.ui().get_settings_focus(), 1, "焦点回到 Key 输入框");
+}
+
+/// 800 宽下许可行折行时行高要跟着长：`height: credit-text.preferred-height` 不能把
+/// 多出来的行裁掉（S4b 复审点名这一处）。
+///
+/// 自校准做法：同一份视图里放一行短文案与一行长文案，同一字号下长的那行必须明显
+/// 更高。修复前若是按单行高度写死，两行会一样高（长行最后一行被裁）。
+#[test]
+fn credit_rows_grow_when_the_text_wraps_at_800px() {
+    let app = open_settings_from(setup_window(800.0, 1000.0));
+    let mut view = app.settings_view();
+    let long = "许可说明".repeat(40);
+    view.credits = vec![
+        nova_ui::CreditLink::new("短", "https://www.tvmaze.com/api"),
+        nova_ui::CreditLink::new(long, "https://www.tvmaze.com/api"),
+    ];
+    app.set_settings(&view);
+    settle(&app);
+
+    let short = app.target("settings.credit.0").expect("短行");
+    let long = app.target("settings.credit.1").expect("长行");
+    assert!(
+        long.height >= short.height * 2.5,
+        "800 宽折行后行高要跟着长（短 {:.1} / 长 {:.1}）",
+        short.height,
+        long.height
+    );
 }

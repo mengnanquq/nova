@@ -21,6 +21,17 @@ pub const SLOT_KEY_DELETE: usize = 3;
 /// 焦点槽：「返回」按钮（导航栈只有一层时不存在，见 [`SettingsView::focus_rows`]）。
 pub const SLOT_BACK: usize = 4;
 
+/// 焦点槽：「数据来源与许可」里的第一条可点链接；第 `i` 条 = `SLOT_CREDITS + i`。
+///
+/// 许可链接在**开关与 key 区之后**，键盘 `↓` 一路能走到最后一条（`Enter` 打开
+/// 浏览器，白名单在 `nova-app`）；`url` 为空的行不占槽。
+pub const SLOT_CREDITS: usize = 5;
+
+/// 第 `index` 条许可链接的焦点槽号。
+pub fn credit_slot(index: usize) -> usize {
+    SLOT_CREDITS + index
+}
+
 /// 设置页「数据来源与许可」区里**可点击**的一行。
 ///
 /// `text` 是界面上看得见的整行文字（含来源与许可说明），`url` 是点它要打开的
@@ -108,31 +119,35 @@ impl SettingsView {
 
     /// 某个焦点槽此刻是否有控件。
     ///
-    /// 「保存」跟输入框内容走，「删除 key」跟密钥环状态走：「返回」跟导航栈走。
+    /// 「保存」跟输入框内容走，「删除 key」跟密钥环状态走：「返回」跟导航栈走，
+    /// `5` 起是「数据来源与许可」里的许可链接（`url` 非空才有，顺序与 `credits` 一致）。
     pub fn slot_present(&self, slot: usize, back_available: bool, key_input_filled: bool) -> bool {
         match slot {
             SLOT_SCRAPE_TOGGLE | SLOT_KEY_INPUT => true,
             SLOT_KEY_SAVE => key_input_filled,
             SLOT_KEY_DELETE => self.tmdb_key_set,
             SLOT_BACK => back_available,
-            _ => false,
+            _ => self
+                .credits
+                .get(slot - SLOT_CREDITS)
+                .is_some_and(|credit| !credit.url.is_empty()),
         }
     }
 
     /// 此刻存在的焦点槽（升序）。
     pub fn present_slots(&self, back_available: bool, key_input_filled: bool) -> Vec<usize> {
-        (0..=SLOT_BACK)
+        (0..credit_slot(self.credits.len()))
             .filter(|slot| self.slot_present(*slot, back_available, key_input_filled))
             .collect()
     }
 
     /// 焦点行：每个槽一行，**宽度 0 = 那个控件不存在**。
     ///
-    /// 槽位编号固定（`0` 开关、`1` 输入框、`2` 保存、`3` 删除、`4` 返回），
-    /// 条件控件消失时对应行宽为 0——`.slint` 侧的焦点环与 `nova-app` 的
+    /// 槽位编号固定（`0` 开关、`1` 输入框、`2` 保存、`3` 删除、`4` 返回、`5` 起是许可
+    /// 链接），条件控件消失时对应行宽为 0——`.slint` 侧的焦点环与 `nova-app` 的
     /// `view.settings.focus.target` 都按同一个槽号比较，不各自算一份。
     pub fn focus_rows(&self, back_available: bool, key_input_filled: bool) -> Vec<usize> {
-        (0..=SLOT_BACK)
+        (0..credit_slot(self.credits.len()))
             .map(|slot| usize::from(self.slot_present(slot, back_available, key_input_filled)))
             .collect()
     }
@@ -181,31 +196,77 @@ mod tests {
         let view = SettingsView::new();
         assert_eq!(
             view.focus_rows(true, false),
-            vec![1, 1, 0, 0, 1],
-            "开关 + 输入框 + 返回；没有输入时没有「保存」，没有 key 时没有「删除」"
+            vec![1, 1, 0, 0, 1, 1, 1, 1, 1],
+            "开关 + 输入框 + 返回 + 4 条许可链接；没有输入时没有「保存」，没有 key 时没有「删除」"
         );
-        assert_eq!(view.focus_rows(false, false), vec![1, 1, 0, 0, 0]);
+        assert_eq!(
+            view.focus_rows(false, false),
+            vec![1, 1, 0, 0, 0, 1, 1, 1, 1]
+        );
     }
 
     #[test]
     fn focus_rows_follow_the_input_and_the_saved_key() {
         let mut view = SettingsView::new();
-        assert_eq!(view.focus_rows(true, true), vec![1, 1, 1, 0, 1]);
+        assert_eq!(view.focus_rows(true, true), vec![1, 1, 1, 0, 1, 1, 1, 1, 1]);
         view.tmdb_key_set = true;
-        assert_eq!(view.focus_rows(true, true), vec![1, 1, 1, 1, 1]);
+        assert_eq!(view.focus_rows(true, true), vec![1, 1, 1, 1, 1, 1, 1, 1, 1]);
+    }
+
+    /// 许可链接也是焦点槽（`5` 起，顺序与 `credits` 一致）：`↓` 能一条条走到最后。
+    #[test]
+    fn credit_links_take_focus_slots_after_the_back_button() {
+        let view = SettingsView::new();
+        assert_eq!(SLOT_CREDITS, 5, "跳转槽号是固定编号，不能随手改");
+        assert_eq!(credit_slot(0), 5);
+        assert_eq!(credit_slot(3), 8);
+        assert!(view.slot_present(credit_slot(3), true, false));
+        assert!(
+            !view.slot_present(credit_slot(4), true, false),
+            "没有第 5 条链接"
+        );
+
+        // 从「返回」一路 `↓`：依次经过每一条许可链接，最后停在那里。
+        let mut focus = SLOT_BACK;
+        for index in 0..view.credits.len() {
+            focus = view.move_focus(focus, 1, true, false);
+            assert_eq!(focus, credit_slot(index), "第 {index} 条许可链接");
+        }
+        let last = view.credits.len() - 1;
+        assert_eq!(
+            view.move_focus(focus, 1, true, false),
+            credit_slot(last),
+            "最后一条再 `↓` 不动"
+        );
+        assert_eq!(view.move_focus(credit_slot(0), -1, true, false), SLOT_BACK);
+    }
+
+    /// `url` 为空的行是纯文字（例如 notice）：不占槽，`↓` 直接跳过。
+    #[test]
+    fn credit_links_without_a_url_have_no_focus_slot() {
+        let mut view = SettingsView::new();
+        view.credits[1].url.clear();
+        assert!(!view.slot_present(credit_slot(1), true, false));
+        assert_eq!(
+            view.move_focus(credit_slot(0), 1, false, false),
+            credit_slot(2),
+            "跳过不可点的那一行"
+        );
+        assert_eq!(view.focus_rows(false, false).len(), 4 + credit_slot(0));
     }
 
     #[test]
     fn move_focus_skips_absent_slots_and_clamps_at_the_ends() {
         let mut view = SettingsView::new();
-        // 没有输入、没有 key、栈只有一层：只有开关与输入框。
+        // 没有输入、没有 key、栈只有一层：开关 → 输入框 → 「返回」不在 → 许可链接。
         assert_eq!(
             view.move_focus(SLOT_SCRAPE_TOGGLE, 1, false, false),
             SLOT_KEY_INPUT
         );
         assert_eq!(
             view.move_focus(SLOT_KEY_INPUT, 1, false, false),
-            SLOT_KEY_INPUT
+            credit_slot(0),
+            "「保存」/「删除」/「返回」都不存在：直接落到第一条许可链接"
         );
         assert_eq!(
             view.move_focus(SLOT_SCRAPE_TOGGLE, -1, false, false),

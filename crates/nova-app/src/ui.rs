@@ -3368,6 +3368,7 @@ impl Shell {
                 Err(error) => crate::settings::KeyOutcome {
                     key: None,
                     purged_tmdb_rows: 0,
+                    key_saved: false,
                     error: Some(format!("保存 key 的后台任务失败：{error}")),
                 },
             };
@@ -3403,6 +3404,7 @@ impl Shell {
                 Err(error) => crate::settings::KeyOutcome {
                     key: None,
                     purged_tmdb_rows: 0,
+                    key_saved: false,
                     error: Some(format!("删除 key 的后台任务失败：{error}")),
                 },
             };
@@ -3430,6 +3432,11 @@ impl Shell {
             );
         }
         *self.settings_key_error.borrow_mut() = outcome.error;
+        if outcome.key_saved {
+            // 只有真的写进了密钥环才清空输入框：形状校验失败 / 写密钥环失败时
+            // 内容要留着（用户改一个字符就能重试，不用重新粘贴）。
+            self.app.clear_settings_key_input();
+        }
         self.images.forget(&self.scraped_image_keys());
         self.repaste_settings();
         self.refresh_scrape_views();

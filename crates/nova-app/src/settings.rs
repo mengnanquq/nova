@@ -24,8 +24,10 @@ use crate::local::Local;
 pub const TMDB_KEY_ENTRY: &str = "tmdb/api-key";
 
 /// key 形状不合法时的提示（**不回显输入**）。
-pub const KEY_SHAPE_ERROR: &str = "TMDB key 格式不对：需要 v4 读取令牌（`eyJ` 开头）或 32 位十六进制的 \
-                                   v3 `api_key`。没有写入。";
+///
+/// 面向上层的**可见文案**：不带反引号（反引号在界面上原样显示，不是代码格式）。
+pub const KEY_SHAPE_ERROR: &str = "TMDB key 格式不对：需要 v4 读取令牌（eyJ 开头）或 32 位十六进制的 \
+                                   v3 api_key。没有写入。";
 
 /// 允许打开的外部链接域（含子域）。
 ///
@@ -46,6 +48,11 @@ pub struct KeyOutcome {
     pub key: Option<SecretString>,
     /// 这次清掉了多少行 TMDB 刮削缓存。
     pub purged_tmdb_rows: usize,
+    /// key 是否**真的写进了密钥环**（删除永远是 `false`）。
+    ///
+    /// 设置页只在它为真时清空输入框：形状校验失败 / 写密钥环失败时输入内容要留着，
+    /// 用户改一个字符就能重试（[`crate::ui`] 的 `apply_key_outcome`）。
+    pub key_saved: bool,
     /// 失败文案（key 本身永远不在里面）。
     pub error: Option<String>,
 }
@@ -85,6 +92,7 @@ pub fn save_key(
         return KeyOutcome {
             key: previous.cloned(),
             purged_tmdb_rows: 0,
+            key_saved: false,
             error: Some(error),
         };
     }
@@ -94,6 +102,7 @@ pub fn save_key(
         return KeyOutcome {
             key: previous.cloned(),
             purged_tmdb_rows: 0,
+            key_saved: false,
             error: Some(format!(
                 "无法写入密钥环：{error}（本次运行内不会使用这个 key）"
             )),
@@ -103,6 +112,7 @@ pub fn save_key(
     KeyOutcome {
         key: Some(key),
         purged_tmdb_rows: purged,
+        key_saved: true,
         error: None,
     }
 }
@@ -122,6 +132,8 @@ pub fn delete_key(db: &Database, cache: &ImageCache, store: &dyn CredentialStore
     KeyOutcome {
         key: None,
         purged_tmdb_rows: purged,
+        // 删除不是「保存成功」：设置页的输入框与删除按钮无关，不该被清空。
+        key_saved: false,
         error,
     }
 }
@@ -164,15 +176,19 @@ pub fn set_scrape_enabled(
 /// key 区的状态行。
 ///
 /// `NOVA_CREDENTIALS=memory` / 密钥环不可用时必须写明「本次运行内有效」（缓冲区里
-/// 的 key 进程退出就丢），否则用户会以为它已经存进了系统密钥环。
-pub fn key_status(key_set: bool, persistent: bool) -> String {
-    match (key_set, persistent) {
-        (false, true) => "未设置（留空则完全不使用 TMDB）".to_string(),
-        (false, false) => {
-            "未设置（凭证后端是本次运行内的存储：重启后要重新登录 / 重新填 key）".to_string()
-        }
-        (true, true) => "已保存到系统密钥环".to_string(),
-        (true, false) => "已保存：本次运行内有效，重启后要重新填写".to_string(),
+/// 的 key 进程退出就丢），否则用户会以为它已经存进了系统密钥环。同一段里还要带上
+/// `SettingsView::credential_note` 的**原文**（为什么退化），设置页不给用户
+/// 「去终端 / 重新登录」的入口，所以这里只说重启后要**重新填写**。
+pub fn key_status(key_set: bool, persistent: bool, credential_note: Option<&str>) -> String {
+    let status = match (key_set, persistent) {
+        (false, true) => return "未设置（留空则完全不使用 TMDB）".to_string(),
+        (true, true) => return "已保存到系统密钥环".to_string(),
+        (false, false) => "未设置：凭证后端是本次运行内的存储，重启后需要重新填写".to_string(),
+        (true, false) => "已保存：本次运行内有效，重启后需要重新填写".to_string(),
+    };
+    match credential_note.map(str::trim) {
+        Some(note) if !note.is_empty() => format!("{status}\n{note}"),
+        _ => status,
     }
 }
 
@@ -416,6 +432,7 @@ mod tests {
                 Some(KEY_SHAPE_ERROR),
                 "要给出形状提示（不回显输入）"
             );
+            assert!(!outcome.key_saved, "形状不合法：设置页不清空输入框");
             assert!(store.get(TMDB_KEY_ENTRY).expect("读存储").is_none());
         }
         assert_eq!(store.len(), 0, "密钥环里什么都没写");
@@ -439,6 +456,7 @@ mod tests {
             "错误信息里不能出现明文：{error}"
         );
         assert_eq!(outcome.purged_tmdb_rows, 0, "失败不清缓存");
+        assert!(!outcome.key_saved, "写密钥环失败：设置页不清空输入框");
     }
 
     /// §9-4：删除 key 清掉 TMDB 行**和**图片文件。
@@ -458,6 +476,7 @@ mod tests {
             .expect("写密钥环");
         let outcome = delete_key(&db, &cache, &store);
         assert!(outcome.key.is_none(), "内存缓存清空");
+        assert!(!outcome.key_saved, "删除不是保存成功");
         assert!(outcome.error.is_none(), "删除成功没有错误");
         assert_eq!(outcome.purged_tmdb_rows, 1);
         assert_eq!(tmdb_rows(&db), 0, "TMDB 行必须归零");
@@ -479,6 +498,10 @@ mod tests {
         // 同一个 key 重存：不清（内容还是同一个 key 换来的）。
         let same = save_key(&db, &cache, &store, Some(&previous), FAKE_KEY);
         assert_eq!(same.purged_tmdb_rows, 0);
+        assert!(
+            same.key_saved,
+            "写进密钥环就算保存成功（同一个 key 也一样）"
+        );
         assert_eq!(tmdb_rows(&db), 1, "同一个 key 不清缓存");
 
         // 换成另一个 key：清。
@@ -493,7 +516,8 @@ mod tests {
         );
     }
 
-    /// §9-8：`NOVA_CREDENTIALS=memory` 时状态行必须写明「本次运行内有效」。
+    /// §9-8：`NOVA_CREDENTIALS=memory` 时状态行必须写明「本次运行内有效」
+    /// **并带上凭证后端退化的说明原文**（用户要知道为什么退化）。
     #[test]
     fn memory_credentials_mode_reports_not_persistent() {
         let dir = tempfile::tempdir().expect("临时目录");
@@ -503,13 +527,125 @@ mod tests {
         };
         let local = Local::open(&env, None).expect("打开状态目录");
         assert!(!local.credentials_persistent);
-        assert!(local.settings_view().credential_note.is_some());
+        let note = local
+            .settings_view()
+            .credential_note
+            .clone()
+            .expect("memory 模式一定有说明文本");
         let status = local.settings_view().key_status;
-        assert!(status.contains("本次运行内"), "{status}");
+        assert!(status.contains("本次运行内的存储"), "{status}");
+        assert!(
+            status.contains(&note),
+            "状态行要显示 note 原文：{status} / {note}"
+        );
         // 有 key 时同样要写清楚。
-        let with_key = key_status(true, false);
+        let with_key = key_status(true, false, None);
         assert!(with_key.contains("本次运行内有效"), "{with_key}");
-        assert_eq!(key_status(true, true), "已保存到系统密钥环");
+        assert_eq!(key_status(true, true, None), "已保存到系统密钥环");
+        assert_eq!(
+            key_status(false, true, None),
+            "未设置（留空则完全不使用 TMDB）"
+        );
+    }
+
+    /// 退化时状态行 = 设置页语义 + `credential_note` **原文**：不再出现
+    /// 「重新登录」这种对 TMDB key 说不通的措辞（登录是另一个流程）。
+    #[test]
+    fn key_status_quotes_the_credential_note_and_speaks_in_settings_terms() {
+        let note = "已按 NOVA_CREDENTIALS=memory 使用进程内存储";
+        for status in [
+            key_status(true, false, Some(note)),
+            key_status(false, false, Some(note)),
+        ] {
+            assert!(status.contains(note), "要显示 note 原文：{status}");
+            assert!(status.contains("重启后需要重新填写"), "{status}");
+            assert!(!status.contains("重新登录"), "{status}");
+        }
+        assert!(key_status(true, false, Some(note)).contains("本次运行内有效"));
+        // 持久化时没有 note（也不该因为传了 note 就把两种口径混在一起）。
+        assert_eq!(key_status(true, true, Some(note)), "已保存到系统密钥环");
+        // 空 note 只显示状态本身。
+        assert!(
+            !key_status(true, false, Some("   ")).contains('\n'),
+            "空 note 不该多出一个换行"
+        );
+    }
+
+    /// 可见文案（`.slint` 的 Text / 高层常量 / 运行期拼出来的错误）里不能有反引号：
+    /// Slint 不渲染 Markdown，反引号会原样显示出来。
+    #[test]
+    fn settings_copy_never_contains_markdown_backticks() {
+        let mut copies = vec![
+            KEY_SHAPE_ERROR.to_owned(),
+            key_status(true, false, Some("凭证后端说明")),
+            key_status(false, false, Some("凭证后端说明")),
+            key_status(true, true, None),
+            key_status(false, true, None),
+        ];
+        for credit in nova_ui::credit_links() {
+            copies.push(credit.text);
+        }
+        // 运行期拼出来的错误文案也要扫（密钥环写入 / 删除失败）。
+        let dir = tempfile::tempdir().expect("临时目录");
+        let db = database(dir.path());
+        let cache = image_cache(dir.path());
+        let store = FailingStore::new();
+        copies.extend(save_key(&db, &cache, &store, None, FAKE_KEY).error);
+        copies.extend(delete_key(&db, &cache, &store).error);
+
+        // `.slint` 里的每个字符串字面量（注释里的反引号不算：那不是可见文案）。
+        let literals = slint_string_literals(include_str!("../../nova-ui/ui/settings.slint"));
+        assert!(
+            literals.len() > 20,
+            "字面量扫描没抓到东西：{}",
+            literals.len()
+        );
+        assert!(
+            literals.iter().any(|text| text.contains("TMDB API Key")),
+            "扫描结果里应当有 Key 输入框的标签"
+        );
+        copies.extend(literals);
+
+        for copy in copies {
+            assert!(!copy.contains('`'), "可见文案里不能有反引号：{copy}");
+            assert!(!copy.contains("```"), "可见文案里不能有代码块：{copy}");
+        }
+    }
+
+    /// 把 `.slint` 源码里的双引号字面量抠出来（跳过 `//` 注释）。
+    ///
+    /// 按字节扫：反引号是 ASCII，多字节 UTF-8 的续字节不可能等于它，所以正文里的
+    /// 中文即使被拆成单字节也不会造成误判。
+    fn slint_string_literals(source: &str) -> Vec<String> {
+        let bytes = source.as_bytes();
+        let mut out = Vec::new();
+        let mut index = 0;
+        while index < bytes.len() {
+            match bytes[index] {
+                b'/' if bytes.get(index + 1) == Some(&b'/') => {
+                    while index < bytes.len() && bytes[index] != b'\n' {
+                        index += 1;
+                    }
+                }
+                b'"' => {
+                    index += 1;
+                    let mut literal = Vec::new();
+                    while index < bytes.len() && bytes[index] != b'"' {
+                        if bytes[index] == b'\\' {
+                            index += 1;
+                        }
+                        if index < bytes.len() {
+                            literal.push(bytes[index]);
+                            index += 1;
+                        }
+                    }
+                    index += 1;
+                    out.push(String::from_utf8_lossy(&literal).into_owned());
+                }
+                _ => index += 1,
+            }
+        }
+        out
     }
 
     /// §9-9：调试快照里永远没有 key 明文。
