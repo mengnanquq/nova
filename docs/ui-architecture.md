@@ -1011,11 +1011,14 @@ Idle → Opening（黑底 + 标题 + 转圈，超过 400ms 才显示转圈，避
      `time-pos`（`MpvEngine::eof_position`），`position + 40ms >= eof_position` 才算
      片尾。用户从片尾拖回中段后，mpv 的 `eof-reached=false` 可能晚好几秒才到（网络流
      尤甚），只看 `eof-reached` 会把这时的暂停当“播完”，按播放从 0 重播、吞掉刚做的
-     seek。**引擎没记下那个位置（`eof_position` 为 `None`）时退回按元数据时长判断**：
-     只有位置在片尾一帧以内才算片尾，`duration` 未知或为 0 就是“不知道”，一律不认
-     作片尾——宁可少判一次播完（停在真实片尾时只是“继续播”，一秒后又结束），也不能
-     把中途暂停当成播完，把 277s 的位置重播成 0。宿主借用中（同一拍里重入）读不到
-     引擎状态同样当作“不知道”。
+     seek。**引擎没记下那个位置（`eof_position` 为 `None`）时按位置比例兜底**：
+     worker 在 `time-pos` 缺失（换片 / 刚 `file-loaded`）时会实时补读一次，正常情况
+     下 `eof_position` 不会缺；真读不到时宿主要求位置不早于时长的 90%
+     （`ENGINE_EOF_MIN_RATIO`）才认作片尾，`duration` 未知或为 0 就是“不知道”，
+     一律不认作片尾。90% 两边都要：只按一帧容差贴 `duration` 时，元数据偏长的片子
+     停在真实 EOF 也永远贴不上（按播放没反应）；不看位置则会把中途暂停当成播完，
+     把 277s 的位置重播成 0。代价是很短的素材（十几秒）在中段暂停也会被判成片尾。
+     宿主借用中（同一拍里重入）读不到引擎状态同样当作“不知道”。
      拖动 / 跳转（`Command::Seek`）**不清理**引擎侧的 `eof` / `eof_position`：mpv 在片尾之后 `eof-reached` 一直是 `true`，seek 到时长不会让它翻转、也就
      不会再发属性通知，一旦清掉就再也补不回来——两种拖动全靠位置守卫区分：拖回中段
      时 `position + 40ms >= eof_position` 不成立（继续播），拖到 100% 时位置约等于
@@ -1078,7 +1081,8 @@ Idle → Opening（黑底 + 标题 + 转圈，超过 400ms 才显示转圈，避
    “拖到 100%”反而靠它（位置约等于记下的片尾 → 仍算片尾，按播放从头重播）。
    过期的 `eof-reached=true` 只有在 `EndedGuard` 过滤**通过之后**才写共享状态
    ：写在前面会把 `eof` 写回 `true`，而 `time-pos` 未知时 `eof_position`
-   是 `None`，位置守卫在 `None` 上退回只看 `eof-reached`，刚拖走的位置又被当成片尾。
+   是 `None`，位置守卫只能按“位置 ≥ 时长 90%”粗判（worker 会先实时补读一次，
+   补读不到才落到这条），刚拖走的位置又被当成片尾。
    换片时新文件 `file-loaded` 之前收到的 `eof-reached` 观察一律丢弃
    （`worker::apply_eof_observation` 的 `loaded`）：否则旧文件迟到的 `eof-reached=true`
    会把新会话写回“已到片尾”；`file-loaded` 之后 worker 还会实时读一次 `eof-reached`

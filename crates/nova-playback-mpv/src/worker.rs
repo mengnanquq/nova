@@ -200,8 +200,9 @@ fn lock_shared_state(shared: &Mutex<SharedState>) -> std::sync::MutexGuard<'_, S
 ///
 /// 顺序不能反（复审 💡5）：写在前面的过期观察即使被守卫吞掉，也已经把 `shared.eof`
 /// 写回 `true` 了；这时 `time-pos` 未知 → `eof_position` 是 `None`，界面
-/// （`Player::engine_at_eof`）在 `None` 上退回“只看 `eof-reached`”，刚被拖走的位置又
-/// 会被当成片尾（按播放从 0 重播、吞掉 seek）。
+/// （`Player::engine_at_eof`）在 `None` 上只能按“位置 ≥ 时长 90%”粗判
+///（Worker::handle_eof 会先补读一次实时位置，补读不到才会落到这条），刚被拖走的
+/// 位置又会被当成片尾（按播放从 0 重播、吞掉 seek）。
 ///
 /// `loaded = false`（本次文件还没 `file-loaded`）时整条丢弃：换片时旧文件迟到的
 /// `eof-reached=true` 观察会把 `eof` 写回 `true`，新会话刚起播就被判成片尾。
@@ -327,8 +328,8 @@ fn polled_position_is_at_the_end(time_pos: Option<f64>, duration: Option<f64>) -
 ///
 /// 硬性顺序：先用播种好的位置落地这一次 `eof-reached`，再让轮询兜底看同一个读数。
 /// 反过来（先轮询）时，极短文件会以 `time_pos = None` 报出 `Ended` 并置位 `reported`，
-/// `eof_position` 永久是 `None`，位置守卫永久失效（`Player::engine_at_eof` 在 `None`
-/// 上退回只看 `eof-reached`）。
+/// `eof_position` 永久是 `None`，精确的位置守卫永久失效（只剩 `Player::engine_at_eof`
+/// 里“位置 ≥ 时长 90%”的粗判）。
 ///
 /// `duration` 是这一刻实时读到的时长，只给轮询的位置守卫用。
 fn handle_file_loaded_eof(
