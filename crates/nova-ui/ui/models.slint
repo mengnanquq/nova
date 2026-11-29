@@ -147,6 +147,22 @@ export struct DetailData {
     // 选中季的显示文案（下拉收起时显示）。
     selected-season-label: string,
     episodes: [EpisodeData],
+    // ---- 客户端刮削（S3b）----
+    // 刮削内容的署名行：每条一行，已包含 TMDB 的 notice 行。**不可点击**
+    // （程序没有打开外部链接的能力，所以不登记成交互目标）。
+    credit-lines: [string],
+    // 「解除匹配」/「重新自动匹配 / 恢复匹配」两个次要按钮：是否存在由 Rust 决定，
+    // 不成立时整个按钮**不实例化**（不是 `visible: false`：不可见的元素仍有宽高，
+    // 仍会被命中测试判为可点）。
+    show-unmatch: bool,
+    show-rematch: bool,
+    // 匹配按钮的文案（「重新自动匹配」/「恢复匹配」）。
+    rematch-label: string,
+    // hero 按钮行的焦点槽下标：**由 Rust 算**，Slint 只比较。`-1` = 那个按钮不存在。
+    unmatch-index: int,
+    rematch-index: int,
+    // 季选择器的焦点槽下标（= hero 按钮行之后的第一个槽）：集行的起点用它推导。
+    season-index: int,
 }
 
 export struct TrackData {

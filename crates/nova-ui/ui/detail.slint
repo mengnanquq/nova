@@ -22,6 +22,10 @@ export component DetailPage inherits Rectangle {
     callback season-selected(string);
     // 「+ 我的列表 / 已在列表」：切换本地列表状态（持久化在 Rust 侧）。
     callback my-list-toggle();
+    // 客户端刮削纠错：解除匹配 / 重新自动匹配（解除后同一个回调就是「恢复匹配」，
+    // 具体做哪件事由 Rust 侧按库里的状态决定，界面只报「点了匹配按钮」）。
+    callback scrape-unmatch();
+    callback scrape-rematch();
 
     // ---- 调试通道：可交互目标（见 docs/ui-architecture.md）----
     // 返回 / 我的列表是页面直接摆放的常驻控件 → 声明式列出；
@@ -72,9 +76,10 @@ export component DetailPage inherits Rectangle {
     in-out property <bool> season-open: false;
     in-out property <int> season-cursor: 0;
 
-    // 选集面板的焦点模型：`0` = hero 按钮行，`1` = 季选择器（只在多季时存在），
-    // 之后每一集占一格。焦点环 / 滚动 / 点击都用这个推导，不手算下标。
-    out property <int> episode-base: 1 + (root.data.seasons.length > 1 ? 1 : 0);
+    // 选集面板的焦点模型：hero 按钮行（播放入口 / 版本行 / 刮削纠错按钮，槽位数由
+    // Rust 算并随 `data.season-index` 下发）之后是季选择器，再之后每一集占一格。
+    // 焦点环 / 滚动 / 点击都用这个推导，不手算下标。
+    out property <int> episode-base: root.data.season-index + (root.data.seasons.length > 1 ? 1 : 0);
 
     // 选集滚进视口用的请求计数：`for` 重复元素没法从外面按 id 取到，所以
     // `scroll-to-index` 只记下目标下标 + 推一档计数，命中的那一行自己按
@@ -342,6 +347,32 @@ export component DetailPage inherits Rectangle {
                     }
                 }
 
+                // 刮削署名（S3b）：小字次要样式，每条一行，位置在简介之后。
+                //
+                // **不可点击**：程序没有打开外部链接的能力（slint 默认特性关着，
+                // 全仓无 `open-url`），所以这里不挂 `TouchArea`、不登记成交互目标。
+                // 行文本全部由 `nova-app` 的 `Overlay::credits` 算好（已包含
+                // TMDB 的 notice 行），界面不自己拼署名。
+                if (root.data.credit-lines.length > 0) : Rectangle {
+                    height: credit-lines.height;
+                    background: transparent;
+
+                    credit-lines := VerticalLayout {
+                        width: 697px;
+                        height: self.preferred-height;
+                        spacing: Theme.space-1;
+                        alignment: start;
+
+                        for line in root.data.credit-lines : Text {
+                            text: line;
+                            color: Theme.text-muted;
+                            font-family: Theme.font-family;
+                            font-size: Theme.font-12;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+
                 button-row := HorizontalLayout {
                     spacing: Theme.space-3;
 
@@ -490,6 +521,163 @@ export component DetailPage inherits Rectangle {
                             width: parent.width + Theme.focus-offset * 2;
                             height: parent.height + Theme.focus-offset * 2;
                             active: !root.data.playable && root.focus-index == 0;
+                            ring-radius: Theme.radius-button + Theme.focus-offset;
+                        }
+                    }
+
+                    // 「解除匹配」：次要按钮（样式同「我的列表」），接在按钮行末尾。
+                    // 只在「有刮削内容且没解除过」时实例化；条件不成立时**整块不
+                    // 实例化**（不能只写 `visible:false`：不可见的元素仍有宽高，
+                    // 仍会被命中测试判为可点，也仍会进目标清单）。
+                    if (root.data.show-unmatch) : Rectangle {
+                        width: Theme.info-button-width;
+                        height: Theme.button-primary-height;
+                        border-radius: Theme.radius-button;
+                        background: Theme.btn-secondary-bg;
+
+                        Rectangle {
+                            width: parent.width;
+                            height: parent.height;
+                            border-radius: parent.border-radius;
+                            background: Theme.wash;
+                            opacity: unmatch-area.has-hover ? 1 : 0;
+                            animate opacity {
+                                duration: Theme.motion-button;
+                                easing: cubic-bezier(0.32, 0.94, 0.6, 1);
+                            }
+                        }
+
+                        Rectangle {
+                            width: parent.width;
+                            height: parent.height;
+                            border-radius: parent.border-radius;
+                            background: Theme.press-wash;
+                            opacity: unmatch-area.pressed ? 1 : 0;
+                            animate opacity {
+                                duration: Theme.motion-press;
+                                easing: cubic-bezier(0.4, 0, 0.68, 0.06);
+                            }
+                        }
+
+                        Text {
+                            width: parent.width;
+                            height: parent.height;
+                            text: "解除匹配";
+                            color: Theme.text;
+                            font-family: Theme.font-family;
+                            font-size: Theme.font-14;
+                            font-weight: Theme.weight-medium;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+
+                        unmatch-area := TouchArea {
+                            clicked => {
+                                // 鼠标点也算「焦点到了这个按钮」（同播放 / 我的列表）。
+                                root.focus-index = root.data.unmatch-index;
+                                root.scrape-unmatch();
+                            }
+                        }
+
+                        // 条件子树，自己登记目标（父作用域看不到未实例化的元素名）。
+                        property <int> target-gen: TargetBus.gen;
+                        changed target-gen => {
+                            if (root.visible) {
+                                TargetBus.register({
+                                    id: "detail.scrape.unmatch",
+                                    kind: "button",
+                                    label: "解除匹配",
+                                    x: unmatch-area.absolute-position.x,
+                                    y: unmatch-area.absolute-position.y,
+                                    width: unmatch-area.width,
+                                    height: unmatch-area.height,
+                                });
+                            }
+                        }
+
+                        FocusRing {
+                            x: -Theme.focus-offset;
+                            y: -Theme.focus-offset;
+                            width: parent.width + Theme.focus-offset * 2;
+                            height: parent.height + Theme.focus-offset * 2;
+                            active: root.focus-index == root.data.unmatch-index;
+                            ring-radius: Theme.radius-button + Theme.focus-offset;
+                        }
+                    }
+
+                    // 「重新自动匹配」/「恢复匹配」：同一个按钮、同一个回调与同一个
+                    // 目标 id（`detail.scrape.rematch`）——两种状态互斥（解除前是重新
+                    // 拉一次，解除后是 undismiss + 清行 + 重拉），不需要两个 id。
+                    if (root.data.show-rematch) : Rectangle {
+                        width: Theme.info-button-width;
+                        height: Theme.button-primary-height;
+                        border-radius: Theme.radius-button;
+                        background: Theme.btn-secondary-bg;
+
+                        Rectangle {
+                            width: parent.width;
+                            height: parent.height;
+                            border-radius: parent.border-radius;
+                            background: Theme.wash;
+                            opacity: rematch-area.has-hover ? 1 : 0;
+                            animate opacity {
+                                duration: Theme.motion-button;
+                                easing: cubic-bezier(0.32, 0.94, 0.6, 1);
+                            }
+                        }
+
+                        Rectangle {
+                            width: parent.width;
+                            height: parent.height;
+                            border-radius: parent.border-radius;
+                            background: Theme.press-wash;
+                            opacity: rematch-area.pressed ? 1 : 0;
+                            animate opacity {
+                                duration: Theme.motion-press;
+                                easing: cubic-bezier(0.4, 0, 0.68, 0.06);
+                            }
+                        }
+
+                        Text {
+                            width: parent.width;
+                            height: parent.height;
+                            text: root.data.rematch-label;
+                            color: Theme.text;
+                            font-family: Theme.font-family;
+                            font-size: Theme.font-14;
+                            font-weight: Theme.weight-medium;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+
+                        rematch-area := TouchArea {
+                            clicked => {
+                                root.focus-index = root.data.rematch-index;
+                                root.scrape-rematch();
+                            }
+                        }
+
+                        property <int> target-gen: TargetBus.gen;
+                        changed target-gen => {
+                            if (root.visible) {
+                                TargetBus.register({
+                                    id: "detail.scrape.rematch",
+                                    kind: "button",
+                                    label: root.data.rematch-label,
+                                    x: rematch-area.absolute-position.x,
+                                    y: rematch-area.absolute-position.y,
+                                    width: rematch-area.width,
+                                    height: rematch-area.height,
+                                });
+                            }
+                        }
+
+                        FocusRing {
+                            x: -Theme.focus-offset;
+                            y: -Theme.focus-offset;
+                            width: parent.width + Theme.focus-offset * 2;
+                            height: parent.height + Theme.focus-offset * 2;
+                            active: root.focus-index == root.data.rematch-index;
                             ring-radius: Theme.radius-button + Theme.focus-offset;
                         }
                     }
@@ -700,7 +888,7 @@ export component DetailPage inherits Rectangle {
                                 clicked => {
                                     // 鼠标点入口也算「焦点到了季选择器」：否则焦点留在
                                     // 「我的列表」上，之后按 Enter 会去切我的列表。
-                                    root.focus-index = 1;
+                                    root.focus-index = root.data.season-index;
                                     root.season-cursor = root.data.selected-season;
                                     root.season-open = !root.season-open;
                                     if (!root.season-open) {
@@ -710,7 +898,7 @@ export component DetailPage inherits Rectangle {
                             }
 
                             // 焦点落在季选择器上：滚进视口 + 报几何探针。
-                            property <bool> focused: root.focus-index == 1;
+                            property <bool> focused: root.focus-index == root.data.season-index;
                             changed focused => {
                                 if (focused) {
                                     // 先滚再报：`ensure` 会改 `content-y`，报要在滚动
@@ -756,7 +944,7 @@ export component DetailPage inherits Rectangle {
                                 y: -Theme.focus-offset;
                                 width: parent.width + Theme.focus-offset * 2;
                                 height: parent.height + Theme.focus-offset * 2;
-                                active: root.focus-index == 1;
+                                active: root.focus-index == root.data.season-index;
                                 ring-radius: Theme.radius-button + Theme.focus-offset;
                             }
                         }
@@ -806,7 +994,7 @@ export component DetailPage inherits Rectangle {
                                         // 切季后焦点**停在季选择器上**（真机事故：以前
                                         // 焦点跟着数据跳回第一集，用户以为还在原处，
                                         // 一按 Enter 就误播第一集）。`↓` 才进第一集。
-                                        root.focus-index = 1;
+                                        root.focus-index = root.data.season-index;
                                         root.season-open = false;
                                         root.scroll-to-season();
                                         root.season-selected(season.id);

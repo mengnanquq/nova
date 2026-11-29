@@ -1386,7 +1386,101 @@ fn debug_json_reports_sources_fields_and_credits() {
             .is_some_and(|lines| lines.iter().any(|line| line == "简介：TVmaze")),
         "署名行要说明简介来自 TVmaze"
     );
-    assert_eq!(json["buttons"], serde_json::json!([]), "S3b 才填按钮");
+    assert_eq!(
+        json["buttons"],
+        serde_json::json!([]),
+        "默认（没有刮削字段）的详情视图没有纠错按钮"
+    );
+}
+
+/// `view.detail.scrape.buttons` 如实列出**界面上此刻有的**按钮（S3b）。
+///
+/// 它取的是详情视图里的两个布尔值（与界面同一条判断），不是另算一份：
+/// 有内容 + 未解除 → 两个；解除后 → 只剩 `rematch`；两者都不成立 → 空。
+#[test]
+fn debug_json_lists_the_scrape_buttons_that_exist() {
+    let dir = tempfile::tempdir().expect("临时目录");
+    let series = series_with_imdb();
+    let db = database(dir.path(), std::slice::from_ref(&series));
+    let settings = settings_enabled();
+
+    let mut detail = nova_ui::DetailView::new("67044", "邪恶力量");
+    detail.show_unmatch = true;
+    detail.show_rematch = true;
+    let json = debug_json(&db, &server_id(), &settings, false, &detail);
+    assert_eq!(
+        json["buttons"],
+        serde_json::json!(["unmatch", "rematch"]),
+        "有刮削内容时两个按钮都在"
+    );
+
+    let mut dismissed = detail.clone();
+    dismissed.show_unmatch = false;
+    dismissed.rematch_label = RESTORE_LABEL.to_string();
+    let json = debug_json(&db, &server_id(), &settings, false, &dismissed);
+    assert_eq!(
+        json["buttons"],
+        serde_json::json!(["rematch"]),
+        "解除匹配后只剩「恢复匹配」（同一个 id）"
+    );
+
+    let plain = nova_ui::DetailView::new("67044", "邪恶力量");
+    let json = debug_json(&db, &server_id(), &settings, false, &plain);
+    assert_eq!(json["buttons"], serde_json::json!([]), "没有按钮时是空数组");
+}
+
+/// `Overlay::buttons` 的三种状态（S3b）：有内容 / 已解除 / 都没有。
+///
+/// 修复前没有这个函数（S3a 只产出 `credits`），详情页上也就没有这两个按钮。
+#[test]
+fn overlay_buttons_follow_content_and_dismissed_state() {
+    let dir = tempfile::tempdir().expect("临时目录");
+    let series = series_with_imdb();
+    let db = database(dir.path(), std::slice::from_ref(&series));
+    let id = ItemId::new("67044");
+    let settings = settings_enabled();
+
+    // 没有任何刮削行：一个按钮都没有（关闭刮削时也是这个分支：overlay 是空的）。
+    let overlay = Overlay::load_detail(&db, &server_id(), std::slice::from_ref(&id), &settings);
+    assert_eq!(overlay.buttons(&series), (false, false, REMATCH_LABEL));
+
+    write_row(
+        &db,
+        "67044",
+        ScrapeSource::TvMaze,
+        Some(("刮削简介", "en")),
+        Some("https://img/tvmaze.jpg"),
+        None,
+        None,
+        10,
+    );
+    let overlay = Overlay::load_detail(&db, &server_id(), std::slice::from_ref(&id), &settings);
+    assert_eq!(
+        overlay.buttons(&series),
+        (true, true, REMATCH_LABEL),
+        "有刮削内容且未解除：解除 + 重新自动匹配"
+    );
+
+    db.dismiss(&server_id(), &id, 11).expect("解除匹配");
+    let overlay = Overlay::load_detail(&db, &server_id(), std::slice::from_ref(&id), &settings);
+    assert_eq!(
+        overlay.buttons(&series),
+        (false, true, RESTORE_LABEL),
+        "解除之后只剩「恢复匹配」"
+    );
+
+    // 关闭刮削：连「恢复匹配」都不显示（overlay 为空、不读 dismissed）。
+    let overlay = Overlay::load_detail(
+        &db,
+        &server_id(),
+        std::slice::from_ref(&id),
+        &ScrapeSettings::disabled(),
+    );
+    assert_eq!(
+        overlay.buttons(&series),
+        (false, false, REMATCH_LABEL),
+        "关闭刮削时一个按钮都不出现"
+    );
 }
 
 /// 列表页的 overlay 不读 `scrape_dismissed`；详情页的 overlay 才需要这个标记。

@@ -270,6 +270,10 @@ export component AppWindow inherits Window {
     callback season-selected(string);
     // 「我的列表」切换（本地持久化，Rust 侧处理）。
     callback detail-my-list-toggle();
+    // 客户端刮削纠错：解除匹配 / 重新自动匹配（解除后同一个回调就是恢复匹配，
+    // 具体写什么库、要不要重新刮由 Rust 侧按当前状态决定）。
+    callback detail-scrape-unmatch();
+    callback detail-scrape-rematch();
     // 1 ← / 2 → / 3 ↑ / 4 ↓ / 5 Enter·Space / 6 Esc·Backspace / 7 Ctrl+F
     callback key-intent(int);
 
@@ -587,6 +591,14 @@ export component AppWindow inherits Window {
                 my-list-toggle => {
                     root.focus-global();
                     root.detail-my-list-toggle();
+                }
+                scrape-unmatch => {
+                    root.focus-global();
+                    root.detail-scrape-unmatch();
+                }
+                scrape-rematch => {
+                    root.focus-global();
+                    root.detail-scrape-rematch();
                 }
                 back => {
                     root.focus-global();

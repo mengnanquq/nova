@@ -326,10 +326,12 @@ export struct Target {
 
 详情页没有顶栏（页内就是 hero + 按钮行 + 选集面板），它的按钮行、季选择器与每一集
 都在内容层的扁平焦点里，`↑` 仍是行间上移。焦点行依次是：**hero 按钮行**（有播放入口时
-`0` 是「▶ 播放」，后面是版本行；没有时 `0` 是「我的列表」）→ **季选择器**（只在
-`seasons.length > 1` 时存在）→ **每一集一行**；`.slint` 里的焦点环与滚动用派生属性
-`episode-base = 1 + (seasons.length > 1 ? 1 : 0)`，Rust 侧的 `focus_rows` / `episode_base`
-用同一个口径，两边不各算一份。剧集详情里 `Enter` 按焦点分派：焦点在「我的列表」
+`0` 是「▶ 播放」，后面是版本行；没有时 `0` 是「我的列表」；刮削纠错按钮（`detail.scrape.*`，
+见下文）排在按钮行末尾）→ **季选择器**（只在 `seasons.length > 1` 时存在）→ **每一集一行**；
+`.slint` 里的焦点环与滚动用派生属性
+`episode-base = data.season-index + (seasons.length > 1 ? 1 : 0)`，Rust 侧的 `focus_rows` /
+`episode_base` 用同一个口径（`DetailView::hero_slot_count` / `season_index`），两边不各算一份。
+剧集详情里 `Enter` 按焦点分派：焦点在「我的列表」
 （`0`）时切换列表、在季选择器上展开 / 收起季菜单、在某一集上**播放这一集**（见
 「详情页」与「起播与页面导航」）；播放按钮（剧集是「播放 / 继续 第X季第Y集」）起播的是
 `play_target`（见「剧集 hero 的播放按钮」），电影 / 单集的 `Enter` 仍是起播整片。
@@ -435,10 +437,12 @@ model，库行按 `library_id` 匹配，所以行内 `PosterCard` 实例不会�
 - `playable = false` 时 `ui/detail.slint` 里播放按钮**整个不实例化**（`if (root.data.playable)`），
   也不登记 `detail.play`。只写 `visible: false` 不够：不可见的 Slint 元素仍有宽高，仍会被
   命中测试判为可点，清单里也照样留着它。
-- 焦点模型：`pages::detail::focus_rows` 返回 `vec![1 + sources.len()]`（有播放入口）或
-  `vec![1]`（没有，焦点 `0` = 「我的列表」），后面接季选择器（多季时一格）与每一集
-  一格。剧集页的 `Enter` 在焦点落到「我的列表」上时切列表（`activate_detail`），
-  不会复活一个界面上不存在的播放按钮。
+- 焦点模型：`pages::detail::focus_rows` 返回 `vec![hero_slot_count]`，后面接季选择器
+  （多季时一格）与每一集一格。`hero_slot_count`（`DetailView::hero_slot_count`）= 有播放入口
+  时的 `1 + sources.len()`、没有时的 `1`（焦点 `0` = 「我的列表」），再加实例化出来的刮削
+  纠错按钮个数（`0..=2`）。季选择器的下标是 `season_index()`（= hero 按钮行的槽位数），
+  `.slint` 只比较这个下标（`DetailData.season-index`），不自己数按钮。剧集页的 `Enter` 在
+  焦点落到「我的列表」上时切列表（`activate_detail`），不会复活一个界面上不存在的播放按钮。
 - 电影与单集（`MediaKind::Movie` / `MediaKind::Episode`）不受影响：`sources` 为空时
   播放按钮照常在。
 
@@ -654,10 +658,57 @@ hero 按钮行只剩「更多信息」；`pages::app` 的 `hero_slots` 随之变
   读的是面板实际渲染的集（id / 集号 / 进度），`detail.play_source` 是 hero 目标的来源
   （`next_up` / `local`），见 `docs/debugging.md`。
 
+### 刮削署名与纠错按钮（S3b）
+
+客户端刮削（`docs/architecture.md` 的刮削章节）在详情页只暴露两块界面，都在简介区域之后、
+按钮行末尾：
+
+- **署名文字**：`DetailView.credit_lines`（`[string]`，每条一行）→ `DetailData.credit-lines`，
+  逐行渲染成 `Theme.font-12` + `Theme.text-muted` 的小字。内容来自 `nova-app` 的
+  `scrape::Overlay::credits`，**只给实际展示的刮削字段署名**（服务端有简介 / 海报时那几行
+  不出现）；显示了 TMDB 来源的字段时最后一行是条款要求的
+  `This product uses the TMDB API but is not endorsed or certified by TMDB.`
+  （logo 留到 S4）。渲染顺序与来源判断只有 `Overlay::credits` 一份实现，界面不拼署名；
+- **它不可点击**：程序目前**没有打开外部链接的能力**（slint 默认特性关着，全仓无
+  `open-url` / `webbrowser`），所以署名不挂 `TouchArea`、不登记 `Target`；
+  若以后要可点（S4），需要给这些行加 `detail.credit.N` 并进「不点击清单」（会拉起浏览器）。
+
+纠错按钮（同一个按钮行的末尾，次要按钮样式，与「我的列表」同款）：
+
+| 条件 | 界面 |
+|---|---|
+| `has_scrape_data && !dismissed` | 「解除匹配」+「重新自动匹配」 |
+| `dismissed` | 「恢复匹配」（= undismiss + 清行 + 重新刮） |
+| 两者都不满足（包括刮削开关关着 / 这个条目没有刮削内容） | **一个按钮都不实例化** |
+
+- 「刮削开关关着一个按钮都没有」是 `Overlay::load*` 在关闭时返回空 overlay 的直接结果：
+  连 `dismissed` 都不读，所以「恢复匹配」也不会冒出来（S3 审定的 §12.1）；
+- 条件不成立时整个 `Rectangle` 不实例化（`if (root.data.show-unmatch)`），不是
+  `visible: false`——同 `detail.play` 的理由：不可见元素仍有宽高、仍会被命中测试与
+  清单收进去；
+- 「重新自动匹配」与「恢复匹配」是**同一个按钮、同一个回调、同一个目标 id**
+  `detail.scrape.rematch`（两种状态互斥，文案由 `DetailData.rematch-label` 下发），
+  因此只需要一个焦点槽；
+- 目标 id：`detail.scrape.unmatch` / `detail.scrape.rematch`（`kind: "button"`，条件子树 →
+  在 `TargetBus.register` 里自报坐标）。两者都进 `SWEEP_NEVER_CLICK`（`pages/app.rs`）：
+  点下去会**写入库**（`scrape_dismissed` / `scrape_cache`）并**发第三方请求**（重新匹配 /
+  恢复匹配会立即重新刮），与 `detail.episode.*` / `dialog.connect` 同类，恢复器回不去；
+- 焦点槽下标**由 Rust 算**：`DetailView::unmatch_index()` / `rematch_index()` /
+  `season_index()`，经 `DetailData.unmatch-index` / `rematch-index` / `season-index` 下发
+  （`-1` = 那个按钮不存在），`.slint` 只比较。`focus_rows` 的行宽用
+  `DetailView::hero_slot_count()`，所以 `←` / `→` 能到这两个按钮，`↓` 才进季选择器；
+  `Enter` 在 `activate_detail` 里按同一组下标派发回调；
+- 回调链路：`DetailPage.scrape-unmatch` / `scrape-rematch` → `AppWindow` 的
+  `detail-scrape-unmatch` / `detail-scrape-rematch` → `nova-ui` 的
+  `App::on_detail_scrape_unmatch` / `on_detail_scrape_rematch` → `nova-app` 的
+  `Shell::unmatch_scrape` / `rematch_scrape`。**写库在后台线程**（`spawn_blocking`），
+  完成后经 `UiMessage::ScrapeAction` 回 UI 线程重贴详情（持有 `State` 借用时不写库、
+  不写 slint 属性，见上文「`State` 借用约定」）；「解除匹配」落地时还会
+  `ImageService::forget` 那些刮削图片键，否则恢复匹配后同一张图永远不会重新装载。
+
 ## 视觉规范
 
 深色、克制、以内容为主。不用渐变堆装饰，不用霓虹发光。
-
 **颜色**
 
 | 名称 | 值 | 用途 |

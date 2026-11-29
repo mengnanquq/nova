@@ -529,6 +529,28 @@ impl Overlay {
         lines
     }
 
+    /// 详情页要显示哪些刮削纠错按钮（S3b）：`(解除匹配, 匹配按钮, 匹配按钮文案)`。
+    ///
+    /// - 有刮削内容且未解除：`(true, true, "重新自动匹配")`；
+    /// - 已解除（且开着刮削）：`(false, true, "恢复匹配")`；
+    /// - 两者都不满足（关闭刮削 / 这个条目本来就没有刮削内容）：一个按钮都不出现。
+    ///
+    /// 「有刮削内容」= 详情页上真的能看到刮削的东西（[`Overlay::fields_from_scrape`]）。
+    /// 关闭刮削时 `Overlay::load*` 返回空 overlay（连 `dismissed` 也不读），
+    /// 所以开关关着一个按钮都不出现——包括「恢复匹配」。
+    ///
+    /// 必须在 `Overlay::apply` **之前**调用：`apply` 会把简介填进条目，
+    /// 之后再算“哪些字段来自刮削”就看不出来了。
+    pub fn buttons(&self, item: &MediaItem) -> (bool, bool, &'static str) {
+        if self.dismissed(&item.id) {
+            return (false, true, RESTORE_LABEL);
+        }
+        if !self.fields_from_scrape(item).is_empty() {
+            return (true, true, REMATCH_LABEL);
+        }
+        (false, false, REMATCH_LABEL)
+    }
+
     /// 来源摘要（调试通道 `view.detail.scrape.sources`）。
     pub fn sources(&self, item_id: &ItemId) -> Vec<(ScrapeSource, ScrapeRow)> {
         self.rows
@@ -545,6 +567,12 @@ impl Overlay {
 /// TMDB 条款要求的署名句（S3 只有文字；logo 素材许可 S4 再核）。
 pub const TMDB_NOTICE: &str =
     "This product uses the TMDB API but is not endorsed or certified by TMDB.";
+
+/// 详情页「重新自动匹配」按钮的文案（有刮削内容、未解除匹配）。
+pub const REMATCH_LABEL: &str = "重新自动匹配";
+
+/// 详情页「恢复匹配」按钮的文案（解除匹配之后）。
+pub const RESTORE_LABEL: &str = "恢复匹配";
 
 fn overview_credit(source: ScrapeSource) -> String {
     match source {
@@ -1272,7 +1300,9 @@ pub fn episode_numbers(
 
 /// `view.detail.scrape` 的 JSON。
 ///
-/// `buttons` 由 S3b 填（S3a 固定是空数组）。
+/// `buttons` 如实列出**当前存在**的按钮 id：「解除匹配」/「重新自动匹配」都在时是
+/// `["unmatch", "rematch"]`；解除后只剩 `["rematch"]`（文案变成「恢复匹配」，
+/// 目标 id 不变）；关闭刮削或没有刮削内容时是 `[]`。
 pub fn debug_json(
     db: &Database,
     server: &ServerId,
@@ -1312,6 +1342,15 @@ pub fn debug_json(
     // 直接问库：关闭刮削时 `Overlay::load_detail` 是空的（不显示任何刮削内容），
     // 但「有没有被解除匹配」是本地状态，调试通道要如实反映。
     let dismissed = db.is_dismissed(server, &id).unwrap_or(false);
+    // 按钮如实反映**界面上此刻有的两个纠错按钮**（与 `DetailView` 同一条判断，
+    // 不另算一份）：刮削关着时 `detail` 里两个都是 false。
+    let mut buttons = Vec::new();
+    if detail.show_unmatch {
+        buttons.push("unmatch");
+    }
+    if detail.show_rematch {
+        buttons.push("rematch");
+    }
     serde_json::json!({
         "enabled": settings.enabled,
         "override": override_on,
@@ -1319,7 +1358,7 @@ pub fn debug_json(
         "sources": sources,
         "fields_from_scrape": fields,
         "credits": credits,
-        "buttons": Vec::<String>::new(),
+        "buttons": buttons,
     })
 }
 

@@ -279,6 +279,22 @@ const TOUCH_AREAS: &[Case] = &[
         pages: &["detail-episodes"],
         coverage: Coverage::AnyPrefix(&["detail.episode."]),
     },
+    // 刮削纠错（S3b）：两个按钮都只在「有刮削内容 / 已解除匹配」时实例化，
+    // 所以用单独的场景（`detail-scrape` / `detail-scrape-dismissed`）。
+    Case {
+        file: "detail.slint",
+        component: "DetailPage",
+        entry: "unmatch-area",
+        pages: &["detail-scrape"],
+        coverage: Coverage::Targets(&["detail.scrape.unmatch"]),
+    },
+    Case {
+        file: "detail.slint",
+        component: "DetailPage",
+        entry: "rematch-area",
+        pages: &["detail-scrape", "detail-scrape-dismissed"],
+        coverage: Coverage::Targets(&["detail.scrape.rematch"]),
+    },
     // ---- 播放页 ----
     // 音量控件：一个 TouchArea 覆盖图标 + 滑杆，但**登记两个目标**——
     // `player.mute`（喇叭 = 静音开关，恒存在）与 `player.volume`（展开后的滑杆，
@@ -1150,6 +1166,69 @@ fn series_detail_has_no_play_or_drop_target_but_keeps_my_list() {
         "剧集没有片源，不该有「播放版本」入口"
     );
     assert!(app.target("detail.my-list").is_some(), "「我的列表」要保留");
+}
+
+/// 刮削纠错按钮（S3b）：有刮削内容且未解除时两个按钮都在清单里，解除后只剩
+/// 「恢复匹配」（同 id `detail.scrape.rematch`，只是文案变了），两个都不成立时
+/// 一个都不存在。
+///
+/// 新功能测试：修复前详情页没有这两个按钮（也没有 `DetailData` 的按钮字段），
+/// 这些 id 根本不存在。
+#[test]
+fn detail_scrape_buttons_follow_the_view_model() {
+    let app = window();
+    install_backdrops(&app, &["dune"]);
+    let mut view = detail_view();
+    view.credit_lines = vec!["简介：TVmaze".to_string()];
+    view.show_unmatch = true;
+    view.show_rematch = true;
+    app.set_detail(&view);
+    app.show_page(Page::Detail);
+    app.ui().show().expect("显示窗口");
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(1200));
+
+    let targets = settle(&app, 80);
+    assert_invariants("detail-scrape", &targets);
+    assert_coverage("detail-scrape", &targets);
+    assert!(
+        app.target("detail.scrape.unmatch").is_some(),
+        "有刮削内容时缺「解除匹配」（清单：{:?}）",
+        targets.iter().map(|t| &t.id).collect::<Vec<_>>()
+    );
+    assert!(
+        app.target("detail.scrape.rematch").is_some(),
+        "缺「重新自动匹配」"
+    );
+
+    // 解除之后：只剩「恢复匹配」（同一个 id，文案换成「恢复匹配」）。
+    let mut dismissed = view.clone();
+    dismissed.show_unmatch = false;
+    dismissed.rematch_label = "恢复匹配".to_string();
+    app.set_detail(&dismissed);
+    let targets = settle(&app, 80);
+    assert_invariants("detail-scrape-dismissed", &targets);
+    assert_coverage("detail-scrape-dismissed", &targets);
+    assert!(
+        app.target("detail.scrape.unmatch").is_none(),
+        "解除匹配之后「解除匹配」整个不实例化（不能用 visible:false）"
+    );
+    let rematch = app
+        .target("detail.scrape.rematch")
+        .expect("解除后必须有「恢复匹配」");
+    assert_eq!(rematch.label, "恢复匹配", "按钮文案要变成恢复匹配");
+
+    // 两种条件都不满足：一个按钮都没有。
+    let mut plain = view.clone();
+    plain.credit_lines.clear();
+    plain.show_unmatch = false;
+    plain.show_rematch = false;
+    app.set_detail(&plain);
+    settle(&app, 80);
+    assert!(app.target("detail.scrape.unmatch").is_none());
+    assert!(
+        app.target("detail.scrape.rematch").is_none(),
+        "没有刮削内容、也没解除过时不能有匹配按钮"
+    );
 }
 
 /// 暂停时中央大播放图标必须出现在清单里、且能被点到（它此前没有 TouchArea，

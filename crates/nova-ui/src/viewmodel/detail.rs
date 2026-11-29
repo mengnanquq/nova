@@ -134,6 +134,18 @@ pub struct DetailView {
     pub poster_kind: ImageKind,
     /// 背景图取自哪里（服务端 / 刮削）。
     pub backdrop_kind: ImageKind,
+    /// 刮削内容的署名行（每条一行，已包含 TMDB 的 notice 行）。
+    ///
+    /// 由 `nova-app` 按 `scrape::Overlay::credits` 填：只给**实际展示**的刮削字段
+    /// 署名（服务端有简介 / 海报时那几行不出现）。界面逐行渲染成小字次要文字，
+    /// **不可点击**——程序没有打开外部链接的能力，所以也不登记成交互目标。
+    pub credit_lines: Vec<String>,
+    /// 「解除匹配」是否存在：有刮削内容且没有解除过（`has_scrape_data && !dismissed`）。
+    pub show_unmatch: bool,
+    /// 「重新自动匹配 / 恢复匹配」是否存在：有刮削内容或已解除匹配。
+    pub show_rematch: bool,
+    /// 匹配按钮的文案：「重新自动匹配」或「恢复匹配」。
+    pub rematch_label: String,
 }
 
 impl Default for DetailView {
@@ -158,6 +170,10 @@ impl Default for DetailView {
             episodes: Vec::new(),
             poster_kind: ImageKind::Poster,
             backdrop_kind: ImageKind::Backdrop,
+            credit_lines: Vec::new(),
+            show_unmatch: false,
+            show_rematch: false,
+            rematch_label: "重新自动匹配".to_string(),
         }
     }
 }
@@ -187,6 +203,47 @@ impl DetailView {
     /// 背景图键。
     pub fn backdrop_key(&self) -> ImageKey {
         ImageKey::new(self.item_id.clone(), self.backdrop_kind)
+    }
+
+    /// hero 按钮行里**已有的**按钮槽位（播放入口与版本行）。
+    ///
+    /// 现有模型：可播时 `0` = 「▶ 播放」、`1..` = 版本行；不可播时 `0` 是「我的列表」。
+    /// 刮削纠错按钮排在它后面（见 [`DetailView::hero_slot_count`]）。
+    fn base_hero_slots(&self) -> usize {
+        if self.playable {
+            1 + self.sources.len()
+        } else {
+            1
+        }
+    }
+
+    /// 刮削纠错按钮的个数（`0..=2`）：`未解除 + 有内容` 时两个，解除后只有一个。
+    pub fn scrape_button_count(&self) -> usize {
+        usize::from(self.show_unmatch) + usize::from(self.show_rematch)
+    }
+
+    /// hero 按钮行的槽位数。
+    ///
+    /// **焦点槽下标只在这里算**（`.slint` 侧只比较 `data.unmatch-index` 之类的值，
+    /// 不自己数按钮）：界面上的按钮少一个，Rust 与 Slint 的下标就不会各算一份。
+    pub fn hero_slot_count(&self) -> usize {
+        self.base_hero_slots() + self.scrape_button_count()
+    }
+
+    /// 「解除匹配」的焦点槽下标；按钮不存在时为 `None`。
+    pub fn unmatch_index(&self) -> Option<usize> {
+        self.show_unmatch.then(|| self.base_hero_slots())
+    }
+
+    /// 「重新自动匹配 / 恢复匹配」的焦点槽下标；按钮不存在时为 `None`。
+    pub fn rematch_index(&self) -> Option<usize> {
+        self.show_rematch
+            .then(|| self.base_hero_slots() + usize::from(self.show_unmatch))
+    }
+
+    /// 季选择器的焦点槽下标（= hero 按钮行之后的第一个槽）。
+    pub fn season_index(&self) -> usize {
+        self.hero_slot_count()
     }
 
     /// 按索引取版本。

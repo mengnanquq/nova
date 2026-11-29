@@ -353,9 +353,17 @@ pub fn detail_view(
     let prefs = db.preferences()?;
     // 详情页要读集剧照，所以用完整行；简介只补服务端为空的（不碰标题 / 排序）。
     let overlay = Overlay::load_detail(db, server_id, std::slice::from_ref(&id), scrape);
+    // 刮削署名与纠错按钮都按**服务端原始字段**算：`overlay.apply` 把简介填进条目
+    // 之后就分不清“这条简介是刮削补的”了。
+    let credit_lines = overlay.credits(&item);
+    let (show_unmatch, show_rematch, rematch_label) = overlay.buttons(&item);
     overlay.apply(std::slice::from_mut(&mut item));
     let mut view = detail_from_item(&item, &sources, &prefs, &overlay);
     view.in_my_list = db.in_mylist(server_id, &id)?;
+    view.credit_lines = credit_lines;
+    view.show_unmatch = show_unmatch;
+    view.show_rematch = show_rematch;
+    view.rematch_label = rematch_label.to_string();
     Ok(Some(view))
 }
 
@@ -1240,8 +1248,160 @@ mod tests {
         assert_eq!(ids, ["b", "a"], "跨库按加入时间倒序，且不含季");
     }
 
-    /// 首页 hero 的服务端简介为空时，要显示刮削补上的简介（列表页也要套 overlay）。
+    /// S3b：详情页视图带上刮削署名与两个纠错按钮。
     ///
+    /// 修复前 `DetailView` 没有这几个字段（详情页也就没有署名与按钮），所以这条
+    /// 用例在实现前连编译都过不去。断言点：
+    /// - 署名只给**实际展示**的刮削字段署名（服务端有简介时不该有「简介：…」行）；
+    /// - TMDB notice 只在真的用了 TMDB 字段时出现（末尾一行）；
+    /// - 按钮状态：有内容 → 解除 + 重新自动匹配；解除后 → 只剩「恢复匹配」。
+    #[test]
+    fn detail_view_carries_credits_and_scrape_buttons() {
+        let db = Database::open_in_memory().expect("内存库");
+        let server = server("srv-1");
+        db.upsert_server(&server.info, 1).expect("写服务器");
+        let mut movie = movie_with("a", "沙丘", "沙丘", Some(2024));
+        movie.overview = None;
+        movie.parent_id = Some(ItemId::new("lib-a"));
+        db.upsert_items(&server.info.id, std::slice::from_ref(&movie), 1)
+            .expect("写条目");
+        db.upsert_scrape_row(
+            &server.info.id,
+            &movie.id,
+            &ScrapeRow {
+                source: ScrapeSource::Wikipedia,
+                external_id: Some("Q1".to_owned()),
+                status: ScrapeStatus::Ok,
+                overview: Some("刮削来的简介".to_owned()),
+                overview_lang: Some("zh".to_owned()),
+                poster_url: Some("https://img/free.jpg".to_owned()),
+                poster_credit: Some(serde_json::json!({"author": "甲", "license": "CC BY 4.0"})),
+                backdrop_url: None,
+                backdrop_credit: None,
+                page_url: None,
+                episodes: None,
+                fetched_at: 10,
+                fail_count: 0,
+                next_retry_at: None,
+            },
+        )
+        .expect("写刮削行");
+
+        let settings = ScrapeSettings::default().with_enabled();
+        let view = detail_view(&db, &server.info.id, "a", &settings)
+            .expect("构建详情")
+            .expect("条目存在");
+        assert_eq!(
+            view.credit_lines,
+            vec![
+                "简介：维基百科（CC BY-SA 4.0）".to_owned(),
+                "图片：甲 / CC BY 4.0".to_owned(),
+            ],
+            "署名行逐条对应展示的字段（只用了维基，没有 TMDB notice）"
+        );
+        assert!(view.show_unmatch, "有刮削内容时应有「解除匹配」");
+        assert!(view.show_rematch, "有刮削内容时应有「重新自动匹配」");
+        assert_eq!(view.rematch_label, "重新自动匹配");
+        assert_eq!(
+            view.unmatch_index(),
+            Some(1),
+            "电影：播放占 0（这条没有片源），刮削按钮接在后面"
+        );
+        assert_eq!(view.rematch_index(), Some(2));
+
+        // 解除匹配：署名消失、按钮换成「恢复匹配」。
+        db.dismiss(&server.info.id, &movie.id, 11)
+            .expect("解除匹配");
+        let view = detail_view(&db, &server.info.id, "a", &settings)
+            .expect("构建详情")
+            .expect("条目存在");
+        assert!(view.credit_lines.is_empty(), "解除后署名清空");
+        assert!(!view.show_unmatch);
+        assert!(view.show_rematch);
+        assert_eq!(view.rematch_label, "恢复匹配");
+        assert_eq!(view.unmatch_index(), None);
+        assert_eq!(
+            view.rematch_index(),
+            Some(1),
+            "只剩一个按钮时它顶到第一个槽"
+        );
+    }
+
+    /// S3b：用了 TMDB 字段才追加 TMDB 的 notice 行（署名跟着正文走）。
+    ///
+    /// 电影来源优先级是 TMDB → 维基：有 key 且 TMDB 行有中文简介时，正文与署名
+    /// 都来自 TMDB，最后一行必须是条款要求的那句 notice。
+    #[test]
+    fn tmdb_notice_is_appended_only_when_tmdb_is_used() {
+        let db = Database::open_in_memory().expect("内存库");
+        let server = server("srv-1");
+        db.upsert_server(&server.info, 1).expect("写服务器");
+        let mut movie = movie_with("a", "沙丘", "沙丘", Some(2024));
+        movie.overview = None;
+        movie.parent_id = Some(ItemId::new("lib-a"));
+        db.upsert_items(&server.info.id, std::slice::from_ref(&movie), 1)
+            .expect("写条目");
+        db.upsert_scrape_row(
+            &server.info.id,
+            &movie.id,
+            &ScrapeRow {
+                source: ScrapeSource::Tmdb,
+                external_id: Some("693134".to_owned()),
+                status: ScrapeStatus::Ok,
+                overview: Some("TMDB 的中文简介".to_owned()),
+                overview_lang: Some("zh".to_owned()),
+                poster_url: Some("https://img/tmdb.jpg".to_owned()),
+                poster_credit: None,
+                backdrop_url: None,
+                backdrop_credit: None,
+                page_url: None,
+                episodes: None,
+                fetched_at: 10,
+                fail_count: 0,
+                next_retry_at: None,
+            },
+        )
+        .expect("写刮削行");
+
+        let settings = ScrapeSettings {
+            enabled: true,
+            tmdb_key: Some("0123456789abcdef0123456789abcdef".to_owned()),
+            ..ScrapeSettings::default()
+        };
+        let view = detail_view(&db, &server.info.id, "a", &settings)
+            .expect("构建详情")
+            .expect("条目存在");
+        assert_eq!(
+            view.credit_lines.last().map(String::as_str),
+            Some(crate::scrape::TMDB_NOTICE),
+            "用了 TMDB 字段就必须带上 notice：{:?}",
+            view.credit_lines
+        );
+        assert!(
+            view.credit_lines.iter().any(|line| line == "简介：TMDB"),
+            "正文来自 TMDB，署名也只能写 TMDB"
+        );
+
+        // 服务端本来就有简介 / 海报时，刮削没有任何字段被展示 → 没有署名、没有 TMDB notice。
+        let mut with_data = movie.clone();
+        with_data.overview = Some("服务端的简介".to_owned());
+        with_data.images.poster = Some("https://srv/poster.jpg".to_owned());
+        db.upsert_items(&server.info.id, std::slice::from_ref(&with_data), 1)
+            .expect("写条目");
+        let view = detail_view(&db, &server.info.id, "a", &settings)
+            .expect("构建详情")
+            .expect("条目存在");
+        assert!(
+            !view
+                .credit_lines
+                .iter()
+                .any(|line| line == crate::scrape::TMDB_NOTICE),
+            "没有显示任何 TMDB 字段时不该出现 notice：{:?}",
+            view.credit_lines
+        );
+    }
+
+    /// 首页 hero 的服务端简介为空时，要显示刮削补上的简介（列表页也要套 overlay）。    ///
     /// 回归背景：`card_view` 以前只看 `item.overview`，`overlay.apply` 只在详情页调，
     /// 于是刮削简介只在详情页出现，首页 / 媒体库 / 搜索卡片全是空的。
     #[test]

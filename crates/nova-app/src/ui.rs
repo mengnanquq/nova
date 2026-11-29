@@ -143,6 +143,27 @@ enum UiMessage {
     },
     /// 一次视图落地后延迟 1s 的「慢补」：只针对当时可见、且服务端缺图的条目。
     SlowFill,
+    /// 详情页刮削纠错的**写库结果**（`db.dismiss` / `db.clear_scrape` 已在后台线程完成）。
+    ///
+    /// 回主线程后重贴详情（保留选中季），并在「重新自动匹配 / 恢复匹配」时
+    /// 接着走与打开详情同一条 `spawn_scrape` 路径。
+    ScrapeAction {
+        /// 发起这次动作时的详情代次（[`accept_detail`] 丢弃过期结果）。
+        generation: u64,
+        /// 当前详情的条目 id。
+        item_id: String,
+        /// 用户点的是哪个按钮。
+        action: ScrapeAction,
+    },
+}
+
+/// 详情页刮削纠错的两种动作（见 [`UiMessage::ScrapeAction`]）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScrapeAction {
+    /// 「解除匹配」：已写 `scrape_dismissed` 并删掉缓存行。
+    Unmatched,
+    /// 「重新自动匹配」/「恢复匹配」：已清行（并取消标记），要重新刮一次。
+    Rematched,
 }
 
 /// 挂起的一次窗口自截。
@@ -2468,6 +2489,130 @@ impl Shell {
         );
     }
 
+    /// 刮削纠错的写库结果落地：重贴详情，并在需要时重新刮一次。
+    ///
+    /// 两条动作都**必须在界面上看得见**：
+    /// - 解除：`dismiss` 已删缓存行并写标记 → 重贴后刮削内容消失、按钮变「恢复匹配」；
+    ///   同时解除图片服务的「已请求」标记（否则恢复匹配后那几张图永远不会重新装载，
+    ///   同一个键在 `RequestState` 里还是“已请求”）；
+    /// - 重匹配 / 恢复：`clear_scrape` 已清行 → 重贴（回到纯服务端数据）后按
+    ///   `spawn_scrape` 重新刮（关闭刮削时这个入口自己返回，零请求）。
+    fn apply_scrape_action(&self, generation: u64, item_id: String, action: ScrapeAction) {
+        if !accept_detail(
+            *self.detail_generation.borrow(),
+            generation,
+            self.app.current_route().as_ref(),
+            &item_id,
+        ) {
+            tracing::debug!(item = item_id, "丢弃过期 / 与当前路由不一致的刮削动作结果");
+            return;
+        }
+        if action == ScrapeAction::Unmatched {
+            self.images.forget(&self.scraped_image_keys());
+        }
+        let season = self
+            .state
+            .borrow()
+            .series
+            .as_ref()
+            .and_then(|series| series.selected.clone());
+        self.show_cached_detail(&item_id, season.as_deref());
+        if action == ScrapeAction::Rematched {
+            self.spawn_scrape(&item_id, generation);
+        }
+    }
+
+    /// 当前详情里所有**刮削来的**图片键（解除匹配后要让它们能重新请求）。
+    fn scraped_image_keys(&self) -> Vec<ImageKey> {
+        let state = self.state.borrow();
+        let Some(detail) = state.detail.as_ref() else {
+            return Vec::new();
+        };
+        detail
+            .image_keys()
+            .into_iter()
+            .filter(|key| {
+                matches!(
+                    key.kind,
+                    nova_ui::ImageKind::ScrapedPoster
+                        | nova_ui::ImageKind::ScrapedBackdrop
+                        | nova_ui::ImageKind::ScrapedThumb
+                )
+            })
+            .collect()
+    }
+
+    /// 详情页「解除匹配」：后台写库（`dismiss` 删该条目的刮削行 + 写标记），
+    /// 完成后回主线程重贴（见 [`Shell::apply_scrape_action`]）。
+    ///
+    /// 写库不在 UI 线程上做：这期间界面不能持着 `State` 借用、也不能写 slint 属性
+    /// （见 `docs/ui-architecture.md` 的「`State` 借用约定」）。
+    fn unmatch_scrape(&self) {
+        let Some(item_id) = self.detail_route_item_id() else {
+            return;
+        };
+        let Some(server) = self.local.server() else {
+            return;
+        };
+        let generation = *self.detail_generation.borrow();
+        let local = Arc::clone(&self.local);
+        let channel = Arc::clone(&self.channel);
+        let id = ItemId::new(item_id.clone());
+        self.runtime.spawn(async move {
+            let server_id = server.info.id.clone();
+            let write = tokio::task::spawn_blocking(move || {
+                local.db.dismiss(&server_id, &id, nova_storage::unix_now())
+            })
+            .await;
+            match write {
+                Ok(Ok(())) => channel.post(UiMessage::ScrapeAction {
+                    generation,
+                    item_id,
+                    action: ScrapeAction::Unmatched,
+                }),
+                Ok(Err(error)) => tracing::warn!(%error, "写入「解除匹配」失败"),
+                Err(error) => tracing::warn!(%error, "「解除匹配」的写库任务失败"),
+            }
+        });
+    }
+
+    /// 详情页「重新自动匹配」/「恢复匹配」：后台 `clear_scrape`（清行 + 取消已解除
+    /// 标记），完成后回主线程重贴并重新刮（走与打开详情同一条 `spawn_scrape`）。
+    fn rematch_scrape(&self) {
+        let Some(item_id) = self.detail_route_item_id() else {
+            return;
+        };
+        let Some(server) = self.local.server() else {
+            return;
+        };
+        let generation = *self.detail_generation.borrow();
+        let local = Arc::clone(&self.local);
+        let channel = Arc::clone(&self.channel);
+        let id = ItemId::new(item_id.clone());
+        self.runtime.spawn(async move {
+            let server_id = server.info.id.clone();
+            let write =
+                tokio::task::spawn_blocking(move || local.db.clear_scrape(&server_id, &id)).await;
+            match write {
+                Ok(Ok(())) => channel.post(UiMessage::ScrapeAction {
+                    generation,
+                    item_id,
+                    action: ScrapeAction::Rematched,
+                }),
+                Ok(Err(error)) => tracing::warn!(%error, "重新匹配前清缓存失败"),
+                Err(error) => tracing::warn!(%error, "重新匹配的清缓存任务失败"),
+            }
+        });
+    }
+
+    /// 当前路由的详情条目 id（不在详情页时为 `None`：这时刮削纠错按钮也不存在）。
+    fn detail_route_item_id(&self) -> Option<String> {
+        match self.app.current_route() {
+            Some(Route::Detail { item_id }) => Some(item_id),
+            _ => None,
+        }
+    }
+
     /// 刮削结果落地：详情页重建（保留选中季），列表页按当前路由重建。
     ///
     /// 代次 / 路由判定用 [`accept_detail`]：点开 A 立刻又点开 B 时，A 的结果不能
@@ -3407,6 +3552,24 @@ fn install_callbacks(shell: &Rc<Shell>) {
         });
     }
     {
+        // 刮削纠错：写库在后台线程，完成后经 `UiMessage::ScrapeAction` 回主线程重贴
+        // （不持 `State` 借用、也不在借用期间写 slint 属性）。
+        let weak = Rc::downgrade(shell);
+        shell.app.on_detail_scrape_unmatch(move || {
+            if let Some(shell) = weak.upgrade() {
+                shell.unmatch_scrape();
+            }
+        });
+    }
+    {
+        let weak = Rc::downgrade(shell);
+        shell.app.on_detail_scrape_rematch(move || {
+            if let Some(shell) = weak.upgrade() {
+                shell.rematch_scrape();
+            }
+        });
+    }
+    {
         shell.app.on_back(|| {
             tracing::debug!("返回上一级（导航栈由 nova-ui 维护）");
         });
@@ -3799,6 +3962,11 @@ fn apply_message(message: UiMessage) {
             item_id,
         } => shell.apply_scrape(generation, item_id),
         UiMessage::SlowFill => shell.slowfill_visible(),
+        UiMessage::ScrapeAction {
+            generation,
+            item_id,
+            action,
+        } => shell.apply_scrape_action(generation, item_id, action),
     }
 }
 
@@ -4638,6 +4806,7 @@ mod tests {
     use nova_provider::{ChildrenReport, Library, MediaProvider};
 
     use slint::ComponentHandle;
+    use slint::Model as _;
 
     use crate::views;
 
@@ -4810,6 +4979,249 @@ mod tests {
                 "打开刮削后同一个入口应当真的请求来源"
             );
         }
+    }
+
+    /// S3b：详情页刮削纠错用的本地库（一台服务器 + 一个带 IMDb id、缺简介的剧集）。
+    ///
+    /// 返回 `(local, item_id)`：`local` 已把来源指向 `mock`（传入时）并打开了调试刮削开关。
+    fn local_with_scrapable_series(
+        dir: &tempfile::TempDir,
+        mock_uri: Option<&str>,
+    ) -> Arc<crate::local::Local> {
+        use crate::env::{CredentialMode, Env};
+        use nova_storage::Database;
+
+        let server_id = ServerId::new("srv-scrape-ui");
+        {
+            let db = Database::open(dir.path().join("nova.db")).expect("建库");
+            let mut server = server_info();
+            server.id = server_id.clone();
+            db.upsert_server(&server, 1).expect("写服务器");
+            let mut series = item("scrape-s1", "邪恶力量", "lib-tv");
+            series.kind = MediaKind::Series;
+            series.provider_ids.imdb = Some("tt0460681".to_owned());
+            db.upsert_items(&server_id, &[series], 1).expect("写条目");
+        }
+        let env = Env {
+            data_dir: dir.path().to_path_buf(),
+            credentials: CredentialMode::Memory,
+        };
+        let mut local = crate::local::Local::open(&env, None).expect("打开本地状态");
+        if let Some(uri) = mock_uri {
+            local.set_scrape_bases(nova_scrape::BaseUrls::all(uri));
+        }
+        let local = Arc::new(local);
+        #[cfg(debug_assertions)]
+        local.set_scrape_override(true);
+        local
+    }
+
+    /// 写一条“TVmaze 成功”的刮削行（简介 + 海报 + 一张集剧照）。
+    fn write_tvmaze_row(local: &crate::local::Local) {
+        use nova_storage::{ScrapeRow, ScrapeSource, ScrapeStatus};
+        let row = ScrapeRow {
+            source: ScrapeSource::TvMaze,
+            external_id: Some("tt0460681".to_owned()),
+            status: ScrapeStatus::Ok,
+            overview: Some("刮削来的简介".to_owned()),
+            overview_lang: Some("en".to_owned()),
+            poster_url: Some("https://img/tvmaze.jpg".to_owned()),
+            poster_credit: None,
+            backdrop_url: None,
+            backdrop_credit: None,
+            page_url: None,
+            episodes: None,
+            fetched_at: nova_storage::unix_now(),
+            fail_count: 0,
+            next_retry_at: None,
+        };
+        assert!(
+            local
+                .db
+                .upsert_scrape_row(
+                    &ServerId::new("srv-scrape-ui"),
+                    &ItemId::new("scrape-s1"),
+                    &row
+                )
+                .expect("写刮削行"),
+            "前提：行要真的写进去"
+        );
+    }
+
+    /// 驱动一遍界面消息队列，直到 `done` 成立（后台写库 → `UiMessage` → 主线程重贴）。
+    fn drain_until(shell: &Rc<super::Shell>, done: impl Fn() -> bool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            super::channel_drain(&shell.channel);
+            if done() {
+                return;
+            }
+            assert!(std::time::Instant::now() < deadline, "等界面消息超时");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    /// S3b：点「解除匹配」后刮削内容消失、按钮变「恢复匹配」，库里写进了
+    /// `scrape_dismissed` 并删掉了缓存行。
+    ///
+    /// 修复前详情页根本没有这两个按钮与回调（`detail-scrape-unmatch` /
+    /// `detail_scrape_unmatch` 都不存在）。
+    #[test]
+    fn unmatch_writes_the_flag_and_switches_the_button_to_restore() {
+        init_test_backend();
+        let dir = tempfile::tempdir().expect("临时目录");
+        let local = local_with_scrapable_series(&dir, None);
+        assert!(local.scrape_enabled(), "前提：调试开关已打开");
+        write_tvmaze_row(&local);
+
+        let app = Rc::new(App::new_with(AppWindow::new().expect("窗口")));
+        let runtime = multi_thread_runtime();
+        let shell = Rc::new(super::Shell::for_test(
+            Rc::clone(&app),
+            Arc::clone(&local),
+            runtime.handle().clone(),
+        ));
+        super::SHELL.with(|slot| *slot.borrow_mut() = Some(Rc::clone(&shell)));
+        // `for_test` 只构造状态：界面回调到 Shell 的接线在 `install_callbacks`。
+        super::install_callbacks(&shell);
+
+        app.open_detail("scrape-s1");
+        let detail = app.ui().get_detail();
+        assert!(detail.show_unmatch, "前提：有刮削内容时应有「解除匹配」");
+        assert!(detail.show_rematch);
+        assert!(
+            app.ui().get_detail().credit_lines.row_count() > 0,
+            "前提：有刮削内容时应有署名行"
+        );
+
+        app.ui().invoke_detail_scrape_unmatch();
+        drain_until(&shell, || !app.ui().get_detail().show_unmatch);
+
+        let detail = app.ui().get_detail();
+        assert!(!detail.show_unmatch, "解除后没有「解除匹配」");
+        assert!(detail.show_rematch, "解除后应当有「恢复匹配」");
+        assert_eq!(detail.rematch_label.as_str(), "恢复匹配");
+        assert_eq!(detail.credit_lines.row_count(), 0, "解除后署名清空");
+        assert!(
+            local
+                .db
+                .is_dismissed(&ServerId::new("srv-scrape-ui"), &ItemId::new("scrape-s1"))
+                .expect("查标记"),
+            "解除匹配要写进 scrape_dismissed"
+        );
+        let overlay = local.overlay_detail(&[ItemId::new("scrape-s1")]);
+        assert!(
+            !overlay.has_rows(&ItemId::new("scrape-s1")),
+            "解除匹配后 Overlay 必须为空"
+        );
+    }
+
+    /// S3b：点「恢复匹配」后取消标记、清空缓存行，并**重新发一次刮削请求**
+    /// （wiremock 收到新请求）；开关关着时一个请求都不发。
+    #[test]
+    fn restore_clears_the_flag_and_reschedules_the_scrape() {
+        init_test_backend();
+        let dir = tempfile::tempdir().expect("临时目录");
+        let runtime = multi_thread_runtime();
+        let mock = runtime.block_on(wiremock::MockServer::start());
+        let local = local_with_scrapable_series(&dir, Some(&mock.uri()));
+        let server_id = ServerId::new("srv-scrape-ui");
+        let id = ItemId::new("scrape-s1");
+        local.db.dismiss(&server_id, &id, 1).expect("先标记解除");
+        assert!(
+            local.db.is_dismissed(&server_id, &id).expect("查标记"),
+            "前提：条目已解除匹配"
+        );
+
+        let app = Rc::new(App::new_with(AppWindow::new().expect("窗口")));
+        let shell = Rc::new(super::Shell::for_test(
+            Rc::clone(&app),
+            Arc::clone(&local),
+            runtime.handle().clone(),
+        ));
+        super::SHELL.with(|slot| *slot.borrow_mut() = Some(Rc::clone(&shell)));
+        // `for_test` 只构造状态：界面回调到 Shell 的接线在 `install_callbacks`。
+        super::install_callbacks(&shell);
+
+        app.open_detail("scrape-s1");
+        let detail = app.ui().get_detail();
+        assert!(
+            !detail.show_unmatch && detail.show_rematch,
+            "解除匹配的条目只有「恢复匹配」"
+        );
+        assert_eq!(detail.rematch_label.as_str(), "恢复匹配");
+
+        app.ui().invoke_detail_scrape_rematch();
+        drain_until(&shell, || {
+            !local.db.is_dismissed(&server_id, &id).unwrap_or(true)
+        });
+
+        assert!(
+            !local.db.is_dismissed(&server_id, &id).expect("查标记"),
+            "恢复匹配要清掉标记"
+        );
+        let rows = local.db.scrape_rows(&server_id, &id).expect("读行");
+        // 重新刮一次会写进新的失败行（wiremock 没有挂任何响应 → 404 → Error），
+        // 关键是旧行已经被清掉且真的发出了请求。
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let runtime_handle = runtime.handle().clone();
+        let requests = loop {
+            let seen = runtime_handle
+                .block_on(async { mock.received_requests().await.unwrap_or_default().len() });
+            if seen > 0 {
+                break seen;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "恢复匹配必须重新调度刮削（wiremock 没收到请求；行：{rows:?}）"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        assert!(requests > 0, "恢复匹配后必须重新发请求");
+    }
+
+    /// S3b：刮削开关关闭时两个按钮都不出现，即使有人直接派发这两个回调也
+    /// **一个第三方请求都不发**（`spawn_scrape` 自己门控）。
+    #[test]
+    fn disabled_scrape_sends_no_request_even_if_the_callbacks_fire() {
+        init_test_backend();
+        let dir = tempfile::tempdir().expect("临时目录");
+        let runtime = multi_thread_runtime();
+        let mock = runtime.block_on(wiremock::MockServer::start());
+        let local = local_with_scrapable_series(&dir, Some(&mock.uri()));
+        #[cfg(debug_assertions)]
+        local.set_scrape_override(false);
+        assert!(!local.scrape_enabled(), "前提：刮削关闭");
+
+        let app = Rc::new(App::new_with(AppWindow::new().expect("窗口")));
+        let shell = Rc::new(super::Shell::for_test(
+            Rc::clone(&app),
+            Arc::clone(&local),
+            runtime.handle().clone(),
+        ));
+        super::SHELL.with(|slot| *slot.borrow_mut() = Some(Rc::clone(&shell)));
+        // `for_test` 只构造状态：界面回调到 Shell 的接线在 `install_callbacks`。
+        super::install_callbacks(&shell);
+
+        app.open_detail("scrape-s1");
+        let detail = app.ui().get_detail();
+        assert!(
+            !detail.show_unmatch && !detail.show_rematch,
+            "关闭刮削时一个按钮都不出现"
+        );
+        app.ui().invoke_detail_scrape_unmatch();
+        app.ui().invoke_detail_scrape_rematch();
+        // 给后台任务一点时间（真有请求会在这段时间里撞上 mock）。
+        for _ in 0..10 {
+            super::channel_drain(&shell.channel);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(
+            runtime
+                .block_on(async { mock.received_requests().await.unwrap_or_default() })
+                .is_empty(),
+            "刮削关闭时两个回调都不得发出第三方请求"
+        );
     }
 
     /// 体检 R7-D3：路由已经是 B 时，迟到的 A 详情必须被丢掉。

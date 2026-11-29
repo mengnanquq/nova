@@ -221,6 +221,10 @@ struct Callbacks {
     play: Option<StrHandler>,
     /// 详情页「我的列表」切换。
     detail_my_list_toggle: Option<VoidHandler>,
+    /// 详情页刮削「解除匹配」。
+    scrape_unmatch: Option<VoidHandler>,
+    /// 详情页刮削「重新自动匹配」/「恢复匹配」（同一个按钮 / 同一个 id）。
+    scrape_rematch: Option<VoidHandler>,
     back: Option<VoidHandler>,
     search: Option<VoidHandler>,
     search_changed: Option<StrHandler>,
@@ -523,12 +527,23 @@ fn restore_failure_reason(
 ///   [`SWEEP_NEVER_CLICK_PREFIXES`]）：选了轨道会 `close_menus()`，还会写偏好
 ///   （`remember_language` / `remember_subtitle_off`）并上报一次 `TrackChange`——
 ///   三件都撤不回来；更麻烦的是菜单一关，清单里后面那些菜单行的坐标就落到
-///   画面上，扫出一堆假 dead。
+///   画面上，扫出一堆假 dead；
+/// - `detail.scrape.unmatch` / `detail.scrape.rematch`（S3b 详情页刮削纠错）：
+///   **会写入库**（`scrape_dismissed` / `scrape_cache`）**并发第三方请求**
+///   （解除后重新打开会再刮一次；重新匹配会立即重新拉来源）。与
+///   `detail.episode.*` / `dialog.connect` 同类：写进去的状态与发出去的请求
+///   恢复器都撤不回来，扫描不该替用户改刮削结果。
 ///
 /// 这类目标**跳过不点**（`skipped:true`），行为交给手动 `click` 路径与真实用户；
 /// 播放页路由的有效性由真机体检验证（`player.back` 的手动 `click` 见
 /// `docs/debugging.md` 的「不点击清单」）。
-const SWEEP_NEVER_CLICK: &[&str] = &["dialog.connect", "player.back", "player.retry"];
+const SWEEP_NEVER_CLICK: &[&str] = &[
+    "dialog.connect",
+    "player.back",
+    "player.retry",
+    "detail.scrape.unmatch",
+    "detail.scrape.rematch",
+];
 
 /// [`SWEEP_NEVER_CLICK`] 里按**前缀**匹配的部分：播放页菜单行带轨道下标
 /// （`player.menu.audio.row.N`）或固定后缀（`*.off` / `*.delay-up` / `*.delay-down`），
@@ -1831,6 +1846,16 @@ impl App {
         self.state.borrow_mut().callbacks.source = Some(Rc::new(handler));
     }
 
+    /// 详情页刮削「解除匹配」（写 `scrape_dismissed` + 删缓存行，由上层在后台线程做）。
+    pub fn on_detail_scrape_unmatch(&self, handler: impl Fn() + 'static) {
+        self.state.borrow_mut().callbacks.scrape_unmatch = Some(Rc::new(handler));
+    }
+
+    /// 详情页刮削「重新自动匹配」/「恢复匹配」（清行并重新刮，由上层处理）。
+    pub fn on_detail_scrape_rematch(&self, handler: impl Fn() + 'static) {
+        self.state.borrow_mut().callbacks.scrape_rematch = Some(Rc::new(handler));
+    }
+
     /// 选集面板：点某一集起播（参数是集的条目 id，已过归属校验）。
     pub fn on_play_episode(&self, handler: impl Fn(&str) + 'static) {
         self.state.borrow_mut().callbacks.play_episode = Some(Rc::new(handler));
@@ -2450,6 +2475,26 @@ fn wire(ui: &AppWindow, state: &Rc<RefCell<State>>) {
             }
         });
     }
+    {
+        // 刮削纠错：回调**先取后放**（上层会 `borrow_mut()` 重贴详情），见
+        // `docs/ui-architecture.md` 的「`State` 借用约定」。
+        let state = state.clone();
+        ui.on_detail_scrape_unmatch(move || {
+            let handler = state.borrow().callbacks.scrape_unmatch.clone();
+            if let Some(handler) = handler {
+                handler();
+            }
+        });
+    }
+    {
+        let state = state.clone();
+        ui.on_detail_scrape_rematch(move || {
+            let handler = state.borrow().callbacks.scrape_rematch.clone();
+            if let Some(handler) = handler {
+                handler();
+            }
+        });
+    }
     // ---- 播放页 ----
     {
         let weak = ui.as_weak();
@@ -2909,16 +2954,17 @@ fn scroll_focus_into_view(ui: &AppWindow, state: &Rc<RefCell<State>>, page: Page
         // 焦点在季选择器上时把它滚回视口（切季后 / 从下面的集行按 `↑` 回来）。
         // 焦点在 hero 按钮行（`0`）上时不动滚动。
         Page::Detail => {
-            let (base, seasons) = {
+            let (base, seasons, season_index) = {
                 let state = state.borrow();
                 (
                     detail::episode_base(&state.detail),
                     state.detail.seasons.len(),
+                    state.detail.season_index(),
                 )
             };
             if index >= base {
                 ui.invoke_scroll_detail_to_index((index - base) as i32);
-            } else if index == 1 && seasons > 1 {
+            } else if index == season_index && seasons > 1 {
                 ui.invoke_scroll_detail_to_season();
             }
         }
@@ -3388,12 +3434,17 @@ fn play_current(ui: &AppWindow, state: &Rc<RefCell<State>>) -> bool {
 
 /// 详情页 Enter：按当前焦点分派。
 ///
-/// 焦点行依次是 hero 按钮行（`0`）→ 季选择器（多季时 `1`）→ 每一集一行。
+/// 焦点行依次是 hero 按钮行（`0` 起，含播放入口 / 版本行 / 刮削纠错按钮，槽位数
+/// 由 `DetailView::hero_slot_count` 与各个 `*_index` 算好）→ 季选择器（多季时
+/// `season_index`）→ 每一集一行。
 /// 剧集只有当前季里有可播的单集时才有播放按钮（`DetailView.playable`，按钮起播
 /// `play_target` = 下一集）；没集 / 加载失败时按钮与这一行都不存在，所以在剧集页上：
 ///
 /// - 焦点在「我的列表」（`0`）→ 切换我的列表（旧的“Enter 一律切列表”收窄到这里）；
-/// - 焦点在季选择器（`1`，仅多季）→ 展开 / 收起季菜单；
+/// - 焦点在「解除匹配」/「重新自动匹配 / 恢复匹配」（`unmatch_index` /
+///   `rematch_index`）→ 交给上层写库 + 重贴 / 重新刮（入口只在按钮真的
+///   存在时才可能命中）；
+/// - 焦点在季选择器（`season_index`，仅多季）→ 展开 / 收起季菜单；
 /// - 焦点在某一集 → **播放这一集**（`play_episode`，带归属校验）；
 /// - 季菜单展开时 → Enter 确认光标所在的季，回调给上层切季。
 ///
@@ -3402,12 +3453,19 @@ fn play_current(ui: &AppWindow, state: &Rc<RefCell<State>>) -> bool {
 /// handler（见 `docs/ui-architecture.md`「`State` 借用约定」）。
 fn activate_detail(ui: &AppWindow, state: &Rc<RefCell<State>>) -> bool {
     let focus = current_focus(ui, state, Page::Detail);
-    let base = {
+    let (base, season_index) = {
         let state = state.borrow();
-        detail::episode_base(&state.detail)
+        (
+            detail::episode_base(&state.detail),
+            state.detail.season_index(),
+        )
+    };
+    let (unmatch_index, rematch_index) = {
+        let state = state.borrow();
+        (state.detail.unmatch_index(), state.detail.rematch_index())
     };
     let season_count = state.borrow().detail.seasons.len();
-    let (playable, episode, season_id, my_list_handler, season_handler) = {
+    let (playable, episode, season_id, my_list_handler, season_handler, unmatch, rematch) = {
         let state = state.borrow();
         let episode = (focus >= base)
             .then(|| state.detail.episode_at(focus - base))
@@ -3428,6 +3486,8 @@ fn activate_detail(ui: &AppWindow, state: &Rc<RefCell<State>>) -> bool {
             season_id,
             state.callbacks.detail_my_list_toggle.clone(),
             state.callbacks.season.clone(),
+            state.callbacks.scrape_unmatch.clone(),
+            state.callbacks.scrape_rematch.clone(),
         )
     };
     // 只有焦点在 hero 播放按钮上才走播放入口：剧集页的播放按钮与选集面板同时
@@ -3452,13 +3512,33 @@ fn activate_detail(ui: &AppWindow, state: &Rc<RefCell<State>>) -> bool {
             (None, _) => false,
         };
     }
+    // 刮削纠错：焦点落在「解除匹配」/「重新自动匹配（恢复匹配）」上时交给上层。
+    // 下标不存在（`None`）的目标永远不可能命中：按钮没实例化时没有焦点槽。
+    if unmatch_index == Some(focus) {
+        return match unmatch {
+            Some(handler) => {
+                handler();
+                true
+            }
+            None => false,
+        };
+    }
+    if rematch_index == Some(focus) {
+        return match rematch {
+            Some(handler) => {
+                handler();
+                true
+            }
+            None => false,
+        };
+    }
     // 季菜单展开：Enter 确认光标所在的季（关闭菜单；真正的切季数据由上层
     // `load_season` 落地）。焦点**停在季选择器上**，不跟着切季跳到第一集
     // （真机事故：焦点跟数据跳动后，用户以为还在原处，一按 Enter 就误播第一集）；
     // 切季后把选择器滚回视口，`↓` 才进第一集。
     if ui.get_detail_season_open() {
         ui.set_detail_season_open(false);
-        set_focus(ui, state, Page::Detail, 1);
+        set_focus(ui, state, Page::Detail, season_index);
         ui.invoke_scroll_detail_to_season();
         return match season_id {
             Some(season_id) => match season_handler {
@@ -3471,7 +3551,7 @@ fn activate_detail(ui: &AppWindow, state: &Rc<RefCell<State>>) -> bool {
             None => false,
         };
     }
-    if season_count > 1 && focus == 1 {
+    if season_count > 1 && focus == season_index {
         // 展开季菜单：光标从当前选中的季开始（与鼠标点入口同一口径）。
         let cursor = state.borrow().detail.selected_season as i32;
         ui.set_detail_season_cursor(cursor);
@@ -4220,6 +4300,11 @@ mod tests {
                 sweep_never_click(id),
                 "{id} 会发起真实登录 / 结束会话 / 重开会话，必须跳过"
             );
+        }
+        // S3b：详情页刮削纠错会写入库（`scrape_dismissed` / `scrape_cache`）并
+        // 发第三方请求，恢复器撤不回来。
+        for id in ["detail.scrape.unmatch", "detail.scrape.rematch"] {
+            assert!(sweep_never_click(id), "{id} 会写库并发第三方请求，必须跳过");
         }
         for id in [
             "player.menu.audio.row.0",

@@ -327,7 +327,26 @@ pub fn detail_data(view: &DetailView, images: &ImageStore) -> DetailData {
                 .map(|episode| episode_data(episode, images))
                 .collect(),
         ),
+        // 刮削（S3b）：署名逐行、纠错按钮的存在与**焦点槽下标**都由视图模型决定；
+        // 界面只渲染与比较（`unmatch-index == -1` 表示按钮不存在）。
+        credit_lines: model(
+            view.credit_lines
+                .iter()
+                .map(|line| line.as_str().into())
+                .collect(),
+        ),
+        show_unmatch: view.show_unmatch,
+        show_rematch: view.show_rematch,
+        rematch_label: view.rematch_label.clone().into(),
+        unmatch_index: index_or_absent(view.unmatch_index()),
+        rematch_index: index_or_absent(view.rematch_index()),
+        season_index: view.season_index() as i32,
     }
+}
+
+/// 焦点槽下标 → Slint（`-1` = 那个控件不存在）。
+fn index_or_absent(index: Option<usize>) -> i32 {
+    index.map_or(-1, |index| index as i32)
 }
 
 /// 选集面板的一季。

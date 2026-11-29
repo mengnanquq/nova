@@ -1,0 +1,323 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Nova contributors
+
+//! 详情页的刮削署名与纠错按钮（S3b）。
+//!
+//! 这一类用例都是**新功能测试**：修复前 `DetailView` 没有 `credit_lines` /
+//! `show_unmatch` / `show_rematch` 这些字段，详情页既没有署名文字，也没有
+//! `detail.scrape.unmatch` / `detail.scrape.rematch` 这两个目标与回调——本文件的每条
+//! 断言在实现前都拿不到对应的元素 / 目标 / 回调，所以“实现前失败”是显然的。
+//!
+//! 覆盖：按钮只在对应条件下存在（`targets` 查 id）、署名文本逐行渲染、TMDB notice、
+//! 焦点行计数与 Left/Right、点击与 Enter 真的触发回调。
+
+mod common;
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::time::Duration;
+
+use common::{init_backend, install_backdrops, series_detail_view};
+use nova_ui::{App, AppWindow, DetailView};
+use slint::ComponentHandle;
+use slint::Model as _;
+use slint::platform::{Key, WindowEvent};
+
+const WINDOW_W: f32 = 1280.0;
+const WINDOW_H: f32 = 900.0;
+
+fn window() -> App {
+    init_backend();
+    let app = App::new_with(AppWindow::new().expect("创建窗口"));
+    app.ui().set_window_w(WINDOW_W);
+    app.ui().set_window_h(WINDOW_H);
+    app.ui()
+        .window()
+        .set_size(slint::LogicalSize::new(WINDOW_W, WINDOW_H));
+    app
+}
+
+/// 打开详情页并结算布局（`show()` 之后才会有几何）。
+fn show(app: &App, view: &DetailView, id: &str) {
+    install_backdrops(app, &[id]);
+    app.set_detail(view);
+    app.open_detail(id);
+    app.ui().show().expect("显示窗口");
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(400));
+}
+
+/// 推进两轮目标登记（条件子树的登记要两拍，见 `interaction_targets`）。
+fn settle(app: &App) {
+    for _ in 0..2 {
+        app.refresh_targets();
+        i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(40));
+    }
+}
+
+fn press(app: &App, key: Key) {
+    let window = app.ui().window();
+    let text: slint::SharedString = key.into();
+    window.dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+    window.dispatch_event(WindowEvent::KeyReleased { text });
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(40));
+}
+
+/// 按窗口坐标点击（与调试通道 `click` 同一条路径：先移动、再按 / 放）。
+fn click(app: &App, x: f32, y: f32) {
+    let position = slint::LogicalPosition::new(x, y);
+    for event in [
+        WindowEvent::PointerMoved { position },
+        WindowEvent::PointerPressed {
+            position,
+            button: slint::platform::PointerEventButton::Left,
+        },
+        WindowEvent::PointerReleased {
+            position,
+            button: slint::platform::PointerEventButton::Left,
+        },
+    ] {
+        app.ui().window().dispatch_event(event);
+    }
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(40));
+}
+
+fn credit_lines(app: &App) -> Vec<String> {
+    let model = app.ui().get_detail().credit_lines;
+    (0..model.row_count())
+        .filter_map(|index| model.row_data(index))
+        .map(|line| line.to_string())
+        .collect()
+}
+
+/// 电影详情 + 有刮削署名与两个纠错按钮。
+fn scraped_movie() -> DetailView {
+    let mut view = DetailView::new("dune", "沙丘：第二部");
+    view.meta_line = "2024 · 科幻".to_string();
+    view.overview = Some("保罗·厄崔迪走上复仇之路。".to_string());
+    view.play_label = "播放".to_string();
+    view.credit_lines = vec![
+        "简介：维基百科（CC BY-SA 4.0）".to_string(),
+        "图片：TVmaze".to_string(),
+        "This product uses the TMDB API but is not endorsed or certified by TMDB.".to_string(),
+    ];
+    view.show_unmatch = true;
+    view.show_rematch = true;
+    view
+}
+
+/// 新功能测试：署名逐行渲染（每条一行，末尾是 TMDB notice），且**不可点击**——
+/// 它不该出现在可交互目标清单里（程序没有打开外部链接的能力）。
+#[test]
+fn credits_render_one_line_each_and_are_not_clickable() {
+    let app = window();
+    show(&app, &scraped_movie(), "dune");
+    settle(&app);
+
+    assert_eq!(
+        credit_lines(&app),
+        vec![
+            "简介：维基百科（CC BY-SA 4.0）",
+            "图片：TVmaze",
+            "This product uses the TMDB API but is not endorsed or certified by TMDB.",
+        ],
+        "署名必须按视图模型逐行渲染（最后一行是 TMDB notice）"
+    );
+    let ids: Vec<String> = app.targets().into_iter().map(|target| target.id).collect();
+    assert!(
+        !ids.iter().any(|id| id.starts_with("detail.credit")),
+        "署名文字不可点击，不能登记成交互目标：{ids:?}"
+    );
+}
+
+/// 新功能测试：没有署名时整块不渲染（不留空行 / 不留空白块）。
+#[test]
+fn credits_are_absent_without_scrape_data() {
+    let app = window();
+    let mut view = scraped_movie();
+    view.credit_lines.clear();
+    view.show_unmatch = false;
+    view.show_rematch = false;
+    show(&app, &view, "dune");
+    settle(&app);
+    assert!(credit_lines(&app).is_empty());
+    assert!(app.target("detail.scrape.unmatch").is_none());
+    assert!(app.target("detail.scrape.rematch").is_none());
+}
+
+/// 新功能测试：两个按钮都在时目标 id 与文案正确。
+#[test]
+fn unmatch_and_rematch_targets_exist_in_the_first_state() {
+    let app = window();
+    show(&app, &scraped_movie(), "dune");
+    settle(&app);
+
+    let unmatch = app
+        .target("detail.scrape.unmatch")
+        .unwrap_or_else(|| panic!("缺「解除匹配」，清单：{:?}", app.targets()));
+    assert_eq!(unmatch.kind, "button");
+    assert_eq!(unmatch.label, "解除匹配");
+
+    let rematch = app
+        .target("detail.scrape.rematch")
+        .unwrap_or_else(|| panic!("缺「重新自动匹配」"));
+    assert_eq!(rematch.label, "重新自动匹配");
+    // 两个按钮都在按钮行的末尾（右侧）：解除匹配在重新自动匹配左边。
+    assert!(
+        unmatch.x < rematch.x,
+        "解除匹配应在重新自动匹配左边：{} / {}",
+        unmatch.x,
+        rematch.x
+    );
+}
+
+/// 新功能测试：解除匹配后只剩「恢复匹配」（同一个 id，文案变了），再恢复回来
+/// 又变回两个按钮——界面完全由视图模型驱动，不留 `visible:false` 的死控件。
+#[test]
+fn dismissed_state_shows_only_restore_and_comes_back() {
+    let app = window();
+    let scraped = scraped_movie();
+    show(&app, &scraped, "dune");
+    settle(&app);
+
+    let mut dismissed = scraped.clone();
+    dismissed.credit_lines.clear();
+    dismissed.show_unmatch = false;
+    dismissed.rematch_label = "恢复匹配".to_string();
+    app.set_detail(&dismissed);
+    settle(&app);
+    assert!(
+        app.target("detail.scrape.unmatch").is_none(),
+        "解除后「解除匹配」不实例化"
+    );
+    let restore = app
+        .target("detail.scrape.rematch")
+        .expect("解除后必须有「恢复匹配」");
+    assert_eq!(restore.label, "恢复匹配");
+    assert!(credit_lines(&app).is_empty(), "解除后署名消失");
+
+    app.set_detail(&scraped);
+    settle(&app);
+    assert!(app.target("detail.scrape.unmatch").is_some());
+    assert_eq!(credit_lines(&app).len(), 3);
+}
+
+/// 新功能测试：点击两个按钮分别触发各自的回调（不能出现“点了没反应”）。
+#[test]
+fn clicking_the_scrape_buttons_invokes_their_callbacks() {
+    let app = window();
+    show(&app, &scraped_movie(), "dune");
+    settle(&app);
+
+    let hits = Rc::new(RefCell::new(Vec::<&'static str>::new()));
+    let sink = Rc::clone(&hits);
+    app.on_detail_scrape_unmatch(move || sink.borrow_mut().push("unmatch"));
+    let sink = Rc::clone(&hits);
+    app.on_detail_scrape_rematch(move || sink.borrow_mut().push("rematch"));
+
+    let unmatch = app.target("detail.scrape.unmatch").expect("解除匹配");
+    let (x, y) = unmatch.center();
+    click(&app, x, y);
+    assert_eq!(
+        hits.borrow().as_slice(),
+        ["unmatch"],
+        "点击「解除匹配」要发回调"
+    );
+
+    let rematch = app.target("detail.scrape.rematch").expect("重新自动匹配");
+    let (x, y) = rematch.center();
+    click(&app, x, y);
+    assert_eq!(
+        hits.borrow().as_slice(),
+        ["unmatch", "rematch"],
+        "点击「重新自动匹配」要发回调"
+    );
+}
+
+/// 新功能测试：焦点行计数与按钮一致——`Right` 从「播放」走到两个刮削按钮上，
+/// `view` 读到的焦点下标就是 Rust 算的下标；`Enter` 在该槽位上触发回调
+/// （而不是误触季选择器 / 我的列表）。
+#[test]
+fn arrows_reach_the_scrape_buttons_and_enter_activates_them() {
+    let app = window();
+    let mut view = series_detail_view();
+    view.playable = true;
+    view.play_target = Some("s1-1-1".to_string());
+    view.credit_lines = vec!["简介：TVmaze".to_string()];
+    view.show_unmatch = true;
+    view.show_rematch = true;
+    show(&app, &view, "s1");
+    settle(&app);
+
+    let detail = app.ui().get_detail();
+    assert_eq!(detail.unmatch_index, 1, "播放占 0，解除匹配在 1");
+    assert_eq!(detail.rematch_index, 2);
+    assert_eq!(detail.season_index, 3, "hero 按钮行 3 格之后才是季选择器");
+    assert_eq!(
+        app.ui().get_detail_episode_base(),
+        4,
+        "多季时季选择器占一格，第一集从 4 开始"
+    );
+
+    let hits = Rc::new(RefCell::new(Vec::<&'static str>::new()));
+    let sink = Rc::clone(&hits);
+    app.on_detail_scrape_unmatch(move || sink.borrow_mut().push("unmatch"));
+    let sink = Rc::clone(&hits);
+    app.on_detail_scrape_rematch(move || sink.borrow_mut().push("rematch"));
+
+    assert_eq!(app.focus_index(), 0, "初始焦点在「播放」");
+    press(&app, Key::RightArrow);
+    assert_eq!(app.focus_index(), 1, "→ 走到「解除匹配」");
+    press(&app, Key::Return);
+    assert_eq!(hits.borrow().as_slice(), ["unmatch"], "Enter 触发解除匹配");
+
+    press(&app, Key::RightArrow);
+    assert_eq!(app.focus_index(), 2, "→ 走到「重新自动匹配」");
+    press(&app, Key::Return);
+    assert_eq!(
+        hits.borrow().as_slice(),
+        ["unmatch", "rematch"],
+        "Enter 触发重新自动匹配"
+    );
+
+    // 同一行到头后 `→` 不再越界（季选择器是**下一行**，要用 `↓` 才到）。
+    press(&app, Key::RightArrow);
+    assert_eq!(app.focus_index(), 2, "hero 按钮行只有 3 格，到头不越界");
+    press(&app, Key::DownArrow);
+    assert_eq!(app.focus_index(), 3, "↓ 才到季选择器（hero 行之后）");
+    let hits_before = hits.borrow().len();
+    press(&app, Key::Return);
+    assert_eq!(
+        hits.borrow().len(),
+        hits_before,
+        "季选择器上 Enter 只展开菜单，不该再触发刮削按钮"
+    );
+    assert!(app.ui().get_detail_season_open(), "季菜单应当展开");
+}
+
+/// 新功能测试：刮削开关关闭时（overlay 为空 ⇒ 视图模型两个按钮都是 false）
+/// 一个按钮都不出现，按键也不会落到不存在的槽位上。
+#[test]
+fn buttons_are_absent_when_scrape_is_disabled() {
+    let app = window();
+    let mut view = scraped_movie();
+    view.credit_lines.clear();
+    view.show_unmatch = false;
+    view.show_rematch = false;
+    show(&app, &view, "dune");
+    settle(&app);
+
+    assert!(app.target("detail.scrape.unmatch").is_none());
+    assert!(app.target("detail.scrape.rematch").is_none());
+
+    let hits = Rc::new(RefCell::new(0));
+    let sink = Rc::clone(&hits);
+    app.on_detail_scrape_unmatch(move || *sink.borrow_mut() += 1);
+    let sink = Rc::clone(&hits);
+    app.on_detail_scrape_rematch(move || *sink.borrow_mut() += 1);
+
+    for _ in 0..3 {
+        press(&app, Key::RightArrow);
+        press(&app, Key::Return);
+    }
+    assert_eq!(*hits.borrow(), 0, "没有按钮时按键不能触发刮削动作");
+}

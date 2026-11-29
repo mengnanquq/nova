@@ -174,7 +174,9 @@ const KNOWN_DEAD: &[(&str, &str, &str)] = &[
     `SWEEP_SKIP_ON_PLAYER_ERROR` 里"错误卡状态下不点"的目标，判据是
     [`nova_ui::SweepEntry::is_dead`]——`dialog.connect`（点了会真的发起登录）、
     `player.back`（点了会结束播放会话）、`player.retry`（错误卡上的重试会
-    `end_session` + 重开会话）、`player.menu.audio.*` / `player.menu.subtitle.*`
+    `end_session` + 重开会话）、`detail.scrape.unmatch` / `detail.scrape.rematch`
+    （详情页刮削纠错：会**写入库**（`scrape_dismissed` / `scrape_cache`）并**发第三方
+    请求**，恢复器撤不回来）、`player.menu.audio.*` / `player.menu.subtitle.*`
     （会关菜单、写轨道偏好并上报 `TrackChange`，而且菜单一关后面菜单行的坐标就
     落到画面上）；错误卡状态下还要加 `player.play-pause` / `player.center-play`
     （错误态下它们就是重试；非错误态只是播放 / 暂停，所以只能按状态判，见
