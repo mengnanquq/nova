@@ -124,7 +124,12 @@ fn is_tvmaze_host(url: &Url) -> bool {
 
 /// 一次发送的结果：`reqwest::Error` 要留着判断能不能重试，不能提前压成文案。
 enum Sent {
-    Response(reqwest::Response),
+    /// 响应头与完整的响应体（体在闸门内读完）。
+    Response {
+        status: reqwest::StatusCode,
+        retry_after: Option<String>,
+        body: Result<String, reqwest::Error>,
+    },
     Transport(reqwest::Error),
 }
 
@@ -213,7 +218,8 @@ impl HttpClient {
         let paced = self.paced(source);
         let mut attempt: u32 = 0;
         loop {
-            // 串行闸门与限流槽位只覆盖“发这一次请求”，出了这个块就释放——
+            // 串行闸门与限流槽位覆盖“发这一次请求并读完响应体”，出了这个块就释放——
+            // 体也在块内读完，Wikimedia 的串行才是真串行（不会在读体时并行开第二条连接）；
             // 退避的 sleep 必须在释放之后，否则一次 429 会把同来源的请求全堵住。
             let sent = {
                 let _serial: Option<SemaphorePermit<'_>> = match &paced.serial {
@@ -231,13 +237,30 @@ impl HttpClient {
                     request = request.header(AUTHORIZATION, value);
                 }
                 match request.send().await {
-                    Ok(response) => Sent::Response(response),
+                    Ok(response) => {
+                        let status = response.status();
+                        let retry_after = response
+                            .headers()
+                            .get(RETRY_AFTER)
+                            .and_then(|value| value.to_str().ok())
+                            .map(str::to_owned);
+                        let body = response.text().await;
+                        Sent::Response {
+                            status,
+                            retry_after,
+                            body,
+                        }
+                    }
                     Err(error) => Sent::Transport(error),
                 }
             };
 
-            let response = match sent {
-                Sent::Response(response) => response,
+            let (status, retry_after_header, body) = match sent {
+                Sent::Response {
+                    status,
+                    retry_after,
+                    body,
+                } => (status, retry_after, body),
                 Sent::Transport(error) => {
                     if is_retryable_transport(&error) && attempt < MAX_RETRIES {
                         attempt += 1;
@@ -248,13 +271,9 @@ impl HttpClient {
                 }
             };
 
-            let status = response.status();
-
             if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-                let retry_after = response
-                    .headers()
-                    .get(RETRY_AFTER)
-                    .and_then(|value| value.to_str().ok())
+                let retry_after = retry_after_header
+                    .as_deref()
                     .and_then(|value| parse_retry_after(value, SystemTime::now()));
 
                 // 服务端要的等待超过上限：不在库里等（等不够，还会白占一次重试），
@@ -295,7 +314,7 @@ impl HttpClient {
 
             if !status.is_success() {
                 // 错误体只用来识别 TMDB 的 status_code，不保留、不进错误文案。
-                let body = response.text().await.unwrap_or_default();
+                let body = body.unwrap_or_default();
 
                 if source == Source::Tmdb {
                     if let Some(code) = tmdb_body_status(&body) {
@@ -321,10 +340,8 @@ impl HttpClient {
                 return Err(ScrapeError::network(source, format!("HTTP {status}")));
             }
 
-            let body = response
-                .text()
-                .await
-                .map_err(|error| ScrapeError::network(source, describe_transport(&error)))?;
+            let body =
+                body.map_err(|error| ScrapeError::network(source, describe_transport(&error)))?;
             return serde_json::from_str(&body)
                 .map_err(|error| ScrapeError::decode(source, format!("JSON 解析失败：{error}")));
         }
