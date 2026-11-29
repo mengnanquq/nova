@@ -577,10 +577,21 @@ pub fn card_view(item: &MediaItem, overlay: &Overlay) -> CardView {
     if let Some(subtitle) = subtitle_for(item) {
         card = card.with_subtitle(subtitle);
     }
-    // 简介：服务端的优先（`overlay.apply` 已经只填空缺，这里直接用条目上的值）。
-    if let Some(overview) = &item.overview {
+    // 简介：服务端优先，没有才用刮削 overlay 的（列表页没有走 `overlay.apply`，
+    // 这里按同一条口径补；标题 / 排序 / `updated_at` 一概不碰）。
+    let overview = item
+        .overview
+        .as_deref()
+        .filter(|text| !text.trim().is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            overlay
+                .overview(&item.id, item.kind)
+                .map(|(text, _source, _lang)| text.to_owned())
+        });
+    if let Some(overview) = overview {
         // billboard 最多 3 行简介；这里不截断，交给界面裁剪。
-        card = card.with_overview(overview.clone());
+        card = card.with_overview(overview);
     }
     if let Some(progress) = progress {
         card = card.with_progress(progress);
@@ -1037,7 +1048,7 @@ mod tests {
         AuthState, ImageSet, ItemId, Language, MediaItem, MediaKind, ProviderIds, ServerId,
         ServerInfo, ServerKind, UserData, UserPreferences,
     };
-    use nova_storage::{Database, StoredServer};
+    use nova_storage::{Database, ScrapeRow, ScrapeSource, ScrapeStatus, StoredServer};
 
     use super::*;
 
@@ -1227,6 +1238,64 @@ mod tests {
             .map(|card| card.item_id.as_str())
             .collect();
         assert_eq!(ids, ["b", "a"], "跨库按加入时间倒序，且不含季");
+    }
+
+    /// 首页 hero 的服务端简介为空时，要显示刮削补上的简介（列表页也要套 overlay）。
+    ///
+    /// 回归背景：`card_view` 以前只看 `item.overview`，`overlay.apply` 只在详情页调，
+    /// 于是刮削简介只在详情页出现，首页 / 媒体库 / 搜索卡片全是空的。
+    #[test]
+    fn home_hero_uses_scraped_overview_when_the_server_has_none() {
+        let db = Database::open_in_memory().expect("内存库");
+        let server = server("srv-1");
+        db.upsert_server(&server.info, 1).expect("写服务器");
+        let mut movie = movie_with("a", "沙丘", "沙丘", Some(2024));
+        movie.overview = None;
+        movie.parent_id = Some(ItemId::new("lib-a"));
+        db.upsert_items(&server.info.id, std::slice::from_ref(&movie), 1)
+            .expect("写条目");
+        db.upsert_scrape_row(
+            &server.info.id,
+            &movie.id,
+            &ScrapeRow {
+                source: ScrapeSource::Wikipedia,
+                external_id: Some("Q1".to_owned()),
+                status: ScrapeStatus::Ok,
+                overview: Some("刮削来的简介".to_owned()),
+                overview_lang: Some("zh".to_owned()),
+                poster_url: None,
+                poster_credit: None,
+                backdrop_url: None,
+                backdrop_credit: None,
+                page_url: None,
+                episodes: None,
+                fetched_at: 10,
+                fail_count: 0,
+                next_retry_at: None,
+            },
+        )
+        .expect("写刮削行");
+
+        let home = home_view(
+            &db,
+            &server.info.id,
+            &UserPreferences::default(),
+            &Status::NoServer,
+            vec![LibraryTab::new("lib-a", "A 库")],
+            None,
+            &ScrapeSettings::default().with_enabled(),
+        )
+        .expect("构建首页");
+
+        let hero = home.hero.as_ref().expect("有 hero");
+        assert_eq!(hero.overview.as_deref(), Some("刮削来的简介"));
+        assert_eq!(hero.title, "沙丘", "title 不能被刮削改掉");
+        assert!(
+            home.recently_added
+                .iter()
+                .all(|card| card.overview.as_deref() == Some("刮削来的简介")),
+            "列表卡片也补同一条简介"
+        );
     }
 
     /// 体检 R7-1：首页的库行只能是**真的有内容的媒体库**。

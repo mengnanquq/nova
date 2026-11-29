@@ -216,6 +216,9 @@ TVmaze ≤2 次/秒、Wikimedia 串行 ≤1 次/秒、TMDB ≤4 次/秒；
 `updated_at`（所以「最近添加」顺序与本地搜索都不受影响：本地搜索只匹配标题）。
 海报 / 背景图同理：服务端有图就用服务端图片键，没有才用 `ImageKind::ScrapedPoster` /
 `ScrapedBackdrop`（`CardView.poster_kind` / `DetailView.backdrop_kind`）。
+简介在**详情页与列表页**口径一致：详情页走 `Overlay::apply`，首页 / 媒体库 / 搜索的
+`card_view` 也在服务端简介为空时取 overlay 的简介（只补 `overview`，不动标题 / 排序 /
+`updated_at`；首页 hero 就是第一张卡，因此同样生效）。
 
 来源优先级固定成 `scrape::priority` 里的表（不是散落的 `if`）：
 
@@ -227,7 +230,9 @@ TVmaze ≤2 次/秒、Wikimedia 串行 ≤1 次/秒、TMDB ≤4 次/秒；
 三条额外规则：
 
 - **中文简介跨来源优先**：先按优先级找第一个中文简介，没有中文再按优先级取第一个任意
-  语言的（例：TVmaze 英文 + TMDB 中文 → 用 TMDB 的中文）。
+  语言的（例：TVmaze 英文 + TMDB 中文 → 用 TMDB 的中文）。`Overlay::overview` 把
+  实际取用的来源一起返回，署名（`Overlay::credits`）与界面显示同源：正文来自 TMDB
+  就署 TMDB 并带 TMDB notice，不会按优先级重新猜成 TVmaze。
 - **没有 TMDB key 时 TMDB 行完全不参与**（连已缓存的也不用；S4 之前 `Local::tmdb_key()`
   恒为 `None`）。
 - **已「解除匹配」的条目整条不参与**：`plan` 不发请求，`Overlay` 也不显示。

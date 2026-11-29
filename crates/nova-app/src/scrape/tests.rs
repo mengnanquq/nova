@@ -284,7 +284,7 @@ fn merge_priority_movie_is_tmdb_then_wikipedia() {
     assert_eq!(
         overlay
             .overview(&id, MediaKind::Movie)
-            .map(|(text, _)| text),
+            .map(|(text, _, _)| text),
         Some("TMDB 简介")
     );
     assert_eq!(
@@ -302,7 +302,7 @@ fn merge_priority_movie_is_tmdb_then_wikipedia() {
     assert_eq!(
         overlay
             .overview(&id, MediaKind::Movie)
-            .map(|(text, _)| text),
+            .map(|(text, _, _)| text),
         Some("维基简介")
     );
     assert_eq!(
@@ -357,7 +357,7 @@ fn merge_priority_series_is_tvmaze_then_tmdb_then_wikipedia() {
     assert_eq!(
         overlay
             .overview(&id, MediaKind::Series)
-            .map(|(text, _)| text),
+            .map(|(text, _, _)| text),
         Some("TVmaze 简介")
     );
     assert_eq!(
@@ -376,7 +376,7 @@ fn merge_priority_series_is_tvmaze_then_tmdb_then_wikipedia() {
     assert_eq!(
         overlay
             .overview(&id, MediaKind::Series)
-            .map(|(text, _)| text),
+            .map(|(text, _, _)| text),
         Some("TMDB 简介")
     );
     let overlay = Overlay::load(
@@ -388,7 +388,7 @@ fn merge_priority_series_is_tvmaze_then_tmdb_then_wikipedia() {
     assert_eq!(
         overlay
             .overview(&id, MediaKind::Series)
-            .map(|(text, _)| text),
+            .map(|(text, _, _)| text),
         Some("维基简介")
     );
 }
@@ -428,8 +428,8 @@ fn overview_prefers_chinese_across_sources() {
     );
     assert_eq!(
         overlay.overview(&id, MediaKind::Series),
-        Some(("中文简介", Some("zh-Hans"))),
-        "跨来源也要中文优先"
+        Some(("中文简介", ScrapeSource::Tmdb, Some("zh-Hans"))),
+        "跨来源也要中文优先，来源要跟着正文"
     );
 
     // 没有中文时按优先级取第一个（有 key 是 TvMaze，没 key 也还是 TvMaze）。
@@ -443,8 +443,67 @@ fn overview_prefers_chinese_across_sources() {
     assert_eq!(
         overlay
             .overview(&id, MediaKind::Series)
-            .map(|(text, _)| text),
+            .map(|(text, _, _)| text),
         Some("English summary")
+    );
+}
+
+/// 显示的简介来自 TMDB 时，署名必须也写 TMDB，并带 TMDB notice。
+///
+/// 回归背景：署名按优先级重新挑第一个有简介的来源，正文却按「中文优先跨来源」，
+/// TVmaze(en) + TMDB(zh) 时显示 TMDB 的中文简介、署名却写 TVmaze，且漏掉 notice。
+#[test]
+fn overview_credit_follows_the_source_that_actually_displayed() {
+    let dir = tempfile::tempdir().expect("临时目录");
+    let series = series_with_imdb();
+    let db = database(dir.path(), std::slice::from_ref(&series));
+    write_row(
+        &db,
+        "67044",
+        ScrapeSource::TvMaze,
+        Some(("English summary", "en")),
+        None,
+        None,
+        None,
+        10,
+    );
+    write_row(
+        &db,
+        "67044",
+        ScrapeSource::Tmdb,
+        Some(("中文简介", "zh")),
+        None,
+        None,
+        None,
+        10,
+    );
+    let id = ItemId::new("67044");
+    let overlay = Overlay::load(
+        &db,
+        &server_id(),
+        std::slice::from_ref(&id),
+        &settings_with_key(),
+    );
+    assert_eq!(
+        overlay
+            .overview(&id, MediaKind::Series)
+            .map(|(text, source, _lang)| (text, source)),
+        Some(("中文简介", ScrapeSource::Tmdb)),
+        "正文来自 TMDB"
+    );
+
+    let credits = overlay.credits(&series);
+    assert!(
+        credits.iter().any(|line| line == "简介：TMDB"),
+        "署名必须跟着实际正文：{credits:?}"
+    );
+    assert!(
+        !credits.iter().any(|line| line == "简介：TVmaze"),
+        "不能把 TVmaze 署给 TMDB 的正文：{credits:?}"
+    );
+    assert!(
+        credits.iter().any(|line| line == TMDB_NOTICE),
+        "显示了 TMDB 字段就要带 notice：{credits:?}"
     );
 }
 

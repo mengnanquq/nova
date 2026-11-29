@@ -239,21 +239,29 @@ impl Overlay {
     /// 简介：**中文优先跨来源**，没有中文再按优先级取第一个。
     ///
     /// 例：剧集 TVmaze(en) + TMDB(zh) → 用 TMDB 的中文简介（方案 §12.3）。
-    pub fn overview(&self, item_id: &ItemId, kind: MediaKind) -> Option<(&str, Option<&str>)> {
+    ///
+    /// 返回值里带上**实际取用的来源**：署名必须和显示的正文出自同一次选择，
+    /// 不能在署名时按优先级重新猜一遍（TVmaze 英文 + TMDB 中文时，正文来自 TMDB，
+    /// 署名也必须写 TMDB，见 [`Overlay::credits`]）。
+    pub fn overview(
+        &self,
+        item_id: &ItemId,
+        kind: MediaKind,
+    ) -> Option<(&str, ScrapeSource, Option<&str>)> {
         let sources = priority(kind);
         let chinese = self.first(item_id, sources, |row| {
             let text = row.overview.as_deref()?;
             let lang = row.overview_lang.as_deref();
             is_chinese(lang).then_some((text, lang))
         });
-        if let Some((found, _row)) = chinese {
-            return Some(found);
+        if let Some(((text, lang), row)) = chinese {
+            return Some((text, row.source, lang));
         }
         self.first(item_id, sources, |row| {
             let text = row.overview.as_deref()?;
             Some((text, row.overview_lang.as_deref()))
         })
-        .map(|(found, _row)| found)
+        .map(|((text, lang), row)| (text, row.source, lang))
     }
 
     /// 只把服务端为空的简介填上（不动标题 / 排序 / `updated_at`）。
@@ -262,7 +270,7 @@ impl Overlay {
             if !is_blank(&item.overview) {
                 continue;
             }
-            if let Some((text, _lang)) = self.overview(&item.id, item.kind) {
+            if let Some((text, _source, _lang)) = self.overview(&item.id, item.kind) {
                 item.overview = Some(text.to_string());
             }
         }
@@ -414,20 +422,10 @@ impl Overlay {
         let mut lines = Vec::new();
         let mut uses_tmdb = false;
         if is_blank(&item.overview) {
-            let sources = priority(item.kind);
-            for source in sources {
-                let Some(row) = self.row(&item.id, *source) else {
-                    continue;
-                };
-                let Some(text) = row.overview.as_deref() else {
-                    continue;
-                };
-                if text.trim().is_empty() {
-                    continue;
-                }
-                uses_tmdb |= *source == ScrapeSource::Tmdb;
-                lines.push(overview_credit(*source));
-                break;
+            // 与 `apply` / 界面显示走同一次选择：正文来自哪个来源，署名就写哪个。
+            if let Some((_text, source, _lang)) = self.overview(&item.id, item.kind) {
+                uses_tmdb |= source == ScrapeSource::Tmdb;
+                lines.push(overview_credit(source));
             }
         }
         if is_blank(&item.images.poster) {
