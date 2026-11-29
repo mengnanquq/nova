@@ -117,6 +117,7 @@ CI 的 `tmdb-live` job 只在 master 的 push 上运行，从 GitHub environment
 | `nova-app` `ui::tests::leaving_detail_does_not_repopulate_the_released_scope` | 同上，走真实 `Shell`：`release_images_for_page` 之后 `ImageScope::Detail` 保持空 |
 | `nova-ui` `tests/image_window.rs::movie_detail_requests_poster_and_backdrop_without_thumbnails` | 电影没有集行（窗口恒空）时仍请求海报 + 背景图，且一张剧照都不请求（补覆盖） |
 | `nova-ui` `tests/image_window.rs::empty_season_requests_poster_and_backdrop_without_thumbnails` | 0 集的季同上：只剩常驻键，不请求任何剧照（补覆盖） |
+| `nova-ui` `tests/detail_episodes.rs::episode_rows_top_matches_the_first_row_position` | 选集面板的几何不变量：`episode-rows-top`（「内容块下沿 − 集行总高」反推）== 第一条集行的真实 y（±1px），覆盖季菜单展开 / 简介折行 / 800 宽；集行后面加 footer 或改行高即变红 |
 
 依赖方向变了：`nova-app` 现在直接依赖 `nova-scrape`（转换行结构、按目标抓）与 `reqwest`
 （第三方图片的独立客户端）。`nova-storage` 仍然不依赖 `nova-scrape`。

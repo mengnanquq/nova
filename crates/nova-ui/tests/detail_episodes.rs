@@ -788,3 +788,69 @@ fn stale_episode_rows_are_rejected_after_the_list_is_cleared() {
     );
     assert_eq!(app.page(), Page::Detail);
 }
+
+/// 选集面板的几何不变量：`episode-rows-top`（`body.y + body.height − 集行总高` 反推）
+/// 必须等于第一条集行的**真实** y（内容坐标，误差 ≤ 1px）。
+///
+/// 这个反推成立的前提是「末行下沿 = 内容块下沿」（集行是选集面板的最后几个子项，
+/// 面板又是内容块的最后一块）。以后有人在集行后面加 footer、或改行高 / 行距，
+/// 反推值会先错，这条测试随之变红——这正是它存在的意义（`episode-rows-top` 同时
+/// 参与可见集窗口的换算，错了会请求到错误的剧照）。
+///
+/// 真实 y 取自现成的 `probe-focus-top`（焦点行自己上报的视口相对坐标）：焦点停在
+/// 第一条集行上时，内容坐标 = `probe-focus-top − probe-scroll-y`（向下滚 `content-y`
+/// 为负）。不新加「行自己报 y」的探针：焦点探针已经是行自己按 `absolute-position`
+/// 现算的，`for` 元素仍然不需要对外暴露 id。
+#[test]
+fn episode_rows_top_matches_the_first_row_position() {
+    // 1) 季菜单展开：把集列表整体往下推（流动布局），标题 / 选择器高度都变了。
+    let app = window();
+    show_series(&app, &series_detail_view());
+    app.ui().set_detail_season_open(true);
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(200));
+    assert!(
+        app.ui().get_detail_season_open(),
+        "前提：季菜单真的展开了（多季才有选择器）"
+    );
+    assert_episode_rows_top(&app, "季菜单展开");
+
+    // 2) 简介折行：内容块变高、body.y 变小，集行位置跟着变。
+    let app = window();
+    let mut long = series_detail_view();
+    long.overview = Some(
+        "保罗·厄崔迪与契妮及弗雷曼人并肩作战，走上复仇之路。他必须阻止一场只有他能预见、\
+         却无法避免的可怕未来。家族、爱情与宇宙命运在沙海之上交汇。"
+            .repeat(6),
+    );
+    show_series(&app, &long);
+    assert_episode_rows_top(&app, "简介折行");
+
+    // 3) 800 宽（小窗口）：内容块被底端锚定顶到顶部安全区，布局与 1280 宽不同。
+    let app = window_sized(800.0, 600.0);
+    show_series(&app, &series_detail_view());
+    assert_episode_rows_top(&app, "800 宽");
+}
+
+/// 断言 `episode-rows-top` 与第一条集行的真实 y 一致（内容坐标，±1px）。
+fn assert_episode_rows_top(app: &App, case: &str) {
+    let base = app.ui().get_detail_episode_base();
+    assert!(base >= 0, "{case}: 前提：选集面板要有集行");
+    // 焦点停到第一条集行：它自己会在 `changed focused` 里滚进视口并写 `probe-focus-top`。
+    app.ui().set_detail_focus(base);
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(200));
+
+    let rows_top = f64::from(app.ui().get_detail_episode_rows_top());
+    let focus_top = f64::from(app.ui().get_detail_focus_top());
+    let scroll_y = f64::from(app.ui().get_detail_scroll_y());
+    assert!(
+        focus_top >= 0.0,
+        "{case}: 焦点没落到第一集上（probe-focus-top = {focus_top}）"
+    );
+    let actual = focus_top - scroll_y;
+    assert!(
+        (rows_top - actual).abs() <= 1.0,
+        "{case}: `episode-rows-top` = {rows_top}，第一条集行真实 y = {actual}（差 {:.1}px > 1px）；\
+         集行后面加了 footer，或者行高 / 行距与 `episode-rows-height` 对不上了？",
+        (rows_top - actual).abs()
+    );
+}
