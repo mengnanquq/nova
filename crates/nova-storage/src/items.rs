@@ -467,11 +467,11 @@ impl Database {
     /// 按主键删除一批条目（不展开后代），返回实际删除的行数。
     ///
     /// 一条语句一次事务：调用方应当**分批**调用（每批几百条），这样"删完一批就
-    /// 放开数据库锁"，界面线程的读不会被一次大清理堵住。`sources` 与刷削缓存
+    /// 放开数据库锁"，界面线程的读不会被一次大清理堵住。`sources` 与刮削缓存
     /// （`scrape_cache` / `scrape_dismissed`）由外键级联；`mylist` 没有外键，
     /// 显式**不动**它（那是用户数据，不是缓存——条目回来后收藏还在）。
     ///
-    /// 刷削缓存是可重建的，跟条目一起走：`prune_unreachable` 走的就是这个函数，
+    /// 刮削缓存是可重建的，跟条目一起走：`prune_unreachable` 走的就是这个函数，
     /// 不需要额外清理。
     pub fn delete_items(&self, server_id: &ServerId, ids: &[ItemId]) -> Result<u64> {
         if ids.is_empty() {

@@ -30,6 +30,32 @@
 //! 「是否已解除」就能保证不显示解除了的结果；[`Database::clear_scrape`] 是「重新
 //! 自动匹配」——清掉全部来源的行并取消标记，下次自然重新拉取。
 //!
+//! # 解除匹配与在途请求的竞态
+//!
+//! `dismiss` 之后，之前发出去、还没回来的抓取请求会照样走到
+//! [`Database::upsert_scrape_row`] / [`Database::record_scrape_failure`]。这两个写入
+//! 在 SQL 里自带 `NOT EXISTS (SELECT 1 FROM scrape_dismissed …)` 判断（失败记账在
+//! 同一个事务里），命中标记就一个字都不写，并把「被跳过」反映在返回值里
+//! （`Ok(false)` / `Ok(None)`）：调用方据此知道这次结果没落库，不必也不该假装成功。
+//! `clear_scrape` / `undismiss` 之后重新到期，再拉一次即可。
+//!
+//! # `fetched_at` 只表示「最近一次成功」
+//!
+//! `fetched_at` 是这一行**最近一次成功抓到内容**的时间（Unix 秒）。从未成功过的行
+//! （第一次就失败，或 `no_match`）写 `0`；失败只改 `status` 与退避字段，**不动**
+//! `fetched_at`。这样「按时间清缓存」（[`Database::purge_older_than`]）不会把只失败过
+//! 的行当成旧内容，也不会因为一次失败就把时间往后推、让旧内容躲过清理。
+//! 要记录「最近一次尝试的时间」请另加列，别复用这一列。
+//!
+//! # 按条款清除缓存
+//!
+//! TMDB 条款要求缓存不得超过 6 个月，用户删掉 key 后必须清空。两个函数负责这件事：
+//! [`Database::purge_source`]（某个来源的全部行）与
+//! [`Database::purge_older_than`]（某个来源里只删 `status = ok` 且 `fetched_at <` 给定
+//! 时间的行）。**两者都不按服务器划分**：同一个来源的缓存行无论属于哪台服务器，都是
+//! 同一份第三方条款下的数据，删 key / 过期清理必须一次清干净；按服务器划分只会漏掉
+//! 别的库，而 `scrape_cache` 是可重建的缓存，多删没有正确性代价。
+//!
 //! 两张表都挂 `items(server_id, id)` 外键并级联删除：删条目（含
 //! `prune_unreachable` 的清理）时刮削数据一起走，因为它是可重建的缓存。
 
@@ -136,7 +162,11 @@ pub struct ScrapeRow {
     pub page_url: Option<String>,
     /// 单集补充（JSON，只用于剧集；键是「季 / 集」，结构由 `nova-scrape` 定义）。
     pub episodes: Option<serde_json::Value>,
-    /// 这一行最近一次成功写入的时间（只有失败记录时是失败发生的时间）。
+    /// 最近一次**成功**抓到内容的时间（Unix 秒）。
+    ///
+    /// 不是「最近一次尝试的时间」：从未成功过的行是 `0`，失败不改它（见模块文档）。
+    /// [`Database::purge_older_than`] 与「缓存多久算过期」都按这一列判断，写错会让
+    /// 清理逻辑失效。
     pub fetched_at: i64,
     /// 连续失败次数（成功写入时由调用方重置为 0）。
     pub fail_count: u32,
@@ -188,14 +218,27 @@ impl Database {
     ///
     /// 成功拉取后调用：`fail_count` 重置为 0、`next_retry_at` 置 NULL 由调用方
     /// 通过行里的值表达（存储层不猜刷新周期）。条目必须已存在（外键）。
+    ///
+    /// 返回 `false` 表示这次写入被跳过（条目已在 `scrape_dismissed` 里，通常是在途
+    /// 请求在 `dismiss` 之后才回来）：一条语句里带 `NOT EXISTS` 判断，所以不会把
+    /// 已删掉的行写回去。
+    ///
+    /// 行里的 `fetched_at` 只在 `status` 为 `ok` 时被采用：非 `ok` 行一律存 0（见模块
+    /// 文档），免得调用方把 `now` 填进失败行、让按时间清理失效。
     pub fn upsert_scrape_row(
         &self,
         server_id: &ServerId,
         item_id: &ItemId,
         row: &ScrapeRow,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let conn = self.conn()?;
-        conn.execute(
+        // 再挡一次：`fetched_at` 只表示最近一次成功，非 `ok` 的行一律存 0。调用方（S3）
+        // 把 `now` 填进失败行是容易犯的错，而一次这样的错就会让按时间清理失效。
+        let fetched_at = match row.status {
+            ScrapeStatus::Ok => row.fetched_at,
+            ScrapeStatus::NoMatch | ScrapeStatus::Error => 0,
+        };
+        let written = conn.execute(
             schema::SQL_UPSERT_SCRAPE_ROW,
             params![
                 server_id.as_str(),
@@ -211,19 +254,23 @@ impl Database {
                 encode_json(&row.backdrop_credit)?,
                 row.page_url.as_deref(),
                 encode_json(&row.episodes)?,
-                row.fetched_at,
+                fetched_at,
                 i64::from(row.fail_count),
                 row.next_retry_at,
             ],
         )?;
-        Ok(())
+        Ok(written > 0)
     }
 
-    /// 记一次拉取失败，返回累计失败次数。
+    /// 记一次拉取失败，返回累计失败次数；条目已解除匹配时返回 `None`（没写）。
     ///
     /// `now` 由调用方传入（Unix 秒）。`fail_count` 递增后按 1h → 6h → 24h → 7d
     /// 计算 `next_retry_at`；[`ScrapeFailure::NoMatch`] 固定 30 天。已缓存的内容
-    /// 与 `fetched_at` 都不动（内容还是上一次成功时的样子）。
+    /// 与 `fetched_at` 都不动（内容还是上一次成功时的样子，`fetched_at` 仍是那次成功
+    /// 的时间）；从未成功过的行 `fetched_at` 写 0。
+    ///
+    /// 写入在事务里做，语句自带「不在 `scrape_dismissed` 里」的判断：在途请求在
+    /// `dismiss` 之后才回来时返回 `None`，不会把行写回去。
     pub fn record_scrape_failure(
         &self,
         server_id: &ServerId,
@@ -231,8 +278,11 @@ impl Database {
         source: ScrapeSource,
         kind: ScrapeFailure,
         now: i64,
-    ) -> Result<u32> {
+    ) -> Result<Option<u32>> {
         let mut conn = self.conn()?;
+        if self.is_dismissed_with(&conn, server_id, item_id)? {
+            return Ok(None);
+        }
         let tx = conn.transaction()?;
         let previous: Option<i64> = tx
             .query_row(
@@ -250,20 +300,20 @@ impl Database {
             .min(u64::from(u32::MAX));
         let fail_count = u32::try_from(fail_count).unwrap_or(u32::MAX);
         let delay = kind.retry_delay_seconds(fail_count);
-        tx.execute(
+        let written = tx.execute(
             schema::SQL_UPSERT_SCRAPE_FAILURE,
             params![
                 server_id.as_str(),
                 item_id.as_str(),
                 codec::enum_to_text(&source)?,
                 codec::enum_to_text(&kind.status())?,
-                now,
                 i64::from(fail_count),
                 now.saturating_add(delay),
             ],
         )?;
         tx.commit()?;
-        Ok(fail_count)
+        // 影响 0 行 = 数据库层判定为已解除匹配（检查与写入之间被别的连接 dismiss 了）。
+        Ok((written > 0).then_some(fail_count))
     }
 
     /// 现在该不该按这个来源拉一次。
@@ -352,6 +402,39 @@ impl Database {
         )?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// 删掉某个来源的全部缓存行，返回删除的行数。
+    ///
+    /// TMDB 条款要求缓存不得超过 6 个月、用户删掉 key 后要把缓存清空：删 key 时
+    /// 调这个函数就能一次清干净。**不按服务器划分**：同一来源的缓存属于同一份第三方
+    /// 条款，按服务器清只会漏掉别的库；缓存本身可重建，多删没有正确性代价。
+    pub fn purge_source(&self, source: ScrapeSource) -> Result<usize> {
+        let conn = self.conn()?;
+        let deleted = conn.execute(
+            schema::SQL_PURGE_SCRAPE_SOURCE,
+            params![codec::enum_to_text(&source)?],
+        )?;
+        Ok(deleted)
+    }
+
+    /// 删掉某个来源里「旧的成功行」：`status = ok` 且 `fetched_at < before_ts`，
+    /// 返回删除的行数。
+    ///
+    /// `fetched_at` 只表示最近一次成功（见模块文档），所以失败 / `no_match` 行永远
+    /// 不会被它删掉：那些行没有可显示的内容（或只有一次更早成功留下的内容）。要按
+    /// 条款彻底清空某个来源请用 [`Database::purge_source`]。同样不按服务器划分。
+    pub fn purge_older_than(&self, source: ScrapeSource, before_ts: i64) -> Result<usize> {
+        let conn = self.conn()?;
+        let deleted = conn.execute(
+            schema::SQL_PURGE_SCRAPE_OLDER_THAN,
+            params![
+                codec::enum_to_text(&source)?,
+                codec::enum_to_text(&ScrapeStatus::Ok)?,
+                before_ts
+            ],
+        )?;
+        Ok(deleted)
     }
 
     fn is_dismissed_with(

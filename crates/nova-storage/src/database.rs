@@ -605,7 +605,7 @@ mod tests {
         assert_eq!(ids, vec!["lib-a", "lib-b"]);
     }
 
-    /// v4 旧库升到 v5：原数据一条不丢，两张刷削表建出来且为空、可写；重复打开幂等。
+    /// v4 旧库升到 v5：原数据一条不丢，两张刮削表建出来且为空、可写；重复打开幂等。
     ///
     /// 迁移前（`SCHEMA_VERSION == 4`）：`scrape_cache` / `scrape_dismissed` 不存在，
     /// 下面的读 / 写都会直接报错。
@@ -706,7 +706,7 @@ mod tests {
         // 新表建好了：读是空的、也没被解除匹配。
         assert!(
             db.scrape_rows(&server_id, &item_id)
-                .expect("读刷削行")
+                .expect("读刮削行")
                 .is_empty(),
             "升级出来的 scrape_cache 应当为空"
         );
@@ -737,7 +737,7 @@ mod tests {
                 next_retry_at: None,
             },
         )
-        .expect("写刷削行");
+        .expect("写刮削行");
 
         // 再次打开幂等：版本不回退、数据不变。
         drop(db);
@@ -746,10 +746,10 @@ mod tests {
         assert_eq!(db.item_count(&server_id).expect("条目数"), 1);
         assert_eq!(
             db.scrape_rows(&server_id, &item_id)
-                .expect("读刷削行")
+                .expect("读刮削行")
                 .len(),
             1,
-            "重复打开不能丢刷削行"
+            "重复打开不能丢刮削行"
         );
     }
 }

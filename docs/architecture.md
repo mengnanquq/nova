@@ -148,10 +148,10 @@ TLS：`reqwest` 使用 `rustls-tls-native-roots`，默认校验证书与主机�
 
 | 数据 | 位置 | 说明 |
 |---|---|---|
-| 配置与偏好 | SQLite `preferences` | 见 `UserPreferences`；客户端刷削开关 `scrape_enabled` 默认关 |
+| 配置与偏好 | SQLite `preferences` | 见 `UserPreferences`；客户端刮削开关 `scrape_enabled` 默认关 |
 | 媒体索引缓存 | SQLite `items` / `sources` / `streams` | 可整表重建，服务端是唯一事实来源 |
-| 刷削缓存 | SQLite `scrape_cache` | 客户端刷削结果，每个条目每个来源一行；可重建，默认关闭 |
-| 刷削解除标记 | SQLite `scrape_dismissed` | 用户「解除匹配」的条目：不再显示刷削结果，也不再拉取 |
+| 刮削缓存 | SQLite `scrape_cache` | 客户端刮削结果，每个条目每个来源一行；可重建，默认关闭 |
+| 刮削解除标记 | SQLite `scrape_dismissed` | 用户「解除匹配」的条目：不再显示刮削结果，也不再拉取 |
 | 图片缓存 | 文件系统，按内容哈希命名 | 有容量上限与 LRU 淘汰 |
 | 凭证 | 系统凭证存储 | 不落 SQLite，不落日志 |
 
@@ -161,7 +161,7 @@ TLS：`reqwest` 使用 `rustls-tls-native-roots`，默认校验证书与主机�
 整个迁移在一个事务里，失败回滚、重复打开幂等，无需手动迁移（DDL 见
 `crates/nova-storage/src/schema.rs`）。
 
-v5 新增两张表，存客户端刷削（服务端缺海报 / 简介 / 剧照时自己按外部 id 补）的结果。
+v5 新增两张表，存客户端刮削（服务端缺海报 / 简介 / 剧照时自己按外部 id 补）的结果。
 两张表都是可重建的缓存，`ON DELETE CASCADE` 挂在 `items(server_id, id)` 上：删条目
 （包括整库刷新后的 `prune_unreachable`）或删服务器时一起清掉。
 
@@ -174,7 +174,41 @@ v5 新增两张表，存客户端刷削（服务端缺海报 / 简介 / 剧照�
   缓存行，`due_for_scrape` 对已解除的条目一律返回 false；「重新自动匹配」
   （`clear_scrape`）清行并取消标记。
 
-刷削相关的读写只在 `crates/nova-storage/src/scrape.rs`，本层不依赖 `nova-scrape`：
+`fetched_at` 的语义是**最近一次成功抓到内容的时间**（不是最近一次尝试的时间）：
+从未成功过的行（第一次就失败 / `no_match`）写 `0`，失败只改 `status` 与退避字段，
+不动 `fetched_at`。代价是这一列不能当「最近一次尝试时间」用——需要那个时间就另加列。
+好处是按时间清缓存时不会把只失败过的行当成旧内容，也不会因为一次失败把时间往后推、
+让旧内容躲过清理（S3 写行时不要用 `now` 填 `fetched_at`；失败路径根本不传这一列，
+就算传了存储层也会归一化成 0）。
+
+### 刮削缓存的清除（TMDB 条款 / 删 key）
+
+TMDB 条款要求缓存不得超过 6 个月、用户删掉 key 后要把缓存清空。两个函数负责这件事
+（都在 `crates/nova-storage/src/scrape.rs`）：
+
+| 函数 | 删什么 |
+|---|---|
+| `purge_source(source)` | 某个来源的**全部**行（删 key、条款要求清空时用） |
+| `purge_older_than(source, before_ts)` | 某个来源里 `status = ok` 且 `fetched_at < before_ts` 的行（定期过期清理） |
+
+**两者都不按服务器划分**：同一来源的缓存行无论属于哪台服务器，都是同一份第三方条款
+下的数据，删 key / 过期清理必须一次清干净；按服务器划分只会漏掉别的库，而
+`scrape_cache` 是可重建的缓存，多删没有正确性代价（反正下次会重新拉）。两者都返回
+被删行数，方便上层打日志与测试。
+
+`purge_older_than` 只看 `status = ok`：失败行保留的是上一次成功的旧内容，要按条款彻底
+清空某个来源请用 `purge_source`（不要指望过期清理顺手带走失败行）。
+
+### 解除匹配与在途请求的竞态
+
+`dismiss` 之后，之前发出去、还没回来的抓取请求会照样走到写入（`upsert_scrape_row` /
+`record_scrape_failure`）。两个写入在 SQL 里自带
+`NOT EXISTS (SELECT 1 FROM scrape_dismissed …)` 判断（失败记账在同一个事务里），命中
+标记就一个字都不写，并把「被跳过」反映在返回值里（`Ok(false)` / `Ok(None)`）。
+调用方必须当真：被跳过表示这次结果没落库，不要当成写入成功去更新界面状态。
+`clear_scrape` / `undismiss` 之后重新到期，再拉一次即可。
+
+刮削相关的读写只在 `crates/nova-storage/src/scrape.rs`，本层不依赖 `nova-scrape`：
 行结构与来源枚举在 storage 里定义，由 S3 做转换。
 
 ### 整库刷新请求哪些字段（`Fields`）

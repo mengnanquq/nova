@@ -475,7 +475,7 @@ UPDATE libraries SET position = (
 );
 ";
 
-/// v5：客户端刷削缓存与「解除匹配」标记。
+/// v5：客户端刮削缓存与「解除匹配」标记。
 ///
 /// 服务端没给海报 / 简介 / 剧照时，Nova 自己（按外部 id）去 TVmaze / Wikipedia /
 /// TMDB 查。结果只用于本地显示，不写回服务端。
@@ -488,11 +488,11 @@ UPDATE libraries SET position = (
 ///   署名字段与「（季,集）→ 剧照」的结构由 `nova-scrape` 定义，本层只原样存取；
 /// - `page_url` 是署名要链回的来源页面。
 ///
-/// `scrape_dismissed` 是用户「解除匹配」的标记：有标记的条目不再显示刷削结果、
+/// `scrape_dismissed` 是用户「解除匹配」的标记：有标记的条目不再显示刮削结果、
 /// 也不再发请求；「重新自动匹配」清掉它。两者都挂 `items(server_id, id)` 外键，
 /// 删条目 / 删服务器时级联删除（`prune_unreachable` 走的就是 `delete_items`）。
 ///
-/// 与 `mylist` 不同：这两个表存的都是可重建的缓存（重新刷削即可取回），
+/// 与 `mylist` 不同：这两个表存的都是可重建的缓存（重新刮削即可取回），
 /// 所以跟条目一起删是正确行为。
 pub(crate) const MIGRATION_V5: &str = "
 CREATE TABLE scrape_cache (
@@ -555,15 +555,24 @@ ORDER BY position, name COLLATE NOCASE, id
 // scrape_cache / scrape_dismissed
 // ---------------------------------------------------------------------------
 
-/// 写入一条刷削结果（同一条目同一来源只保留一行）。
+/// 写入一条刮削结果（同一条目同一来源只保留一行）。
 ///
 /// 成功拉取后调用：`fail_count` 与 `next_retry_at` 由调用方按行里的值重置。
+///
+/// 用 `INSERT … SELECT … WHERE NOT EXISTS` 而不是裸 `VALUES`：dismiss 之后才回来的
+/// 在途请求会在一条语句里被拒绝（写 0 行），不会把已删掉的行写回去。
+/// `SELECT` 后面必须带一个 `WHERE`（SQLite 规定），否则解析器无法区分 `ON` 是
+/// `ON CONFLICT` 还是 JOIN 的 ON。
 pub(crate) const SQL_UPSERT_SCRAPE_ROW: &str = "
 INSERT INTO scrape_cache (
     server_id, item_id, source, external_id, status, overview, overview_lang,
     poster_url, poster_credit, backdrop_url, backdrop_credit, page_url, episodes,
     fetched_at, fail_count, next_retry_at
-) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+)
+SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16
+WHERE NOT EXISTS (
+    SELECT 1 FROM scrape_dismissed WHERE server_id = ?1 AND item_id = ?2
+)
 ON CONFLICT(server_id, item_id, source) DO UPDATE SET
     external_id     = excluded.external_id,
     status          = excluded.status,
@@ -601,23 +610,32 @@ WHERE server_id = ?1 AND item_id IN (SELECT value FROM json_each(?2))
 ORDER BY item_id, source
 ";
 
-/// 一条刷削行的重试状态（失败计数 / 下次重试时间）。
+/// 一条刮削行的重试状态（失败计数 / 下次重试时间）。
 pub(crate) const SQL_SELECT_SCRAPE_RETRY: &str = "
 SELECT fail_count, next_retry_at FROM scrape_cache
 WHERE server_id = ?1 AND item_id = ?2 AND source = ?3
 ";
 
 /// 记一次失败：只改状态、失败计数与下次重试时间，不动已缓存的内容与 `fetched_at`。
+///
+/// 新插入的行 `fetched_at` 写 **0**（从未成功），不用 `now`：这一列只表示最近一次
+/// 成功，写 `now` 会让「按时间清缓存」误判（见 `scrape.rs` 模块文档）。
+///
+/// 同样带 `NOT EXISTS … scrape_dismissed` 判断：已解除匹配的条目连失败都不记（否则
+/// 会把行写回去，并在界面上重新变成「有刮削结果」）。
 pub(crate) const SQL_UPSERT_SCRAPE_FAILURE: &str = "
 INSERT INTO scrape_cache (server_id, item_id, source, status, fetched_at, fail_count, next_retry_at)
-VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+SELECT ?1, ?2, ?3, ?4, 0, ?5, ?6
+WHERE NOT EXISTS (
+    SELECT 1 FROM scrape_dismissed WHERE server_id = ?1 AND item_id = ?2
+)
 ON CONFLICT(server_id, item_id, source) DO UPDATE SET
     status        = excluded.status,
     fail_count    = excluded.fail_count,
     next_retry_at = excluded.next_retry_at
 ";
 
-/// 删一条条目的全部刷削行（解除匹配 / 重新自动匹配）。
+/// 删一条条目的全部刮削行（解除匹配 / 重新自动匹配）。
 pub(crate) const SQL_DELETE_SCRAPE_ROWS: &str = "
 DELETE FROM scrape_cache WHERE server_id = ?1 AND item_id = ?2
 ";
@@ -637,6 +655,20 @@ DELETE FROM scrape_dismissed WHERE server_id = ?1 AND item_id = ?2
 /// 读「解除匹配」的标记时间。
 pub(crate) const SQL_SELECT_SCRAPE_DISMISSED: &str = "
 SELECT dismissed_at FROM scrape_dismissed WHERE server_id = ?1 AND item_id = ?2
+";
+
+/// 删掉某个来源的全部缓存行（删 key / 条款要求清空时用）。
+///
+/// 语句里没有 `server_id`：同一来源的缓存不分服务器（见 `scrape.rs` 模块文档）。
+pub(crate) const SQL_PURGE_SCRAPE_SOURCE: &str = "
+DELETE FROM scrape_cache WHERE source = ?1
+";
+
+/// 只删某个来源里旧的**成功**行（`status` 与时间都由调用方传入）。
+///
+/// `fetched_at` 只表示最近一次成功，所以失败行不受影响（见 `scrape.rs` 模块文档）。
+pub(crate) const SQL_PURGE_SCRAPE_OLDER_THAN: &str = "
+DELETE FROM scrape_cache WHERE source = ?1 AND status = ?2 AND fetched_at < ?3
 ";
 
 #[cfg(test)]
@@ -687,6 +719,8 @@ mod tests {
             SQL_UPSERT_SCRAPE_DISMISSED,
             SQL_DELETE_SCRAPE_DISMISSED,
             SQL_SELECT_SCRAPE_DISMISSED,
+            SQL_PURGE_SCRAPE_SOURCE,
+            SQL_PURGE_SCRAPE_OLDER_THAN,
             SQL_UPSERT_IMAGE,
             SQL_TOUCH_IMAGE,
             SQL_SELECT_IMAGE,

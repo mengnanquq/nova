@@ -95,6 +95,8 @@ fn upsert_and_read_roundtrip_including_json_columns() {
     let mut tv = row(ScrapeSource::TvMaze);
     tv.status = ScrapeStatus::NoMatch;
     tv.overview = None;
+    // 非 `ok` 行不带成功时间（存储层会把它们归一化成 0，见 `scrape.rs` 模块文档）。
+    tv.fetched_at = 0;
     tv.next_retry_at = Some(2_592_000);
     tv.episodes = Some(serde_json::json!({
         "1:1": { "overview": "首集", "still_url": "https://static.tvmaze.com/1x1.jpg", "still_credit": null },
@@ -196,7 +198,8 @@ fn transient_failure_backs_off_one_hour_six_hours_day_week_then_week() {
                 ScrapeFailure::Error,
                 NOW,
             )
-            .expect("记失败");
+            .expect("记失败")
+            .expect("没被跳过");
         assert_eq!(count as usize, index + 1, "失败次数逐次递增");
         let rows = db.scrape_rows(&server, &item_id).expect("读行");
         assert_eq!(rows.len(), 1);
@@ -407,4 +410,235 @@ fn prune_of_unreachable_items_also_removes_scrape_data() {
         "prune 要连带清掉刮削行"
     );
     assert!(!db.is_dismissed(&server, &item_id).expect("读标记"));
+}
+
+#[test]
+fn dismissed_item_rejects_late_scrape_writes() {
+    // 竞态回归：dismiss 之后，在途请求才回来调 upsert / 记失败，不能把行写回去。
+    let a = item("a", None);
+    let db = seeded_db(std::slice::from_ref(&a));
+    let server = ServerId::new(SERVER);
+    let item_id = ItemId::new("a");
+
+    db.dismiss(&server, &item_id, 500).expect("解除匹配");
+
+    let written = db
+        .upsert_scrape_row(&server, &item_id, &row(ScrapeSource::TvMaze))
+        .expect("在途请求写结果");
+    assert!(!written, "已解除匹配：这次写入应当被跳过");
+
+    let count = db
+        .record_scrape_failure(
+            &server,
+            &item_id,
+            ScrapeSource::Wikipedia,
+            ScrapeFailure::Error,
+            600,
+        )
+        .expect("在途请求记失败");
+    assert_eq!(count, None, "已解除匹配：失败记账也应当被跳过");
+
+    assert!(
+        db.scrape_rows(&server, &item_id).expect("读行").is_empty(),
+        "解除匹配后回来的结果不能把行写回去"
+    );
+    assert!(db.is_dismissed(&server, &item_id).expect("标记还在"));
+    assert!(
+        !db.due_for_scrape(&server, &item_id, ScrapeSource::TvMaze, 10_000_000)
+            .expect("查询是否到期"),
+        "被跳过的写入不能顺带把条目变回「到期」"
+    );
+
+    // 「重新自动匹配」之后写入恢复正常。
+    db.clear_scrape(&server, &item_id).expect("重新自动匹配");
+    assert!(
+        db.upsert_scrape_row(&server, &item_id, &row(ScrapeSource::TvMaze))
+            .expect("写行")
+    );
+    assert_eq!(db.scrape_rows(&server, &item_id).expect("读行").len(), 1);
+}
+
+#[test]
+fn first_failure_row_records_zero_fetched_at() {
+    // `fetched_at` 只表示「最近一次成功」：从未成功的行是 0，不能写 now。
+    let a = item("a", None);
+    let db = seeded_db(std::slice::from_ref(&a));
+    let server = ServerId::new(SERVER);
+    let item_id = ItemId::new("a");
+
+    let count = db
+        .record_scrape_failure(
+            &server,
+            &item_id,
+            ScrapeSource::Tmdb,
+            ScrapeFailure::NoMatch,
+            1_000,
+        )
+        .expect("记失败")
+        .expect("没被跳过");
+    assert_eq!(count, 1);
+    let rows = db.scrape_rows(&server, &item_id).expect("读行");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].status, ScrapeStatus::NoMatch);
+    assert_eq!(rows[0].fetched_at, 0, "失败不算一次成功抓取");
+    assert_eq!(rows[0].next_retry_at, Some(1_000 + 30 * 86_400));
+}
+
+#[test]
+fn purge_source_deletes_every_row_of_one_source_across_servers() {
+    let a = item("a", None);
+    let db = seeded_db(std::slice::from_ref(&a));
+    let server = ServerId::new(SERVER);
+    let item_id = ItemId::new("a");
+
+    // 第二台服务器：删 key / 过期清理必须一次清干净，不能只清当前库。
+    let mut other = server_info();
+    other.id = ServerId::new("server-2");
+    other.name = "Other".into();
+    let other_server = ServerId::new("server-2");
+    db.upsert_server(&other, 2).expect("写第二台服务器");
+    db.upsert_items(&other_server, &[item("x", None)], 2)
+        .expect("写第二台的条目");
+
+    db.upsert_scrape_row(&server, &item_id, &row(ScrapeSource::Tmdb))
+        .expect("写 TMDB 行");
+    db.upsert_scrape_row(&other_server, &ItemId::new("x"), &row(ScrapeSource::Tmdb))
+        .expect("写第二台的 TMDB 行");
+    db.upsert_scrape_row(&server, &item_id, &row(ScrapeSource::Wikipedia))
+        .expect("写维基行");
+
+    assert_eq!(db.purge_source(ScrapeSource::Tmdb).expect("清 TMDB"), 2);
+    assert!(
+        db.scrape_rows(&server, &item_id)
+            .expect("读行")
+            .iter()
+            .all(|row| row.source != ScrapeSource::Tmdb),
+        "当前库的 TMDB 行要删掉"
+    );
+    assert!(
+        db.scrape_rows(&other_server, &ItemId::new("x"))
+            .expect("读行")
+            .is_empty(),
+        "别的服务器的 TMDB 行也要删掉"
+    );
+    let left = db.scrape_rows(&server, &item_id).expect("读行");
+    assert_eq!(left.len(), 1, "别的来源不动");
+    assert_eq!(left[0].source, ScrapeSource::Wikipedia);
+
+    // 幂等：再清一次删 0 行。
+    assert_eq!(db.purge_source(ScrapeSource::Tmdb).expect("再清"), 0);
+}
+
+#[test]
+fn purge_older_than_deletes_only_old_ok_rows() {
+    let items = vec![
+        item("a", None),
+        item("b", None),
+        item("c", None),
+        item("d", None),
+    ];
+    let db = seeded_db(&items);
+    let server = ServerId::new(SERVER);
+    const CUT: i64 = 1_000;
+
+    // a：旧成功行（要删）。
+    let mut old_ok = row(ScrapeSource::Tmdb);
+    old_ok.fetched_at = CUT - 1;
+    db.upsert_scrape_row(&server, &ItemId::new("a"), &old_ok)
+        .expect("写旧成功行");
+    // b：刚好在分界线上（`<` 不含等于，保留）。
+    let mut new_ok = row(ScrapeSource::Tmdb);
+    new_ok.fetched_at = CUT;
+    db.upsert_scrape_row(&server, &ItemId::new("b"), &new_ok)
+        .expect("写新成功行");
+    // c：旧成功之后又失败（status=error）；失败行不归这个函数管。
+    let mut old_then_error = row(ScrapeSource::Tmdb);
+    old_then_error.fetched_at = CUT - 1;
+    db.upsert_scrape_row(&server, &ItemId::new("c"), &old_then_error)
+        .expect("写行");
+    db.record_scrape_failure(
+        &server,
+        &ItemId::new("c"),
+        ScrapeSource::Tmdb,
+        ScrapeFailure::Error,
+        CUT + 10,
+    )
+    .expect("记失败");
+    // d：从未成功（fetched_at = 0），更不能被当成「很旧」删掉。
+    db.record_scrape_failure(
+        &server,
+        &ItemId::new("d"),
+        ScrapeSource::Tmdb,
+        ScrapeFailure::NoMatch,
+        CUT + 20,
+    )
+    .expect("记失败");
+    // 别的来源同样很旧，但按来源清理，不动。
+    let mut wiki = row(ScrapeSource::Wikipedia);
+    wiki.fetched_at = CUT - 100;
+    db.upsert_scrape_row(&server, &ItemId::new("a"), &wiki)
+        .expect("写维基行");
+
+    assert_eq!(
+        db.purge_older_than(ScrapeSource::Tmdb, CUT)
+            .expect("清过期 TMDB"),
+        1,
+        "只删旧的成功行"
+    );
+    assert!(
+        db.scrape_rows(&server, &ItemId::new("a"))
+            .expect("读行")
+            .iter()
+            .all(|row| row.source != ScrapeSource::Tmdb),
+        "旧成功行要删掉"
+    );
+    let b = db.scrape_rows(&server, &ItemId::new("b")).expect("读行");
+    assert_eq!(b.len(), 1, "到分界线为止的成功行保留");
+    assert_eq!(b[0].fetched_at, CUT);
+    let c = db.scrape_rows(&server, &ItemId::new("c")).expect("读行");
+    assert_eq!(c[0].status, ScrapeStatus::Error, "失败行不删");
+    assert_eq!(c[0].fetched_at, CUT - 1, "内容还是上次成功时的样子");
+    let d = db.scrape_rows(&server, &ItemId::new("d")).expect("读行");
+    assert_eq!(d[0].fetched_at, 0, "从未成功的行不是「旧内容」");
+    let wiki = db.scrape_rows(&server, &ItemId::new("a")).expect("读行");
+    assert_eq!(wiki.len(), 1, "按来源清理，别的来源不动");
+    assert_eq!(wiki[0].source, ScrapeSource::Wikipedia);
+
+    // 条款要求的彻底清空走 purge_source。
+    assert_eq!(db.purge_source(ScrapeSource::Tmdb).expect("清 TMDB"), 3);
+    assert!(
+        db.scrape_rows(&server, &ItemId::new("d"))
+            .expect("读行")
+            .is_empty()
+    );
+}
+
+#[test]
+fn non_ok_upsert_never_stores_now_as_fetched_at() {
+    // S3 容易犯的错：把 now 填进失败行。存储层归一化成 0，按时间清理才不会被骗。
+    let a = item("a", None);
+    let db = seeded_db(std::slice::from_ref(&a));
+    let server = ServerId::new(SERVER);
+    let item_id = ItemId::new("a");
+
+    let mut no_match = row(ScrapeSource::Tmdb);
+    no_match.status = ScrapeStatus::NoMatch;
+    no_match.overview = None;
+    no_match.page_url = None;
+    no_match.fetched_at = 1_000_000;
+    db.upsert_scrape_row(&server, &item_id, &no_match)
+        .expect("写 no_match 行");
+    let rows = db.scrape_rows(&server, &item_id).expect("读行");
+    assert_eq!(rows[0].status, ScrapeStatus::NoMatch);
+    assert_eq!(rows[0].fetched_at, 0, "非 ok 行不带成功时间");
+
+    // 成功行照常写入时间。
+    let mut ok = row(ScrapeSource::Tmdb);
+    ok.fetched_at = 1_000_000;
+    db.upsert_scrape_row(&server, &item_id, &ok)
+        .expect("写成功行");
+    assert_eq!(
+        db.scrape_rows(&server, &item_id).expect("读行")[0].fetched_at,
+        1_000_000
+    );
 }
