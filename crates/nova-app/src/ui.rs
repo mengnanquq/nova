@@ -46,7 +46,7 @@ use crate::images::{
     IMAGE_STORE_BUDGET, ImageScope, ImageService, RoutingFetcher, image_from_decoded,
 };
 use crate::local::Local;
-use crate::player::{self, Message, Player, Post, StartPlay};
+use crate::player::{self, Message, Player, Post};
 use crate::refresh;
 use crate::scrape::{self, MAX_CACHE_AGE_SECONDS, MAX_SLOWFILL_PER_PASS, SLOWFILL_CONCURRENCY};
 use crate::status::{STATUS_ITEM_ID, Status};
@@ -272,7 +272,7 @@ pub(crate) struct Shell {
     state: RefCell<UiState>,
     /// 与渲染 notifier 共享的 mpv 引擎状态（所有 GL 调用都在主线程）。
     host: Rc<RefCell<player::Host>>,
-    /// 挂起的一次自截（`--screenshot` 与调试通道共用）：拿到帧就写到这个路径。
+    /// 挂起的一次自截（调试通道的 `screenshot` 命令）：拿到帧就写到这个路径。
     pending_shot: RefCell<Option<PendingShot>>,
     /// 播放页控制器；只在播放页打开时存在。
     ///
@@ -304,18 +304,11 @@ pub(crate) struct Shell {
     catch_up_warned: Cell<bool>,
     /// 播放心跳（8ms）：事件泵、会话 tick、帧 watchdog。
     timer: slint::Timer,
-    /// `--play` 指定的捕获参数（等 `App::play` 回调到 [`Shell::play`] 时消费）。
-    pending_capture: RefCell<Option<player::CaptureOptions>>,
-    /// `--play --source` 指定的版本（同上）。
-    pending_source: RefCell<Option<String>>,
     /// 详情页里用户选中的播放版本（`source_id`）。
     ///
-    /// 以前这个选择只改高亮，`play` 用的还是 `--play --source` 那一次性的
-    /// `pending_source`——于是"选 4K 播放出来还是默认版本"，是审计里的一条
-    /// "看着有反应其实是空转"。
+    /// 起播只认它：曾经另有一条一次性的"启动参数版本"，于是"选 4K 播放出来还是
+    /// 默认版本"，是审计里的一条"看着有反应其实是空转"。
     selected_source: RefCell<Option<String>>,
-    /// 捕获结果槽（与 `Player` 共享）。
-    capture_out: player::CaptureSlot,
     /// 搜索代次：每次输入 +1，晚到的旧结果按它丢弃（避免乱序覆盖）。
     ///
     /// 用 `Arc<AtomicU64>` 而不是普通 `Cell`：防抖与服务端请求都在 tokio 线程上，
@@ -411,26 +404,14 @@ impl UiChannel {
 
 /// 打开真实窗口并运行事件循环。
 ///
-/// `start` 非空时（`--play`）直达播放页并起播；其中 `capture` 还会在播够秒数后
-/// 回读窗口像素存 PNG，并把验收结论作为返回值（失败是 [`AppError::Playback`]，退出码 3）。
+/// 尺寸、页面、搜索、起播、自截都由调试通道驱动（`debug_socket` 非空时可用），
+/// 启动参数只决定要不要开这条通道。
 pub fn run_window(
     local: Arc<Local>,
     runtime: Handle,
-    start: Option<StartPlay>,
-    screenshot: Option<(std::path::PathBuf, u64)>,
     debug_socket: Option<std::path::PathBuf>,
-    window_size: Option<(u32, u32)>,
-    initial_search: Option<String>,
 ) -> Result<(), AppError> {
     let ui = AppWindow::new()?;
-    // 逻辑尺寸必须在 show 之前定好：窗口映射后再改会触发一次整体重排，
-    // 而 `--screenshot` 只有一次机会拍稳定帧。
-    if let Some((w, h)) = window_size {
-        ui.set_window_w(w as f32);
-        ui.set_window_h(h as f32);
-        ui.window()
-            .set_size(slint::LogicalSize::new(w as f32, h as f32));
-    }
     let app = Rc::new(App::new_with(ui));
     let status = local.status();
     // 离线优先：先用 SQLite 里的缓存建好首页，再启动后台刷新；状态由顶部横幅表达。
@@ -460,13 +441,8 @@ pub fn run_window(
 
     // 引擎与渲染回调：`MpvEngine` 只在 `RenderingSetup` 里创建（那时 GL 上下文 current），
     // 之后所有 GL 调用都发生在同一个线程的 notifier 里。
-    let silent = start
-        .as_ref()
-        .and_then(|start| start.capture.as_ref())
-        .is_some();
-    let host = Rc::new(RefCell::new(player::Host::new(silent)));
-    // 捕获结果的共享槽：事件循环结束后据此决定退出码（0 通过 / 3 不通过）。
-    let capture_out: player::CaptureSlot = Rc::new(RefCell::new(None));
+    // 真实窗口永远出声：`Host::new(true)`（`ao=null`）只留给测试装配。
+    let host = Rc::new(RefCell::new(player::Host::new(false)));
     player::install_notifier(app.ui().window(), &host, app.ui().as_weak())?;
 
     let shell = Rc::new(Shell {
@@ -492,10 +468,7 @@ pub fn run_window(
         player_live: Rc::new(Cell::new(false)),
         catch_up_warned: Cell::new(false),
         timer: slint::Timer::default(),
-        pending_capture: RefCell::new(None),
-        pending_source: RefCell::new(None),
         selected_source: RefCell::new(None),
-        capture_out: Rc::clone(&capture_out),
         search_generation: Arc::new(AtomicU64::new(0)),
         search_debounce: RefCell::new(None),
         library_sort: RefCell::new(views::LibrarySort::default()),
@@ -518,7 +491,7 @@ pub fn run_window(
 
     install_callbacks(&shell);
     shell.prefetch_images(home.image_keys());
-    // 无论是不是 `--play` / `--capture`，都在后台刷一次：有令牌时状态是按
+    // 启动时在后台刷一次：有令牌时状态是按
     // `Connected` 乐观启动的（见 `Local::open`），不验证的话「Expired + 有令牌」
     // 永远发现不了，要等到播放失败才看到一句模糊的错误。刷新只写缓存与状态，
     // 不切路由，也不改变播放页内容。
@@ -529,24 +502,12 @@ pub fn run_window(
         let local = Arc::clone(&local);
         runtime_for_scrape_purge(&runtime, local);
     }
-    // `--search <term>`：启动后直接进搜索页（本地缓存立即出结果，同时打一次服务端）。
-    if let Some(term) = initial_search.as_deref().map(str::trim) {
-        if !term.is_empty() {
-            shell.begin_search(term, false);
-        }
-    }
-
     app.ui().window().on_close_requested(|| {
         if let Err(error) = slint::quit_event_loop() {
             tracing::debug!(event_loop_error = ?error, "退出事件循环失败");
         }
         slint::CloseRequestResponse::HideWindow
     });
-
-    // `--play`：直接切到播放页并起播（不经过首页点击）。
-    if let Some(start) = start {
-        shell.start_playback(&start);
-    }
 
     // 事件循环启动前可能已经有消息落进队列（刷新很快时）：先手动清一次，
     // 剩下的交给 `invoke_from_event_loop` 唤醒。
@@ -624,53 +585,7 @@ pub fn run_window(
         None
     };
 
-    // 窗口自截（`--screenshot`）：等界面稳定后拍一张自己的画面写 PNG 再退出。
-    // 有显示器时先走 `glReadPixels`（与播放捕获同一条路径，读窗口真实 back buffer）；
-    // 没有显示器 / 锁屏时合成器不给帧回调，宽限期一过改走 `take_snapshot()` 离屏渲染。
-    // 两条路都只含 Nova 自己的窗口：不需要截屏协议、不碰用户屏幕、也不抢焦点。
-    let screenshot_timer = if let Some((path, delay_ms)) = screenshot {
-        let timer = slint::Timer::default();
-        let weak = Rc::downgrade(&shell);
-        let delay = std::time::Duration::from_millis(delay_ms);
-        let mut waited = std::time::Duration::ZERO;
-        let mut requested = false;
-        timer.start(
-            slint::TimerMode::Repeated,
-            std::time::Duration::from_millis(100),
-            move || {
-                waited += std::time::Duration::from_millis(100);
-                let Some(shell) = weak.upgrade() else {
-                    return;
-                };
-                if !requested && waited >= delay {
-                    requested = true;
-                    shell.request_shot(path.clone());
-                }
-                let Some((path, result)) = shell.take_pending_shot() else {
-                    return;
-                };
-                match result {
-                    Ok(frame) => match player::gl::write_png(&path, &frame) {
-                        Ok(()) => println!(
-                            "screenshot: {}x{} -> {}",
-                            frame.width,
-                            frame.height,
-                            path.display()
-                        ),
-                        Err(error) => eprintln!("写 PNG 失败：{error}"),
-                    },
-                    Err(error) => eprintln!("截图失败：{error}"),
-                }
-                let _ = slint::quit_event_loop();
-            },
-        );
-        Some(timer)
-    } else {
-        None
-    };
-
     let result = slint::run_event_loop();
-    drop(screenshot_timer);
     drop(debug_timer);
     // 窗口关掉之前先把会话收尾（进度落盘），再摘掉 thread-local 的 Shell。
     if let Some(shell) = SHELL.with(|slot| slot.borrow().clone()) {
@@ -682,12 +597,6 @@ pub fn run_window(
         slot.borrow_mut().take();
     });
     result.map_err(AppError::from)?;
-
-    if let Some(outcome) = capture_out.borrow_mut().take()
-        && !outcome.passed()
-    {
-        return Err(AppError::Playback(outcome.failure_text()));
-    }
     Ok(())
 }
 
@@ -754,18 +663,6 @@ impl Shell {
         Some((path, result))
     }
 
-    /// 进入播放页并起播（`--play` 直达，不走首页点击）。
-    ///
-    /// 捕获参数先存进 `pending_capture`：`App::play` 会回调 `on_play` → [`Shell::play`]，
-    /// 由那里一次性创建播放器——否则同一个条目会被准备两次（两个 `OpenRequest` 竞态）。
-    fn start_playback(self: &Rc<Self>, start: &StartPlay) {
-        *self.pending_capture.borrow_mut() = start.capture.clone();
-        self.pending_source
-            .borrow_mut()
-            .clone_from(&start.source_id);
-        self.app.play(&start.item_id);
-    }
-
     /// 取直链结果回主线程的投递函数（`Send`：只塞队列 + 唤醒事件循环）。
     fn post_handle(self: &Rc<Self>) -> Post {
         let channel = Arc::clone(&self.channel);
@@ -777,7 +674,6 @@ impl Shell {
         self: &Rc<Self>,
         item_id: &str,
         source_id: Option<String>,
-        capture: Option<player::CaptureOptions>,
         prefs: UserPreferences,
         post: &Post,
     ) {
@@ -798,8 +694,6 @@ impl Shell {
                     Arc::clone(&shell.local),
                     shell.runtime.clone(),
                     Rc::clone(&shell.host),
-                    capture,
-                    Rc::clone(&shell.capture_out),
                 ));
             }
             if let Some(player) = slot.as_mut() {
@@ -1478,7 +1372,7 @@ impl Shell {
                     }
                     Some(_) => serde_json::json!({
                         "ok": false,
-                        "error": "player 路由请用 `--play <id>` 启动（需要整套播放会话）",
+                        "error": "player 路由请用 `open` 打开条目后按 Enter 起播（需要整套播放会话）",
                     }),
                     None => serde_json::json!({ "ok": false, "error": "detail 路由需要 item" }),
                 },
@@ -1798,10 +1692,7 @@ impl Shell {
             player_live: Rc::new(Cell::new(false)),
             catch_up_warned: Cell::new(false),
             timer: slint::Timer::default(),
-            pending_capture: RefCell::new(None),
-            pending_source: RefCell::new(None),
             selected_source: RefCell::new(None),
-            capture_out: Rc::new(RefCell::new(None)),
             search_generation: Arc::new(AtomicU64::new(0)),
             search_debounce: RefCell::new(None),
             library_sort: RefCell::new(views::LibrarySort::default()),
@@ -1831,8 +1722,6 @@ impl Shell {
             Arc::clone(&self.local),
             self.runtime.clone(),
             Rc::clone(&self.host),
-            None,
-            Rc::clone(&self.capture_out),
         );
         player.start_session_for_test();
         *self.player.borrow_mut() = Some(player);
@@ -3254,22 +3143,15 @@ impl Shell {
             Err(error) => tracing::warn!(%error, "读取播放页缓存失败"),
         }
         let post = self.post_handle();
-        let capture = self.pending_capture.borrow_mut().take();
         let source = choose_source(
-            self.pending_source.borrow_mut().take(),
             self.selected_source.borrow().clone(),
             matches!(
                 self.app.current_route(),
                 Some(Route::Detail { .. }) | Some(Route::Player { .. })
             ),
         );
-        tracing::debug!(
-            ?item_id,
-            ?source,
-            has_capture = capture.is_some(),
-            "开始播放条目"
-        );
-        self.play_item(item_id, source, capture, prefs, &post);
+        tracing::debug!(?item_id, ?source, "开始播放条目");
+        self.play_item(item_id, source, prefs, &post);
     }
 
     /// 记下进入播放时的详情页现场（剧集 id / 选中季 / 焦点）。
@@ -5198,16 +5080,12 @@ pub(crate) fn recovered_session(previous: &Status, next: &Status) -> bool {
     !previous.is_connected() && next.is_connected()
 }
 
-/// 播放时用哪个版本：显式 `--play --source` > 详情页里用户选中的版本。
+/// 播放时用哪个版本：只认详情页里用户选中的版本（且只在详情 / 播放页上有效）。
 ///
 /// `selected` 只在用户**停留在详情/播放页**时才算数：用户离开详情页后，
 /// 那个选择属于上一条内容，带去播下一条是错的（`on_route` 就是这个判断）。
-pub(crate) fn choose_source(
-    explicit: Option<String>,
-    selected: Option<String>,
-    on_route: bool,
-) -> Option<String> {
-    explicit.or_else(|| selected.filter(|_| on_route))
+pub(crate) fn choose_source(selected: Option<String>, on_route: bool) -> Option<String> {
+    selected.filter(|_| on_route)
 }
 
 /// 防抖醒来 / 请求返回时，代次是否仍然是最新的。
@@ -5376,7 +5254,7 @@ mod tests {
             data_dir: dir.path().to_path_buf(),
             credentials: CredentialMode::Memory,
         };
-        let mut local = Local::open_with(&env, None, None).expect("打开状态目录");
+        let mut local = Local::open_with(&env, None).expect("打开状态目录");
         local.set_scrape_bases(nova_scrape::BaseUrls::all(&mock.uri()));
         let local = Arc::new(local);
         assert!(!local.scrape_enabled(), "默认关闭");
@@ -5457,7 +5335,7 @@ mod tests {
             data_dir: dir.path().to_path_buf(),
             credentials: CredentialMode::Memory,
         };
-        let mut local = crate::local::Local::open_with(&env, None, None).expect("打开本地状态");
+        let mut local = crate::local::Local::open_with(&env, None).expect("打开本地状态");
         if let Some(uri) = mock_uri {
             local.set_scrape_bases(nova_scrape::BaseUrls::all(uri));
         }
@@ -5727,7 +5605,7 @@ mod tests {
             data_dir: dir.path().to_path_buf(),
             credentials: crate::env::CredentialMode::Memory,
         };
-        let local = Arc::new(crate::local::Local::open_with(&env, None, None).expect("打开状态"));
+        let local = Arc::new(crate::local::Local::open_with(&env, None).expect("打开状态"));
         let runtime = multi_thread_runtime();
         let app = Rc::new(App::new_with(AppWindow::new().expect("窗口")));
         app.ui()
@@ -5835,7 +5713,7 @@ mod tests {
             data_dir: dir.path().to_path_buf(),
             credentials: crate::env::CredentialMode::Memory,
         };
-        let local = Arc::new(crate::local::Local::open_with(&env, None, None).expect("打开状态"));
+        let local = Arc::new(crate::local::Local::open_with(&env, None).expect("打开状态"));
         let runtime = multi_thread_runtime();
         let app = Rc::new(App::new_with(AppWindow::new().expect("窗口")));
         app.ui()
@@ -5920,7 +5798,7 @@ mod tests {
             data_dir: dir.path().to_path_buf(),
             credentials: crate::env::CredentialMode::Memory,
         };
-        let local = Arc::new(crate::local::Local::open_with(&env, None, None).expect("打开状态"));
+        let local = Arc::new(crate::local::Local::open_with(&env, None).expect("打开状态"));
         let runtime = multi_thread_runtime();
         let app = Rc::new(App::new_with(AppWindow::new().expect("窗口")));
         let shell = Rc::new(super::Shell::for_test(
@@ -6229,8 +6107,7 @@ mod tests {
             data_dir: dir.path().to_path_buf(),
             credentials: crate::env::CredentialMode::Memory,
         };
-        let local =
-            Arc::new(crate::local::Local::open_with(&env, None, None).expect("打开本地状态"));
+        let local = Arc::new(crate::local::Local::open_with(&env, None).expect("打开本地状态"));
         let app = Rc::new(App::new_with(AppWindow::new().expect("窗口")));
         app.ui()
             .window()
@@ -6290,8 +6167,7 @@ mod tests {
             data_dir: dir.path().to_path_buf(),
             credentials: crate::env::CredentialMode::Memory,
         };
-        let local =
-            Arc::new(crate::local::Local::open_with(&env, None, None).expect("打开本地状态"));
+        let local = Arc::new(crate::local::Local::open_with(&env, None).expect("打开本地状态"));
         let app = Rc::new(App::new_with(AppWindow::new().expect("窗口")));
         app.ui()
             .window()
@@ -6359,8 +6235,7 @@ mod tests {
             )
             .expect("写条目");
         }
-        let local =
-            Arc::new(crate::local::Local::open_with(&env, None, None).expect("打开本地状态"));
+        let local = Arc::new(crate::local::Local::open_with(&env, None).expect("打开本地状态"));
         local.set_libraries(vec![library("lib-movies", "电影")]);
         let app = Rc::new(App::new_with(AppWindow::new().expect("窗口")));
         app.ui()
@@ -6431,8 +6306,7 @@ mod tests {
             )
             .expect("写条目");
         }
-        let local =
-            Arc::new(crate::local::Local::open_with(&env, None, None).expect("打开本地状态"));
+        let local = Arc::new(crate::local::Local::open_with(&env, None).expect("打开本地状态"));
         local.set_libraries(vec![library("lib-movies", "电影")]);
         let app = Rc::new(App::new_with(AppWindow::new().expect("窗口")));
         app.ui()
@@ -6496,8 +6370,7 @@ mod tests {
             data_dir: dir.path().to_path_buf(),
             credentials: crate::env::CredentialMode::Memory,
         };
-        let local =
-            Arc::new(crate::local::Local::open_with(&env, None, None).expect("打开本地状态"));
+        let local = Arc::new(crate::local::Local::open_with(&env, None).expect("打开本地状态"));
         // 两个库标签：离线也能走 `activate_tab` → `Local::library` 这条真实路径。
         local.set_libraries(vec![
             library("lib-a", "动画电影"),
@@ -6646,8 +6519,7 @@ mod tests {
             data_dir: dir.path().to_path_buf(),
             credentials: crate::env::CredentialMode::Memory,
         };
-        let local =
-            Arc::new(crate::local::Local::open_with(&env, None, None).expect("打开本地状态"));
+        let local = Arc::new(crate::local::Local::open_with(&env, None).expect("打开本地状态"));
         let app = Rc::new(App::new_with(AppWindow::new().expect("窗口")));
         app.ui()
             .window()
@@ -7004,7 +6876,7 @@ mod tests {
             data_dir: dir.path().to_path_buf(),
             credentials: CredentialMode::Memory,
         };
-        let local = Local::open_with(&env, None, None).expect("打开状态目录");
+        let local = Local::open_with(&env, None).expect("打开状态目录");
         assert!(
             matches!(local.status(), Status::MissingToken { .. }),
             "没有令牌应当是 MissingToken：{:?}",
@@ -7116,7 +6988,7 @@ mod tests {
             data_dir: dir.path().to_path_buf(),
             credentials: CredentialMode::Memory,
         };
-        Arc::new(crate::local::Local::open_with(&env, None, None).expect("打开状态目录"))
+        Arc::new(crate::local::Local::open_with(&env, None).expect("打开状态目录"))
     }
 
     /// 计数 provider：只实现详情刷新用到的几个方法，`sources()` 每次都记一笔。
@@ -9511,7 +9383,7 @@ mod tests {
             )
             .expect("写条目");
         }
-        let local = crate::local::Local::open_with(&env, None, None).expect("打开状态目录");
+        let local = crate::local::Local::open_with(&env, None).expect("打开状态目录");
         local.set_libraries(vec![
             library("lib-anime", "动画电影"),
             library("lib-movie", "电影"),
@@ -9805,9 +9677,8 @@ mod tests {
             data_dir: dir.path().to_path_buf(),
             credentials: CredentialMode::Memory,
         };
-        let local = Arc::new(
-            crate::local::Local::open_with(&env, None, Some(BUILTIN)).expect("打开状态目录"),
-        );
+        let local =
+            Arc::new(crate::local::Local::open_with(&env, Some(BUILTIN)).expect("打开状态目录"));
         assert_eq!(
             local.settings_view().tmdb_rows,
             1,

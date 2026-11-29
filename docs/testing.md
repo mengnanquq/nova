@@ -9,6 +9,12 @@
 | 集成测试（真实） | 对真实 Jellyfin 走完整流程：登录 → 媒体库 → 条目 → 资源 → 播放地址 | docker |
 | 真机渲染测试 | `spikes/slint-mpv-gl` 的 Windows/GPU 用例 | GPU + 显示会话 |
 
+启动参数只剩三个（`--debug-socket` / `-h/--help` / `-V/--version`），对应的端到端用例在
+`crates/nova-app/tests/cli.rs`：`--help` 里只有这三个参数（并含数据目录与环境变量说明）、
+`--version` 打印版本、以及**每个别的参数都报错 + 打印 USAGE + 非 0 退出**（`--print-view` /
+`--snapshot` / `--play` / `--window-size` 等移除掉的参数逐个列在用例里）。界面能力（尺寸 / 搜索 /
+自截 / 起播）不靠启动参数，由调试通道覆盖。
+
 ## libmpv 真机用例（`nova-playback-mpv/tests/live.rs`）
 
 全部 `#[ignore]`，默认不跑（CI 没有 libmpv / GPU）：
@@ -343,13 +349,33 @@ const KNOWN_DEAD: &[(&str, &str, &str)] = &[
 - 同一时刻只跑**一个**写真实目录的实例：统一用 `flock /tmp/nova-real.lock <命令>` 启动，后来者自动排队；
   用完 `{"cmd":"quit"}` 退出，只结束自己启动的进程；
 - 真实目录只能用默认凭证模式；`NOVA_CREDENTIALS=memory` 会让 GUI 在没有令牌时运行，只允许用在副本上；
-- 不执行 `nova login`、不写密钥环、不手改 `servers.auth_state`；不使用 `--show-url`；
+- 不登录、不写密钥环、不手改 `servers.auth_state`；
 - 播放会向服务端提交进度：只用少数指定条目，开始前记录基线、结束后列出改动过的续播点；
   单集试播只挑**未看过、不在「继续观看」里**的集，每次只播 3–5 秒，播前记录该集的续播点与
   已看状态；第一次试播后立即核对，只要续播点或「继续观看」有变化就停止试播。
   不调用任何改写服务端观看记录的接口（标记已看 / 未看等）；
 - 会改变 schema 或批量删写缓存的改动，测试前先 `sqlite3 nova.db ".backup /tmp/…"` 备份；
   断网、过期、无令牌这类破坏性场景只在副本上做（`.backup` 数据库 + 复制 `images/`）。
+
+**播放验收走调试通道**（没有 `--play` / `--capture` 这类启动参数）：
+
+```bash
+flock /tmp/nova-real.lock ./target/release/nova-desktop --debug-socket /tmp/nova.sock &
+printf '{"cmd":"resize","width":1280,"height":800}\n' | socat - UNIX-CONNECT:/tmp/nova.sock
+printf '{"cmd":"open","item":"6489"}\n'                | socat - UNIX-CONNECT:/tmp/nova.sock
+printf '{"cmd":"wait","ms":800}\n'                     | socat - UNIX-CONNECT:/tmp/nova.sock
+printf '{"cmd":"view"}\n'                              | socat - UNIX-CONNECT:/tmp/nova.sock   # 确认焦点 / playable
+printf '{"cmd":"key","key":"Enter"}\n'                 | socat - UNIX-CONNECT:/tmp/nova.sock
+printf '{"cmd":"wait","ms":3000}\n'                    | socat - UNIX-CONNECT:/tmp/nova.sock
+printf '{"cmd":"view"}\n'                              | socat - UNIX-CONNECT:/tmp/nova.sock   # player.*：playing / position_ms / error
+printf '{"cmd":"screenshot","path":"/tmp/player.png"}\n' | socat - UNIX-CONNECT:/tmp/nova.sock
+printf '{"cmd":"key","key":"Escape"}\n'                | socat - UNIX-CONNECT:/tmp/nova.sock
+printf '{"cmd":"quit"}\n'                              | socat - UNIX-CONNECT:/tmp/nova.sock
+```
+
+判据是 `view.player`：`playing=true`、`position_ms` 在两次 `view` 之间增长、`error` 为空；
+画面另用 `screenshot` 留一张（960 宽）。**按 Enter 之前必须 `view` 确认焦点在播放入口**，
+否则"没起播"只是焦点不在那儿。
 
 **设置页的 TMDB key 走两段式**（key 存取不能落进真实密钥环）：
 
@@ -449,7 +475,7 @@ scripts/jellyfin-dev.sh reset   # 清库（下次 up 重新初始化）
 | `/Items?Filters=IsResumable&SortBy=DatePlayed&SortOrder=Descending` 的顺序**不可靠**：实测 Emby 4.15 的第 9 / 10 条与逐条详情的 `LastPlayedDate` 不符（Jellyfin 未验证） | 不要用它当顺序来源；用 `/Items/Resume`（同一台机器上与详情日期逐条一致） |
 | `RunTimeTicks` **不是** `ItemFields` 的合法值，加了会被静默忽略 | 列表拿不到时长；详情与 `PlaybackInfo` 才有 |
 | 列表响应**不含 `ParentId`** | 条目无法在列表路径上确定父项 |
-| `Limit` 数的是服务端原始记录（含 `Folder`） | `--limit 5` 可能只返回 3 个可播放条目 |
+| `Limit` 数的是服务端原始记录（含 `Folder`） | 按 `Limit=5` 请求时可能只拿到 3 个可播放条目 |
 | `Folder` 条目调 `PlaybackInfo` 返回 **400** | `sources()` 把 400/404 当作"没有资源" |
 | `MediaSources.Container` 在不同端点取值不同（`mp4` vs `mov,mp4,m4a,...`） | 不能当扩展名用 |
 | 同一 `DeviceId` 再次登录会**吊销旧令牌** | 集成测试必须串行，否则互相踢下线 |

@@ -3,8 +3,8 @@
 
 //! 应用级错误。
 //!
-//! 与 `nova-cli` 的错误模型保持同样的原则：错误信息里不出现访问令牌，也不出现
-//! 带查询串的完整地址（provider / images 的错误类型已经在构造时做过脱敏）。
+//! 错误信息里不出现访问令牌，也不出现带查询串的完整地址（provider / images 的错误
+//! 类型已经在构造时做过脱敏）。
 
 /// `nova-desktop` 的错误。
 #[derive(Debug, thiserror::Error)]
@@ -42,23 +42,18 @@ pub enum AppError {
     #[error("无法创建 tokio runtime：{0}")]
     Runtime(#[source] std::io::Error),
 
-    /// 快照写盘失败。
-    #[error("无法写入快照 {path}：{source}")]
-    Snapshot {
-        /// 目标路径。
-        path: String,
-        /// 底层 IO 错误。
-        #[source]
-        source: std::io::Error,
-    },
-
-    /// 播放 / 捕获失败（`--play --capture` 用退出码 3）。
+    /// 播放失败（退出码 3，与其它错误的 1 区分）。
     #[error("播放失败：{0}")]
     Playback(String),
 }
 
 impl AppError {
-    /// 进程退出码：播放验证失败是 3（与 `--snapshot`/普通错误的 1 区分）。
+    /// 是否是参数用法错误（`main` 据此在错误前打印 USAGE）。
+    pub fn is_usage(&self) -> bool {
+        matches!(self, Self::Usage(_))
+    }
+
+    /// 进程退出码：播放验证失败是 3（与普通错误的 1 区分）。
     pub fn exit_code(&self) -> u8 {
         match self {
             Self::Playback(_) => 3,
@@ -73,11 +68,8 @@ impl AppError {
             Self::Config(_) | Self::Runtime(_) | Self::Io(_) => None,
             Self::Storage(_) => Some("本地缓存可删除后重建（服务端是唯一事实来源）"),
             Self::Image(_) => Some("图片缓存损坏时可删掉数据目录下的 images/"),
-            Self::Provider(_) => Some("检查服务器是否在运行；未登录时先在终端运行 `nova login`"),
-            Self::Platform(_) => {
-                Some("确认图形会话可用；无显示环境请使用 `--snapshot` 或 `--print-view`")
-            }
-            Self::Snapshot { .. } => None,
+            Self::Provider(_) => Some("检查服务器是否在运行；未登录时用应用内的「重新登录」"),
+            Self::Platform(_) => Some("确认图形会话可用（Wayland / X11 与 GPU 驱动）"),
             Self::Playback(_) => Some("重跑一次看是偶发（网络/首帧慢）还是稳定失败"),
         }
     }

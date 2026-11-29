@@ -51,7 +51,8 @@
 - [x] `nova-storage`：SQLite（WAL、`user_version` 前向迁移、事务回滚）、条目/资源/偏好/同步状态/图片 LRU
 - [x] 真实 Jellyfin 开发服务端：`scripts/jellyfin-dev.sh`（含 Jellyfin 12 的初始化顺序坑，见 `docs/testing.md`）
 - [x] 安全加固：拒绝基址 userinfo、拒绝 `..` 路径段、设备名严格校验、429 `Retry-After`、数组长度上限（见 provider 测试）
-- [x] `nova-cli`：`login / servers / libraries / items / info / play / progress`，全部走 provider
+- [x] ~~`nova-cli`~~：阶段 2 的验证入口（登录 / 媒体库 / 条目 / 播放地址 / 进度），**已整体移除**：
+  现在只有 `nova-desktop`，界面能力全部由调试通道驱动（见 `docs/debugging.md`）
 - [x] 真机集成测试（Jellyfin 12.4.0）：登录 → 1 个库 → 8 条 → 详情时长 → 1 个资源 → `Range 206 video/mp4` → 进度上报
 - [x] 跨进程会话恢复：进程 1 `login`，进程 2/3 不重新登录即可工作（`user_id` 落库 + 惰性 `/Users/Me`）
 - [x] 离线缓存：`items --cached` 在服务端不可达时仍可列出条目
@@ -63,7 +64,7 @@
 
 1. ~~列表响应不带 `ParentId`~~ **已修**：递归列表按类型回填（电影/剧集是库的直接子项才回填，
    季/集的父项各不相同，不能统一写），`children()` 全量回填。
-2. **`Limit` 数的是服务端原始记录**：库里混着 `Folder` 时，`--limit 5` 可能只得到 3 条可播放条目。
+2. **`Limit` 数的是服务端原始记录**：库里混着 `Folder` 时，按 `Limit=5` 请求可能只得到 3 条可播放条目。
    需要能表达"只要可播放类型"的查询参数。
 3. **无法只发 `Stopped`**：用户中途退出且没有最后一次进度时，`PlaybackProgress` 表达不了"结束会话"。
 4. ~~`public_info()` 返回完整 `ServerInfo`~~ **已修**：改为窄结构体 `PublicServerInfo`，
@@ -164,8 +165,10 @@ Jellyfin `UserDataManager.UpdatePlayState` 有三道闸门，任何一条不满�
 
 ### 阶段 4 修掉的判定 bug
 
-`--capture` 的通过判定只看"位置推进量"，碰上 `keep-open` 停在 EOF 就会误判（实测：660s 的请求
-碰上 400s 素材，位置停在 400s，被报成"未通过"）。现在识别"已播到结尾"并单独注明。
+播放验收曾经有一个一次性工具（`--play --capture`）按"位置推进量"判定是否通过，碰上 `keep-open`
+停在 EOF 会误判（实测：660s 的请求碰上 400s 素材，位置停在 400s，被报成"未通过"）。
+**这个工具已随启动参数一起移除**：现行判定不看推进量，而是用调试通道读播放页即时状态
+（`view.player` 的 `playing` / `position_ms` / `ended` / `error`）再自截一张图，见 `docs/testing.md`。
 
 ### 阶段 4 已确认的事实（省得重踩）
 

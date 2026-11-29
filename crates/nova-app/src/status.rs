@@ -25,9 +25,9 @@ pub enum Status {
         /// 服务器地址。
         base_url: String,
     },
-    /// 本机还没有保存任何服务器（没跑过 `nova login`）。
+    /// 本机还没有保存任何服务器。
     NoServer,
-    /// 本机有多台服务器，且启动时没有用 `--server` 指定。
+    /// 本机有多台服务器：只有唯一一台时才会自动选上，多台时不猜。
     AmbiguousServer {
         /// 已保存的服务器数量。
         count: usize,
@@ -81,8 +81,10 @@ impl Status {
             Self::NoServer => {
                 "在应用内连接服务器（Ctrl+N，或首页「连接服务器」）；本地缓存仍可浏览".to_owned()
             }
-            Self::AmbiguousServer { .. } => {
-                "启动时用 --server <id> 指定一台；本地缓存仍可浏览".to_owned()
+            Self::AmbiguousServer { count } => {
+                format!(
+                    "应用内没有切换服务器的入口，{count} 台里无法自动选定一台；本地缓存仍可浏览"
+                )
             }
             Self::MissingToken { url, note } => {
                 let base = format!("访问令牌不在凭证存储里：用「重新登录」输入密码（{url}）");
@@ -120,14 +122,6 @@ impl Status {
                 Some(BannerData::new(text, BannerLevel::Warning).with_action("重试"))
             }
         }
-    }
-
-    /// 供 `--print-view` 使用的稳定文本行。
-    pub fn summary_lines(&self) -> Vec<String> {
-        vec![
-            format!("status: {}", self.headline()),
-            format!("hint: {}", self.hint()),
-        ]
     }
 }
 

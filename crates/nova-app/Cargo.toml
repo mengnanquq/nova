@@ -44,10 +44,9 @@ slint = { version = "1.19", default-features = false, features = [
     "compat-1-2",
 ] }
 
-# `--snapshot` 用的无头后端：testing backend 内嵌软件光栅器，不依赖合成器帧回调。
-# 它只在快照模式下真正初始化；正常窗口模式仍走 winit。
-i-slint-backend-testing = { version = "1.19", features = ["renderer-software"] }
+# 视频帧 / 窗口自截的像素缓冲都用它（`player::gl`）。
 i-slint-core = "1.19"
+# 自截写 PNG（`player::gl::write_png`；调试通道的 `screenshot` 命令用它）。
 png = "0.18"
 
 tokio = { workspace = true }
@@ -61,6 +60,8 @@ tracing-subscriber = { workspace = true }
 [dev-dependencies]
 nova-core = { path = "../nova-core" }
 nova-storage = { path = "../nova-storage" }
+# 单元测试里的无头 Slint 后端（testing backend 内嵌软件光栅器，不依赖合成器帧回调）。
+i-slint-backend-testing = { version = "1.19", features = ["renderer-software"] }
 tempfile = { workspace = true }
 # 刷新分页 / 清理的回归测试：跑在 wiremock 上，断言客户端实际发出的分页请求。
 wiremock = { workspace = true }

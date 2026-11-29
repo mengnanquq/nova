@@ -11,7 +11,7 @@
 //! ─────────────────────────────────                 ─────────────────────────────
 //! RenderingSetup  → MpvEngine::new + attach_gl      provider.stream_target()
 //! BeforeRendering → engine.render(0, w, h)          provider.report_progress()
-//! AfterRendering  →（捕获模式）glReadPixels
+//! AfterRendering  →（请求自截时）glReadPixels
 //! RenderingTeardown → engine close + drop
 //! 8ms Timer       → 事件泵 / 会话 tick / 进度上报 / request_redraw
 //! ```
@@ -24,7 +24,6 @@
 //! - 帧 watchdog：`MpvEngine::needs_redraw()` 为真就 `request_redraw()`，
 //!   这样 Wayland 锁屏 / 窗口被遮挡导致合成器不发帧回调时画面仍然继续。
 
-mod capture;
 pub(crate) mod gl;
 mod open;
 mod sink;
@@ -52,7 +51,6 @@ use tokio::runtime::Handle;
 use crate::error::AppError;
 use crate::local::Local;
 
-pub(crate) use capture::Options as CaptureOptions;
 pub(crate) use sink::ExitOutcome;
 
 /// tick 间隔：60 fps 的视频需要 ≤16ms 的驱动；8ms 让 watchdog 与事件泵足够及时。
@@ -109,17 +107,6 @@ const END_OF_MEDIA_TOLERANCE: Duration = Duration::from_millis(40);
 const NO_SERVER_PLAYBACK: &str =
     "还没有连接服务器：先在应用内连接（Ctrl+N，或首页「连接服务器」）再播放";
 
-/// `--play` 的启动参数。
-#[derive(Clone, Debug)]
-pub struct StartPlay {
-    /// 条目 id。
-    pub item_id: String,
-    /// 指定资源（版本）；`None` 用第一个。
-    pub source_id: Option<String>,
-    /// 捕获模式（`--capture`）。
-    pub capture: Option<CaptureOptions>,
-}
-
 /// 后台 → 主线程的播放消息。
 pub(crate) enum Message {
     /// 取直链完成（或失败）。
@@ -158,7 +145,7 @@ pub(crate) type Post = Arc<dyn Fn(Message) + Send + Sync>;
 ///
 /// 只在主线程访问（`Rc<RefCell<_>>`）；notifier 与定时器都用 `try_borrow_mut`。
 pub(crate) struct Host {
-    /// 捕获模式：音频输出用 `null`（不出声，也不让音频设备影响掉帧统计）。
+    /// 不出声（`ao=null`）：测试装配用，真实窗口永远是 `false`。
     silent: bool,
     /// 播放页是否在前台。
     ///
@@ -275,7 +262,7 @@ impl Host {
             self.readback = gl::Readback::load(*get_proc_address);
         }
         let options = if self.silent {
-            // 捕获模式：不出声（`ao=null`），并把 mpv 的日志开到 info，起播失败时能看清原因。
+            // 不出声（`ao=null`），并把 mpv 的日志开到 info，起播失败时能看清原因。
             EngineOptions::new()
                 .audio_output("null")
                 .log_level("info")
@@ -331,7 +318,7 @@ impl Host {
         }
     }
 
-    /// `AfterRendering`：Slint 已经把整帧画进 back buffer。捕获模式在这里回读。
+    /// `AfterRendering`：Slint 已经把整帧画进 back buffer。请求自截时在这里回读。
     fn after_rendering(&mut self) {
         self.last_present = Some(Instant::now());
         if !self.capture_requested || self.shot.is_some() {
@@ -446,17 +433,6 @@ impl Host {
 
     fn diagnostics(&self) -> Option<EngineDiagnostics> {
         self.engine.as_ref().map(MpvEngine::diagnostics)
-    }
-
-    fn dropped_frames(&self) -> u64 {
-        self.engine
-            .as_ref()
-            .map(MpvEngine::dropped_frames)
-            .unwrap_or_default()
-    }
-
-    fn first_frame_latency(&self) -> Option<Duration> {
-        self.engine.as_ref()?.first_frame_latency()
     }
 
     fn needs_redraw(&self) -> bool {
@@ -726,9 +702,6 @@ pub(crate) fn install_notifier(
         .map_err(|error| AppError::Playback(format!("安装渲染回调失败：{error}")))
 }
 
-/// 捕获结果的共享槽（`ui` 模块在事件循环结束后读它，决定退出码）。
-pub(crate) type CaptureSlot = Rc<RefCell<Option<capture::Outcome>>>;
-
 /// 结束会话时的收尾方式（[`Player::end_session`]）。
 ///
 /// 两者的区别只在**要不要把 `Exit` 的完成信号交给调用方**：换片一秒都不能停，
@@ -751,7 +724,6 @@ pub(crate) struct Player {
     runtime: Handle,
     host: Rc<RefCell<Host>>,
     progress: sink::Progress,
-    capture_out: CaptureSlot,
     selector: TrackSelector,
     session: Session,
     prefs: UserPreferences,
@@ -825,9 +797,7 @@ pub(crate) struct Player {
     /// provider 才能确定地给出"起播 / 详情刷新 / 重播各一个标识"。
     #[cfg(test)]
     provider: Option<Arc<dyn nova_provider::MediaProvider>>,
-    /// 捕获（`--capture`）。
-    capture: Option<capture::Capture>,
-    /// 首帧是否已经到过（捕获计时起点）。
+    /// 首帧是否已经到过。
     saw_first_frame: bool,
     /// 上一次 `session_ticks` 看到的会话状态（用来认“暂停 / 缓冲 → 播放”的边沿）。
     last_session_state: SessionState,
@@ -970,14 +940,12 @@ impl SessionIdRetry {
 }
 
 impl Player {
-    /// 新建控制器。`capture_options` 非空时启用 `--capture`。
+    /// 新建控制器。
     pub(crate) fn new(
         app: Rc<App>,
         local: Arc<Local>,
         runtime: Handle,
         host: Rc<RefCell<Host>>,
-        capture_options: Option<CaptureOptions>,
-        capture_out: CaptureSlot,
     ) -> Self {
         let progress = sink::Progress::start(&local, &runtime);
         let prefs = local.preferences.clone();
@@ -989,7 +957,6 @@ impl Player {
             runtime,
             host,
             progress,
-            capture_out,
             selector: TrackSelector::new(),
             session: Session::new(Arc::new(SystemClock)),
             prefs,
@@ -1009,7 +976,6 @@ impl Player {
             id_retry: SessionIdRetry::default(),
             #[cfg(test)]
             provider: None,
-            capture: capture_options.map(capture::Capture::new),
             saw_first_frame: false,
             last_session_state: SessionState::Idle,
             tick_release: false,
@@ -1305,7 +1271,6 @@ impl Player {
             self.dirty = true;
         }
         self.session_ticks();
-        self.capture_step();
         self.push_view(false);
         if self.host.borrow().needs_redraw() {
             self.request_redraw();
@@ -1321,12 +1286,7 @@ impl Player {
         ) {
             return true;
         }
-        if self.host.borrow().capture_waiting() {
-            return true;
-        }
-        self.capture
-            .as_ref()
-            .is_some_and(|capture| capture.due() && !capture.captured())
+        self.host.borrow().capture_waiting()
     }
 
     /// 用 `take_snapshot()` 主动驱动一帧（无合成器帧回调时的兜底）。
@@ -1373,10 +1333,6 @@ impl Player {
             )
         {
             self.saw_first_frame = true;
-            let position = self.session.position();
-            if let Some(capture) = self.capture.as_mut() {
-                capture.note_first_frame(position);
-            }
             if let Some(diagnostics) = self.host.borrow().diagnostics() {
                 self.session.set_diagnostics(diagnostics);
             }
@@ -1398,76 +1354,6 @@ impl Player {
                 // 进度，reporter 也只会判成 `Skipped`，白刷一条 debug 日志。
                 self.progress.submit(ProgressTrigger::Tick, progress);
             }
-        }
-    }
-
-    /// 捕获模式：到点就回读、写 PNG、打印指标、退出事件循环。
-    fn capture_step(&mut self) {
-        let Some(capture) = self.capture.as_ref() else {
-            return;
-        };
-        if capture.captured() {
-            return;
-        }
-        if !capture.due() {
-            return;
-        }
-        {
-            let mut host = self.host.borrow_mut();
-            if !host.drew {
-                return;
-            }
-            host.request_capture();
-        }
-        self.request_redraw();
-        let shot = self.host.borrow_mut().take_shot();
-        let Some((frame, error)) = shot else {
-            return;
-        };
-        self.finish_capture(frame, error);
-    }
-
-    fn finish_capture(&mut self, frame: gl::Frame, error: Option<String>) {
-        let Some(capture) = self.capture.as_mut() else {
-            return;
-        };
-        capture.mark_captured();
-        let total_frames = self.host.borrow().frames;
-        let dropped = self.host.borrow().dropped_frames();
-        let diagnostics = self.host.borrow().diagnostics().unwrap_or_default();
-        let latency = self.host.borrow().first_frame_latency();
-        let window = self.host.borrow().window;
-        let hwdec = diagnostics
-            .active_hwdec
-            .clone()
-            .unwrap_or_else(|| "no".to_owned());
-        if let Some(error) = error {
-            tracing::warn!(%error, "回读窗口失败");
-        }
-        if let Err(error) = gl::write_png(capture.path(), &frame) {
-            tracing::warn!(%error, "PNG 写盘失败");
-        }
-        let outcome = capture.finish(
-            self.session.position(),
-            total_frames,
-            dropped,
-            hwdec,
-            latency,
-            window,
-            self.session.duration(),
-            &frame.stats,
-        );
-        outcome.print();
-        *self.capture_out.borrow_mut() = Some(outcome);
-
-        // 捕获模式直接退事件循环，绕过了 exit()，所以这里要自己把进度交出去，
-        // 否则服务端收不到 Stop，续播点永远是 0（实测）。退出路径复用 `end_session`
-        // （与正常退出同一套日志文案与补发逻辑），不再在这里手写一份。
-        self.end_session(SessionEnd::Exit);
-
-        self.request_redraw();
-        if let Err(error) = slint::quit_event_loop() {
-            tracing::debug!(?error, "退出事件循环失败");
         }
     }
 
@@ -1901,7 +1787,6 @@ impl Player {
         self.tracks = TrackSet::default();
         self.selected_audio = None;
         self.selected_subtitle = SubtitleSelection::Off;
-        self.capture = None;
         self.request = None;
         self.target = None;
         self.pending = None;
@@ -2280,7 +2165,8 @@ impl Player {
     /// 起播前刷新拿到的条目 / 播放源写回缓存。
     ///
     /// **只写缓存，不碰界面模型**（`state.detail/series`、焦点都不动）。从首页 hero、
-    /// 继续观看、搜索、`--play` 直接起播的条目以前永远没有播放源，离线重播不了；
+    /// 继续观看、搜索、调试通道 `open` + `key Enter` 起播的条目以前永远没有播放源，
+    /// 离线重播不了；
     /// 错误卡「重试」也靠这里把播放源补上。
     fn cache_refreshed(&self, item: &nova_core::MediaItem, sources: &[nova_core::MediaSource]) {
         if let Err(error) = self.local.cache_item_and_sources(item, sources) {
@@ -2718,7 +2604,7 @@ mod tests {
             data_dir: dir.path().to_path_buf(),
             credentials: crate::env::CredentialMode::Memory,
         };
-        let local = Arc::new(Local::open_with(&env, None, None).expect("打开本地状态"));
+        let local = Arc::new(Local::open_with(&env, None).expect("打开本地状态"));
         let app = Rc::new(App::new_with(AppWindow::new().expect("窗口")));
         // 多线程 runtime：这个 `Local` 有服务器（也就有 provider），换片时
         // `end_session()` 会 `block_on` 等上报 worker 补发；current_thread runtime
@@ -2735,8 +2621,6 @@ mod tests {
             Arc::clone(&local),
             runtime.handle().clone(),
             host,
-            None,
-            Rc::new(RefCell::new(None)),
         );
 
         // 上一部（6489）：界面停在 8:37 / 1:31:23，倍速与字幕延迟也都留着。
@@ -2858,7 +2742,7 @@ mod tests {
             data_dir: dir.path().to_path_buf(),
             credentials: crate::env::CredentialMode::Memory,
         };
-        let local = Arc::new(Local::open_with(&env, None, None).expect("打开本地状态"));
+        let local = Arc::new(Local::open_with(&env, None).expect("打开本地状态"));
         assert!(
             local.provider_dyn().is_some(),
             "有服务器就该有 provider（令牌只影响直链，不该影响续播位置）"
@@ -2873,14 +2757,7 @@ mod tests {
             .build()
             .expect("tokio runtime");
         let host = Rc::new(RefCell::new(Host::new(true)));
-        let player = Player::new(
-            app,
-            Arc::clone(&local),
-            runtime.handle().clone(),
-            host,
-            None,
-            Rc::new(RefCell::new(None)),
-        );
+        let player = Player::new(app, Arc::clone(&local), runtime.handle().clone(), host);
         let posted: Arc<std::sync::Mutex<Vec<Message>>> =
             Arc::new(std::sync::Mutex::new(Vec::new()));
         (dir, local, player, runtime, posted)
@@ -3152,7 +3029,7 @@ mod tests {
         };
         // 不建服务器：这条用例只验证 `exit()` 的会话收尾，不需要 provider
         // （有 provider 时 `Progress::flush()` 会走阻塞补发，那是生产路径，不是这里要测的）。
-        let local = Arc::new(Local::open_with(&env, None, None).expect("打开本地状态"));
+        let local = Arc::new(Local::open_with(&env, None).expect("打开本地状态"));
         let app = Rc::new(App::new_with(AppWindow::new().expect("窗口")));
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -3164,8 +3041,6 @@ mod tests {
             Arc::clone(&local),
             runtime.handle().clone(),
             host,
-            None,
-            Rc::new(RefCell::new(None)),
         );
 
         // 上一会话：界面停在 8:37 / 1:31:23，引擎早退错误 + 看门狗错误都在，
@@ -3260,7 +3135,7 @@ mod tests {
             data_dir: dir.path().to_path_buf(),
             credentials: crate::env::CredentialMode::Memory,
         };
-        let local = Arc::new(Local::open_with(&env, None, None).expect("打开本地状态"));
+        let local = Arc::new(Local::open_with(&env, None).expect("打开本地状态"));
         let app = Rc::new(App::new_with(AppWindow::new().expect("窗口")));
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -3273,8 +3148,6 @@ mod tests {
             Arc::clone(&local),
             runtime.handle().clone(),
             host,
-            None,
-            Rc::new(RefCell::new(None)),
         );
 
         // 上一部 A 的界面残留（真实播放后 `Shell` 最后一次 `set_player` 的形状）。
@@ -3714,7 +3587,7 @@ mod tests {
             data_dir: dir.path().to_path_buf(),
             credentials: crate::env::CredentialMode::Memory,
         };
-        let local = Arc::new(Local::open_with(&env, None, None).expect("打开本地状态"));
+        let local = Arc::new(Local::open_with(&env, None).expect("打开本地状态"));
         let app = Rc::new(App::new_with(AppWindow::new().expect("窗口")));
         // 多线程 runtime：`end_session()` 要 `block_on` 等上报 worker 补发完，
         // current_thread runtime 上那个 worker 永远轮不到（同 `resume_fixture`）。
@@ -3724,14 +3597,7 @@ mod tests {
             .build()
             .expect("tokio runtime");
         let host = Rc::new(RefCell::new(Host::new(true)));
-        let player = Player::new(
-            app,
-            Arc::clone(&local),
-            runtime.handle().clone(),
-            host,
-            None,
-            Rc::new(RefCell::new(None)),
-        );
+        let player = Player::new(app, Arc::clone(&local), runtime.handle().clone(), host);
         (dir, local, player, runtime)
     }
 
@@ -5768,21 +5634,14 @@ mod tests {
             data_dir: dir.path().to_path_buf(),
             credentials: crate::env::CredentialMode::Memory,
         };
-        let local = Arc::new(Local::open_with(&env, None, None).expect("打开本地状态"));
+        let local = Arc::new(Local::open_with(&env, None).expect("打开本地状态"));
         let app = Rc::new(App::new_with(AppWindow::new().expect("窗口")));
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .expect("tokio runtime");
         let host = Rc::new(RefCell::new(Host::new(true)));
-        let player = Player::new(
-            app,
-            local,
-            runtime.handle().clone(),
-            host,
-            None,
-            Rc::new(RefCell::new(None)),
-        );
+        let player = Player::new(app, local, runtime.handle().clone(), host);
         (player, dir)
     }
 }

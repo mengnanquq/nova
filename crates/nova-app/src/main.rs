@@ -26,6 +26,11 @@ fn main() -> ExitCode {
     match nova_app::run(argv) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
+            // 参数不对时先给 USAGE：只报一句「未知选项」等于让用户去猜还有什么。
+            if error.is_usage() {
+                eprint!("{}", nova_app::args::USAGE);
+                eprintln!();
+            }
             eprintln!("错误：{error}");
             if let Some(hint) = error.hint() {
                 eprintln!("下一步：{hint}");

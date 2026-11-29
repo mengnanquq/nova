@@ -123,7 +123,7 @@ Linux 额外传 `DRM_DISPLAY_V2{render_fd}`。
 | `GET /Users/Me` | **500** | 惰性解析用户标识在 Emby 上不可用；登录响应里的 `User.Id` 必须落库 |
 | `/System/Info/Public` 无 `ProductName` | 只有 `LocalAddresses`/`RemoteAddresses` | 只靠产品名会把 Emby 认成 Jellyfin；改用"复数地址字段"兜底 |
 | 认证密码字段 | 4.10 **只认 `Pw`**，发 `Password` 会 401 | 首选 `Pw`，401 时用 `Password` 重试一次 |
-| `Limit` 语义 | 含 `Folder` 时 `--limit 3` 只返回 1 条（库总 9111 → 可播 4544） | 请求必须带 `IncludeItemTypes` |
+| `Limit` 语义 | 含 `Folder` 时按 `Limit=3` 请求只返回 1 条（库总 9111 → 可播 4544） | 请求必须带 `IncludeItemTypes` |
 
 ### 播放实测（真实 WAN、4K HDR HEVC、15.6 Mb/s）
 
@@ -134,9 +134,10 @@ Linux 额外传 `DRM_DISPLAY_V2{render_fd}`。
 | `hwdec-current` | `vaapi`（本地硬解，远端只负责发字节） |
 | 直链 Range | 206 `video/x-matroska` |
 
-**结论**：`--capture` 的首帧预算与"推进量"判定必须按链路区分。WAN 上首帧本身要几秒，
-那几秒不可能推进；判定改为"首帧之后可用时间 × 90%"，首帧预算用 `--max-first-frame` 单独给。
-把局域网口径当普适标准只会让工具说谎。
+**结论**：起播快慢是**链路属性**，拿局域网的 55–105 ms 当普适标准只会得到"远端就是坏"的
+假结论。所以验收不看单次首帧阈值，而是看播放页即时状态：WAN 上首帧要几秒，那几秒里
+`position_ms` 本来就不会推进，只要 `view.player.playing` 为真、之后位置在涨就算起播正常
+（判定步骤见 `docs/testing.md` 的「播放验收走调试通道」）。
 
 ### 未验证
 

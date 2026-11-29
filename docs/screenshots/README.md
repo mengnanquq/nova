@@ -21,30 +21,41 @@ README 里用的界面截图，都是应用**自己**拍的（窗口 back buffer
 
 ```bash
 cargo build --release -p nova-app
-./target/release/nova-desktop --window-size 1920x1080 --debug-socket /tmp/nova.sock &
+./target/release/nova-desktop --debug-socket /tmp/nova.sock &
 
 S=/tmp/nova.sock
-shot() { printf '{"cmd":"screenshot","path":"%s"}\n' "$1" | socat - UNIX-CONNECT:$S; }
+send() { printf '%s\n' "$1" | socat - UNIX-CONNECT:$S; }
+shot() { send "{\"cmd\":\"screenshot\",\"path\":\"$1\"}"; }
+
+# 窗口尺寸用调试通道设（没有 --window-size 启动参数），设完等重排结算
+send '{"cmd":"resize","width":1920,"height":1080}'
+send '{"cmd":"wait","ms":500}'
 
 # 首页：先往下滚 260px，让「继续观看」整行进入窗口
-printf '{"cmd":"scroll","x":960,"y":700,"dy":-260}\n' | socat - UNIX-CONNECT:$S
+send '{"cmd":"scroll","x":960,"y":700,"dy":-260}'
 shot /tmp/home.png
 
 # 媒体库：切到海报齐全的那个库
-printf '{"cmd":"tab","library":"<媒体库 id>"}\n' | socat - UNIX-CONNECT:$S
+send '{"cmd":"tab","library":"<媒体库 id>"}'
 shot /tmp/library.png
 
 # 详情页 / 搜索页
-printf '{"cmd":"open","item":"<条目 id>"}\n' | socat - UNIX-CONNECT:$S
+send '{"cmd":"open","item":"<条目 id>"}'
+send '{"cmd":"wait","ms":800}'
 shot /tmp/detail.png
-printf '{"cmd":"search","term":"蜘蛛侠","page":true}\n' | socat - UNIX-CONNECT:$S
+send '{"cmd":"search","term":"蜘蛛侠","page":true}'
+send '{"cmd":"wait","ms":800}'
 shot /tmp/search.png
 
-# 播放页：控制层 3 秒无输入就隐藏，所以先 `key Down` 唤醒再截
-printf '{"cmd":"key","key":"Down"}\n' | socat - UNIX-CONNECT:$S
+# 播放页：open 后按 Enter 起播（先 view 确认焦点在播放入口），
+# 控制层 3 秒无输入就隐藏，所以截之前先 `key Down` 唤醒
+send '{"cmd":"open","item":"<条目 id>"}'
+send '{"cmd":"key","key":"Enter"}'
+send '{"cmd":"wait","ms":2500}'
+send '{"cmd":"key","key":"Down"}'
 shot /tmp/player.png
 
-printf '{"cmd":"quit"}\n' | socat - UNIX-CONNECT:$S
+send '{"cmd":"quit"}'
 ```
 
 `screenshot` 命令是异步的（等文件出现即可），窗口坐标与目标清单见

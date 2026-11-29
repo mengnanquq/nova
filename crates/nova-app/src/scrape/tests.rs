@@ -1334,7 +1334,7 @@ fn debug_override_does_not_write_prefs() {
         data_dir: dir.path().to_path_buf(),
         credentials: crate::env::CredentialMode::Memory,
     };
-    let local = crate::local::Local::open_with(&env, None, None).expect("打开状态目录");
+    let local = crate::local::Local::open_with(&env, None).expect("打开状态目录");
     assert!(!local.scrape_enabled(), "默认关");
 
     #[cfg(debug_assertions)]

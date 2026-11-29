@@ -170,7 +170,7 @@ pub struct Library {
 /// - 没有 `auth` / `user_id`：这两个字段描述的是**当前会话**，公开接口给不出来。
 ///   让一个 `auth = Unauthorized`、`user_id = None` 的完整
 ///   [`ServerInfo`](nova_core::ServerInfo) 到处流动，很容易被误当成“完整信息”
-///   写进本地记录，把已登录状态覆盖成未认证（CLI 侧已经踩过一次）。
+///   写进本地记录，把已登录状态覆盖成未认证（踩过这个坑）。
 /// - 没有 `base_url` / `metadata_language`：这些是本机配置，不是服务端自述。
 ///
 /// 需要完整 [`ServerInfo`](nova_core::ServerInfo) 时用

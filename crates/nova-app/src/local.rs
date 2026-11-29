@@ -3,11 +3,10 @@
 
 //! 本地状态与会话：SQLite + 凭证 + provider + 图片缓存。
 //!
-//! 这一层对应 `nova-cli` 里的 `App`：**服务器选择、provider 构造、会话恢复**都按
-//! 同样的规则做，保证"命令行登录过"就等价于"桌面端已登录"：
+//! 这一层是应用的核心：**服务器选择、provider 构造、会话恢复**：
 //!
-//! - 服务器来自 `nova.db.servers()`；只有一台时直接用它，多台且没给 `--server`
-//!   时降级为离线状态（界面仍可浏览缓存）；
+//! - 服务器来自 `nova.db.servers()`；只有一台时直接用它，多台时不猜、降级为
+//!   离线状态（界面仍可浏览缓存）；
 //! - provider 用 `ProviderConfig::with_user_id(ServerInfo.user_id)` 构造，
 //!   令牌交给 `nova-secrets`，桌面端自己从不保存明文；
 //! - 令牌缺失/过期只改变 [`Status`]，不阻止启动，也不清空缓存。
@@ -48,7 +47,7 @@ use crate::views;
 pub struct Local {
     /// 状态目录。
     pub data_dir: PathBuf,
-    /// SQLite 句柄（与 CLI 共用同一个 `nova.db`）。
+    /// SQLite 句柄（数据目录里唯一的 `nova.db`）。
     pub db: Arc<Database>,
     /// 图片磁盘缓存（`<data>/images`）。
     pub image_cache: Arc<ImageCache>,
@@ -136,8 +135,8 @@ impl Local {
     ///
     /// 内置 key 用编译期注入的那份（[`crate::tmdb_key::builtin_tmdb_key`]）；
     /// 测试要走 [`Local::open_with`] 并显式传 `None` / 假 key。
-    pub fn open(env: &Env, requested_server: Option<&str>) -> Result<Self, AppError> {
-        Self::open_with(env, requested_server, crate::tmdb_key::builtin_tmdb_key())
+    pub fn open(env: &Env) -> Result<Self, AppError> {
+        Self::open_with(env, crate::tmdb_key::builtin_tmdb_key())
     }
 
     /// 同 [`Local::open`]，但内置 key 由调用方给出（`None` = 这个构建没内置）。
@@ -146,11 +145,7 @@ impl Local {
     /// 里另一套行为（内置 key 时 key 区整块不存在、不读密钥环）。所以测试全部走这里
     /// 并显式传 `None` 或假 key，与外部环境无关（见 `docs/testing.md`）。
     /// 空 / 只有空白与 [`crate::tmdb_key::KeySource::resolve`] 同口径：按未内置处理。
-    pub fn open_with(
-        env: &Env,
-        requested_server: Option<&str>,
-        builtin: Option<&str>,
-    ) -> Result<Self, AppError> {
+    pub fn open_with(env: &Env, builtin: Option<&str>) -> Result<Self, AppError> {
         std::fs::create_dir_all(&env.data_dir)?;
         let db_path = env.data_dir.join("nova.db");
         let db = Arc::new(Database::open(&db_path)?);
@@ -175,7 +170,7 @@ impl Local {
         };
         let resolved_key = crate::tmdb_key::KeySource::resolve(builtin_key, user_key);
         let servers = db.servers()?;
-        let (server, mut status) = select_server(servers, requested_server)?;
+        let (server, mut status) = select_server(servers);
 
         let mut provider = None;
         if let Some(stored) = &server {
@@ -1266,7 +1261,7 @@ impl Local {
         )?)
     }
 
-    /// 把 provider 当前看到的服务器信息写回本地库（与 CLI 的 `persist_info` 同规则）。
+    /// 把 provider 当前看到的服务器信息写回本地库。
     ///
     /// 关键点：从令牌恢复的会话里 `user_name` 是空串，不能用它覆盖登录时存下的名字。
     /// 收 `&dyn MediaProvider`：刷新路径只需要 `server_info()`，不必要求具体类型。
@@ -1311,8 +1306,8 @@ impl Local {
 
     /// 应用内登录成功后接管新会话：写 SQLite、替换 provider 与选中服务器。
     ///
-    /// 与 CLI 的 `persist_info` 同规则：数据库是主记录；`created_at` 已存在时保持
-    /// 不变。成功后状态置为 [`Status::Connected`]，媒体库列表清空（等刷新重建）。
+    /// 数据库是主记录；`created_at` 已存在时保持不变。成功后状态置为
+    /// [`Status::Connected`]，媒体库列表清空（等刷新重建）。
     pub fn adopt_server(
         &self,
         provider: Provider,
@@ -1422,30 +1417,20 @@ fn keep_library_membership(db: &Database, server: &ServerId, item: &MediaItem) -
     item
 }
 
-/// 选出要操作的服务器；规则与 CLI 一致。
-fn select_server(
-    servers: Vec<StoredServer>,
-    requested: Option<&str>,
-) -> Result<(Option<StoredServer>, Status), AppError> {
-    if let Some(id) = requested {
-        return match servers
-            .into_iter()
-            .find(|server| server.info.id.as_str() == id)
-        {
-            Some(server) => Ok((Some(server), Status::NoServer)),
-            None => Err(AppError::Config(format!(
-                "本机没有 id 为 `{id}` 的服务器（用 `nova servers` 查看）"
-            ))),
-        };
-    }
+/// 选服务器：只有唯一一台时自动用它，多台时报告歧义（不猜）。
+///
+/// 没有"启动时指定一台"的入口：应用内只提供「添加服务器」（Ctrl+N），没有在多台
+/// 已保存的服务器之间切换的界面，所以多台时停在 [`Status::AmbiguousServer`]，
+/// 缓存照常可浏览。
+fn select_server(servers: Vec<StoredServer>) -> (Option<StoredServer>, Status) {
     match servers.len() {
-        0 => Ok((None, Status::NoServer)),
-        1 => Ok((servers.into_iter().next(), Status::NoServer)),
-        count => Ok((None, Status::AmbiguousServer { count })),
+        0 => (None, Status::NoServer),
+        1 => (servers.into_iter().next(), Status::NoServer),
+        count => (None, Status::AmbiguousServer { count }),
     }
 }
 
-/// 构造 provider；设备标识按服务器派生，与 CLI 保持同一台"设备"。
+/// 构造 provider；设备标识按服务器派生（同一台服务器永远是同一个设备）。
 fn build_provider(
     server: &StoredServer,
     credentials: &Arc<dyn CredentialStore>,
@@ -1550,19 +1535,17 @@ mod tests {
     }
 
     #[test]
-    fn server_selection_matches_cli_rules() {
+    fn server_selection_only_picks_a_unique_server() {
         assert!(matches!(
-            select_server(Vec::new(), None).expect("空列表"),
+            select_server(Vec::new()),
             (None, Status::NoServer)
         ));
-        let (server, _) = select_server(vec![stored("a")], None).expect("单台");
+        let (server, _) = select_server(vec![stored("a")]);
         assert_eq!(server.as_ref().map(|s| s.info.id.as_str()), Some("a"));
-        let (server, status) = select_server(vec![stored("a"), stored("b")], None).expect("多台");
+        // 多台时不猜：没有"启动时指定一台"的入口，只能报告歧义。
+        let (server, status) = select_server(vec![stored("a"), stored("b")]);
         assert!(server.is_none());
         assert!(matches!(status, Status::AmbiguousServer { count: 2 }));
-        assert!(select_server(vec![stored("a")], Some("zzz")).is_err());
-        let (server, _) = select_server(vec![stored("a"), stored("b")], Some("b")).expect("指定");
-        assert_eq!(server.as_ref().map(|s| s.info.id.as_str()), Some("b"));
     }
 
     #[test]
@@ -1572,7 +1555,7 @@ mod tests {
             data_dir: dir.path().to_path_buf(),
             credentials: CredentialMode::Memory,
         };
-        let local = Local::open_with(&env, None, None).expect("空目录应能启动");
+        let local = Local::open_with(&env, None).expect("空目录应能启动");
         assert!(matches!(local.status(), Status::NoServer));
         assert!(local.server().is_none());
         // 即使没有任何库/缓存，「首页」标签也必须存在——否则用户无法回到首页。
@@ -1605,7 +1588,7 @@ mod tests {
             };
             db.upsert_server(&server, 1).expect("写服务器");
         }
-        let local = Local::open_with(&env, None, None).expect("打开状态目录");
+        let local = Local::open_with(&env, None).expect("打开状态目录");
         let seen: Arc<Mutex<Vec<Status>>> = Arc::new(Mutex::new(Vec::new()));
         let recorder = Arc::clone(&seen);
         local.set_status_listener(Arc::new(move |status: &Status| {
@@ -1662,7 +1645,7 @@ mod tests {
         }
 
         // 没有令牌：保持原来的语义（过期就是过期）。
-        let local = Local::open_with(&env, None, None).expect("打开状态目录");
+        let local = Local::open_with(&env, None).expect("打开状态目录");
         assert!(matches!(local.status(), Status::Expired { .. }));
         drop(local);
 
@@ -1674,7 +1657,7 @@ mod tests {
                 &nova_secrets::SecretString::new("token-selfheal"),
             )
             .expect("写令牌");
-        let local = Local::open_with(&env, None, None).expect("重新打开状态目录");
+        let local = Local::open_with(&env, None).expect("重新打开状态目录");
         assert!(
             local.status().is_connected(),
             "有令牌就该按 Connected 启动（交给刷新验证），实际：{:?}",
@@ -1695,7 +1678,7 @@ mod tests {
             db.upsert_items(&ServerId::new("srv-a"), &[movie("m1", "缓存电影")], 1)
                 .expect("写条目");
         }
-        let local = Local::open_with(&env, None, None).expect("打开状态目录");
+        let local = Local::open_with(&env, None).expect("打开状态目录");
         assert!(matches!(local.status(), Status::MissingToken { .. }));
         // 「首页」+「全部」
         assert_eq!(local.tabs().len(), 2, "离线时应是 首页 + 全部 两个标签");
@@ -1723,7 +1706,7 @@ mod tests {
             db.upsert_items(&ServerId::new("srv-a"), &[item], 1)
                 .expect("写条目");
         }
-        Local::open_with(&env, None, None).expect("打开状态目录")
+        Local::open_with(&env, None).expect("打开状态目录")
     }
 
     /// 打开详情页（`spawn_detail` → `cache_item_and_sources`）不能改变「最近添加」的顺序。
@@ -1753,7 +1736,7 @@ mod tests {
             db.upsert_items(&server, &[oldest, newest], 1_700_000_100)
                 .expect("写条目");
         }
-        let local = Local::open_with(&env, None, None).expect("打开状态目录");
+        let local = Local::open_with(&env, None).expect("打开状态目录");
         let titles = |local: &Local| -> Vec<String> {
             local
                 .home(None)
@@ -1905,7 +1888,7 @@ mod tests {
         // 顺序故意不是显示名序（“儿童节目”在“动画电影”前），锁住 R6-8：
         // 读回必须保持服务端顺序，而不是重新按 name 排序。
         {
-            let local = Local::open_with(&env, None, None).expect("打开状态目录");
+            let local = Local::open_with(&env, None).expect("打开状态目录");
             local.set_libraries(vec![
                 library("lib-anime", "动画电影", MediaKind::Movie),
                 library("lib-kids", "儿童节目", MediaKind::Movie),
@@ -1922,7 +1905,7 @@ mod tests {
         }
 
         // 第二次启动（离线）：标签仍是真实库名 + 服务端顺序，库页也能按库列出条目。
-        let local = Local::open_with(&env, None, None).expect("重新打开状态目录");
+        let local = Local::open_with(&env, None).expect("重新打开状态目录");
         let titles: Vec<String> = local.tabs().into_iter().map(|tab| tab.title).collect();
         assert_eq!(
             titles,
@@ -1976,7 +1959,7 @@ mod tests {
             db.upsert_items(&ServerId::new("srv-a"), &[episode], 1)
                 .expect("写条目");
         }
-        let local = Local::open_with(&env, None, None).expect("打开状态目录");
+        let local = Local::open_with(&env, None).expect("打开状态目录");
 
         let mut fresh = movie("e1", "第 1 集");
         fresh.kind = MediaKind::Episode;
@@ -2020,7 +2003,7 @@ mod tests {
             db.upsert_items(&ServerId::new("srv-a"), &items, 1)
                 .expect("写条目");
         }
-        Local::open_with(&env, None, None).expect("打开状态目录")
+        Local::open_with(&env, None).expect("打开状态目录")
     }
 
     /// 领一个 NextUp 序号并落地结果（真实路径是 `fetch_next_up` + `apply_next_up`）。
@@ -2523,12 +2506,12 @@ mod settings_toggle_tests {
         const FAKE: &str = "0123456789abcdef0123456789abcdef";
         let dir = tempfile::tempdir().expect("临时目录");
 
-        let plain = Local::open_with(&env(dir.path()), None, None).expect("打开状态目录");
+        let plain = Local::open_with(&env(dir.path()), None).expect("打开状态目录");
         assert_eq!(plain.tmdb_key_source(), crate::tmdb_key::KeySource::None);
         assert!(!plain.tmdb_key_set(), "没传内置 key 就不该有 key");
         assert!(plain.scrape_settings().tmdb_key.is_none());
 
-        let builtin = Local::open_with(&env(dir.path()), None, Some(FAKE)).expect("打开状态目录");
+        let builtin = Local::open_with(&env(dir.path()), Some(FAKE)).expect("打开状态目录");
         assert_eq!(
             builtin.tmdb_key_source(),
             crate::tmdb_key::KeySource::Builtin
@@ -2536,7 +2519,7 @@ mod settings_toggle_tests {
         assert_eq!(builtin.tmdb_key().as_deref(), Some(FAKE));
 
         // 空白与 `KeySource::resolve` 同口径：按未内置处理（不去读密钥环）。
-        let blank = Local::open_with(&env(dir.path()), None, Some("  \t")).expect("打开状态目录");
+        let blank = Local::open_with(&env(dir.path()), Some("  \t")).expect("打开状态目录");
         assert_eq!(blank.tmdb_key_source(), crate::tmdb_key::KeySource::None);
         assert!(!blank.tmdb_key_set());
     }
@@ -2550,7 +2533,7 @@ mod settings_toggle_tests {
         const BUILTIN: &str = "0123456789abcdef0123456789abcdef";
         const USER: &str = "fedcba9876543210fedcba9876543210";
         let dir = tempfile::tempdir().expect("临时目录");
-        let local = Local::open_with(&env(dir.path()), None, Some(BUILTIN)).expect("打开状态目录");
+        let local = Local::open_with(&env(dir.path()), Some(BUILTIN)).expect("打开状态目录");
         let seq = local.begin_key_write();
 
         assert!(
@@ -2564,7 +2547,7 @@ mod settings_toggle_tests {
         assert_eq!(local.tmdb_key().as_deref(), Some(BUILTIN));
 
         // 对照：没有内置 key 的构建照旧落地（否则闸门开太大，正常流程也会坏）。
-        let plain = Local::open_with(&env(dir.path()), None, None).expect("打开状态目录");
+        let plain = Local::open_with(&env(dir.path()), None).expect("打开状态目录");
         let seq = plain.begin_key_write();
         assert!(plain.apply_key_result(seq, Some(SecretString::new(USER))));
         assert_eq!(plain.tmdb_key().as_deref(), Some(USER));
@@ -2575,7 +2558,7 @@ mod settings_toggle_tests {
     fn scrape_toggle_persists_to_prefs_and_updates_local() {
         let dir = tempfile::tempdir().expect("临时目录");
         {
-            let local = Local::open_with(&env(dir.path()), None, None).expect("打开状态目录");
+            let local = Local::open_with(&env(dir.path()), None).expect("打开状态目录");
             assert!(!local.scrape_enabled(), "默认关");
             assert!(!local.pref_scrape_enabled());
             assert!(
@@ -2593,7 +2576,7 @@ mod settings_toggle_tests {
             );
         }
         // 重启：从库里读回来。
-        let reopened = Local::open_with(&env(dir.path()), None, None).expect("重开");
+        let reopened = Local::open_with(&env(dir.path()), None).expect("重开");
         assert!(reopened.pref_scrape_enabled(), "重启后开关仍是开");
         assert!(reopened.scrape_enabled());
     }
@@ -2605,7 +2588,7 @@ mod settings_toggle_tests {
     #[test]
     fn stale_scrape_write_result_is_dropped() {
         let dir = tempfile::tempdir().expect("临时目录");
-        let local = Local::open_with(&env(dir.path()), None, None).expect("打开状态目录");
+        let local = Local::open_with(&env(dir.path()), None).expect("打开状态目录");
 
         // 第一次点：开（乐观值）。第二次点：关（新的乐观值）。
         let first = local.begin_scrape_write();
@@ -2631,7 +2614,7 @@ mod settings_toggle_tests {
     /// 测试辅助：装好 mock + Local（bases 指向 wiremock），返回 `（Local, 条目 id）`。
     async fn local_with_mock(dir: &Path, mock: &MockServer, enabled: bool) -> (Arc<Local>, ItemId) {
         seeded_dir(dir);
-        let mut local = Local::open_with(&env(dir), None, None).expect("打开状态目录");
+        let mut local = Local::open_with(&env(dir), None).expect("打开状态目录");
         local.set_scrape_bases(BaseUrls::all(&mock.uri()));
         local.set_scrape_pref(enabled);
         (Arc::new(local), ItemId::new("s1"))

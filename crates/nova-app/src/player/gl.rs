@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Nova contributors
 
-//! 窗口 back buffer 的 `glReadPixels` 回读（`--play --capture` 的验证手段）。
+//! 窗口 back buffer 的 `glReadPixels` 回读（调试通道 `screenshot` 的取帧手段）。
 //!
 //! Slint 不暴露 `glReadPixels`，而 `nova-playback-mpv` 的 `GlFunctions` 只装渲染必需的
 //! 那几个入口点（回读不属于渲染路径，放那边会把它拖进产品依赖）。所以这里自己从
@@ -103,15 +103,13 @@ pub(crate) struct Frame {
     pub(crate) stats: PixelStats,
 }
 
-/// 亮度 / 方差 / 非黑像素比例（判断"真的不是全黑"）。
+/// 亮度 / 方差：自截日志里用它说明"画面不是全黑"（全黑时两者都贴着 0）。
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct PixelStats {
     /// Rec.709 加权平均亮度（0..255）。
     pub(crate) mean_luma: f64,
     /// 亮度方差。
     pub(crate) variance: f64,
-    /// 亮度 > 16/255 的像素占比（0..1）。
-    pub(crate) non_black_ratio: f64,
 }
 
 impl PixelStats {
@@ -123,28 +121,18 @@ impl PixelStats {
         }
         let mut sum = 0.0f64;
         let mut sum_sq = 0.0f64;
-        let mut non_black = 0usize;
         for px in rgba.chunks_exact(4) {
             let luma =
                 0.2126 * f64::from(px[0]) + 0.7152 * f64::from(px[1]) + 0.0722 * f64::from(px[2]);
             sum += luma;
             sum_sq += luma * luma;
-            if luma > 16.0 {
-                non_black += 1;
-            }
         }
         let count = pixels as f64;
         let mean = sum / count;
         Self {
             mean_luma: mean,
             variance: (sum_sq / count) - mean * mean,
-            non_black_ratio: non_black as f64 / count,
         }
-    }
-
-    /// 是否像一段真实画面（全黑 / 纯色画面不算）。
-    pub(crate) fn looks_like_video(&self) -> bool {
-        self.mean_luma > 8.0 && self.variance > 100.0
     }
 }
 
@@ -318,10 +306,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn black_frame_is_not_video() {
+    fn black_frame_has_no_luma() {
         let stats = PixelStats::from_rgba(&[0u8; 16]);
         assert_eq!(stats.mean_luma, 0.0);
-        assert!(!stats.looks_like_video());
+        assert_eq!(stats.variance, 0.0);
     }
 
     #[test]
@@ -389,7 +377,7 @@ mod tests {
             ]
         );
         assert!(frame.stats.mean_luma > 8.0);
-        assert!((frame.stats.non_black_ratio - 0.75).abs() < 1e-9);
+        assert!(frame.stats.variance > 100.0);
     }
 
     #[test]
@@ -399,16 +387,14 @@ mod tests {
     }
 
     #[test]
-    fn gradient_frame_is_video() {
+    fn gradient_frame_has_luma_spread() {
         let mut rgba = Vec::new();
         for value in 0..64u8 {
             rgba.extend_from_slice(&[value, value, value, 255]);
         }
         let stats = PixelStats::from_rgba(&rgba);
-        assert!(stats.mean_luma > 8.0);
-        assert!(stats.variance > 100.0);
-        assert!(stats.looks_like_video());
-        // 灰度像素的 Rec.709 亮度等于它的字节值：17..=63 共 47 个非黑像素。
-        assert!((stats.non_black_ratio - 47.0 / 64.0).abs() < 1e-9);
+        // 灰度像素的 Rec.709 亮度等于它的字节值：0..=63 的均值 31.5、方差 (64²−1)/12。
+        assert!((stats.mean_luma - 31.5).abs() < 1e-9);
+        assert!((stats.variance - 341.25).abs() < 1e-6);
     }
 }

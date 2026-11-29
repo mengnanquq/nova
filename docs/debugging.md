@@ -1,7 +1,12 @@
 # 调试接口
 
-界面是"点出来的"，所以诊断问题时最缺的是**驱动能力**。这里有三件工具，都不需要截屏协议、
+界面是"点出来的"，所以诊断问题时最缺的是**驱动能力**。这里的工具都不需要截屏协议、
 不抢焦点、不碰用户屏幕。
+
+`nova-desktop` 的启动参数只有三个：`--debug-socket <path>`、`-h/--help`、`-V/--version`。
+**其余能力全部走调试通道**（本文档的命令表）：起窗口是默认行为，尺寸用 `resize`、
+页面用 `route` / `open` / `tab`、搜索用 `search`、自截用 `screenshot`、起播用
+`open` + `key Enter`；其它参数一律报错并打印 USAGE。
 
 调试通道除了"切路由 + 自截"，还能**枚举界面上所有可点控件、按名字点击/悬停/输入**，
 并对整页做一次"交互扫描"找出"点了没反应"的按钮（真实事故：媒体库的「排序」按钮回调
@@ -194,16 +199,19 @@ UI 属性）；`view.focus` 是 Rust 侧镜像，只在键盘移动 / 确认时�
   或可访问性树里猜的——新增控件必须登记，否则 `crates/nova-ui/tests/interaction_targets.rs`
   会因为"有 `TouchArea` 没登记"而红灯。
 
-## 2. `--screenshot`：窗口自截（只含自己的窗口）
+## 2. `screenshot`：窗口自截（只含自己的窗口）
 
 ```bash
-nova-desktop --screenshot /tmp/out.png --screenshot-delay 8000
+printf '{"cmd":"resize","width":1280,"height":800}\n' | socat - UNIX-CONNECT:/tmp/nova.sock
+printf '{"cmd":"wait","ms":8000}\n'                      | socat - UNIX-CONNECT:/tmp/nova.sock
+printf '{"cmd":"screenshot","path":"/tmp/out.png"}\n'    | socat - UNIX-CONNECT:/tmp/nova.sock
 ```
 
-两条路径，都只拍 Nova 自己的窗口（不截屏、不碰用户桌面）：
+只有调试通道这一条路（没有对应的启动参数）。两条取帧路径，都只拍 Nova 自己的窗口
+（不截屏、不碰用户桌面）：
 
-1. **有帧回调时**走 `glReadPixels` 回读自己的 back buffer（与播放捕获同一条路径），
-   读到的是窗口那一刻真实显示的内容。
+1. **有帧回调时**走 `glReadPixels` 回读自己的 back buffer，读到的是窗口那一刻真实
+   显示的内容。
 2. **等不到帧回调时**（无显示器 / 锁屏 / 窗口被完全遮挡：Wayland 合成器不下发
    `wl_surface.frame`，`request_redraw()` 是空操作）宽限 200ms（两个帧周期）后改走
    `slint::Window::take_snapshot()`：离屏渲染同一帧再读回像素。这条路**不需要任何**
@@ -216,20 +224,12 @@ nova-desktop --screenshot /tmp/out.png --screenshot-delay 8000
 - **不抢焦点、不碰用户屏幕**（离屏路径连 present 都不做）
 - **没有显示器也能截**（当前机器的 HDMI 拔掉、只剩无输出的会话时就是这条路径）
 
-调试通道的 `screenshot` 命令与它完全同一条实现（同样有 200ms 宽限 + 离屏兜底）。
+**等多久再截**：用 `wait` 命令给时间。库标签要等后台刷新完成才出现，
+`{"cmd":"wait","ms":1500}` 时只能看到「首页 + 全部」，看完整标签给 `ms: 8000`。
 
-`--screenshot-delay` 是必需的：库标签要等后台刷新完成才出现，1.5s 时只能看到「首页 + 全部」，
-看完整标签给 8000。
+**要特定尺寸**：先发 `resize`，再 `wait` 让重排结算。
 
-## 3. `--print-view`：不开窗口打印视图摘要
-
-```bash
-nova-desktop --print-view [--refresh] [--search foo]
-```
-
-无头、不发网络（除 `--refresh`），适合 CI 与"缓存里到底有什么"的取证。
-
-## 4. 日志
+## 3. 日志
 
 ```bash
 NOVA_LOG=debug nova-desktop      # 或 info / warn（默认）
@@ -281,7 +281,8 @@ player 的每拍（8ms）先问 `Progress::tick_due`，不到上报间隔（默�
 
    ```bash
    export NOVA_DATA_DIR=$HOME/.local/share/nova
-   ./target/release/nova-desktop --window-size 1920x1080 --debug-socket /tmp/t.sock &
+   ./target/release/nova-desktop --debug-socket /tmp/t.sock &
+   printf '{"cmd":"resize","width":1920,"height":1080}\n' | socat - UNIX-CONNECT:/tmp/t.sock
    ```
 
 2. 确认目标清单有东西，并按 id 看一眼：
@@ -544,3 +545,45 @@ playing=False pos=6   → 再点一次
 playing=True  pos=8   → 恢复播放
                       → 点 back：route 从 Player 变回 Home
 ```
+
+## 播放验收：`open` → `key Enter` → `wait` → `view` → `screenshot`
+
+播放没有启动参数（没有 `--play` / `--capture`），验收全靠调试通道这几步。真机约束
+（真实数据目录、`flock`、不登录、只播 3–5 秒、播前记续播点）见 `docs/testing.md`：
+
+```bash
+SOCK=/tmp/nova.sock
+./target/release/nova-desktop --debug-socket $SOCK &
+printf '{"cmd":"resize","width":1280,"height":800}\n' | socat - UNIX-CONNECT:$SOCK
+
+# 1. 打开条目详情（剧集要再点一集，电影直接按 Enter）
+printf '{"cmd":"open","item":"6489"}\n' | socat - UNIX-CONNECT:$SOCK
+printf '{"cmd":"wait","ms":800}\n'      | socat - UNIX-CONNECT:$SOCK
+
+# 2. 起播前先确认焦点在播放入口（view.detail.playable / play_target / play_label），
+#    再按 Enter —— Enter 播的是**焦点所在的条目**，不是"屏幕上看起来"的那张卡
+printf '{"cmd":"view"}\n'          | socat - UNIX-CONNECT:$SOCK
+printf '{"cmd":"key","key":"Enter"}\n' | socat - UNIX-CONNECT:$SOCK
+printf '{"cmd":"wait","ms":3000}\n'    | socat - UNIX-CONNECT:$SOCK
+
+# 3. 看播放页即时状态：playing=true、position_ms 在涨、error 为空
+printf '{"cmd":"view"}\n' | socat - UNIX-CONNECT:$SOCK
+
+# 4. 出图（960 宽交给后续缩放；这里存原图）
+printf '{"cmd":"screenshot","path":"/tmp/player.png"}\n' | socat - UNIX-CONNECT:$SOCK
+
+# 5. 收尾：Esc 退出播放会话（提交进度），再 quit 结束进程
+printf '{"cmd":"key","key":"Escape"}\n' | socat - UNIX-CONNECT:$SOCK
+printf '{"cmd":"quit"}\n'               | socat - UNIX-CONNECT:$SOCK
+```
+
+要点：
+
+- **按 Enter 前先 `view`**：`detail.playable` 为假（没有播放入口）时按 Enter 不会起播，
+  这时先修数据 / 换条目，不要把"没反应"当成播放 bug。
+- **`position_ms` 增长**才是"真的在播"；`player.playing` 单个字段可能被 8ms 一拍的状态
+  抖动骗到，两个一起看。
+- 只想点按钮而不是按 Enter 时用 `click {"target":"player.play-pause"}` 一类目标；细节页的
+  hero 播放入口在 `targets` 里的 id 由详情页登记（`detail.play`），点之前先唤醒（见
+  「先唤醒，再点」）。
+- 控制层 3 秒无输入会隐藏，所以 `screenshot` 之前要么立刻拍，要么先发一个 `Down` 唤醒。

@@ -152,36 +152,50 @@ rsvg-convert -w 256 -h 256 -o packaging/appimage/nova.png packaging/appimage/nov
 
 ## 自证（无显示环境）
 
+打包后先确认"包能跑、参数能解析、库没有缺失"。`--version` 不建窗口、不碰数据目录，
+所以不需要合成器、也不需要 GPU：
+
 ```bash
-$ ./dist/Nova-x86_64.AppImage --print-view --no-refresh
-status: 未连接服务器
-hint: 在应用内连接服务器（Ctrl+N，或首页「连接服务器」）；本地缓存仍可浏览
-hero: -
-tabs:
-continue: 0
-recent: 0
+$ ./dist/Nova-x86_64.AppImage --version
+nova-desktop 0.1.0
 ```
 
-不需要窗口、不需要合成器，适合 CI 与"装完先看看能不能跑"。`--snapshot out.png` 走 Slint
-testing backend 的软件光栅器，同样不需要合成器。`--help` 也正常：
+`--help` 会打印当前支持的三个参数（`--debug-socket` / `-h` / `-V`），其它参数一律
+报错并以非 0 退出——正好可以当"这是新包不是旧包"的判据：
 
 ```bash
 $ ./dist/Nova-x86_64.AppImage --help | head -5
-nova-desktop — Nova 桌面应用（SQLite 缓存 + provider + 图片缓存 + Slint 界面）
+nova-desktop — Nova 桌面应用
 
 用法：
-  nova-desktop                          打开真实窗口
-  nova-desktop --snapshot <path.png>    无头渲染一张快照后退出（不需要合成器）
+  nova-desktop                          打开窗口
+  nova-desktop --debug-socket <path>    打开窗口，并开一个本地调试通道
+
+$ ./dist/Nova-x86_64.AppImage --print-view; echo "exit=$?"
+…（打印 USAGE）…
+错误：用法错误：未知选项 `--print-view`
+exit=1
+```
+
+库的完整性靠**解包 + `ldd` 无 `not found`**（宿主缺库时解包目录里会直接暴露）：
+
+```bash
+./dist/Nova-x86_64.AppImage --appimage-extract >/dev/null
+LD_LIBRARY_PATH=$PWD/squashfs-root/usr/lib ldd squashfs-root/usr/bin/nova-desktop \
+  | grep -c 'not found'          # 必须是 0
 ```
 
 确认真正用的是包内库（而非宿主同名库）：
 
 ```bash
-LD_DEBUG=libs ./dist/Nova-x86_64.AppImage --print-view --no-refresh 2>&1 \
+LD_DEBUG=libs ./dist/Nova-x86_64.AppImage --version 2>&1 \
   | grep "calling init: .*\(libmpv\|libavcodec\|libfontconfig\|libGL\.so\|libstdc++\)"
 # libmpv / libavcodec 来自 /tmp/.mount_Nova-*/usr/lib/
 # libfontconfig / libGL.so.1 / libstdc++ 来自 /usr/lib/
 ```
+
+要看界面 / 截图的完整流程需要真实显示会话（窗口 + GL 3.2+）：用
+`--debug-socket` 起窗口，再按 `docs/debugging.md` 的 `screenshot` 命令自己拍一张。
 
 ## 捆绑边界（这是 AppImage 最容易做错的地方）
 
@@ -253,7 +267,7 @@ exec "$APPDIR/usr/bin/nova-desktop" "$@"
    ```
 
 2. 宿主需要 **OpenGL 3.2+**（Slint 的 femtovg 后端）。Mesa 软件渲染能起来但 4K 播放会很慢。
-   无 GL 的环境只能跑 `--print-view` / `--snapshot`。
+   无 GL 的环境起不了窗口，只能跑 `--version` / `--help` 这类不建窗口的参数。
 3. 硬解走宿主驱动：VA-API 需要宿主装了 iHD/radeonsi 等驱动；NVIDIA 需要宿主 `libcuda`/`nvidia-vaapi`。
    我们只捆 `libva*` / `libvdpau*` / `libvpl` 这层 API，不捆驱动。没驱动时自动回落软解。
 4. **只支持 Wayland（X11 不在支持范围）**：项目决定不做 X11 后端。在只有 `DISPLAY` 的环境里
@@ -263,8 +277,8 @@ exec "$APPDIR/usr/bin/nova-desktop" "$@"
 5. 运行需要 FUSE；没有 FUSE 的环境（容器、精简系统）用：
 
    ```bash
-   ./dist/Nova-x86_64.AppImage --appimage-extract-and-run --print-view --no-refresh
-   ./dist/Nova-x86_64.AppImage --appimage-extract && ./squashfs-root/AppRun --print-view --no-refresh
+   ./dist/Nova-x86_64.AppImage --appimage-extract-and-run --version
+   ./dist/Nova-x86_64.AppImage --appimage-extract && ./squashfs-root/AppRun --version
    ```
 
 6. 图标同时提供 256×256 PNG（`nova.png`）与 SVG，二者都放进 `usr/share/icons/hicolor/`，

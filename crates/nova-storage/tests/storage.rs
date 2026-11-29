@@ -1485,7 +1485,7 @@ fn like_pattern(needle: &str) -> String {
 }
 
 /// 库归属规则只有一份（`nova_storage::library_items`）：电影 / 剧集的父项一律
-/// 写成库，季 / 集丢弃。CLI 与桌面端刷新都走它。
+/// 写成库，季 / 集丢弃。列表刷新都走它。
 #[test]
 fn library_items_force_membership_and_drop_hierarchy() {
     let mut in_folder = movie("in-folder", Duration::ZERO, false);
@@ -1508,7 +1508,7 @@ fn library_items_force_membership_and_drop_hierarchy() {
         normalized
             .iter()
             .all(|item| item.parent_id.as_ref() == Some(&library)),
-        "列表刷新 / CLI 同步是库归属的权威来源"
+        "列表刷新是库归属的权威来源"
     );
 }
 

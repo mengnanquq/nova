@@ -2165,7 +2165,7 @@ mod tests {
         assert_eq!(
             libraries[0].collection_type.as_deref(),
             Some("movies"),
-            "服务端原值要留给 CLI / 界面"
+            "服务端原值要留给界面"
         );
         assert_eq!(libraries[0].item_count, None);
         assert_eq!(libraries[1].name, "剧集");

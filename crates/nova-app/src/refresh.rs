@@ -9,8 +9,8 @@
 //! 三条边界值得写清楚：
 //!
 //! - **列表刷新是库归属的权威来源**：每个库按 `ParentId=<库>` 递归分页，拿回来的
-//!   电影 / 剧集一律把父项写成这个库（[`nova_storage::library_items`]，与 CLI
-//!   `items` 的缓存路径共用同一份规则），历史坏归属顺手被纠正。详情 / 搜索路径
+//!   电影 / 剧集一律把父项写成这个库（[`nova_storage::library_items`]），历史坏归属
+//!   顺手被纠正。详情 / 搜索路径
 //!   不参与这件事（见 `Local::cache_item_and_sources` 的 `keep_library_membership`）。
 //! - **只有完整拉完才删**：一个库翻完最后一页后，才删除"归属这个库、本次列表里
 //!   没有"的电影 / 剧集（服务端删掉的片子不该继续显示）；所有库都拉完后，再清
@@ -580,7 +580,7 @@ mod tests {
             data_dir: dir.path().to_path_buf(),
             credentials: CredentialMode::Memory,
         };
-        let local = Arc::new(Local::open_with(&env, None, None).expect("打开状态目录"));
+        let local = Arc::new(Local::open_with(&env, None).expect("打开状态目录"));
         let report = refresh(Arc::clone(&local), Status::NoServer).await;
         assert!(matches!(report.status, Status::NoServer));
         assert_eq!(report.item_count, 0);
@@ -620,7 +620,7 @@ mod tests {
             db.upsert_items(&ServerId::new("srv-a"), &[item], 1)
                 .expect("写条目");
         }
-        let local = Arc::new(Local::open_with(&env, None, None).expect("打开状态目录"));
+        let local = Arc::new(Local::open_with(&env, None).expect("打开状态目录"));
         let report = refresh(
             Arc::clone(&local),
             Status::Expired {
@@ -748,7 +748,7 @@ mod paging_tests {
                 data_dir: dir.path().to_path_buf(),
                 credentials: CredentialMode::Memory,
             };
-            let mut local = Local::open_with(&env, None, None).expect("打开状态目录");
+            let mut local = Local::open_with(&env, None).expect("打开状态目录");
             // provider 与 `Local` 共用同一份凭证存储：`Provider::new` 构造时从这里读出令牌，
             // 不用真的走一次登录接口。
             let store: Arc<dyn CredentialStore> = {
@@ -1488,7 +1488,7 @@ mod paging_tests {
             data_dir: dir.path().to_path_buf(),
             credentials: CredentialMode::Memory,
         };
-        let local = Local::open_with(&env, None, None).expect("打开状态目录");
+        let local = Local::open_with(&env, None).expect("打开状态目录");
         (Arc::new(local), dir)
     }
 }

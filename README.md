@@ -123,9 +123,6 @@ cargo build --release -p nova-app
 
 完整的按键说明见 [`docs/ui-architecture.md`](docs/ui-architecture.md)。
 
-仓库里还有一个命令行工具 `nova`（`cargo build --release -p nova-cli`），可以登录、
-列出媒体库、查看条目、检查播放地址，主要用于调试，用法见 `nova help`。
-
 ## 已知限制
 
 - **只支持 Wayland**。在 X11 会话下启动播放会崩溃，这条路径不打算修。
@@ -159,7 +156,6 @@ scripts/    开发辅助脚本
 | `nova-playback-mpv` | libmpv 播放引擎（OpenGL 渲染） |
 | `nova-ui` | Slint 界面与视图模型 |
 | `nova-app` | 桌面应用（`nova-desktop`） |
-| `nova-cli` | 命令行工具（`nova`） |
 
 ## 参与开发
 

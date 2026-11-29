@@ -74,7 +74,7 @@
 
 | 检查项 | 方法 |
 |---|---|
-| 首屏像不像 | `--screenshot` 自截，与 Netflix 官网截图并排看：billboard 占比、标题位置、按钮尺寸、行标题位置 |
+| 首屏像不像 | 调试通道 `screenshot` 自截（`resize` 到 1920×1080 再 `wait`），与 Netflix 官网截图并排看：billboard 占比、标题位置、按钮尺寸、行标题位置 |
 | 卡片放大不跳布局 | 放大前后行内其它卡坐标不变（快照逐像素对比行区域） |
 | 放大卡覆盖层级 | 放大卡压住相邻卡，不被裁切 |
 | 顶栏滚动变色 | 滚轮下滚 40px 后截一张，对比顶栏底色 |
@@ -331,12 +331,20 @@ Button-BorderRadius: 0.25rem;             Button-TextFontWeight: 500;
 | `add-server-empty.png` / `add-server-error.png` | 禁用态的"连接"按钮（x 646–753, y 549–592）+ 光标列（x 472） | 禁用按钮底色是官方 `Button-SurfaceDisabled`（不用 opacity 0.5）；光标闪烁相位随推时变化 |
 | `add-server-plaintext-warning.png` | 光标列（x 472，16 个像素） | 同上，纯光标相位 |
 
-### 9.8 真机验证（`--screenshot`）
+### 9.8 真机验证（调试通道 `screenshot`）
 
 ```bash
 WAYLAND_DISPLAY=wayland-1 XDG_RUNTIME_DIR=/run/user/1000 NOVA_DATA_DIR=$HOME/.local/share/nova \
-  ./target/release/nova-desktop --window-size 1920x1080 --screenshot /tmp/a1.png --screenshot-delay 900
-# 同命令再来一次 --screenshot-delay 4000 → 两张的 md5 不同、像素差非零
+  ./target/release/nova-desktop --debug-socket /tmp/a.sock &
+S=/tmp/a.sock
+send() { printf '%s\n' "$1" | socat - UNIX-CONNECT:$S; }
+send '{"cmd":"resize","width":1920,"height":1080}'
+send '{"cmd":"wait","ms":900}'
+send '{"cmd":"screenshot","path":"/tmp/a1.png"}'
+# 再 wait 到 4000ms 拍第二张 → 两张的 md5 不同、像素差非零
+send '{"cmd":"wait","ms":3100}'
+send '{"cmd":"screenshot","path":"/tmp/a2.png"}'
+send '{"cmd":"quit"}'
 ```
 
 无头侧另有取证：用 testing backend 的 `mock_elapsed_time` 逐帧采样（临时测试，验证后删除），
@@ -577,10 +585,17 @@ hero = 88vh  (1280) = 704 → 行块起点 = 688 + 40 = 728 → 标题 728…774
 ### 10.10 真机验证（三种视口）
 
 ```bash
-for s in 1280x800 1600x900 1920x1080; do w=${s%x*};
-  WAYLAND_DISPLAY=wayland-1 XDG_RUNTIME_DIR=/run/user/1000 NOVA_DATA_DIR=$HOME/.local/share/nova \
-    ./target/release/nova-desktop --window-size $s --screenshot /tmp/bp-$w.png --screenshot-delay 3000
+WAYLAND_DISPLAY=wayland-1 XDG_RUNTIME_DIR=/run/user/1000 NOVA_DATA_DIR=$HOME/.local/share/nova \
+  ./target/release/nova-desktop --debug-socket /tmp/bp.sock &
+S=/tmp/bp.sock
+send() { printf '%s\n' "$1" | socat - UNIX-CONNECT:$S; }
+for s in 1280x800 1600x900 1920x1080; do w=${s%x*}; h=${s#*x};
+  send "{\"cmd\":\"resize\",\"width\":$w,\"height\":$h}"
+  send '{"cmd":"wait","ms":3000}'
+  send "{\"cmd\":\"screenshot\",\"path\":\"/tmp/bp-$w.png\"}"
+  send '{"cmd":"wait","ms":400}'
 done
+send '{"cmd":"quit"}'
 magick identify /tmp/bp-1280.png /tmp/bp-1600.png /tmp/bp-1920.png
 ```
 
@@ -878,7 +893,7 @@ loading 层（顶部渐变 / 标题 / 返回，本轮照它取的值）：
 ### 11.3 官方 em 比例 → `Theme.player-unit` → 实际像素
 
 `player-unit = 16px`。左列是 CSS 原文里的 em 值（原样），右两列是算出来的像素
-（真机 = `--window-size 1920x1080` 的实拍量测，无头 = 1280×800 快照量测）。
+（真机 = 调试通道 `resize` 到 1920×1080 的实拍量测，无头 = 1280×800 快照量测）。
 
 | 项 | 官方原文 | em | 我们的 token / 像素 | 真机实测 | 无头实测 |
 |---|---|---|---|---|---|
@@ -1065,9 +1080,17 @@ loading 层（顶部渐变 / 标题 / 返回，本轮照它取的值）：
 
 ```bash
 WAYLAND_DISPLAY=wayland-1 XDG_RUNTIME_DIR=/run/user/1000 NOVA_DATA_DIR=$HOME/.local/share/nova \
-  ./target/release/nova-desktop --window-size 1920x1080 --play 6564 \
-  --screenshot /tmp/player.png --screenshot-delay 8000
-# screenshot: 1920x1080 -> /tmp/player.png
+  ./target/release/nova-desktop --debug-socket /tmp/p.sock &
+S=/tmp/p.sock
+send() { printf '%s\n' "$1" | socat - UNIX-CONNECT:$S; }
+send '{"cmd":"resize","width":1920,"height":1080}'
+send '{"cmd":"open","item":"6564"}'
+send '{"cmd":"wait","ms":800}'
+send '{"cmd":"view"}'                      # 确认焦点 / playable，再起播
+send '{"cmd":"key","key":"Enter"}'
+send '{"cmd":"wait","ms":8000}'
+send '{"cmd":"screenshot","path":"/tmp/player.png"}'
+send '{"cmd":"quit"}'
 ```
 
 | 量 | 理论（官方 em × 16px） | 真机实测 |
@@ -1082,18 +1105,19 @@ WAYLAND_DISPLAY=wayland-1 XDG_RUNTIME_DIR=/run/user/1000 NOVA_DATA_DIR=$HOME/.lo
 | 音量滑杆（无头） | 轨道 `.4em` = 6.4px / 手柄 `1em`×1.2 = 19.2px / 总宽 6em = 96px（自定） | **6px / 19px / 滑杆从图标右侧展开约 96px**（临时测试：指针移到音量钮 (160,699) 后拍帧，见 `/tmp/player-volume-open.png`） |
 | 剩余时间右对齐 | 右侧留白 72px | **11px** 内边距 + 文字右缘 1837（容差 3px，等宽字体边距） |
 
-图象：第一次跑（`--screenshot-delay 8000`）该条目报了「这个条目没有可播放的版本」→ 错误卡；
-再跑就正常起播了（说明那是当次的服务端 / 选源结果，不是稳定状态）。三张图都留着当证据：
+图象：第一次跑（起播后 `wait` 8000 再截）该条目报了「这个条目没有可播放的版本」→ 错误卡
+（`view.player.error` 里能看到同一句话）；再跑就正常起播了（说明那是当次的服务端 / 选源结果，
+不是稳定状态）。三张图都留着当证据：
 
-- `/tmp/player-controls-1920.png`（`--screenshot-delay 2000`）：控制层可见，上面的量测都出自它，
+- `/tmp/player-controls-1920.png`（起播后 `wait` 2000 再截，控制层还没隐藏）：控制层可见，上面的量测都出自它，
   标题行**只有**「阿基拉　1988 · 动画 / 科幻」，没有任何诊断文字；控制行是统一的无底色按钮 +
   左侧 `音量/-15s/+15s`、右侧 `字幕/音轨/1×/全屏`、最右剩余时间 `-2:04:46`。
 - `/tmp/player-volume-open.png` / `/tmp/player-scrub-hover.png`：无头临时测试（验证完已删除），
   分别验证“音量滑杆悬停展开”与“进度条 hover 变粗”。
-- `/tmp/player.png`（`--screenshot-delay 8000`）：控制层已按 3 秒规则自动隐藏，只剩画面。
+- `/tmp/player.png`（起播后 `wait` 8000 再截）：控制层已按 3 秒规则自动隐藏，只剩画面。
 
 顺带记一个**偶发**现象（与本轮改动无关）：某一跑里 mpv 首帧在 1920×1080 下上下 + 左右翻转
-（片头的日文标题是倒的），随后用**同一条命令**再跑两次都是正的；`--window-size 1280x800` 也复现过一次。
+（片头的日文标题是倒的），随后用**同一套步骤**再跑两次都是正的；`resize` 到 1280×800 也复现过一次。
 既然不稳定复现，更像首帧 / 尺寸协商期的纹理朝向问题，记为**待排查**，本轮只改 `.slint`（不碰 GL），
 没有追溯。
 

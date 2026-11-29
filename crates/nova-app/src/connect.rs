@@ -3,11 +3,11 @@
 
 //! 应用内“添加服务器”：探测服务器类型 → 认证 → 落盘。
 //!
-//! 流程与 `nova login`（`nova-cli`）保持同一套规则：
+//! 规则：
 //!
 //! 1. 地址本地校验（`nova_ui::validate_address`，与界面输入框同一份实现）；
 //! 2. 同一地址复用已有服务器 id（凭证键名与会话保持稳定），否则按 FNV-1a 派生
-//!    （**必须**与 `nova-cli::derive_server_id` 同算法，保证 CLI 登录过 = 桌面端已登录）；
+//!    （[`derive_server_id`]，本模块是**唯一**实现：同一地址每次都得到同一个 id）；
 //! 3. 先按 Jellyfin 建 provider，`public_info()` 用 `ProductName` 判类型，
 //!    确认是 Emby 才用另一个 flavor 重建；
 //! 4. `authenticate(user, &SecretString)`：令牌由 provider 写进凭证存储，
@@ -49,7 +49,7 @@ pub async fn connect(
     let normalized = validate_address(address)
         .map_err(|error| AddServerError::with_detail(AddServerErrorKind::Connect, error.hint()))?;
 
-    // 同一地址复用已有服务器 id；没有就按与 CLI 相同的规则派生。
+    // 同一地址复用已有服务器 id；没有就按 [`derive_server_id`] 派生。
     let existing = local
         .db
         .servers()
@@ -98,7 +98,7 @@ pub async fn connect(
     Ok(ConnectedServer { info })
 }
 
-/// 按当前凭证存储构造 provider（设备名与 CLI 同一套“设备”规则）。
+/// 按当前凭证存储构造 provider（设备名按服务器 id 派生，同一台服务器永远同一个设备）。
 fn build_provider(
     local: &Local,
     server_id: ServerId,
@@ -114,8 +114,8 @@ fn build_provider(
 
 /// 服务器 id 派生：FNV-1a over 规范化地址。
 ///
-/// **必须**与 `nova-cli` 的 `derive_server_id` 逐字一致：这样“命令行登录过”
-/// 与“界面里添加”指向同一条服务器记录、同一个凭证键。
+/// 这是全仓库唯一的实现：同一个地址在应用内反复添加（或重装后再添加）都得到同一条
+/// 服务器记录与同一个凭证键；不同地址不会撞在一起。
 fn derive_server_id(base_url: &str) -> ServerId {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in base_url.as_bytes() {
@@ -183,8 +183,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn server_id_matches_cli_derivation() {
-        // 与 nova-cli 的 FNV-1a 同算法：同一地址两次派生一致，不同地址不同。
+    fn server_id_derivation_is_stable_per_address() {
+        // 同一地址两次派生一致，不同地址不同。
         let a = derive_server_id("http://127.0.0.1:18096");
         let b = derive_server_id("http://127.0.0.1:18096");
         let c = derive_server_id("http://127.0.0.1:8096");
@@ -268,7 +268,7 @@ mod tests {
             data_dir: dir.path().to_path_buf(),
             credentials: crate::env::CredentialMode::Memory,
         };
-        let local = Arc::new(Local::open_with(&env, None, None).expect("打开状态目录"));
+        let local = Arc::new(Local::open_with(&env, None).expect("打开状态目录"));
 
         let error = connect(
             Arc::clone(&local),
@@ -329,7 +329,7 @@ mod tests {
             data_dir: dir.path().to_path_buf(),
             credentials: crate::env::CredentialMode::Memory,
         };
-        let local = std::sync::Arc::new(Local::open_with(&env, None, None).expect("打开状态目录"));
+        let local = std::sync::Arc::new(Local::open_with(&env, None).expect("打开状态目录"));
         let outcome = connect(
             Arc::clone(&local),
             &url,

@@ -4,8 +4,8 @@
 //! `nova-core` 媒体模型 → `nova-ui` 视图模型。
 //!
 //! 这里是"装配"的核心，全部是纯函数/同步函数：只读 [`Database`]，不发网络请求。
-//! 抽出来的好处是离线启动、`--print-view`、`--snapshot`、窗口模式跑的是同一套
-//! 视图构建逻辑，测试可以直接断言卡片数量与顺序。
+//! 抽出来的好处是离线启动与在线刷新跑的是同一套视图构建逻辑，测试可以直接断言
+//! 卡片数量与顺序。
 
 use nova_core::{ItemId, MediaItem, MediaKind, MediaSource, ServerId, UserPreferences};
 use nova_playback::{resume_label, resume_position_for_item};
@@ -217,7 +217,7 @@ pub fn home_view(
 /// 用本地缓存构建媒体库页。
 ///
 /// Jellyfin 12.4 的列表响应不带 `ParentId`（见 `docs/testing.md`），所以按库查缓存
-/// 可能为空；此时与 CLI 的 `--cached` 一样退化为"按顶层列出"，并在排序条上说明原因。
+/// 可能为空；此时退化为"按顶层列出"，并在排序条上说明原因。
 pub fn library_view(
     db: &Database,
     server_id: &ServerId,
@@ -926,35 +926,6 @@ pub fn player_from_item(item: &MediaItem, prefs: &UserPreferences) -> PlayerShel
     view
 }
 
-/// `--print-view` 的稳定摘要格式（脚本/CI 断言用）。
-pub fn summary(status: &Status, home: &HomeView) -> String {
-    let mut lines = status.summary_lines();
-    lines.push(format!(
-        "hero: {}",
-        home.hero
-            .as_ref()
-            .map(|hero| hero.title.as_str())
-            .unwrap_or("-")
-    ));
-    lines.push(format!(
-        "tabs: {}",
-        home.library_tabs
-            .iter()
-            .map(|tab| tab.title.as_str())
-            .collect::<Vec<_>>()
-            .join(",")
-    ));
-    lines.push(format!("continue: {}", home.continue_watching.len()));
-    lines.push(format!("recent: {}", home.recently_added.len()));
-    for (index, card) in home.continue_watching.iter().enumerate() {
-        lines.push(format!("continue[{index}]: {}", card.title));
-    }
-    for (index, card) in home.recently_added.iter().enumerate() {
-        lines.push(format!("recent[{index}]: {}", card.title));
-    }
-    lines.join("\n")
-}
-
 pub(crate) fn subtitle_for(item: &MediaItem) -> Option<String> {
     let mut parts: Vec<String> = Vec::new();
     match item.kind {
@@ -1611,9 +1582,7 @@ mod tests {
             Some("缓存里的片子")
         );
         assert_eq!(home.recently_added.len(), 1);
-        let summary = summary(&Status::NoServer, &home);
-        assert!(summary.contains("status: 未连接服务器"), "{summary}");
-        assert!(summary.contains("recent[0]: 缓存里的片子"), "{summary}");
+        assert_eq!(home.recently_added[0].title, "缓存里的片子");
     }
 
     #[test]
@@ -2123,7 +2092,7 @@ mod tests {
             data_dir: dir.path().to_path_buf(),
             credentials: CredentialMode::Memory,
         };
-        let local = crate::local::Local::open_with(&env, None, None).expect("打开状态目录");
+        let local = crate::local::Local::open_with(&env, None).expect("打开状态目录");
 
         // 还没有缓存任何一季的集：保持不显示按钮。
         let home = local.home(None).expect("构建首页");

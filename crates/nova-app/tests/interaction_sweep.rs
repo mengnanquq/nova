@@ -148,7 +148,7 @@ fn seeded_local(dir: &Path) -> Rc<Local> {
         data_dir: dir.to_path_buf(),
         credentials: CredentialMode::Memory,
     };
-    let local = Local::open_with(&env, None, None).expect("打开状态目录");
+    let local = Local::open_with(&env, None).expect("打开状态目录");
     // 媒体库标签来自刷新结果（离线时没有 SQLite 表），这里直接给内存里塞两个，
     // 让顶栏标签成为真实的可点目标。
     local.set_libraries(vec![

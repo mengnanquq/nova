@@ -3,15 +3,16 @@
 
 //! 运行环境：数据目录与凭证后端。
 //!
-//! 数据目录规则与 `nova`（CLI）**逐字一致**，这样 `nova login` 写下的
-//! `nova.db`、服务器记录、凭证键名都能被桌面端直接复用：
+//! 数据目录规则：
 //!
 //! ```text
 //! $NOVA_DATA_DIR > $XDG_DATA_HOME/nova > $HOME/.local/share/nova
 //! ```
 //!
+//! `nova.db`、服务器记录与凭证键名都在这个目录里。
+//!
 //! 令牌仍然只经由 `nova-secrets` 进出：SQLite 里只有凭证键名，真正的令牌在系统
-//! 密钥环里。密钥环不可用时与 CLI 一样退化为进程内 [`MemoryStore`]，并明确告知
+//! 密钥环里。密钥环不可用时退化为进程内 [`MemoryStore`]，并明确告知
 //! "为什么需要重新登录"，而不是静默失败。
 
 use std::path::PathBuf;
@@ -109,8 +110,8 @@ pub struct Credentials {
 
 /// 按环境选择凭证后端。
 ///
-/// 与 `nova-cli` 共用同一套判断：`KeyringStore::new("nova")` + 一次真实读写探测；
-/// 探测失败就退化为进程内存储，并把原因放进 [`Credentials::note`]。
+/// `KeyringStore::new("nova")` + 一次真实读写探测；探测失败就退化为进程内存储，
+/// 并把原因放进 [`Credentials::note`]。
 pub fn open_credentials(mode: CredentialMode) -> Credentials {
     match mode {
         CredentialMode::Memory => Credentials {
@@ -151,8 +152,8 @@ pub fn open_credentials(mode: CredentialMode) -> Credentials {
 
 /// 进程内存储：整个进程共享一份。
 ///
-/// 桌面端与 CLI 不同，一个进程里只有一次会话，共享与否对外没有区别；
-/// 共享一份是为了让"打开窗口 → 后台刷新 → 打开详情"看到同一个令牌状态。
+/// 一个进程里只有一次会话，共享一份是为了让"打开窗口 → 后台刷新 → 打开详情"
+/// 看到同一个令牌状态。
 fn shared_memory_store() -> Arc<MemoryStore> {
     static STORE: OnceLock<Arc<MemoryStore>> = OnceLock::new();
     Arc::clone(STORE.get_or_init(|| Arc::new(MemoryStore::new())))

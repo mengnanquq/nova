@@ -121,7 +121,8 @@
 
 ## 9. 验收
 
-- 无头快照（testing backend）与**窗口自截**（`--screenshot --screenshot-delay 8000`）两套都要出图，
-  真实数据（已登录的 Emby）下检查：billboard、两行卡片、放大态、搜索页（结果 / 空态）、详情页。
+- **窗口自截**（调试通道 `screenshot`，先 `resize` 到 1920×1080、`wait 8000` 等刷新）
+  要出图，真实数据（已登录的 Emby）下检查：billboard、两行卡片、放大态、搜索页
+  （结果 / 空态）、详情页。命令见 `docs/debugging.md` 与 `docs/screenshots/README.md`。
 - 卡片放大不得引起布局跳动（用绝对定位/覆盖层，不参与行布局计算）。
 - 中文无豆腐块；对比度 ≥4.5:1（`text-secondary` 在 `#000` 上为 8.9:1，合格）。
