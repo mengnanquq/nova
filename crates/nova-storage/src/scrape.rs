@@ -418,21 +418,17 @@ impl Database {
         Ok(deleted)
     }
 
-    /// 删掉某个来源里「旧的成功行」：`status = ok` 且 `fetched_at < before_ts`，
-    /// 返回删除的行数。
+    /// 删掉某个来源里「内容已过期」的行：`0 < fetched_at < before_ts`，返回删除的行数。
     ///
-    /// `fetched_at` 只表示最近一次成功（见模块文档），所以失败 / `no_match` 行永远
-    /// 不会被它删掉：那些行没有可显示的内容（或只有一次更早成功留下的内容）。要按
-    /// 条款彻底清空某个来源请用 [`Database::purge_source`]。同样不按服务器划分。
+    /// `fetched_at` 只表示最近一次成功（见模块文档），所以判据与当前 `status` 无关：
+    /// 一次成功之后又失败的行仍带着那次成功的内容，同样要按成功时间过期（条款限制的
+    /// 是内容的缓存时长）。`fetched_at = 0` 的行从未成功、不含内容，不归它删（删了只会
+    /// 丢掉退避状态）。同样不按服务器划分。
     pub fn purge_older_than(&self, source: ScrapeSource, before_ts: i64) -> Result<usize> {
         let conn = self.conn()?;
         let deleted = conn.execute(
             schema::SQL_PURGE_SCRAPE_OLDER_THAN,
-            params![
-                codec::enum_to_text(&source)?,
-                codec::enum_to_text(&ScrapeStatus::Ok)?,
-                before_ts
-            ],
+            params![codec::enum_to_text(&source)?, before_ts],
         )?;
         Ok(deleted)
     }

@@ -189,15 +189,16 @@ TMDB 条款要求缓存不得超过 6 个月、用户删掉 key 后要把缓存�
 | 函数 | 删什么 |
 |---|---|
 | `purge_source(source)` | 某个来源的**全部**行（删 key、条款要求清空时用） |
-| `purge_older_than(source, before_ts)` | 某个来源里 `status = ok` 且 `fetched_at < before_ts` 的行（定期过期清理） |
+| `purge_older_than(source, before_ts)` | 某个来源里 `0 < fetched_at < before_ts` 的行（定期过期清理） |
 
 **两者都不按服务器划分**：同一来源的缓存行无论属于哪台服务器，都是同一份第三方条款
 下的数据，删 key / 过期清理必须一次清干净；按服务器划分只会漏掉别的库，而
 `scrape_cache` 是可重建的缓存，多删没有正确性代价（反正下次会重新拉）。两者都返回
 被删行数，方便上层打日志与测试。
 
-`purge_older_than` 只看 `status = ok`：失败行保留的是上一次成功的旧内容，要按条款彻底
-清空某个来源请用 `purge_source`（不要指望过期清理顺手带走失败行）。
+`purge_older_than` 按成功时间判，与当前 `status` 无关：一次成功之后又失败的行仍带着那次
+成功的内容，条款限制的是内容的缓存时长，所以它一样会过期。`fetched_at = 0` 的行从未成功、
+不含内容，不删（只会丢掉退避状态）。
 
 ### 解除匹配与在途请求的竞态
 

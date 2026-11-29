@@ -530,7 +530,7 @@ fn purge_source_deletes_every_row_of_one_source_across_servers() {
 }
 
 #[test]
-fn purge_older_than_deletes_only_old_ok_rows() {
+fn purge_older_than_expires_content_by_success_time() {
     let items = vec![
         item("a", None),
         item("b", None),
@@ -551,7 +551,7 @@ fn purge_older_than_deletes_only_old_ok_rows() {
     new_ok.fetched_at = CUT;
     db.upsert_scrape_row(&server, &ItemId::new("b"), &new_ok)
         .expect("写新成功行");
-    // c：旧成功之后又失败（status=error）；失败行不归这个函数管。
+    // c：旧成功之后又失败（status=error）：内容还是那次旧成功的，同样过期（要删）。
     let mut old_then_error = row(ScrapeSource::Tmdb);
     old_then_error.fetched_at = CUT - 1;
     db.upsert_scrape_row(&server, &ItemId::new("c"), &old_then_error)
@@ -582,8 +582,8 @@ fn purge_older_than_deletes_only_old_ok_rows() {
     assert_eq!(
         db.purge_older_than(ScrapeSource::Tmdb, CUT)
             .expect("清过期 TMDB"),
-        1,
-        "只删旧的成功行"
+        2,
+        "旧成功行，以及带着旧成功内容的失败行"
     );
     assert!(
         db.scrape_rows(&server, &ItemId::new("a"))
@@ -595,9 +595,12 @@ fn purge_older_than_deletes_only_old_ok_rows() {
     let b = db.scrape_rows(&server, &ItemId::new("b")).expect("读行");
     assert_eq!(b.len(), 1, "到分界线为止的成功行保留");
     assert_eq!(b[0].fetched_at, CUT);
-    let c = db.scrape_rows(&server, &ItemId::new("c")).expect("读行");
-    assert_eq!(c[0].status, ScrapeStatus::Error, "失败行不删");
-    assert_eq!(c[0].fetched_at, CUT - 1, "内容还是上次成功时的样子");
+    assert!(
+        db.scrape_rows(&server, &ItemId::new("c"))
+            .expect("读行")
+            .is_empty(),
+        "失败行带着旧成功的内容，按成功时间一样过期"
+    );
     let d = db.scrape_rows(&server, &ItemId::new("d")).expect("读行");
     assert_eq!(d[0].fetched_at, 0, "从未成功的行不是「旧内容」");
     let wiki = db.scrape_rows(&server, &ItemId::new("a")).expect("读行");
@@ -605,7 +608,7 @@ fn purge_older_than_deletes_only_old_ok_rows() {
     assert_eq!(wiki[0].source, ScrapeSource::Wikipedia);
 
     // 条款要求的彻底清空走 purge_source。
-    assert_eq!(db.purge_source(ScrapeSource::Tmdb).expect("清 TMDB"), 3);
+    assert_eq!(db.purge_source(ScrapeSource::Tmdb).expect("清 TMDB"), 2);
     assert!(
         db.scrape_rows(&server, &ItemId::new("d"))
             .expect("读行")

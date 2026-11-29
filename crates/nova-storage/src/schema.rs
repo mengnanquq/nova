@@ -668,7 +668,7 @@ DELETE FROM scrape_cache WHERE source = ?1
 ///
 /// `fetched_at` 只表示最近一次成功，所以失败行不受影响（见 `scrape.rs` 模块文档）。
 pub(crate) const SQL_PURGE_SCRAPE_OLDER_THAN: &str = "
-DELETE FROM scrape_cache WHERE source = ?1 AND status = ?2 AND fetched_at < ?3
+DELETE FROM scrape_cache WHERE source = ?1 AND fetched_at > 0 AND fetched_at < ?2
 ";
 
 #[cfg(test)]
