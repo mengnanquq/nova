@@ -71,6 +71,6 @@ mod options;
 mod subtitles;
 mod worker;
 
-pub use engine::{EventStream, MpvEngine, REDRAW_WATCHDOG};
+pub use engine::{EngineMetrics, EventStream, MpvEngine, REDRAW_WATCHDOG};
 pub use gl::GlFunctions;
 pub use options::{EngineOptions, default_hwdec, drm_render_node_candidates};

@@ -40,6 +40,7 @@
 | `live_hwdec_mismatch_is_reported` | Jellyfin + GPU |
 | `live_reopen_after_exit_pause_starts_playing` | GPU + ffmpeg（素材现生成） |
 | `live_short_clip_reports_ended_with_eof_position_and_survives_seeks` | GPU + ffmpeg（素材现生成） |
+| `live_metrics_report_codecs_size_drops_and_first_frame` | GPU + ffmpeg（素材现生成；调试通道 `metrics` / `capture` 读的就是这份 `EngineMetrics`） |
 | `live_polled_eof_guard_ignores_stale_true_and_still_reports_the_end` | GPU + ffmpeg（素材现生成） |
 | `live_render_fills_whole_target_with_dirty_host_state` | GPU + ffmpeg（素材现生成） |
 
@@ -384,26 +385,30 @@ const KNOWN_DEAD: &[(&str, &str, &str)] = &[
   不调用任何改写服务端观看记录的接口（标记已看 / 未看等）；
 - 会改变 schema 或批量删写缓存的改动，测试前先 `sqlite3 nova.db ".backup /tmp/…"` 备份；
   断网、过期、无令牌这类破坏性场景只在副本上做（`.backup` 数据库 + 复制 `images/`）。
+- **未合并分支的数据库 schema 迁移只能在副本上验证，不准迁移真实库**：迁移一旦在真实库
+  上跑过，master 与其他分支（版本号更低、不认新 schema）就读不了真实库，整个工作区一起
+  停摆。做法：`.backup` 出副本 → `PRAGMA user_version` 改成该分支支持的版本、按需回退
+  新增列（例如 `fix/search-fold` 的 `search_key`）→ 只让分支进程用 `NOVA_DATA_DIR`
+  指向副本（凭证仍用默认的）；真实库只做只读操作。
 
 **播放验收走调试通道**（没有 `--play` / `--capture` 这类启动参数）：
 
 ```bash
 flock /tmp/nova-real.lock ./target/release/nova-desktop --debug-socket /tmp/nova.sock &
 printf '{"cmd":"resize","width":1280,"height":800}\n' | socat - UNIX-CONNECT:/tmp/nova.sock
-printf '{"cmd":"open","item":"6489"}\n'                | socat - UNIX-CONNECT:/tmp/nova.sock
-printf '{"cmd":"wait","ms":800}\n'                     | socat - UNIX-CONNECT:/tmp/nova.sock
-printf '{"cmd":"view"}\n'                              | socat - UNIX-CONNECT:/tmp/nova.sock   # 确认焦点 / playable
-printf '{"cmd":"key","key":"Enter"}\n'                 | socat - UNIX-CONNECT:/tmp/nova.sock
+printf '{"cmd":"play","item":"6489"}\n'                | socat - UNIX-CONNECT:/tmp/nova.sock  # 直达起播（剧集会选一集）
 printf '{"cmd":"wait","ms":3000}\n'                    | socat - UNIX-CONNECT:/tmp/nova.sock
 printf '{"cmd":"view"}\n'                              | socat - UNIX-CONNECT:/tmp/nova.sock   # player.*：playing / position_ms / error
-printf '{"cmd":"screenshot","path":"/tmp/player.png"}\n' | socat - UNIX-CONNECT:/tmp/nova.sock
+printf '{"cmd":"metrics"}\n'                           | socat - UNIX-CONNECT:/tmp/nova.sock   # 首帧 / 编码 / 丢帧 / 缓冲 / 画面
+printf '{"cmd":"capture","seconds":5,"path":"/tmp/player.png"}\n' | socat - UNIX-CONNECT:/tmp/nova.sock
 printf '{"cmd":"key","key":"Escape"}\n'                | socat - UNIX-CONNECT:/tmp/nova.sock
 printf '{"cmd":"quit"}\n'                              | socat - UNIX-CONNECT:/tmp/nova.sock
 ```
 
 判据是 `view.player`：`playing=true`、`position_ms` 在两次 `view` 之间增长、`error` 为空；
-画面另用 `screenshot` 留一张（960 宽）。**按 Enter 之前必须 `view` 确认焦点在播放入口**，
-否则"没起播"只是焦点不在那儿。
+`metrics` 给出首帧耗时 / 编码 / 丢帧 / 缓冲 / 画面亮度方差；`capture` 用与原工具相同的
+阈值给出 `passed` / `failures`（播到素材结尾算通过）。手动路径（`open` → `view` 确认焦点 →
+`key Enter`）仍然可用，用于验证“按 Enter 起播”这条界面路径。
 
 **设置页的 TMDB key 走两段式**（key 存取不能落进真实密钥环）：
 

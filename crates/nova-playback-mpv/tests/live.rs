@@ -790,6 +790,99 @@ fn live_reopen_after_exit_pause_starts_playing() {
     let _ = block_on(engine.close());
 }
 
+/// `EngineMetrics` 的每一项都来自真实 mpv：音视频编码、尺寸、丢帧、缓冲、首帧耗时。
+///
+/// 调试通道的 `metrics` / `capture` 读的就是这份结构（`nova-app` 的 `Host::engine_metrics`
+/// 直接转手）。素材用 ffmpeg 现生成（有音频轨才能验证 `audio-codec`），不需要 Jellyfin；
+/// 需要真实 libmpv + GPU 与 ffmpeg，所以 `#[ignore]`。
+#[test]
+#[ignore = "需要真实 libmpv + GPU（EGL surfaceless）与 ffmpeg；不需要 Jellyfin"]
+fn live_metrics_report_codecs_size_drops_and_first_frame() {
+    let dir = tempfile::Builder::new()
+        .prefix("nova-metrics-")
+        .tempdir()
+        .expect("建临时目录失败");
+    let media = dir.path().join("clip.mp4");
+    let generated = std::process::Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=duration=6:size=320x240:rate=15",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=6",
+            "-c:v",
+            "mpeg4",
+            "-c:a",
+            "aac",
+            "-pix_fmt",
+            "yuv420p",
+            "-y",
+        ])
+        .arg(&media)
+        .status();
+    if !matches!(generated, Ok(status) if status.success()) {
+        eprintln!("跳过：没有可用的 ffmpeg（或缺少 mpeg4 / aac 编码器）");
+        return;
+    }
+    let url = media.to_string_lossy().into_owned();
+    let (functions, _gl) = gl_functions();
+    let mut engine = MpvEngine::new(EngineOptions::new().audio_output("null")).expect("建引擎失败");
+    engine.attach_gl(functions).expect("attach_gl 失败");
+    block_on(engine.open(OpenRequest::new(url))).expect("open 失败");
+
+    let mut state = Pumped::default();
+    pump(&mut engine, &mut state, Duration::from_secs(20), |state| {
+        state.first_frames > 0 && state.max_position >= Duration::from_millis(500)
+    });
+    assert!(state.errors.is_empty(), "引擎报错：{state:?}");
+    assert!(state.first_frames > 0, "没有出帧：{state:?}");
+
+    let metrics = engine.metrics();
+    eprintln!("metrics: {metrics:?}");
+    assert_eq!(metrics.video_size, Some((320, 240)), "{metrics:?}");
+    assert!(
+        metrics
+            .video_codec
+            .as_deref()
+            .is_some_and(|codec| codec.to_lowercase().contains("mpeg")),
+        "视频编码：{metrics:?}"
+    );
+    assert!(
+        metrics
+            .audio_codec
+            .as_deref()
+            .is_some_and(|codec| codec.to_lowercase().contains("aac")),
+        "音频编码（有音轨时才读得到）：{metrics:?}"
+    );
+    let latency = metrics.first_frame_latency.expect("首帧耗时必须有值");
+    assert!(
+        latency > Duration::ZERO && latency < Duration::from_secs(10),
+        "首帧耗时不合理：{latency:?}"
+    );
+    assert!(
+        metrics
+            .first_frame_age
+            .is_some_and(|age| age > Duration::from_millis(100)),
+        "首帧帧龄：{metrics:?}"
+    );
+    assert!(!metrics.paused_for_cache, "本地文件不该 paused-for-cache");
+    // 丢帧是累计值：本地 6 秒素材跑 0.5 秒，正常情况下是 0，但**不**断言 0
+    // （无 GPU 的 CI 机器软解会掉帧），只要求字段可读（类型已经保证）。
+    let _ = metrics.frame_drop_count;
+    let _ = metrics.decoder_frame_drop_count;
+    assert!(
+        metrics.active_hwdec.is_some(),
+        "hwdec-current 必须能读到（值可以是 no / vaapi）：{metrics:?}"
+    );
+
+    let _ = block_on(engine.close());
+}
+
 /// 极短片源的片尾判定：`FileLoaded` 之后 worker 实时读一次 `eof-reached`（初值），
 /// 0.2s 的文件播完必须报 `Ended`，且 `eof_position` 有值。
 ///

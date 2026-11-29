@@ -110,7 +110,15 @@ pub(crate) struct SharedState {
     pub eof_position: Option<Duration>,
     pub has_video: bool,
     pub video_size: Option<(u32, u32)>,
+    /// `audio-codec`（如 `aac (LC)`）。
+    pub audio_codec: Option<String>,
     pub dropped_frames: u64,
+    /// `decoder-frame-drop-count`：解码器侧丢帧（与 `frame-drop-count` 分开统计）。
+    pub decoder_dropped_frames: u64,
+    /// `demuxer-cache-duration`（秒）：已缓冲的时长，`None` = 读不到。
+    pub cache_duration: Option<f64>,
+    /// `paused-for-cache`：mpv 为了等缓冲主动暂停。
+    pub paused_for_cache: bool,
     pub buffering: bool,
     /// 最近一次 `render()` 的时间（watchdog 用）。
     pub last_render: Instant,
@@ -142,7 +150,11 @@ impl SharedState {
             eof_position: None,
             has_video: false,
             video_size: None,
+            audio_codec: None,
             dropped_frames: 0,
+            decoder_dropped_frames: 0,
+            cache_duration: None,
+            paused_for_cache: false,
             buffering: false,
             last_render: now,
             first_frame_at: None,
@@ -191,7 +203,11 @@ impl SharedState {
         self.eof_position = None;
         self.has_video = false;
         self.video_size = None;
+        self.audio_codec = None;
         self.dropped_frames = 0;
+        self.decoder_dropped_frames = 0;
+        self.cache_duration = None;
+        self.paused_for_cache = false;
         self.buffering = false;
         self.first_frame_at = None;
         self.opened_at = Instant::now();
@@ -909,7 +925,23 @@ impl Worker {
         };
         let active_hwdec = self.handle.get_string("hwdec-current");
         let video_codec = self.handle.get_string("video-codec");
+        let audio_codec = self.handle.get_string("audio-codec");
         let dropped = self.handle.get_i64("frame-drop-count").unwrap_or(0).max(0) as u64;
+        let decoder_dropped = self
+            .handle
+            .get_i64("decoder-frame-drop-count")
+            .unwrap_or(0)
+            .max(0) as u64;
+        // 缓冲：`demuxer-cache-duration` 是秒（double）；`paused-for-cache` 是 flag，
+        // 用字符串转换读（mpv 把 flag 转成 `yes` / `no`）。
+        let cache_duration = self
+            .handle
+            .get_f64("demuxer-cache-duration")
+            .filter(|seconds| seconds.is_finite() && *seconds >= 0.0);
+        let paused_for_cache = self
+            .handle
+            .get_string("paused-for-cache")
+            .is_some_and(|value| value == "yes");
 
         {
             let mut shared = self.lock_shared();
@@ -919,6 +951,9 @@ impl Worker {
             }
             shared.diagnostics.active_hwdec = active_hwdec.clone();
             shared.diagnostics.video_decoder = video_codec;
+            shared.audio_codec = audio_codec;
+            shared.cache_duration = cache_duration;
+            shared.paused_for_cache = paused_for_cache;
             // 渲染后端串由 `attach_gl` 填入；没有 GL 时只报"自有 FBO"这一层。
             let renderer = shared.renderer.clone();
             shared.diagnostics.render_backend = Some(if renderer.is_empty() {
@@ -930,6 +965,7 @@ impl Worker {
                 .as_deref()
                 .is_some_and(|mode| mode != "no" && !mode.is_empty());
             shared.dropped_frames = dropped;
+            shared.decoder_dropped_frames = decoder_dropped;
         }
         self.last_dropped = dropped;
         if dropped != self.last_reported_dropped {

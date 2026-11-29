@@ -1,0 +1,260 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Nova contributors
+
+//! `{"cmd":"capture"}` 的判定口径（原 `--play --capture` 的五项验收标准）。
+//!
+//! 原先这套判定与捕获流程混在 `player/capture.rs` 里（跟着启动参数一起删除了）。
+//! 现在只保留**纯函数**部分：取数在 [`super::metrics`]，等秒数 / 回读窗口由调试通道
+//! 驱动，判定在 [`judge`] ——判定是唯一需要回归测试的部分，抽出来才能不建窗口、
+//! 不碰 mpv 地钉住阈值。
+//!
+//! 五项标准（`docs/ui-architecture.md` 播放器规范 + ADR-0001）：
+//!
+//! | 指标 | 阈值 |
+//! |---|---|
+//! | 首帧耗时 | < 1.5 s（`--max-first-frame` 以前的默认值） |
+//! | 媒体位置推进 | ≥ 首帧之后可播时长的 90% |
+//! | `hwdec-current` | `vaapi` |
+//! | 捕获画面 | 非全黑（均值 > 8、方差 > 100，[`PixelStats::looks_like_video`]） |
+//! | 丢帧 | ≤ 5 |
+//!
+//! **播到素材结尾算通过**（后来修好的判定）：`keep-open=yes` 会把最后一帧停在 EOF，
+//! 位置不再推进，这时"推进不足"是必然的，不是缺陷（实测：660s 的请求碰上 400s 的
+//! 素材，位置停在 400s，被旧工具误判成"未通过"）。判据是位置距元数据时长 1 秒以内。
+
+use std::time::Duration;
+
+use super::gl::PixelStats;
+
+/// 首帧预算的默认值（局域网口径）。真实 WAN 上的 4K HDR 起播要几秒，所以
+/// `capture` 命令允许 `max_first_frame` 覆盖它。
+pub(crate) const DEFAULT_MAX_FIRST_FRAME: Duration = Duration::from_millis(1500);
+
+/// 一次捕获的参数。
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Policy {
+    /// 首帧之后要播放多少秒。
+    pub(crate) seconds: f64,
+    /// 首帧预算。
+    pub(crate) max_first_frame: Duration,
+}
+
+impl Policy {
+    /// 由命令参数构造；非法秒数回落到 5 秒（与旧 `--seconds` 一致）。
+    pub(crate) fn new(seconds: f64) -> Self {
+        Self {
+            seconds: if seconds.is_finite() && seconds > 0.0 {
+                seconds
+            } else {
+                5.0
+            },
+            max_first_frame: DEFAULT_MAX_FIRST_FRAME,
+        }
+    }
+}
+
+/// 回读那一拍的全部实测值（判定输入）。
+#[derive(Clone, Debug)]
+pub(crate) struct Sample {
+    /// 当前媒体位置。
+    pub(crate) position: Duration,
+    /// 元数据时长（`None` = 未知）。
+    pub(crate) duration: Option<Duration>,
+    /// 首帧耗时（从 open 到第一帧）。
+    pub(crate) first_frame: Option<Duration>,
+    /// 首帧以来媒体位置的推进量。
+    pub(crate) advance: Duration,
+    /// 首帧以来的墙钟时间。
+    pub(crate) wall: Duration,
+    /// 渲染进窗口纹理的帧数。
+    pub(crate) frames: u64,
+    /// mpv 累计丢帧。
+    pub(crate) dropped: u64,
+    /// `hwdec-current`（读不到时是 `"no"`）。
+    pub(crate) hwdec: String,
+    /// 回读到的窗口像素统计。
+    pub(crate) stats: PixelStats,
+    /// 窗口物理尺寸。
+    pub(crate) window: (u32, u32),
+}
+
+/// 一次捕获的结论。
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Outcome {
+    /// 首帧耗时（秒；`-1` = 未知）。
+    pub(crate) first_frame_s: f64,
+    /// 渲染进纹理的帧数。
+    pub(crate) frames: u64,
+    /// mpv 报告的累计丢帧。
+    pub(crate) dropped: u64,
+    /// `hwdec-current`。
+    pub(crate) hwdec: String,
+    /// 媒体位置推进（秒）。
+    pub(crate) advance_s: f64,
+    /// 首帧之后实际经过的墙钟时间（秒）。
+    pub(crate) wall_s: f64,
+    /// 捕获画面平均亮度。
+    pub(crate) mean_luma: f64,
+    /// 捕获画面亮度方差。
+    pub(crate) variance: f64,
+    /// 窗口尺寸（物理像素）。
+    pub(crate) window: (u32, u32),
+    /// 是否播到了素材结尾（"推进不足"在这种情况下不算失败）。
+    pub(crate) reached_end: bool,
+    /// 未达标的指标（空 = 通过）。
+    pub(crate) failures: Vec<String>,
+}
+
+impl Outcome {
+    /// 是否通过全部验收。
+    pub(crate) fn passed(&self) -> bool {
+        self.failures.is_empty()
+    }
+
+    /// 调试通道的结构化结果（不包含 `path` / 指标本体：调用方把它们并进去）。
+    pub(crate) fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "passed": self.passed(),
+            "failures": self.failures,
+            "first_frame_s": self.first_frame_s,
+            "advance_s": self.advance_s,
+            "wall_s": self.wall_s,
+            "reached_end": self.reached_end,
+            "frames": self.frames,
+            "dropped": self.dropped,
+            "hwdec": self.hwdec,
+            "mean_luma": self.mean_luma,
+            "variance": self.variance,
+            "window": [self.window.0, self.window.1],
+        })
+    }
+}
+
+/// 按旧工具的阈值判定一次捕获。
+pub(crate) fn judge(policy: &Policy, sample: &Sample) -> Outcome {
+    let mut failures = Vec::new();
+    let first_frame_s = sample
+        .first_frame
+        .map(|value| value.as_secs_f64())
+        .unwrap_or(-1.0);
+    let budget = policy.max_first_frame.as_secs_f64();
+    if !(0.0..budget).contains(&first_frame_s) {
+        failures.push(format!(
+            "首帧耗时 {first_frame_s:.3}s ≥ {budget:.2}s 或未知"
+        ));
+    }
+    let advance_s = sample.advance.as_secs_f64();
+    // 起播那段本来就不可能推进：WAN 上 4K HDR 首帧要几秒。所以按"首帧之后还剩多少
+    // 时间"来要求，再留 10% 给缓冲抖动。
+    let playable_s = (policy.seconds - first_frame_s.max(0.0)).max(0.0);
+    let required = playable_s * 0.9;
+    // 播到结尾就算通过：`keep-open=yes` 会把最后一帧停在 EOF，位置不再推进。
+    let reached_end = sample
+        .duration
+        .is_some_and(|total| !total.is_zero() && sample.position + Duration::from_secs(1) >= total);
+    if !reached_end && advance_s < required {
+        failures.push(format!(
+            "位置只推进了 {advance_s:.2}s（要求 ≥ {required:.2}s）"
+        ));
+    }
+    if !sample.hwdec.eq_ignore_ascii_case("vaapi") {
+        failures.push(format!("hwdec-current={}（要求 vaapi）", sample.hwdec));
+    }
+    if !sample.stats.looks_like_video() {
+        failures.push(format!(
+            "捕获画面全黑或接近全黑（均值 {:.1}，方差 {:.0}）",
+            sample.stats.mean_luma, sample.stats.variance
+        ));
+    }
+    if sample.dropped > 5 {
+        failures.push(format!("丢帧 {} 帧（要求 ≤ 5）", sample.dropped));
+    }
+    Outcome {
+        first_frame_s,
+        frames: sample.frames,
+        dropped: sample.dropped,
+        hwdec: sample.hwdec.clone(),
+        advance_s,
+        wall_s: sample.wall.as_secs_f64(),
+        mean_luma: sample.stats.mean_luma,
+        variance: sample.stats.variance,
+        window: sample.window,
+        reached_end,
+        failures,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn video_stats() -> PixelStats {
+        PixelStats {
+            mean_luma: 100.0,
+            variance: 900.0,
+        }
+    }
+
+    fn sample() -> Sample {
+        Sample {
+            position: Duration::from_secs(15),
+            duration: Some(Duration::from_secs(60)),
+            first_frame: Some(Duration::from_millis(700)),
+            advance: Duration::from_secs(5),
+            wall: Duration::from_secs(5),
+            frames: 300,
+            dropped: 0,
+            hwdec: "vaapi".to_owned(),
+            stats: video_stats(),
+            window: (1280, 800),
+        }
+    }
+
+    #[test]
+    fn happy_path_passes() {
+        let outcome = judge(&Policy::new(5.0), &sample());
+        assert!(outcome.passed(), "{:?}", outcome.failures);
+        assert!((outcome.advance_s - 5.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn every_metric_can_fail() {
+        let mut sample = sample();
+        sample.position = Duration::from_millis(11_000);
+        sample.advance = Duration::from_secs(0);
+        sample.frames = 30;
+        sample.dropped = 40;
+        sample.hwdec = "no".to_owned();
+        sample.first_frame = Some(Duration::from_secs(2));
+        sample.duration = None;
+        sample.stats = PixelStats::default();
+        let outcome = judge(&Policy::new(5.0), &sample);
+        assert!(!outcome.passed());
+        let text = outcome.failures.join("；");
+        for expected in ["首帧", "位置", "hwdec", "全黑", "丢帧"] {
+            assert!(text.contains(expected), "缺少 {expected}：{text}");
+        }
+        assert_eq!(outcome.first_frame_s, 2.0);
+    }
+
+    /// 位置停在片尾（`keep-open`）不能再判失败——这是旧工具误判过的场景。
+    #[test]
+    fn stopping_at_the_end_of_media_passes_the_advance_check() {
+        let mut sample = sample();
+        // 请求 660s，素材只有 400s：位置停在 400s，推进远远不够。
+        sample.duration = Some(Duration::from_secs(400));
+        sample.position = Duration::from_secs(400);
+        sample.advance = Duration::from_secs(120);
+        sample.wall = Duration::from_secs(120);
+        let outcome = judge(&Policy::new(660.0), &sample);
+        assert!(outcome.reached_end);
+        assert!(outcome.passed(), "{:?}", outcome.failures);
+    }
+
+    #[test]
+    fn seconds_must_be_positive() {
+        assert_eq!(Policy::new(-1.0).seconds, 5.0, "非法秒数回落到 5 秒");
+        assert_eq!(Policy::new(2.5).seconds, 2.5);
+        assert_eq!(Policy::new(f64::NAN).seconds, 5.0);
+    }
+}

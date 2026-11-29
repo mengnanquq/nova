@@ -51,10 +51,12 @@
 pub mod args;
 pub mod connect;
 mod debug;
+mod debug_data;
 pub mod env;
 pub mod error;
 pub mod images;
 pub mod local;
+pub mod logging;
 pub mod player;
 pub mod refresh;
 pub mod scrape;

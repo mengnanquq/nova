@@ -167,8 +167,9 @@ Jellyfin `UserDataManager.UpdatePlayState` 有三道闸门，任何一条不满�
 
 播放验收曾经有一个一次性工具（`--play --capture`）按"位置推进量"判定是否通过，碰上 `keep-open`
 停在 EOF 会误判（实测：660s 的请求碰上 400s 素材，位置停在 400s，被报成"未通过"）。
-**这个工具已随启动参数一起移除**：现行判定不看推进量，而是用调试通道读播放页即时状态
-（`view.player` 的 `playing` / `position_ms` / `ended` / `error`）再自截一张图，见 `docs/testing.md`。
+启动参数删掉后它先退化成"读 `view.player` 再自截"，现在**判定回到了调试通道**：
+`{"cmd":"capture","seconds":N}` 保留原阈值，并把"播到素材结尾算通过"这条修好的判定一起带回来
+（回包 `reached_end:true`）。`{"cmd":"metrics"}` 随时可查同一批指标，见 `docs/debugging.md` §1.1。
 
 ### 阶段 4 已确认的事实（省得重踩）
 

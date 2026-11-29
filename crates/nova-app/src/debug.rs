@@ -31,6 +31,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::sync::mpsc;
+use std::time::Duration;
 
 /// 一条调试命令。
 ///
@@ -124,8 +125,86 @@ pub(crate) enum Command {
     Sweep,
     /// 只返回"点击后状态没有任何变化"的目标（`sweep` 的过滤版）。
     Dead,
+    /// 直接起播一个条目（不需要先 open 再按 Enter）。
+    ///
+    /// 剧集按详情页 hero 的规则解析成"下一集"（见 `debug_data::resolve_play_target`）；
+    /// 季 / 文件夹报错，不做猜测。
+    Play {
+        /// 条目 id（电影 / 单集；剧集会选一集）。
+        item: String,
+        /// 指定版本（播放源 id）；缺省用当前详情页选中的版本 / 第一个。
+        source: Option<String>,
+        /// 指定起播位置（毫秒）；缺省按续播点 / 重播规则。
+        resume: Option<Duration>,
+    },
+    /// 当前播放会话的量化指标（没有会话时返回明确的空态）。
+    Metrics,
+    /// 播 `seconds` 秒后回读窗口并判定"通过 / 不通过"（原 `--play --capture`）。
+    Capture {
+        /// 首帧之后播放多少秒。
+        seconds: f64,
+        /// 可选：把窗口像素存成 PNG。
+        path: Option<PathBuf>,
+        /// 可选：首帧预算（秒），缺省 1.5s（局域网口径）。
+        max_first_frame: Option<f64>,
+    },
+    /// 已保存的服务器（id / 名称 / 类型 / host / 认证状态 / 当前是哪台）。
+    Servers,
+    /// 运行时切换服务器（换会话、重建首页并刷新，同时记下“上次使用”）。
+    Server {
+        /// 服务器 id（见 `servers`）。
+        id: String,
+    },
+    /// 缓存里的媒体库列表。
+    Libraries,
+    /// 缓存里某个父项的条目。
+    Items {
+        /// 父项 id（媒体库 / 剧集 / 季）。
+        parent: String,
+        /// 最多返回多少条（缺省 200）。
+        limit: Option<u32>,
+        /// 可选：按标题过滤（本地缓存）。
+        search: Option<String>,
+    },
+    /// 一条条目的详情；`remote` 为真时向服务端只读一次。
+    Info {
+        /// 条目 id。
+        item: String,
+        /// 是否向服务端读一次（**只读**，不写缓存、不上报进度）。
+        remote: bool,
+    },
+    /// 手动触发一次刷新。
+    Refresh {
+        /// `home`（只刷媒体库列表 + 继续观看顺序）或 `full`（整库分页同步）。
+        scope: RefreshScope,
+        /// 即使当前状态不是“已连接”也真的发一次请求（横幅「重试」的等价物）。
+        force: bool,
+    },
+    /// 只在内存里开关"不联网"（响应用户主动动作之前的状态）。
+    Offline {
+        /// 是否强制离线。
+        enable: bool,
+    },
+    /// 运行时调整日志过滤（tracing reload）。
+    Log {
+        /// 级别：trace / debug / info / warn / error / off。
+        level: String,
+        /// 可选：只对某个 target 设级别（如 `nova_playback_mpv`）。
+        target: Option<String>,
+    },
+    /// 最近一次切库 / 开详情 / 搜索 / 刷新的耗时。
+    Timings,
     /// 退出进程。
     Quit,
+}
+
+/// `refresh` 的范围。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RefreshScope {
+    /// 只刷媒体库列表与「继续观看」顺序：改首页时最快看到服务端变化。
+    Home,
+    /// 整库分页同步 + 清理（与界面后台刷新同一条路径）。
+    Full,
 }
 
 impl Command {
@@ -144,6 +223,156 @@ impl Command {
             | Self::Type { target, .. } => target.is_some(),
             _ => false,
         }
+    }
+
+    /// 调试线程等回包的时长（`capture` / `refresh` / `info remote` 是异步回包）。
+    ///
+    /// 默认 10s 与界面动作一致；长的异步命令按自己的最坏耗时放宽，否则脚本会拿到
+    /// "命令执行超时"而后台其实还在跑。
+    pub(crate) fn reply_timeout(&self) -> Duration {
+        match self {
+            Self::Capture { seconds, .. } => Duration::from_secs_f64(seconds.max(0.0) + 30.0),
+            Self::Refresh {
+                scope: RefreshScope::Full,
+                ..
+            } => Duration::from_secs(600),
+            Self::Refresh { .. } => Duration::from_secs(120),
+            Self::Info { remote: true, .. } => Duration::from_secs(60),
+            _ => Duration::from_secs(10),
+        }
+    }
+
+    /// 命令名（测试与错误回包用）。
+    #[cfg(test)]
+    pub(crate) const fn name(&self) -> &'static str {
+        match self {
+            Self::View => "view",
+            Self::Route { .. } => "route",
+            Self::Open { .. } => "open",
+            Self::Tab { .. } => "tab",
+            Self::Search { .. } => "search",
+            Self::Scrape { .. } => "scrape",
+            Self::Resize { .. } => "resize",
+            Self::Screenshot { .. } => "screenshot",
+            Self::Targets => "targets",
+            Self::Click { .. } => "click",
+            Self::Hover { .. } => "hover",
+            Self::Scroll { .. } => "scroll",
+            Self::Key { .. } => "key",
+            Self::Type { .. } => "type",
+            Self::Wait { .. } => "wait",
+            Self::Sweep => "sweep",
+            Self::Dead => "dead",
+            Self::Play { .. } => "play",
+            Self::Metrics => "metrics",
+            Self::Capture { .. } => "capture",
+            Self::Servers => "servers",
+            Self::Server { .. } => "server",
+            Self::Libraries => "libraries",
+            Self::Items { .. } => "items",
+            Self::Info { .. } => "info",
+            Self::Refresh { .. } => "refresh",
+            Self::Offline { .. } => "offline",
+            Self::Log { .. } => "log",
+            Self::Timings => "timings",
+            Self::Quit => "quit",
+        }
+    }
+
+    /// 所有命令变体（安全测试遍历用）。
+    #[cfg(test)]
+    pub(crate) fn all_for_security_test() -> Vec<Self> {
+        vec![
+            Self::View,
+            Self::Route {
+                value: "detail".to_owned(),
+                item: Some("42".to_owned()),
+            },
+            Self::Open {
+                item: "42".to_owned(),
+            },
+            Self::Tab {
+                library: "lib".to_owned(),
+            },
+            Self::Search {
+                term: "沙丘".to_owned(),
+                page: true,
+            },
+            Self::Scrape { enable: true },
+            Self::Resize {
+                width: 800,
+                height: 600,
+            },
+            Self::Screenshot {
+                path: PathBuf::from("/tmp/x.png"),
+            },
+            Self::Targets,
+            Self::Click {
+                target: Some("library.sort".to_owned()),
+                x: None,
+                y: None,
+            },
+            Self::Hover {
+                target: None,
+                x: Some(1.0),
+                y: Some(2.0),
+            },
+            Self::Scroll {
+                target: None,
+                x: Some(1.0),
+                y: Some(2.0),
+                dx: 0.0,
+                dy: -360.0,
+            },
+            Self::Key {
+                key: "Enter".to_owned(),
+                ctrl: false,
+                shift: false,
+            },
+            Self::Type {
+                text: "沙丘".to_owned(),
+                target: None,
+            },
+            Self::Wait { ms: 100 },
+            Self::Sweep,
+            Self::Dead,
+            Self::Play {
+                item: "42".to_owned(),
+                source: Some("src".to_owned()),
+                resume: Some(Duration::from_millis(1000)),
+            },
+            Self::Metrics,
+            Self::Capture {
+                seconds: 5.0,
+                path: Some(PathBuf::from("/tmp/c.png")),
+                max_first_frame: None,
+            },
+            Self::Servers,
+            Self::Server {
+                id: "srv".to_owned(),
+            },
+            Self::Libraries,
+            Self::Items {
+                parent: "lib".to_owned(),
+                limit: Some(10),
+                search: Some("沙".to_owned()),
+            },
+            Self::Info {
+                item: "42".to_owned(),
+                remote: true,
+            },
+            Self::Refresh {
+                scope: RefreshScope::Full,
+                force: false,
+            },
+            Self::Offline { enable: true },
+            Self::Log {
+                level: "debug".to_owned(),
+                target: Some("nova_playback_mpv".to_owned()),
+            },
+            Self::Timings,
+            Self::Quit,
+        ]
     }
 
     /// 命令自身要求的等待时间（`wait` 用；其余命令不需要等）。
@@ -285,6 +514,94 @@ impl Command {
                     ms: ms.min(9_000.0) as u64,
                 })
             }
+            "play" => Ok(Self::Play {
+                item: text("item").ok_or_else(|| "play 需要 item".to_owned())?,
+                source: text("source").filter(|source| !source.is_empty()),
+                resume: match number("resume") {
+                    Some(ms) if ms >= 0.0 && ms.is_finite() => {
+                        Some(Duration::from_millis(ms as u64))
+                    }
+                    Some(_) => return Err("play 的 resume 必须是非负毫秒数".to_owned()),
+                    None => None,
+                },
+            }),
+            "metrics" => Ok(Self::Metrics),
+            "capture" => {
+                let seconds = number("seconds").unwrap_or(5.0);
+                if !seconds.is_finite() || seconds <= 0.0 {
+                    return Err("capture 的 seconds 必须是正数（单位：秒）".to_owned());
+                }
+                // 上限与调试线程的等回包上限配套：太长的请求不如分几次查 `metrics`。
+                if seconds > 300.0 {
+                    return Err("capture 的 seconds 上限是 300".to_owned());
+                }
+                let max_first_frame = number("max_first_frame");
+                if let Some(budget) = max_first_frame
+                    && (!budget.is_finite() || budget <= 0.0)
+                {
+                    return Err("capture 的 max_first_frame 必须是正数（单位：秒）".to_owned());
+                }
+                Ok(Self::Capture {
+                    seconds,
+                    path: text("path").map(PathBuf::from),
+                    max_first_frame,
+                })
+            }
+            "servers" => Ok(Self::Servers),
+            "server" => Ok(Self::Server {
+                id: text("id").ok_or_else(|| "server 需要 id".to_owned())?,
+            }),
+            "libraries" => Ok(Self::Libraries),
+            "items" => Ok(Self::Items {
+                parent: text("parent").ok_or_else(|| "items 需要 parent".to_owned())?,
+                limit: number("limit").map(|limit| limit.max(0.0) as u32),
+                search: text("search"),
+            }),
+            "info" => Ok(Self::Info {
+                item: text("item").ok_or_else(|| "info 需要 item".to_owned())?,
+                remote: value
+                    .get("remote")
+                    .and_then(|remote| remote.as_bool())
+                    .unwrap_or(false),
+            }),
+            "refresh" => {
+                let scope = match text("scope").as_deref() {
+                    None | Some("full") => RefreshScope::Full,
+                    Some("home") => RefreshScope::Home,
+                    Some(other) => {
+                        return Err(format!(
+                            "refresh 的 scope 只能是 home / full，收到 `{other}`"
+                        ));
+                    }
+                };
+                let force = value
+                    .get("force")
+                    .and_then(|force| force.as_bool())
+                    .unwrap_or(false);
+                Ok(Self::Refresh { scope, force })
+            }
+            "offline" => Ok(Self::Offline {
+                enable: value
+                    .get("enable")
+                    .and_then(|enable| enable.as_bool())
+                    .ok_or_else(|| "offline 需要 enable（true / false）".to_owned())?,
+            }),
+            "log" => {
+                let level = text("level").ok_or_else(|| "log 需要 level".to_owned())?;
+                if !matches!(
+                    level.as_str(),
+                    "trace" | "debug" | "info" | "warn" | "error" | "off"
+                ) {
+                    return Err(format!(
+                        "log 的 level 只能是 trace / debug / info / warn / error / off，收到 `{level}`"
+                    ));
+                }
+                Ok(Self::Log {
+                    level,
+                    target: text("target").filter(|target| !target.is_empty()),
+                })
+            }
+            "timings" => Ok(Self::Timings),
             "sweep" => Ok(Self::Sweep),
             "dead" => Ok(Self::Dead),
             "quit" => Ok(Self::Quit),
@@ -336,6 +653,8 @@ fn handle(stream: UnixStream, jobs: mpsc::Sender<Job>) {
             Ok(command) => run(command, &jobs),
             Err(error) => serde_json::json!({ "ok": false, "error": error }),
         };
+        // 所有回包统一脱敏（包括解析错误）。
+        let reply = sanitize(reply);
         if writeln!(writer, "{reply}").is_err() {
             break;
         }
@@ -346,15 +665,109 @@ fn handle(stream: UnixStream, jobs: mpsc::Sender<Job>) {
     }
 }
 
+/// 回包脱敏：**任何命令的输出都要过这一层**（`handle` 写回前统一调用）。
+///
+/// 两条规则，宁可把一段文案整句删掉也不让令牌漏出去：
+/// 1. URL 只留 scheme + host + path，query / fragment / userinfo 换成 `<已脱敏>`
+///    （播放直链的令牌就在 query 里）；
+/// 2. 文本里仍然出现令牌标记（`api_key=` / `X-Emby-Token` / `AccessToken` /
+///    `token=` / `Bearer`）时，整串换成 `<已脱敏>`——预期之外的错误文案也不能泄漏。
+///
+/// 对象键名与结构不动：脚本靠字段名读结果；只改字符串值。
+pub(crate) fn sanitize(value: serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::String(text) => serde_json::Value::String(scrub_text(&text)),
+        serde_json::Value::Array(items) => {
+            serde_json::Value::Array(items.into_iter().map(sanitize).collect())
+        }
+        serde_json::Value::Object(map) => serde_json::Value::Object(
+            map.into_iter()
+                .map(|(key, value)| (key, sanitize(value)))
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
+/// 令牌标记：出现任意一个就把整串替换掉。
+const SECRET_MARKERS: [&str; 5] = [
+    "api_key=",
+    "x-emby-token",
+    "accesstoken",
+    "token=",
+    "bearer ",
+];
+
+fn scrub_text(text: &str) -> String {
+    let scrubbed = scrub_urls(text);
+    let lowered = scrubbed.to_lowercase();
+    if SECRET_MARKERS.iter().any(|marker| lowered.contains(marker)) {
+        return "<已脱敏>".to_owned();
+    }
+    scrubbed
+}
+
+/// 把文本里每个 URL 的 query / fragment / userinfo 换成 `<已脱敏>`。
+fn scrub_urls(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    loop {
+        let Some(start) = find_url_start(rest) else {
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(&rest[..start]);
+        let tail = &rest[start..];
+        let end = tail
+            .char_indices()
+            .find(|(_, ch)| ch.is_whitespace() || matches!(ch, '"' | '\'' | ')' | ']' | '}'))
+            .map(|(index, _)| index)
+            .unwrap_or(tail.len());
+        out.push_str(&scrub_one_url(&tail[..end]));
+        rest = &tail[end..];
+    }
+    out
+}
+
+fn find_url_start(text: &str) -> Option<usize> {
+    [text.find("https://"), text.find("http://")]
+        .into_iter()
+        .flatten()
+        .min()
+}
+
+fn scrub_one_url(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.to_owned();
+    };
+    // userinfo（`user:pass@`）也不能留：只在 `@` 之前没有 `/` 时才算 userinfo。
+    let rest = match rest.split_once('@') {
+        Some((userinfo, after)) if !userinfo.contains('/') => after,
+        _ => rest,
+    };
+    let path_end = rest.find(['?', '#']);
+    let path = &rest[..path_end.unwrap_or(rest.len())];
+    if path_end.is_some() {
+        format!("{scheme}://{path}?<已脱敏>")
+    } else {
+        format!("{scheme}://{path}")
+    }
+}
+
 /// 把命令交给 UI 线程执行，并等结果。
 fn run(command: Command, jobs: &mpsc::Sender<Job>) -> serde_json::Value {
     let (tx, rx) = mpsc::channel();
-    if jobs.send((command, tx)).is_err() {
+    if jobs.send((command.clone(), tx)).is_err() {
         return serde_json::json!({ "ok": false, "error": "界面已关闭" });
     }
-    match rx.recv_timeout(std::time::Duration::from_secs(10)) {
+    let timeout = command.reply_timeout();
+    match rx.recv_timeout(timeout) {
         Ok(reply) => reply,
-        Err(_) => serde_json::json!({ "ok": false, "error": "命令执行超时" }),
+        Err(_) => serde_json::json!({
+            "ok": false,
+            "error": "命令执行超时",
+            "timeout_s": timeout.as_secs(),
+        }),
     }
 }
 
@@ -638,6 +1051,178 @@ mod tests {
             Command::parse(r#"{"cmd":"scrape"}"#)
                 .unwrap_err()
                 .contains("enable")
+        );
+    }
+
+    #[test]
+    fn parses_the_new_debug_commands() {
+        assert_eq!(
+            Command::parse(r#"{"cmd":"play","item":"42"}"#),
+            Ok(Command::Play {
+                item: "42".to_owned(),
+                source: None,
+                resume: None,
+            })
+        );
+        assert_eq!(
+            Command::parse(r#"{"cmd":"play","item":"42","source":"src","resume":1500}"#),
+            Ok(Command::Play {
+                item: "42".to_owned(),
+                source: Some("src".to_owned()),
+                resume: Some(Duration::from_millis(1500)),
+            })
+        );
+        assert!(Command::parse(r#"{"cmd":"play"}"#).is_err());
+        assert!(Command::parse(r#"{"cmd":"play","item":"1","resume":-1}"#).is_err());
+        assert_eq!(Command::parse(r#"{"cmd":"metrics"}"#), Ok(Command::Metrics));
+        assert_eq!(
+            Command::parse(r#"{"cmd":"capture","seconds":3.5,"path":"/tmp/c.png"}"#),
+            Ok(Command::Capture {
+                seconds: 3.5,
+                path: Some(PathBuf::from("/tmp/c.png")),
+                max_first_frame: None,
+            })
+        );
+        assert_eq!(
+            Command::parse(r#"{"cmd":"capture"}"#),
+            Ok(Command::Capture {
+                seconds: 5.0,
+                path: None,
+                max_first_frame: None,
+            })
+        );
+        assert!(Command::parse(r#"{"cmd":"capture","seconds":0}"#).is_err());
+        assert!(Command::parse(r#"{"cmd":"capture","seconds":301}"#).is_err());
+        assert_eq!(Command::parse(r#"{"cmd":"servers"}"#), Ok(Command::Servers));
+        assert_eq!(
+            Command::parse(r#"{"cmd":"server","id":"srv"}"#),
+            Ok(Command::Server {
+                id: "srv".to_owned()
+            })
+        );
+        assert!(Command::parse(r#"{"cmd":"server"}"#).is_err());
+        assert_eq!(
+            Command::parse(r#"{"cmd":"libraries"}"#),
+            Ok(Command::Libraries)
+        );
+        assert_eq!(
+            Command::parse(r#"{"cmd":"items","parent":"lib","limit":20,"search":"沙"}"#),
+            Ok(Command::Items {
+                parent: "lib".to_owned(),
+                limit: Some(20),
+                search: Some("沙".to_owned()),
+            })
+        );
+        assert!(Command::parse(r#"{"cmd":"items"}"#).is_err());
+        assert_eq!(
+            Command::parse(r#"{"cmd":"info","item":"42","remote":true}"#),
+            Ok(Command::Info {
+                item: "42".to_owned(),
+                remote: true,
+            })
+        );
+        assert_eq!(
+            Command::parse(r#"{"cmd":"info","item":"42"}"#),
+            Ok(Command::Info {
+                item: "42".to_owned(),
+                remote: false,
+            })
+        );
+        assert_eq!(
+            Command::parse(r#"{"cmd":"refresh","scope":"home"}"#),
+            Ok(Command::Refresh {
+                scope: RefreshScope::Home,
+                force: false,
+            })
+        );
+        assert_eq!(
+            Command::parse(r#"{"cmd":"refresh"}"#),
+            Ok(Command::Refresh {
+                scope: RefreshScope::Full,
+                force: false,
+            })
+        );
+        assert_eq!(
+            Command::parse(r#"{"cmd":"refresh","scope":"full","force":true}"#),
+            Ok(Command::Refresh {
+                scope: RefreshScope::Full,
+                force: true,
+            })
+        );
+        assert!(Command::parse(r#"{"cmd":"refresh","scope":"all"}"#).is_err());
+        assert_eq!(
+            Command::parse(r#"{"cmd":"offline","enable":true}"#),
+            Ok(Command::Offline { enable: true })
+        );
+        assert!(Command::parse(r#"{"cmd":"offline"}"#).is_err());
+        assert_eq!(
+            Command::parse(r#"{"cmd":"log","level":"debug","target":"nova_playback_mpv"}"#),
+            Ok(Command::Log {
+                level: "debug".to_owned(),
+                target: Some("nova_playback_mpv".to_owned()),
+            })
+        );
+        assert!(Command::parse(r#"{"cmd":"log","level":"loud"}"#).is_err());
+        assert_eq!(Command::parse(r#"{"cmd":"timings"}"#), Ok(Command::Timings));
+    }
+
+    /// 安全回归：**每一条命令**的回包都经过脱敏，输出里不出现令牌标记。
+    ///
+    /// 现实里的泄漏路径是"某个字段顺手带上了服务端地址 / 直链"——所以这里给每条
+    /// 命令喂一份最坏情况的回包（URL 带 `api_key`、头里带 `X-Emby-Token`、
+    /// 错误文案里带 `token=`），断言整份输出里一个标记都不剩。
+    #[test]
+    fn every_command_reply_is_redacted() {
+        const MARKERS: [&str; 4] = ["api_key=", "X-Emby-Token", "AccessToken", "token="];
+        for command in Command::all_for_security_test() {
+            let reply = serde_json::json!({
+                "ok": true,
+                "command": command.name(),
+                "host": "https://link00.okemby.org:8443/emby",
+                "url": "https://h/videos/1/stream?api_key=SECRET&X-Emby-Token=SECRET",
+                "playlist": "http://u:pass@h:8096/v/2?token=SECRET",
+                "error": "请求失败：AccessToken=SECRET；X-Emby-Token: SECRET",
+                "nested": { "headers": ["Authorization: Bearer SECRET"] },
+            });
+            let clean = sanitize(reply).to_string();
+            for marker in MARKERS {
+                assert!(
+                    !clean.to_lowercase().contains(&marker.to_lowercase()),
+                    "{} 的回包泄漏了 `{marker}`：{clean}",
+                    command.name()
+                );
+            }
+            assert!(
+                !clean.contains("SECRET"),
+                "{} 泄漏了令牌：{clean}",
+                command.name()
+            );
+            // 结构不能动：脚本靠字段名读结果。
+            let parsed: serde_json::Value = serde_json::from_str(&clean).expect("仍是 JSON");
+            assert_eq!(parsed["command"], serde_json::json!(command.name()));
+        }
+    }
+
+    #[test]
+    fn sanitize_keeps_plain_urls_and_redacts_queries() {
+        assert_eq!(scrub_text("http://h:8096/emby"), "http://h:8096/emby");
+        assert_eq!(
+            scrub_text("http://h:8096/v/1?api_key=x"),
+            "http://h:8096/v/1?<已脱敏>",
+            "URL 的 query 换掉，令牌不再出现"
+        );
+        assert_eq!(
+            scrub_text("请求失败：X-Emby-Token 无效"),
+            "<已脱敏>",
+            "非 URL 文本里出现令牌标记时整句删除"
+        );
+        assert_eq!(
+            scrub_text("https://h:8443/v/1?static=true"),
+            "https://h:8443/v/1?<已脱敏>"
+        );
+        assert_eq!(
+            scrub_text("见 https://h/v?token=a 与 http://h:8096/emby"),
+            "见 https://h/v?<已脱敏> 与 http://h:8096/emby"
         );
     }
 }

@@ -72,6 +72,39 @@ impl Stream for EventStream {
 
 impl Unpin for EventStream {}
 
+/// 运行期量化指标（调试通道 `metrics` / `capture` 用；不是 `EngineDiagnostics`）。
+///
+/// `EngineDiagnostics` 是"起播期硬解 / 解码器"的稳定描述，随 `nova-playback` 的
+/// trait 走；这里放的是随播放推进变化、只有 libmpv 才能读到的值（丢帧、缓冲、
+/// 音视频编码、首帧耗时）。界面不读它，只有调试通道把整份原样打进 JSON。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct EngineMetrics {
+    /// 请求的硬解模式。
+    pub requested_hwdec: Option<String>,
+    /// 实际生效的硬解模式（`hwdec-current`）。
+    pub active_hwdec: Option<String>,
+    /// 视频编码（`video-codec`，如 `hevc (Main 10)`）。
+    pub video_codec: Option<String>,
+    /// 音频编码（`audio-codec`，如 `aac (LC)`）。
+    pub audio_codec: Option<String>,
+    /// 视频尺寸（`video-params/w` × `h`）。
+    pub video_size: Option<(u32, u32)>,
+    /// `frame-drop-count`：显示侧丢帧。
+    pub frame_drop_count: u64,
+    /// `decoder-frame-drop-count`：解码器侧丢帧。
+    pub decoder_frame_drop_count: u64,
+    /// `paused-for-cache`。
+    pub paused_for_cache: bool,
+    /// `demuxer-cache-duration`（秒）。
+    pub demuxer_cache_duration: Option<f64>,
+    /// 引擎自己判定的缓冲态（`pause` / `core-idle` / 缓存不足的综合结论）。
+    pub buffering: bool,
+    /// 首帧耗时（`open` 被接受到第一帧渲染进纹理）。
+    pub first_frame_latency: Option<Duration>,
+    /// 首帧距离现在多久（`None` = 还没出画）。渲染帧率 = 帧数 / 这个值。
+    pub first_frame_age: Option<Duration>,
+}
+
 /// libmpv 播放引擎。
 ///
 /// 生命周期：`new` → `attach_gl`（GL 上下文 current）→ `open` → 每帧 `render` →
@@ -370,6 +403,32 @@ impl MpvEngine {
     /// 本次打开以来 mpv 报告的累计丢帧数。
     pub fn dropped_frames(&self) -> u64 {
         self.lock_shared().dropped_frames
+    }
+
+    /// 运行期量化指标快照（调试通道 `metrics` / `capture` 用）。
+    ///
+    /// 一次锁里取完整份：调用的间隔里 mpv 还在推进，分成几次读会得到互相矛盾的组合
+    /// （例如"首帧已到、丢帧还是 0、编码还没枚举到"）。
+    pub fn metrics(&self) -> EngineMetrics {
+        let shared = self.lock_shared();
+        let first_frame_latency = shared
+            .first_frame_at
+            .map(|first| first.saturating_duration_since(shared.opened_at));
+        let first_frame_age = shared.first_frame_at.map(|first| first.elapsed());
+        EngineMetrics {
+            requested_hwdec: shared.diagnostics.requested_hwdec.clone(),
+            active_hwdec: shared.diagnostics.active_hwdec.clone(),
+            video_codec: shared.diagnostics.video_decoder.clone(),
+            audio_codec: shared.audio_codec.clone(),
+            video_size: shared.video_size,
+            frame_drop_count: shared.dropped_frames,
+            decoder_frame_drop_count: shared.decoder_dropped_frames,
+            paused_for_cache: shared.paused_for_cache,
+            demuxer_cache_duration: shared.cache_duration,
+            buffering: shared.buffering,
+            first_frame_latency,
+            first_frame_age,
+        }
     }
 
     /// mpv 是否已经到达片尾（`eof-reached` 属性，**实时**播放状态）。

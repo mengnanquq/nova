@@ -67,6 +67,11 @@ pub struct Local {
     pub server: Mutex<Option<StoredServer>>,
     /// 当前会话的 provider；未登录/地址不合规时为 `None`。
     pub provider: Mutex<Option<Arc<Provider>>>,
+    /// 调试通道强制离线时被替换掉的状态（`{"cmd":"offline","enable":true}`）。
+    ///
+    /// **只写内存**（同 `scrape` 的调试覆盖）：关掉时把原状态放回去，进程退出即恢复。
+    /// 发布构建里命令直接报错，这个槽永远是空的。
+    offline_saved: Mutex<Option<Status>>,
     status: Mutex<Status>,
     /// 状态变化回调（窗口模式用它把新状态投给界面）。
     status_listener: Mutex<Option<StatusListener>>,
@@ -232,6 +237,7 @@ impl Local {
             preferences,
             server: Mutex::new(server),
             provider: Mutex::new(provider),
+            offline_saved: Mutex::new(None),
             status: Mutex::new(status),
             status_listener: Mutex::new(None),
             libraries: Mutex::new(libraries),
@@ -1359,6 +1365,56 @@ impl Local {
         Ok(())
     }
 
+    /// 丢掉与「当前这台服务器」绑定的内存缓存：hero 下一集、服务端 `NextUp` 结论、
+    /// 调试通道的强制离线槽。
+    ///
+    /// [`Local::switch_server`] 只管会话（provider / status / 媒体库），不做清理：
+    /// 缓存留着的话，首页 hero 会拿旧服务器的 NextUp 结论去拼新服务器的条目。切
+    /// 服务器的调用方**在 `switch_server` 之后**调它（见 `Shell::debug_switch_server`）。
+    pub fn forget_home_caches(&self) {
+        *lock(&self.hero_play) = None;
+        lock(&self.next_up).clear();
+        self.next_up_generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        *lock(&self.offline_saved) = None;
+    }
+
+    /// 调试通道强制离线：把连接状态换成"刷新失败"（它被当作离线，见
+    /// [`Status::is_connected`]），关掉时放回原来的状态。
+    ///
+    /// 返回是否真的变了。**只在内存里**：不写偏好、不写库。
+    #[cfg(debug_assertions)]
+    pub fn set_offline(&self, enable: bool) -> bool {
+        let saved = if enable {
+            let mut slot = lock(&self.offline_saved);
+            if slot.is_some() {
+                return false;
+            }
+            let previous = self.status();
+            *slot = Some(previous);
+            None
+        } else {
+            lock(&self.offline_saved).take()
+        };
+        if enable {
+            self.set_status(Status::RefreshFailed {
+                message: "调试通道已强制离线（{\"cmd\":\"offline\",\"enable\":false} 恢复）"
+                    .to_owned(),
+            });
+            true
+        } else if let Some(previous) = saved {
+            self.set_status(previous);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 是否处于调试通道强制离线。
+    pub fn offline(&self) -> bool {
+        lock(&self.offline_saved).is_some()
+    }
+
     /// 标记会话过期并写回 SQLite，让下次启动直接显示“登录已过期”。
     pub fn mark_expired(&self) {
         let Some(server) = self.server() else {
@@ -1672,8 +1728,8 @@ mod tests {
         assert_eq!(server.as_ref().map(|s| s.info.id.as_str()), Some("b"));
     }
 
-    /// 两台服务器 + 上次使用记录 → 启动选中记录里的那台（回归：以前报
-    /// `AmbiguousServer`，用户在多台之间既不能切换也不能删）。
+    /// 两台服务器 + 上次使用记录 → 启动选中记录里的那台（回归：以前多台时报错、
+    /// 用户既不能切换也不能删）。
     #[test]
     fn boot_picks_the_last_used_server_among_several() {
         let dir = tempfile::tempdir().expect("临时目录");

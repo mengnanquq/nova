@@ -252,6 +252,17 @@ impl Handle {
         Some(out)
     }
 
+    /// 读浮点属性（`demuxer-cache-duration` 这类秒数）；读不到返回 `None`。
+    pub(crate) fn get_f64(&self, name: &str) -> Option<f64> {
+        let mut out: f64 = 0.0;
+        self.get_num(
+            name,
+            raw::mpv_format_MPV_FORMAT_DOUBLE,
+            &mut out as *mut f64 as *mut c_void,
+        )?;
+        Some(out)
+    }
+
     /// 观察一个属性；`id` 会作为事件的 `reply_userdata` 回来。
     pub(crate) fn observe(
         &self,

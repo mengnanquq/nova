@@ -5,8 +5,8 @@
 
 `nova-desktop` 的启动参数只有三个：`--debug-socket <path>`、`-h/--help`、`-V/--version`。
 **其余能力全部走调试通道**（本文档的命令表）：起窗口是默认行为，尺寸用 `resize`、
-页面用 `route` / `open` / `tab`、搜索用 `search`、自截用 `screenshot`、起播用
-`open` + `key Enter`；其它参数一律报错并打印 USAGE。
+页面用 `route` / `open` / `tab`、搜索用 `search`、自截用 `screenshot`、起播用 `play`
+（也可 `open` + `key Enter`）；其它参数一律报错并打印 USAGE。
 
 调试通道除了"切路由 + 自截"，还能**枚举界面上所有可点控件、按名字点击/悬停/输入**，
 并对整页做一次"交互扫描"找出"点了没反应"的按钮（真实事故：媒体库的「排序」按钮回调
@@ -54,6 +54,18 @@ printf '{"cmd":"view"}\n' | socat - UNIX-CONNECT:/tmp/nova.sock
 | `{"cmd":"wait","ms":400}` | 在 UI 线程上**不阻塞**地等一段时间（动画 / 异步加载结算）|
 | `{"cmd":"sweep"}` | 对当前页每个目标"悬停 → 点击"，记录状态摘要是否变化（行箭头另看点击计数，不点击清单直接跳过，见下文） |
 | `{"cmd":"dead"}` | `sweep` 的过滤版：只返回"点击后状态没有任何变化"的目标（行箭头同上）；带 `skipped` / `no_op` 标记的那几项**不算 dead，也不出现在 `results` 里** |
+| `{"cmd":"play","item":"<id>","source":"<可选>","resume":<可选毫秒>}` | 直接起播指定条目 / 版本 / 位置（剧集按 hero 规则选一集，见 §1.1） |
+| `{"cmd":"metrics"}` | 当前播放会话的量化指标（首帧耗时 / 推进量 / 编码 / 丢帧 / 缓冲 / 轨道 / 帧率 / 画面亮度方差）；没有会话时 `session:false` |
+| `{"cmd":"capture","seconds":5,"path":"<可选 png>"}` | 播够 N 秒后回读窗口，返回指标 + `passed` + `failures`（原 `--play --capture` 的判定与修好的 EOF 口径） |
+| `{"cmd":"servers"}` | 已保存的服务器（id / 名称 / 类型 / host / 认证状态 / 是否当前；不含令牌与 query） |
+| `{"cmd":"server","id":"<id>"}` | 运行时切到指定服务器（重建首页 + 刷新），并记下“上次使用”；启动时用哪台见 §1.1.4 |
+| `{"cmd":"libraries"}` | 缓存里的媒体库列表（只读本地，不联网） |
+| `{"cmd":"items","parent":"<id>","limit":N}` | 缓存里某个父项的子项（只读本地；`search` 可选） |
+| `{"cmd":"info","item":"<id>","remote":true}` | 条目详情（版本 / 轨道 / 续播点 / `resume_rank` / provider_ids / 日期 / 刮削字段）；`remote:true` 时向服务端**只读**一次，不写缓存、不上报 |
+| `{"cmd":"refresh","scope":"home"\|"full"}` | 手动刷新，返回结果与耗时（`home` = 媒体库列表 + 继续观看顺序，`full` = 整库分页同步 + 清理） |
+| `{"cmd":"offline","enable":true}` | 只在内存里强制离线 / 恢复（**release 构建不开放**，见 §1.1） |
+| `{"cmd":"log","level":"debug","target":"<可选>"}` | 运行时改日志过滤（tracing reload；返回实际生效的规则） |
+| `{"cmd":"timings"}` | 最近一次切库 / 开详情（缓存 / 联网）/ 搜索 / 刷新的耗时（`null` = 还没发生） |
 | `{"cmd":"quit"}` | 退出 |
 
 ### 目标清单长什么样
@@ -198,6 +210,289 @@ UI 属性）；`view.focus` 是 Rust 侧镜像，只在键盘移动 / 确认时�
 - 目标清单是界面**自己登记**的（`ui/models.slint` 的 `Target` / `TargetBus`），不是从截图
   或可访问性树里猜的——新增控件必须登记，否则 `crates/nova-ui/tests/interaction_targets.rs`
   会因为"有 `TouchArea` 没登记"而红灯。
+
+## 1.1 播放指标、服务器、数据查询、刷新（替代已删除的 CLI 与启动参数）
+
+删掉 `nova-cli` 与 `--play/--capture/--server/--refresh/--print-view` 之后，这些能力全部
+落回调试通道。命令的命名与 JSON 风格与上面一致（`{"cmd":"…"}`），回包一律经过
+**脱敏**（见 §1.1.7）。
+
+### 1.1.1 `play`：直接起播
+
+```bash
+printf '{"cmd":"play","item":"6489"}\n'                       | socat - UNIX-CONNECT:/tmp/nova.sock
+printf '{"cmd":"play","item":"6489","resume":90000}\n'       | socat - UNIX-CONNECT:/tmp/nova.sock
+printf '{"cmd":"play","item":"ep-1","source":"src-4k"}\n'    | socat - UNIX-CONNECT:/tmp/nova.sock
+```
+
+```json
+{"ok":true,"requested":"6489","item":"6489","source":null,"resume_ms":null,"note":null,"error":null}
+```
+
+- `item`：电影 / 单集 id 直接播；**剧集 id 会按详情页 hero 的同一规则选一集**（服务端
+  `NextUp` → 本地规则：续播点 → 第一个未看完 → 本季第 1 集），回包里的 `item` 是实际起播
+  的那一集，`note` 说明是怎么选的。旧 `--play` 把剧集 id 直接交给播放页，会得到一张没有
+  资源的“剧集卡”——这里按 GUI 规则解析，不再有那条路径。
+- 季 / 文件夹：`{"ok":false,"error":"季 … 不能直接播放：用剧集 id（自动选一集）或单集 id"}`。
+- `source`：指定版本（播放源 id）；不给我们沿用详情页里用户选中的版本 / 第一个。
+- `resume`：起播位置（毫秒）——显式位置，但仍经过离片尾阈值（与重试同一口径：
+  `min(runtime-离片尾阈值)` 以内就从头开始）。
+- 条目不在本地缓存时直接报错：先 `open` 一次让它落地，或 `refresh`。
+- 起播会切到播放页、建立播放会话并上报 `Started`（与点播放按钮完全同一条路径）。
+  **结果是异步的**：`ok:true` 只表示“起播已经开始”，取直链 / 出画的失败会落在
+  `view.player.error` / `metrics.error` 里（例如服务端 526 时先起播、随后进错误卡）。
+- **会真实出声**（旧 `--capture` 用 `ao=null` 静音）。要静音先
+  `{"cmd":"click","target":"player.mute"}` 再 `play`，或播后点它。
+
+### 1.1.2 `metrics`：量化指标
+
+```bash
+printf '{"cmd":"metrics"}\n' | socat - UNIX-CONNECT:/tmp/nova.sock
+```
+
+```json
+{"ok":true,"session":true,"item":"6489","source":"src-1","title":"沙丘",
+ "state":"Playing","playing":true,"paused":false,"buffering":false,"ended":false,
+ "error":null,"position_ms":12345,"duration_ms":9123000,"advance_ms":12000,
+ "first_frame_ms":412.3,"first_frame_at_ms":20100,
+ "hwdec_requested":"vaapi","hwdec_active":"vaapi",
+ "video_codec":"hevc (Main 10)","audio_codec":"eac3","width":3840,"height":2160,
+ "frame_drop_count":0,"decoder_frame_drop_count":0,
+ "paused_for_cache":false,"demuxer_cache_duration_s":42.1,"engine_buffering":false,
+ "rendered_frames":1200,"fps":59.8,
+ "audio_track":{"index":1,"label":"国语 · EAC3 5.1","detail":"6 声道"},
+ "subtitle_track":null,
+ "volume":1.0,"muted":false,"rate":1.0,
+ "frame":{"width":1920,"height":1080,"mean_luma":87.4,"variance":2130.6,"looks_like_video":true}}
+```
+
+- 每项来源：位置 / 时长 / 状态来自播放会话（与界面同一份）；编码 / 硬解 / 丢帧 / 缓冲来自
+  mpv（`EngineMetrics`）；`rendered_frames` / `fps` 是本进程把 mpv 纹理画进窗口的次数与
+  首帧以来的平均帧率；`frame` 是**当场 `glReadPixels` 回读**的亮度 / 方差
+  （`looks_like_video` = 均值 > 8 且方差 > 100，与原捕获判定同一阈值）。
+- 没有会话时是明确的空态，不是失败：
+  `{"ok":true,"session":false,"note":"没有播放会话：先用 {\"cmd\":\"play\",…} 起播"}`。
+- 无合成器 / 锁屏时回读会在 200ms 后改走 `take_snapshot()` 离屏渲染（与 `screenshot`
+  同一条兜底），所以只要窗口能渲染就还是拿得到 `frame`。
+- `capture` 判定里 `advance_ms` 是“首帧之后推进了多少”；`keep-open` 停在 EOF 时它是
+  最后一个可信信号。
+
+### 1.1.3 `capture`：播 N 秒后判定通过 / 不通过
+
+```bash
+printf '{"cmd":"play","item":"6489"}\n'                                   | socat - UNIX-CONNECT:/tmp/nova.sock
+printf '{"cmd":"capture","seconds":5,"path":"/tmp/player.png"}\n'        | socat - UNIX-CONNECT:/tmp/nova.sock
+```
+
+```json
+{"ok":true,"session":true,"…":"与 metrics 相同的指标字段…",
+ "frame":{"width":1920,"height":1080,"mean_luma":87.4,"variance":2130.6,"looks_like_video":true},
+ "capture":{"passed":true,"failures":[],"first_frame_s":0.412,"advance_s":4.9,
+            "wall_s":5.0,"reached_end":false,"frames":300,"dropped":0,
+            "hwdec":"vaapi","mean_luma":87.4,"variance":2130.6,"window":[1920,1080]},
+ "path":"/tmp/player.png"}
+```
+
+- `seconds`：**首帧之后**再播多少秒（1..300，默认 5）。命令按事件循环节拍轮询，不死睡；
+  回包**只有一条**，在播够秒数并回读窗口之后发出（脚本等这一行；超时是 `seconds + 30` 秒）。
+- 判定口径与原 `--play --capture` 相同：首帧 < 1.5s（`max_first_frame` 可覆盖）、位置推进
+  ≥ 首帧后可播时长的 90%、`hwdec-current=vaapi`、画面非全黑、丢帧 ≤ 5。
+- **播到素材结尾算通过**：`keep-open` 停在 EOF 时位置不再推进，这是必然现象而不是缺陷
+  （旧工具把“请求 660s、素材 400s”误判成未通过）。回包里 `reached_end:true` 说明走了这条。
+- `path` 可选：给就顺带把窗口像素写成 PNG（与 `screenshot` 同一套回读 / 离屏兜底）。
+- 与旧工具的区别：**不退出、不结束会话、不关窗口**。要用完就再发 `quit`；会话的退出进度
+  上报仍由 `player.back` / Esc / `quit` 触发，`capture` 自己不上报任何进度。
+- `metrics` / `capture` / `screenshot` 共用同一个回读槽：**同一时刻只允许一条取帧请求**，
+  撞上时回 `{"ok":false,"error":"…正在取帧…"}`。
+- 用 `socat` 一发一收时记得加 `-t`：`socat` 默认在标准输入 EOF 后只等 0.5s 就退出，
+  `capture` 的回包要等好几秒，否则连接先断了：
+  `printf '{"cmd":"capture","seconds":5}\n' | socat -t 60 - UNIX-CONNECT:/tmp/nova.sock`。
+
+### 1.1.4 服务器：`servers` / `server`
+
+```bash
+printf '{"cmd":"servers"}\n' | socat - UNIX-CONNECT:/tmp/nova.sock
+```
+
+```json
+{"ok":true,"count":2,"current":"srv-a","servers":[
+  {"id":"srv-a","name":"家里","kind":"Jellyfin","scheme":"https",
+   "host":"link00.okemby.org:8443","auth":"authorized","user_name":"nova",
+   "plaintext":false,"token_available":true,"current":true,"last_seen_at":1764400000},
+  {"id":"srv-b","name":"备用","kind":"Emby","scheme":"http","host":"192.168.1.9:8096",
+   "auth":"expired","user_name":"nova","plaintext":true,"token_available":false,
+   "current":false,"last_seen_at":1764300000}]}
+```
+
+- 地址只给 `scheme` + `host`（含端口）：**不带路径、query、令牌**。
+- `token_available` 只报凭证存储里有没有令牌，不回显键名或值；`auth` 是
+  `authorized` / `expired` / `unauthorized`。
+
+```bash
+printf '{"cmd":"server","id":"srv-b"}\n' | socat - UNIX-CONNECT:/tmp/nova.sock
+```
+
+```json
+{"ok":true,"server":"srv-b","status":"已连接 备用","connected":true}
+```
+
+- 运行时切换：换 provider / 连接状态 / 媒体库列表，丢掉与旧服务器绑定的 hero / `NextUp`
+  缓存，重建首页并触发一次后台刷新；正在播放时会先按 Esc 的路径结束会话（进度交给
+  **旧**服务器）。
+- 选中的这台同时被记为“上次使用”（`prefs.active_server_id`），所以它对**下次启动**也生效；
+  启动时用哪台的规则见 `docs/architecture.md`（多台时没记录就用最近见到的那台）。
+- 冲突守卫：切服务器会让代次 +1，切换前已经飞出去的刷新 / 刮削 / 详情回写结果一律
+  丢弃（不会把旧服务器的内容写进新服务器）。
+- 没有保存过这个 id 时回 `{"ok":false,"error":"没有保存过服务器 …"}`。
+
+### 1.1.5 数据查询：`libraries` / `items` / `info`
+
+```bash
+printf '{"cmd":"libraries"}\n'                                     | socat - UNIX-CONNECT:/tmp/nova.sock
+printf '{"cmd":"items","parent":"lib-movies","limit":20}\n'        | socat - UNIX-CONNECT:/tmp/nova.sock
+printf '{"cmd":"info","item":"6489"}\n'                           | socat - UNIX-CONNECT:/tmp/nova.sock
+printf '{"cmd":"info","item":"6489","remote":true}\n'             | socat - UNIX-CONNECT:/tmp/nova.sock
+```
+
+```json
+{"ok":true,"server":"srv-a","count":2,"libraries":[
+  {"id":"lib-movies","name":"电影","kind":"movie","collection_type":"movies","item_count":7324},
+  {"id":"lib-tv","name":"剧集","kind":"series","collection_type":"tvshows","item_count":311}]}
+```
+
+```json
+{"ok":true,"server":"srv-a","parent":"lib-movies","data_source":"cache",
+ "matched":20,"returned":20,"cached_total":7635,"note":null,
+ "items":[{"id":"6489","title":"沙丘","sort_title":"沙丘","kind":"movie","year":2021,
+           "runtime_secs":9123,"parent_id":"lib-movies","index_number":null,
+           "parent_index_number":null,"child_count":null,"genres":["科幻"],
+           "has_poster":true,"poster_tag":"abc","has_backdrop":true}]}
+```
+
+- 这两条**只读本地缓存**，一个请求都不发（离线可用）。缓存里的条目可能没有 `ParentId`
+  （服务端列表响应不提供），`items` 会退回顶层并在 `note` 里说明。
+- `info` 的字段：`item`（基础字段）、`played` / `play_count` / `favorite`、
+  `resume_secs`（与起播同一套偏好判定）、`resume_rank`（服务端 Resume 顺序的落库值，越大
+  越靠前）、`provider_ids`（tmdb / imdb / tvdb）、`date_created`、`last_played_date`、
+  `overview_len`、`scrape`（`enabled` + 实际来自刮削的字段）、`sources`（每个版本的容器 /
+  大小 / 码率，以及全部音轨 / 字幕轨：编码 / 语言 / 标题 / 默认 / 强制 / 外挂）。
+- 外挂轨的直链带令牌：只给 `has_url`，**不给地址**。
+- `remote:true`：`GET /Items/{id}` + `PlaybackInfo` 读一次（**不写缓存、不报进度**），
+  回包 `data_source:"server"`；离线时回 `{"ok":false,"error":"当前离线…"}`。
+
+### 1.1.6 `refresh` / `offline` / `log` / `timings`
+
+```bash
+printf '{"cmd":"refresh","scope":"home"}\n' | socat - UNIX-CONNECT:/tmp/nova.sock
+```
+
+```json
+{"ok":true,"scope":"home","elapsed_ms":183,
+ "report":{"status":"已连接 家里","connected":true,"libraries":2,
+           "libraries_detail":[{"id":"lib-movies","name":"电影","kind":"Movie"}],
+           "item_count":7635,"synced":[]}}
+```
+
+- `scope:"home"`：只刷媒体库列表 + 服务端「继续观看」顺序（改首页 / 排续播时用，不翻库）。
+  `scope:"full"`（缺省）：整库分页同步 + 清理 + 续播顺序，与界面后台刷新同一条路径
+  （大库可能几十秒到几分钟，回包超时是 600s）。
+- 同一时刻只允许一次；重复请求回 `{"ok":false,"error":"已经有一次刷新在进行…"}`。
+- 离线 / 未连接时不会偷偷联网：`report.connected:false`、`synced:[]`。要像横幅上的
+  「重试」一样在 `RefreshFailed` 状态下**强制**发一次请求，加 `"force":true`
+  （`{"cmd":"refresh","scope":"full","force":true}`）。
+- 完成后界面也会按结果重建（与后台刷新一致）。
+
+```bash
+printf '{"cmd":"offline","enable":true}\n' | socat - UNIX-CONNECT:/tmp/nova.sock
+```
+
+```json
+{"ok":true,"offline":true,"changed":true,"status":"无法刷新服务器数据"}
+```
+
+- 只在内存里把连接状态换成“刷新失败”（所有联网路径都会按离线处理），`enable:false`
+  放回原状态；不写偏好、不写库。
+- **release 构建直接回 `{"ok":false,"error":"release 不支持…"}`**（同 `scrape`：它会伪造
+  状态，不属于产品能力）。
+
+```bash
+printf '{"cmd":"log","level":"debug","target":"nova_playback_mpv"}\n' | socat - UNIX-CONNECT:/tmp/nova.sock
+```
+
+```json
+{"ok":true,"filter":"warn,nova_playback_mpv=debug"}
+```
+
+- 不带 `target`：整份过滤换成 `level`（等价 `NOVA_LOG=debug`）；带 `target`：在当前默认
+  级别后面追加 `target=level`（等价 `NOVA_LOG=warn,nova_playback_mpv=debug`）。
+- 依赖 `main` 启动时装的 `tracing_subscriber::reload`；没有它（例如库被别的进程嵌入）时
+  回 `{"ok":false,"error":"日志订阅器未启用 reload…"}`，不会假装成功。
+
+```bash
+printf '{"cmd":"timings"}\n' | socat - UNIX-CONNECT:/tmp/nova.sock
+```
+
+```json
+{"ok":true,"library_switch_ms":12,"detail_cache_ms":4,"detail_network_ms":230,
+ "search_ms":310,"refresh_ms":183,
+ "note":"各自是**最近一次**的耗时；null = 还没发生过"}
+```
+
+- `detail_cache_ms`：详情页先用缓存贴一屏的耗时；`detail_network_ms`：服务端详情落地
+  （从 `open` 开始算）。离线时后者可能是 `null`。
+- `search_ms`：从提交查询到服务端结果落地（含 300ms 防抖窗口）；本地缓存命中不走它。
+- `refresh_ms`：最近一次刷新的“刷新 + 重建视图”耗时。
+
+### 1.1.7 安全：所有回包都脱敏
+
+`debug.rs` 在写回**任何**回包（包括解析错误）之前统一过一遍 `sanitize`：
+
+1. 文本里每个 URL 的 userinfo / query / fragment 换成 `<已脱敏>`（播放直链的令牌就在
+   query 里）；
+2. 仍然出现 `api_key=` / `X-Emby-Token` / `AccessToken` / `token=` / `Bearer` 的字符串
+   **整串**换成 `<已脱敏>`（预期之外的错误文案也不能泄漏）。
+
+对象键名与结构不动（脚本靠字段名读结果）。`crates/nova-app/src/debug.rs` 的
+`every_command_reply_is_redacted` 遍历**每一条命令**，给最坏情况的回包（URL 带
+`api_key`、头里带 `X-Emby-Token`、错误文案带 `token=`）断言输出里一个标记都不剩。
+
+### 1.1.8 release 构建里开放哪些命令
+
+约定与 `scrape` 一致：**只读命令与产品里本来就有的动作开放；伪造产品状态的调试开关关闭**。
+
+| 命令 | release |
+|---|---|
+| `view` / `targets` / `sweep` / `dead` / `metrics` / `servers` / `libraries` / `items` / `info` / `timings` | 开放（只读） |
+| `play` / `capture` / `refresh` / `server` | 开放（与界面上的播放 / 刷新 / 选择服务器同类；`capture` 只多一次回读） |
+| `screenshot` / `resize` / `route` / `open` / `tab` / `search` / `click` / `hover` / `scroll` / `key` / `type` / `wait` | 开放（驱动界面，与以前一致） |
+| `offline` / `scrape` | **关闭**：`{"ok":false,"error":"release 不支持"}`（会伪造连接 / 刮削状态） |
+| `log` | 开放（只改本进程日志过滤） |
+
+### 1.1.9 `--print-view` / `--snapshot` 的替代
+
+- **`--print-view`** 的摘要已经并进 `view`：`status` / `status_headline` / `status_hint`、
+  `home.hero` / `home.hero_item` / `home.hero_overview_len`、`home.tabs`、`home.continue` +
+  `home.continue_titles`、`home.recent` + `home.recent_titles`。原来打印的
+  `hero:` / `tabs:` / `continue[i]:` / `recent[i]:` 一行不少。
+- **`--snapshot`（无头渲染 PNG）的能力没有了**：调试通道本身要开窗口（它注入的是 Slint
+  窗口事件、回读的是窗口 back buffer），没有“不开窗口出图”的入口。替代办法：
+  1. 需要的图用 `{"cmd":"screenshot","path":…}`（窗口可以无显示器，但进程仍要能建窗口；
+     没帧回调时自动离屏渲染，见 §2）；
+  2. 纯渲染 / 布局回归走 `nova-ui` 自己的 snapshot 测试（testing backend +
+     `window.take_snapshot()` 存 `target/snapshots/*.png`，见 `docs/ui-architecture.md`），
+     它本来就不需要合成器。
+- 因此“CI 里不建窗口拿一张首页图”这条路径**确实没有了**：CI 用 `nova-ui` 的 snapshot
+  测试，真机取证用 `screenshot`。
+
+**故意没有补回来的（都有不可撤销的副作用或会泄漏令牌）**：
+
+- `nova login`：写密钥环 / 服务端会话，还要在可信终端里读密码——应用内 Ctrl+N 仍是唯一
+  入口；
+- `nova progress`：直接改服务端观看记录（`Sessions/Playing/Progress` + `Stopped`），调试通道
+  不该替代真实播放会话去写它；
+- `--show-url`：会打印带令牌的直链，与“所有回包脱敏”的约定冲突；
+- `--verify`（对直链发一次 Range 请求）：只读，但会在日志 / 回包里碰到带令牌的地址；需要
+  验证直链时用 `play` + `metrics`（`error` 会说明服务端返回了什么）。
 
 ## 2. `screenshot`：窗口自截（只含自己的窗口）
 
@@ -561,7 +856,7 @@ playing=True  pos=8   → 恢复播放
                       → 点 back：route 从 Player 变回 Home
 ```
 
-## 播放验收：`open` → `key Enter` → `wait` → `view` → `screenshot`
+## 播放验收：`play` / `open` + `key Enter` → `wait` → `view` + `metrics` → `screenshot`
 
 播放没有启动参数（没有 `--play` / `--capture`），验收全靠调试通道这几步。真机约束
 （真实数据目录、`flock`、不登录、只播 3–5 秒、播前记续播点）见 `docs/testing.md`：
@@ -581,8 +876,12 @@ printf '{"cmd":"view"}\n'          | socat - UNIX-CONNECT:$SOCK
 printf '{"cmd":"key","key":"Enter"}\n' | socat - UNIX-CONNECT:$SOCK
 printf '{"cmd":"wait","ms":3000}\n'    | socat - UNIX-CONNECT:$SOCK
 
-# 3. 看播放页即时状态：playing=true、position_ms 在涨、error 为空
-printf '{"cmd":"view"}\n' | socat - UNIX-CONNECT:$SOCK
+# 3. 看播放页即时状态：playing=true、position_ms 在涨、error 为空；
+#    再看量化指标（首帧 / 编码 / 丢帧 / 缓冲 / 画面）
+printf '{"cmd":"view"}\n'    | socat - UNIX-CONNECT:$SOCK
+printf '{"cmd":"metrics"}\n' | socat - UNIX-CONNECT:$SOCK
+# 想一步拿到量化结论（原 --capture）：播够 5 秒回读并判定
+# printf '{"cmd":"capture","seconds":5,"path":"/tmp/player.png"}\n' | socat - UNIX-CONNECT:$SOCK
 
 # 4. 出图（960 宽交给后续缩放；这里存原图）
 printf '{"cmd":"screenshot","path":"/tmp/player.png"}\n' | socat - UNIX-CONNECT:$SOCK

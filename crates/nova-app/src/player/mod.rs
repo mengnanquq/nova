@@ -24,7 +24,9 @@
 //! - 帧 watchdog：`MpvEngine::needs_redraw()` 为真就 `request_redraw()`，
 //!   这样 Wayland 锁屏 / 窗口被遮挡导致合成器不发帧回调时画面仍然继续。
 
+pub(crate) mod capture;
 pub(crate) mod gl;
+pub(crate) mod metrics;
 mod open;
 mod sink;
 mod view;
@@ -450,6 +452,16 @@ impl Host {
         self.engine.as_ref().map(MpvEngine::diagnostics)
     }
 
+    /// 运行期量化指标（调试通道 `metrics` / `capture`）。
+    fn engine_metrics(&self) -> Option<nova_playback_mpv::EngineMetrics> {
+        self.engine.as_ref().map(MpvEngine::metrics)
+    }
+
+    /// 累计渲染进纹理的帧数（帧率 = 帧数 / 首帧以来的墙钟时间）。
+    fn rendered_frames(&self) -> u64 {
+        self.frames
+    }
+
     fn needs_redraw(&self) -> bool {
         self.engine
             .as_ref()
@@ -814,6 +826,10 @@ pub(crate) struct Player {
     provider: Option<Arc<dyn nova_provider::MediaProvider>>,
     /// 首帧是否已经到过。
     saw_first_frame: bool,
+    /// 首帧那一拍的位置（`advance` 的基准；`None` = 还没出画 / 新会话已复位）。
+    first_frame_position: Option<Duration>,
+    /// 首帧那一拍的墙钟时刻（帧率的分母）。
+    first_frame_at: Option<Instant>,
     /// 上一次 `session_ticks` 看到的会话状态（用来认“暂停 / 缓冲 → 播放”的边沿）。
     last_session_state: SessionState,
     /// 恢复播放的放行还没用掉（见 [`sink::Progress::release_tick`]）。
@@ -1006,6 +1022,8 @@ impl Player {
             #[cfg(test)]
             provider: None,
             saw_first_frame: false,
+            first_frame_position: None,
+            first_frame_at: None,
             last_session_state: SessionState::Idle,
             tick_release: false,
             post: None,
@@ -1095,6 +1113,8 @@ impl Player {
         self.id_retry.clear();
         self.error = None;
         self.saw_first_frame = false;
+        self.first_frame_position = None;
+        self.first_frame_at = None;
         self.last_session_state = SessionState::Idle;
         self.tick_release = false;
         self.request = None;
@@ -1401,6 +1421,8 @@ impl Player {
             )
         {
             self.saw_first_frame = true;
+            self.first_frame_position = Some(self.session.position());
+            self.first_frame_at = Some(Instant::now());
             if let Some(diagnostics) = self.host.borrow().diagnostics() {
                 self.session.set_diagnostics(diagnostics);
             }

@@ -7,21 +7,10 @@
 
 use std::process::ExitCode;
 
-use tracing_subscriber::EnvFilter;
-
-/// 日志默认只到 `warn`：正常启动不该被图片/刷新日志淹没。
-fn init_tracing() {
-    let filter = EnvFilter::try_from_env("NOVA_LOG").unwrap_or_else(|_| EnvFilter::new("warn"));
-    // 已经装过 subscriber（测试里）时忽略错误：不是致命问题。
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_writer(std::io::stderr)
-        .with_target(false)
-        .try_init();
-}
-
 fn main() -> ExitCode {
-    init_tracing();
+    // 日志默认只到 `warn`：正常启动不该被图片/刷新日志淹没。带 reload，调试通道的
+    // `{"cmd":"log",...}` 才能在运行中改过滤（见 `nova_app::logging`）。
+    nova_app::logging::init();
     let argv: Vec<String> = std::env::args().skip(1).collect();
     match nova_app::run(argv) {
         Ok(()) => ExitCode::SUCCESS,

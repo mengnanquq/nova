@@ -134,6 +134,15 @@ impl PixelStats {
             variance: (sum_sq / count) - mean * mean,
         }
     }
+
+    /// 是否像一段真实画面（全黑 / 纯色画面不算）。
+    ///
+    /// 调试通道 `capture` 的"通过 / 不通过"用它：阈值与已删除的
+    /// `--play --capture` 判定一致（均值 > 8、方差 > 100），换一套阈值会让历史结论
+    /// 失去可比性。
+    pub(crate) fn looks_like_video(&self) -> bool {
+        self.mean_luma > 8.0 && self.variance > 100.0
+    }
 }
 
 impl Frame {
@@ -310,6 +319,7 @@ mod tests {
         let stats = PixelStats::from_rgba(&[0u8; 16]);
         assert_eq!(stats.mean_luma, 0.0);
         assert_eq!(stats.variance, 0.0);
+        assert!(!stats.looks_like_video());
     }
 
     #[test]
@@ -378,6 +388,7 @@ mod tests {
         );
         assert!(frame.stats.mean_luma > 8.0);
         assert!(frame.stats.variance > 100.0);
+        assert!(frame.stats.looks_like_video());
     }
 
     #[test]
@@ -396,5 +407,6 @@ mod tests {
         // 灰度像素的 Rec.709 亮度等于它的字节值：0..=63 的均值 31.5、方差 (64²−1)/12。
         assert!((stats.mean_luma - 31.5).abs() < 1e-9);
         assert!((stats.variance - 341.25).abs() < 1e-6);
+        assert!(stats.looks_like_video());
     }
 }

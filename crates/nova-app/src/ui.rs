@@ -26,7 +26,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 
-use nova_core::{ItemId, MediaItem, MediaKind, UserPreferences};
+use nova_core::{ItemId, MediaItem, MediaKind, ServerId, UserPreferences};
 use nova_images::DecodedImage;
 use nova_provider::{ChildrenReport, ItemQuery, MediaProvider};
 use nova_secrets::SecretString;
@@ -46,7 +46,7 @@ use crate::images::{
     IMAGE_STORE_BUDGET, ImageScope, ImageService, RoutingFetcher, image_from_decoded,
 };
 use crate::local::Local;
-use crate::player::{self, Message, Player, Post};
+use crate::player::{self, Message, Player, Post, StartResume};
 use crate::refresh;
 use crate::scrape::{self, MAX_CACHE_AGE_SECONDS, MAX_SLOWFILL_PER_PASS, SLOWFILL_CONCURRENCY};
 use crate::status::{STATUS_ITEM_ID, Status};
@@ -144,6 +144,11 @@ enum UiMessage {
     },
     /// 一次视图落地后延迟 1s 的「慢补」：只针对当时可见、且服务端缺图的条目。
     SlowFill,
+    /// 调试通道的异步回包（`refresh` / `info remote` / 取帧失败等）。
+    DebugReply(
+        Box<serde_json::Value>,
+        std::sync::mpsc::Sender<serde_json::Value>,
+    ),
     /// 设置页刮削开关的**写库结果**（后台线程写 `prefs.scrape_enabled`）。
     ///
     /// 失败时开关回滚到库里的真值，并把原因写进页面的错误区。
@@ -229,6 +234,51 @@ struct Refreshed {
     status: Status,
     home: HomeView,
     library: Option<LibraryView>,
+    /// 这次刷新是调试通道发起的：耗时（后台任务里量到"刷新 + 重建视图"结束）。
+    debug_elapsed_ms: Option<u64>,
+}
+
+/// 取帧请求（调试通道 `metrics` / `capture` 共用）。
+///
+/// `screenshot` 仍走自己的 `pending_shot`（立刻回包、写盘）；这两条命令要等**拿到帧
+/// 之后**才能算指标 / 判定，所以回包是异步的：命令线程一直等到这里送回结果。
+struct FrameRequest {
+    kind: FrameKind,
+    /// 异步回包通道。
+    reply: std::sync::mpsc::Sender<serde_json::Value>,
+    /// 等帧状态（有帧回调走回读，等不到改走离屏渲染）。
+    wait: player::gl::ShotWait,
+    /// 已经请求过回读（避免每拍都 `request_redraw`）。
+    requested: bool,
+    /// 命令开始等首帧的时刻（`capture` 的首帧超时用）。
+    began: std::time::Instant,
+}
+
+/// 取帧的用途。
+enum FrameKind {
+    /// `metrics`：帧统计并进指标回包。
+    Metrics,
+    /// `capture`：播够秒数后回读并判定。
+    Capture {
+        policy: player::capture::Policy,
+        path: Option<std::path::PathBuf>,
+    },
+}
+
+/// 最近一次切库 / 开详情 / 搜索 / 刷新的耗时（调试通道 `timings`）。
+#[derive(Clone, Copy, Debug, Default)]
+struct Timings {
+    library_switch_ms: Option<u64>,
+    detail_cache_ms: Option<u64>,
+    detail_network_ms: Option<u64>,
+    search_ms: Option<u64>,
+    refresh_ms: Option<u64>,
+}
+
+impl Timings {
+    fn record(target: &mut Option<u64>, started: std::time::Instant) {
+        *target = Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
+    }
 }
 
 /// 当前界面持有的视图（用于图片晚到后重新应用模型）。
@@ -309,6 +359,27 @@ pub(crate) struct Shell {
     /// 起播只认它：曾经另有一条一次性的"启动参数版本"，于是"选 4K 播放出来还是
     /// 默认版本"，是审计里的一条"看着有反应其实是空转"。
     selected_source: RefCell<Option<String>>,
+    /// 调试通道 `play` 一次性指定的版本（`{"cmd":"play","source":"..."}`）。
+    ///
+    /// 只在**下一条** `Shell::play` 生效：正常起播的版本只认详情页里用户选中的那个
+    /// （且仅在详情 / 播放页上有效），显式指定不能污染之后的起播。
+    pending_source: RefCell<Option<String>>,
+    /// 调试通道 `play` 一次性指定的起播位置（毫秒）。
+    pending_resume: RefCell<Option<std::time::Duration>>,
+    /// 调试通道的取帧请求（`metrics` / `capture`，异步回包）。
+    pending_frame: RefCell<Option<FrameRequest>>,
+    /// 最近一次切库 / 开详情 / 搜索 / 刷新的耗时。
+    timings: RefCell<Timings>,
+    /// 最近一次搜索 / 详情的起点（异步结果落地时算耗时）。
+    search_started: RefCell<Option<std::time::Instant>>,
+    detail_started: RefCell<Option<std::time::Instant>>,
+    /// 调试通道 `refresh` 是否在飞（同一时刻只允许一条，回包是异步的）。
+    debug_refresh_pending: RefCell<bool>,
+    /// 本轮 `App::play` 有没有真的回调到 [`Shell::play`]。
+    ///
+    /// `debug_play` 用它判断"是不是测试装配（没注册回调）"，避免失败路径被起播两次：
+    /// 生产里回调是**同步**的，`App::play` 返回时这个标记已经写好。
+    play_requested: Cell<bool>,
     /// 搜索代次：每次输入 +1，晚到的旧结果按它丢弃（避免乱序覆盖）。
     ///
     /// 用 `Arc<AtomicU64>` 而不是普通 `Cell`：防抖与服务端请求都在 tokio 线程上，
@@ -469,6 +540,14 @@ pub fn run_window(
         catch_up_warned: Cell::new(false),
         timer: slint::Timer::default(),
         selected_source: RefCell::new(None),
+        pending_source: RefCell::new(None),
+        pending_resume: RefCell::new(None),
+        pending_frame: RefCell::new(None),
+        timings: RefCell::new(Timings::default()),
+        search_started: RefCell::new(None),
+        detail_started: RefCell::new(None),
+        debug_refresh_pending: RefCell::new(false),
+        play_requested: Cell::new(false),
         search_generation: Arc::new(AtomicU64::new(0)),
         search_debounce: RefCell::new(None),
         library_sort: RefCell::new(views::LibrarySort::default()),
@@ -558,8 +637,10 @@ pub fn run_window(
                     shell.app.refresh_targets();
                     task.settle -= 1;
                     later.push_back(task);
-                } else {
-                    let reply = shell.debug_execute(task.command);
+                } else if let Some(reply) =
+                    shell.debug_execute_replying(task.command, Some(task.reply.clone()))
+                {
+                    // 异步命令返回 `None`：回包由事件循环后续节拍送出。
                     let _ = task.reply.send(reply);
                 }
             }
@@ -579,6 +660,8 @@ pub fn run_window(
                     Err(error) => tracing::warn!(%error, "调试自截失败"),
                 }
             }
+            // `metrics` / `capture` 的取帧请求：回包是异步的（命令线程在等）。
+            shell.service_pending_frame();
         });
         Some(timer)
     } else {
@@ -639,6 +722,19 @@ impl Shell {
     fn take_pending_shot(&self) -> Option<(std::path::PathBuf, Result<player::gl::Frame, String>)> {
         let mut slot = self.pending_shot.borrow_mut();
         let pending = slot.as_mut()?;
+        let result = self.take_frame(&mut pending.wait)?;
+        let path = slot.take().map(|pending| pending.path)?;
+        Some((path, result))
+    }
+
+    /// 取一帧窗口像素（回读 → 失败 / 等不到帧回调时改走离屏渲染）。
+    ///
+    /// `None` = 还要继续等（宽限期内、回读也还没回来）。`screenshot` / `metrics` /
+    /// `capture` 三条命令共用它，保证"无合成器时出图"的行为一致。
+    fn take_frame(
+        &self,
+        wait: &mut player::gl::ShotWait,
+    ) -> Option<Result<player::gl::Frame, String>> {
         let readback = self.host.borrow_mut().take_shot();
         let result = match readback {
             Some((frame, None)) => Ok(frame),
@@ -648,7 +744,7 @@ impl Shell {
                 .map_err(|snapshot_error| format!("{error}；{snapshot_error}")),
             // 宽限期内没等到 `AfterRendering`：合成器没给帧回调（无显示器 / 锁屏），
             // 自己离屏渲染一帧。
-            None if pending.wait.snapshot_due(std::time::Instant::now()) => {
+            None if wait.snapshot_due(std::time::Instant::now()) => {
                 tracing::debug!(
                     "{}ms 内没有 AfterRendering，改走 take_snapshot 离屏渲染",
                     player::gl::SHOT_FRAME_TIMEOUT.as_millis()
@@ -657,10 +753,141 @@ impl Shell {
             }
             None => return None,
         };
-        let path = slot.take().map(|pending| pending.path)?;
         // 离屏渲染那一帧如果顺手把回读也装满了，丢掉：下次请求不该拿到旧帧。
         let _ = self.host.borrow_mut().take_shot();
-        Some((path, result))
+        Some(result)
+    }
+
+    /// 播放器的量化指标（调试通道 `metrics`）；没有活会话时 `None`。
+    ///
+    /// 借用中（同一拍里重入）返回 `None`：宁可让命令报"拿不到"也不 panic。
+    fn player_metrics(&self) -> Option<serde_json::Value> {
+        match self.player.try_borrow_mut() {
+            Ok(mut slot) => slot
+                .as_mut()
+                .filter(|player| player.session_alive())
+                .and_then(Player::metrics),
+            Err(_) => None,
+        }
+    }
+
+    /// 请求一次窗口回读（清掉上一轮的旧帧，再 `request_capture` + 重绘）。
+    fn request_frame_readback(&self) {
+        let _ = self.host.borrow_mut().take_shot();
+        self.host.borrow_mut().request_capture();
+        self.app.ui().window().request_redraw();
+    }
+
+    /// 挂一条取帧请求（`metrics` / `capture`）。
+    ///
+    /// 与自截共用同一个回读槽：同一时刻只允许一条，且 `screenshot` 在飞时直接拒绝，
+    /// 免得两条命令互相偷帧（拿到别人的画面 / 谁都拿不到）。
+    fn begin_frame_request(
+        &self,
+        kind: FrameKind,
+        reply: std::sync::mpsc::Sender<serde_json::Value>,
+    ) -> Result<(), String> {
+        if self.pending_shot.borrow().is_some() {
+            return Err("screenshot 正在取帧：等它回包后再试".to_owned());
+        }
+        let mut slot = self.pending_frame.borrow_mut();
+        if slot.is_some() {
+            return Err("另一条 metrics / capture 还在等帧：等它回包后再试".to_owned());
+        }
+        *slot = Some(FrameRequest {
+            kind,
+            reply,
+            wait: player::gl::ShotWait::start(),
+            requested: false,
+            began: std::time::Instant::now(),
+        });
+        Ok(())
+    }
+
+    /// 事件循环每一拍推进一次取帧请求（回包是异步的，命令线程在等）。
+    fn service_pending_frame(&self) {
+        if self.pending_shot.borrow().is_some() {
+            // 让自截先拿这一帧；下一拍再继续。
+            return;
+        }
+        let mut slot = self.pending_frame.borrow_mut();
+        let Some(request) = slot.as_mut() else {
+            return;
+        };
+        let mut reply: Option<serde_json::Value> = None;
+        let mut want_readback = false;
+        match &mut request.kind {
+            FrameKind::Metrics => {
+                if !request.requested {
+                    request.requested = true;
+                    request.wait = player::gl::ShotWait::start();
+                    want_readback = true;
+                } else if let Some(frame) = self.take_frame(&mut request.wait) {
+                    reply = Some(match frame {
+                        Ok(frame) => metrics_reply(self.player_metrics(), Some(&frame)),
+                        Err(error) => serde_json::json!({
+                            "ok": true,
+                            "session": self.player_metrics().is_some(),
+                            "metrics_error": error,
+                            "frame": serde_json::Value::Null,
+                            "note": "取不到窗口像素：指标仍然有效，只是没有画面亮度 / 方差",
+                        }),
+                    });
+                }
+            }
+            FrameKind::Capture { policy, path } => {
+                if let Some(metrics) = self.player_metrics() {
+                    let age_ms = metrics
+                        .get("first_frame_at_ms")
+                        .and_then(|value| value.as_u64());
+                    match age_ms {
+                        // 还没出画：给 15s 宽限（WAN 4K HDR 首帧实测可到 4.7s）。
+                        None if request.began.elapsed() > std::time::Duration::from_secs(15) => {
+                            reply = Some(serde_json::json!({
+                                "ok": false,
+                                "error": "15s 内没有等到首帧：看 metrics.error / view.player.error",
+                                "metrics": metrics,
+                            }));
+                        }
+                        None => {}
+                        Some(age) => {
+                            let required_ms = (policy.seconds * 1000.0) as u64;
+                            if !request.requested {
+                                if age >= required_ms {
+                                    request.requested = true;
+                                    request.wait = player::gl::ShotWait::start();
+                                    want_readback = true;
+                                }
+                            } else if let Some(frame) = self.take_frame(&mut request.wait) {
+                                let path = path.clone();
+                                reply = Some(match frame {
+                                    Ok(frame) => finish_capture(policy, &metrics, &frame, path),
+                                    Err(error) => serde_json::json!({
+                                        "ok": false,
+                                        "error": format!("回读窗口失败：{error}"),
+                                        "metrics": metrics,
+                                    }),
+                                });
+                            }
+                        }
+                    }
+                } else {
+                    reply = Some(serde_json::json!({
+                        "ok": false,
+                        "error": "播放会话已经结束：capture 只在播放中有效",
+                    }));
+                }
+            }
+        }
+        if !want_readback && let Some(value) = reply {
+            if let Some(request) = slot.take() {
+                let _ = request.reply.send(value);
+            }
+        }
+        drop(slot);
+        if want_readback {
+            self.request_frame_readback();
+        }
     }
 
     /// 取直链结果回主线程的投递函数（`Send`：只塞队列 + 唤醒事件循环）。
@@ -674,6 +901,7 @@ impl Shell {
         self: &Rc<Self>,
         item_id: &str,
         source_id: Option<String>,
+        resume: Option<std::time::Duration>,
         prefs: UserPreferences,
         post: &Post,
     ) {
@@ -697,7 +925,18 @@ impl Shell {
                 ));
             }
             if let Some(player) = slot.as_mut() {
-                player.begin(&item_id, source_id, Some(prefs), &post);
+                // 调试通道 `play` 能给一个明确位置：映射成 `At`（仍由 `begin_from`
+                // 过“离片尾太近就从头”的阈值），否则走 `begin` 的自动规则。
+                match resume {
+                    Some(resume) => player.begin_from(
+                        &item_id,
+                        source_id,
+                        Some(prefs),
+                        StartResume::At(resume),
+                        &post,
+                    ),
+                    None => player.begin(&item_id, source_id, Some(prefs), &post),
+                }
             }
         }));
         // 播放页进场：之后 mpv 才允许往窗口 back buffer 上画。
@@ -1111,9 +1350,293 @@ impl Shell {
         }
     }
 
-    /// 把图片键交给后台装载；到达后在主线程 `set_image`。
-    /// 调试通道的命令执行入口（在 UI 线程上被调用）。
-    pub(crate) fn debug_execute(&self, command: crate::debug::Command) -> serde_json::Value {
+    /// 调试通道的命令执行入口（同步命令；异步命令返回"需要回包通道"的说明）。
+    ///
+    /// 测试与内部调用用它；真正的调试通道走 [`Self::debug_execute_replying`]，
+    /// `metrics` / `capture` / `refresh` / `info remote` 会把回包交给事件循环稍后送出。
+    #[cfg(test)]
+    pub(crate) fn debug_execute(
+        self: &Rc<Self>,
+        command: crate::debug::Command,
+    ) -> serde_json::Value {
+        match self.debug_execute_replying(command, None) {
+            Some(value) => value,
+            None => serde_json::json!({
+                "ok": false,
+                "error": "这条命令需要异步回包（只在调试通道里可用）",
+            }),
+        }
+    }
+
+    /// 调试通道的命令执行入口（带回包通道）。
+    ///
+    /// `reply` 是 `Some` 时，异步命令（取帧 / 刷新 / 远端 info）**不返回结果**，
+    /// 而是在事件循环的后续节拍里把回包送进这个通道。
+    pub(crate) fn debug_execute_replying(
+        self: &Rc<Self>,
+        command: crate::debug::Command,
+        reply: Option<std::sync::mpsc::Sender<serde_json::Value>>,
+    ) -> Option<serde_json::Value> {
+        use crate::debug::Command as Cmd;
+        match command {
+            Cmd::Play {
+                item,
+                source,
+                resume,
+            } => Some(self.debug_play(&item, source, resume)),
+            Cmd::Metrics => {
+                if let Some(reply) = reply {
+                    return match self.begin_frame_request(FrameKind::Metrics, reply) {
+                        Ok(()) => None,
+                        // 取帧请求排不进去（另一条在飞）：仍然把指标给出来，只是没有画面统计。
+                        Err(error) => Some(serde_json::json!({
+                            "ok": true,
+                            "metrics_error": error,
+                            "metrics": self.player_metrics(),
+                            "frame": serde_json::Value::Null,
+                        })),
+                    };
+                }
+                Some(metrics_reply(self.player_metrics(), None))
+            }
+            Cmd::Capture {
+                seconds,
+                path,
+                max_first_frame,
+            } => self.debug_capture(seconds, path, max_first_frame, reply),
+            Cmd::Servers => Some(debug_reply(crate::debug_data::servers(&self.local))),
+            Cmd::Server { id } => Some(self.debug_switch_server(&id)),
+            Cmd::Libraries => Some(debug_reply(crate::debug_data::libraries(&self.local))),
+            Cmd::Items {
+                parent,
+                limit,
+                search,
+            } => Some(debug_reply(crate::debug_data::items(
+                &self.local,
+                &parent,
+                limit,
+                search.as_deref(),
+            ))),
+            Cmd::Info { item, remote } => self.debug_info(item, remote, reply),
+            Cmd::Refresh { scope, force } => match reply {
+                Some(reply) => {
+                    self.spawn_debug_refresh(scope, force, reply);
+                    None
+                }
+                None => Some(serde_json::json!({
+                    "ok": false,
+                    "error": "refresh 需要异步回包（只在调试通道里可用）",
+                })),
+            },
+            Cmd::Offline { enable } => Some(self.debug_offline(enable)),
+            Cmd::Log { level, target } => {
+                Some(match crate::logging::reload(&level, target.as_deref()) {
+                    Ok(spec) => serde_json::json!({ "ok": true, "filter": spec }),
+                    Err(error) => serde_json::json!({ "ok": false, "error": error }),
+                })
+            }
+            Cmd::Timings => Some(self.debug_timings()),
+            other => Some(self.debug_execute_sync(other)),
+        }
+    }
+
+    /// 直接起播（`{"cmd":"play"}`）：先按界面规则解析起播条目，再走同一条起播路径。
+    fn debug_play(
+        self: &Rc<Self>,
+        item: &str,
+        source: Option<String>,
+        resume: Option<std::time::Duration>,
+    ) -> serde_json::Value {
+        let (target, note) = match crate::debug_data::resolve_play_target(&self.local, item) {
+            Ok(resolved) => resolved,
+            Err(error) => return serde_json::json!({ "ok": false, "error": error }),
+        };
+        // `App::play` 会按**当前路由**纠正起播条目（详情页上的播放按钮语义）。当前详情页
+        // 是另一条时先切过去，否则尽量播到别的条目上——这正是旧 `--play` 踩过的坑。
+        if let Some(Route::Detail { item_id }) = self.app.current_route()
+            && item_id != target
+        {
+            self.app.open_detail(&target);
+        }
+        *self.pending_source.borrow_mut() = source.clone();
+        *self.pending_resume.borrow_mut() = resume;
+        // 生产路径：`App::play` 同步回调 `Shell::play`（会起播）。测试装配没有注册
+        // `on_play` 回调，`App::play` 只压路由——这时补走同一条起播入口。
+        self.play_requested.set(false);
+        self.app.play(&target);
+        if !self.play_requested.get() {
+            self.play(&target);
+        }
+        let started = self.has_player();
+        serde_json::json!({
+            "ok": started,
+            "requested": item,
+            "item": target,
+            "source": source,
+            "resume_ms": resume.map(|value| value.as_millis() as u64),
+            "note": note,
+            "error": (!started).then_some("起播没有开始：看 view.player.error / 日志"),
+        })
+    }
+
+    /// `{"cmd":"capture"}`：校验会话后挂一条取帧请求（回包在取到帧之后）。
+    fn debug_capture(
+        &self,
+        seconds: f64,
+        path: Option<std::path::PathBuf>,
+        max_first_frame: Option<f64>,
+        reply: Option<std::sync::mpsc::Sender<serde_json::Value>>,
+    ) -> Option<serde_json::Value> {
+        let Some(reply) = reply else {
+            return Some(serde_json::json!({
+                "ok": false,
+                "error": "capture 需要异步回包（只在调试通道里可用）",
+            }));
+        };
+        if !self.has_player() {
+            return Some(serde_json::json!({
+                "ok": false,
+                "error": "没有播放会话：先 play 一条（或 open + key Enter）",
+            }));
+        }
+        let mut policy = player::capture::Policy::new(seconds);
+        if let Some(budget) = max_first_frame {
+            policy.max_first_frame = std::time::Duration::from_secs_f64(budget);
+        }
+        match self.begin_frame_request(FrameKind::Capture { policy, path }, reply) {
+            // 成功排进队列：**不立刻回包**，真正结果（指标 + 判定）在取到帧之后送出。
+            Ok(()) => None,
+            Err(error) => Some(serde_json::json!({ "ok": false, "error": error })),
+        }
+    }
+
+    /// `{"cmd":"info"}`：本地缓存，或向服务端只读一次。
+    fn debug_info(
+        &self,
+        item: String,
+        remote: bool,
+        reply: Option<std::sync::mpsc::Sender<serde_json::Value>>,
+    ) -> Option<serde_json::Value> {
+        if !remote {
+            return Some(debug_reply(crate::debug_data::info(
+                &self.local,
+                &item,
+                "cache",
+            )));
+        }
+        let Some(reply) = reply else {
+            return Some(serde_json::json!({
+                "ok": false,
+                "error": "info remote:true 需要异步回包（只在调试通道里可用）",
+            }));
+        };
+        let Some(provider) = online_provider(&self.local.status(), self.local.provider_dyn())
+        else {
+            let _ = reply.send(serde_json::json!({
+                "ok": false,
+                "error": "当前离线：info remote:true 需要已连接的会话",
+            }));
+            return None;
+        };
+        let local = Arc::clone(&self.local);
+        let channel = Arc::clone(&self.channel);
+        self.runtime.spawn(async move {
+            // 只读：不写缓存、不上报进度。
+            let result = crate::debug_data::fetch_remote(provider.as_ref(), &item)
+                .await
+                .and_then(|(media, sources)| {
+                    crate::debug_data::info_remote(&local, &media, &sources)
+                });
+            let value = match result {
+                Ok(value) => value,
+                Err(error) => serde_json::json!({ "ok": false, "error": error }),
+            };
+            channel.post(UiMessage::DebugReply(Box::new(value), reply));
+        });
+        None
+    }
+
+    /// `{"cmd":"server","id":...}`：运行时切换服务器。
+    ///
+    /// 切换前先收掉正在播的会话（它属于旧服务器，进度得先交给旧服务器），再按新
+    /// `Local` 重建首页并触发一次刷新——与"应用内登录成功"走同一条路径。
+    fn debug_switch_server(self: &Rc<Self>, id: &str) -> serde_json::Value {
+        if self.has_player() {
+            self.stop_playback();
+            self.app.show_home();
+        }
+        match self.local.switch_server(&ServerId::new(id.to_owned())) {
+            Ok(()) => {
+                // 缓存与「哪台服务器」绑定：换了会话就先丢掉，再重建首页。
+                self.local.forget_home_caches();
+                let status = self.local.status();
+                match self.local.home(None) {
+                    Ok(home) => {
+                        self.app.set_home(&home);
+                        {
+                            let mut state = self.state.borrow_mut();
+                            state.home = home.clone();
+                            state.library = None;
+                            state.detail = None;
+                            state.series = None;
+                            state.search = None;
+                        }
+                        self.prefetch_images(home.image_keys());
+                    }
+                    Err(error) => tracing::warn!(%error, "切换服务器后重建首页失败"),
+                }
+                self.apply_status(status.clone());
+                self.spawn_refresh(false);
+                serde_json::json!({
+                    "ok": true,
+                    "server": id,
+                    "status": status.headline(),
+                    "connected": status.is_connected(),
+                })
+            }
+            Err(error) => serde_json::json!({ "ok": false, "error": error.to_string() }),
+        }
+    }
+
+    /// `{"cmd":"offline","enable":...}`：只在内存里开关"不联网"（release 不开放）。
+    fn debug_offline(&self, enable: bool) -> serde_json::Value {
+        #[cfg(debug_assertions)]
+        {
+            let changed = self.local.set_offline(enable);
+            let status = self.local.status();
+            if changed {
+                self.apply_status(status.clone());
+            }
+            serde_json::json!({
+                "ok": true,
+                "offline": self.local.offline(),
+                "changed": changed,
+                "status": status.headline(),
+            })
+        }
+        #[cfg(not(debug_assertions))]
+        {
+            let _ = enable;
+            serde_json::json!({ "ok": false, "error": "release 不支持（offline 会伪造连接状态）" })
+        }
+    }
+
+    /// `{"cmd":"timings"}`：最近一次切库 / 开详情 / 搜索 / 刷新的耗时。
+    fn debug_timings(&self) -> serde_json::Value {
+        let timings = *self.timings.borrow();
+        serde_json::json!({
+            "ok": true,
+            "library_switch_ms": timings.library_switch_ms,
+            "detail_cache_ms": timings.detail_cache_ms,
+            "detail_network_ms": timings.detail_network_ms,
+            "search_ms": timings.search_ms,
+            "refresh_ms": timings.refresh_ms,
+            "note": "各自是**最近一次**的耗时；null = 还没发生过",
+        })
+    }
+
+    /// 同步命令的实现（`debug_execute_replying` 的非异步分支）。
+    fn debug_execute_sync(&self, command: crate::debug::Command) -> serde_json::Value {
         let shell = self;
         use crate::debug::Command as Cmd;
         match command {
@@ -1142,6 +1665,10 @@ impl Shell {
                     "page": page_name(shell.app.page()),
                     "route": format!("{route:?}"),
                     "status": format!("{:?}", state.status),
+                    // 状态的人话版本（原 `--print-view` 的 `status:` / `hint:` 两行）：
+                    // 横幅上显示的标题与下一步提示，脚本不用再解析 `Debug` 输出。
+                    "status_headline": state.status.headline(),
+                    "status_hint": state.status.hint(),
                     // 当前页焦点索引（键盘导航后在真机上验证焦点落点）。
                     // `focus` 是 Rust 侧的镜像；`focus_ui` 是 `.slint` 属性（悬停会直接
                     // 改它——R2-3 的"方向键从悬停卡继续"靠 UI 侧为准）。
@@ -1223,6 +1750,12 @@ impl Shell {
                             .unwrap_or(0),
                         "recent": state.home.recently_added.len(),
                         "continue": state.home.continue_watching.len(),
+                        // 原 `--print-view` 打的是逐条标题（`continue[i]: ...`）；摘要只
+                        // 给数量时"首页为什么少了一部片"还得另找工具，这里一并给出。
+                        "continue_titles": state.home.continue_watching.iter()
+                            .map(|card| card.title.clone()).collect::<Vec<_>>(),
+                        "recent_titles": state.home.recently_added.iter()
+                            .map(|card| card.title.clone()).collect::<Vec<_>>(),
                         "tabs": state.home.library_tabs.iter().map(|tab| tab.title.clone()).collect::<Vec<_>>(),
                     },
                     "library": state.library.as_ref().map(|view| serde_json::json!({
@@ -1534,6 +2067,22 @@ impl Shell {
                 let _ = slint::quit_event_loop();
                 serde_json::json!({ "ok": true, "quit": true })
             }
+            // 新增命令在 `debug_execute_replying` 里先分流；走到这里说明漏了分支。
+            Cmd::Play { .. }
+            | Cmd::Metrics
+            | Cmd::Capture { .. }
+            | Cmd::Servers
+            | Cmd::Server { .. }
+            | Cmd::Libraries
+            | Cmd::Items { .. }
+            | Cmd::Info { .. }
+            | Cmd::Refresh { .. }
+            | Cmd::Offline { .. }
+            | Cmd::Log { .. }
+            | Cmd::Timings => serde_json::json!({
+                "ok": false,
+                "error": "内部错误：异步命令走了同步入口",
+            }),
         }
     }
 
@@ -1693,6 +2242,14 @@ impl Shell {
             catch_up_warned: Cell::new(false),
             timer: slint::Timer::default(),
             selected_source: RefCell::new(None),
+            pending_source: RefCell::new(None),
+            pending_resume: RefCell::new(None),
+            pending_frame: RefCell::new(None),
+            timings: RefCell::new(Timings::default()),
+            search_started: RefCell::new(None),
+            detail_started: RefCell::new(None),
+            debug_refresh_pending: RefCell::new(false),
+            play_requested: Cell::new(false),
             search_generation: Arc::new(AtomicU64::new(0)),
             search_debounce: RefCell::new(None),
             library_sort: RefCell::new(views::LibrarySort::default()),
@@ -1875,6 +2432,48 @@ impl Shell {
     /// `force` 只给横幅上的「重试」用：此时状态是 `RefreshFailed`，普通刷新会
     /// 直接早退（一次请求都不发），强制模式会真的重试一次。
     fn spawn_refresh(self: &Rc<Self>, force: bool) {
+        self.spawn_refresh_with(force, refresh::Scope::Full, None);
+    }
+
+    /// 调试通道 `refresh`：按范围刷新，并在结束时异步回包（结果 + 耗时）。
+    fn spawn_debug_refresh(
+        self: &Rc<Self>,
+        scope: crate::debug::RefreshScope,
+        force: bool,
+        reply: std::sync::mpsc::Sender<serde_json::Value>,
+    ) {
+        if *self.debug_refresh_pending.borrow() {
+            let _ = reply.send(serde_json::json!({
+                "ok": false,
+                "error": "已经有一次刷新在进行：等它回包，或先用 timings / view 看结果",
+            }));
+            return;
+        }
+        *self.debug_refresh_pending.borrow_mut() = true;
+        let scope = match scope {
+            crate::debug::RefreshScope::Home => refresh::Scope::Home,
+            crate::debug::RefreshScope::Full => refresh::Scope::Full,
+        };
+        self.spawn_refresh_with(force, scope, Some(reply));
+    }
+
+    /// 后台刷新一次，然后重建首页与（如果停在媒体库页）当前库的视图。
+    ///
+    /// 库视图按**发起刷新时**打开的库与排序在后台建好（用于图片预取）；真正
+    /// 替换页面时 `apply_refresh` 会按**落地时**的库与排序再建一次，因为两者之间
+    /// 用户可能切了库或换了排序。
+    ///
+    /// `force` 只给横幅上的「重试」用：此时状态是 `RefreshFailed`，普通刷新会
+    /// 直接早退（一次请求都不发），强制模式会真的重试一次。
+    ///
+    /// `scope` 见 [`refresh::Scope`]；`debug_reply` 非空时结束时回一条带结果与耗时的
+    /// JSON（`{"cmd":"refresh"}` 的回包）。
+    fn spawn_refresh_with(
+        self: &Rc<Self>,
+        force: bool,
+        scope: refresh::Scope,
+        debug_reply: Option<std::sync::mpsc::Sender<serde_json::Value>>,
+    ) {
         let local = Arc::clone(&self.local);
         let channel = Arc::clone(&self.channel);
         let images = Arc::clone(&self.images);
@@ -1885,15 +2484,17 @@ impl Shell {
             refresh_library_target(&self.app.current_route(), state.library.as_ref())
         };
         let sort = *self.library_sort.borrow();
+        let started = std::time::Instant::now();
         self.runtime.spawn(async move {
             let report = if force {
                 refresh::refresh_forced(Arc::clone(&local), status).await
             } else {
-                refresh::refresh(Arc::clone(&local), status).await
+                refresh::refresh_scoped(Arc::clone(&local), status, scope).await
             };
             tracing::info!(
                 items = report.item_count,
                 status = report.status.headline(),
+                scope = ?scope,
                 "刷新完成"
             );
             let build_local = Arc::clone(&local);
@@ -1910,6 +2511,9 @@ impl Shell {
                 },
             )
             .await;
+            let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            // 先做一份回包用的摘要：`report.status` 稍后会被 move 进 `Refreshed`。
+            let report_value = report_json(&report);
             match build {
                 Ok(Ok((home, library))) => {
                     let keys = image_keys(&home, library.as_ref(), &[]);
@@ -1917,11 +2521,52 @@ impl Shell {
                         status: report.status,
                         home,
                         library,
+                        debug_elapsed_ms: debug_reply.as_ref().map(|_| elapsed_ms),
                     })));
                     prefetch_images(&images, &local, keys, &runtime, &channel);
+                    if let Some(reply) = debug_reply {
+                        channel.post(UiMessage::DebugReply(
+                            Box::new(serde_json::json!({
+                                "ok": true,
+                                "scope": match scope {
+                                    refresh::Scope::Home => "home",
+                                    refresh::Scope::Full => "full",
+                                },
+                                "elapsed_ms": elapsed_ms,
+                                "report": report_value,
+                            })),
+                            reply,
+                        ));
+                    }
                 }
-                Ok(Err(error)) => tracing::warn!(%error, "刷新后构建视图失败"),
-                Err(error) => tracing::warn!(%error, "刷新后构建视图任务失败"),
+                Ok(Err(error)) => {
+                    tracing::warn!(%error, "刷新后构建视图失败");
+                    if let Some(reply) = debug_reply {
+                        channel.post(UiMessage::DebugReply(
+                            Box::new(serde_json::json!({
+                                "ok": false,
+                                "error": format!("刷新完成但重建视图失败：{error}"),
+                                "elapsed_ms": elapsed_ms,
+                                "report": report_value,
+                            })),
+                            reply,
+                        ));
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "刷新后构建视图任务失败");
+                    if let Some(reply) = debug_reply {
+                        channel.post(UiMessage::DebugReply(
+                            Box::new(serde_json::json!({
+                                "ok": false,
+                                "error": format!("刷新后构建视图任务失败：{error}"),
+                                "elapsed_ms": elapsed_ms,
+                                "report": report_value,
+                            })),
+                            reply,
+                        ));
+                    }
+                }
             }
         });
     }
@@ -1973,6 +2618,8 @@ impl Shell {
         }
         // 2) 服务端：离线时本地结果就是最终结果。
         if let Some(provider) = online {
+            // 计时从提交请求开始（防抖的 300ms 也算在内：用户等的是"敲完字到出结果"）。
+            *self.search_started.borrow_mut() = Some(std::time::Instant::now());
             self.spawn_search(term.to_owned(), generation, provider, debounce);
         }
     }
@@ -2100,6 +2747,9 @@ impl Shell {
         ) {
             tracing::debug!(generation, "丢弃代次 / 路由 / 查询词不匹配的搜索结果");
             return;
+        }
+        if let Some(started) = self.search_started.borrow_mut().take() {
+            Timings::record(&mut self.timings.borrow_mut().search_ms, started);
         }
         self.show_search(view, false);
     }
@@ -2248,7 +2898,11 @@ impl Shell {
             status,
             home,
             library,
+            debug_elapsed_ms,
         } = payload;
+        if let Some(elapsed) = debug_elapsed_ms {
+            self.timings.borrow_mut().refresh_ms = Some(elapsed);
+        }
         self.app.set_home(&home);
         // 刷新后的连接状态同步到顶部横幅（过期 / 断开时出现，恢复后消失）。
         self.apply_status(status);
@@ -2694,6 +3348,9 @@ impl Shell {
             );
             return;
         }
+        if let Some(started) = self.detail_started.borrow_mut().take() {
+            Timings::record(&mut self.timings.borrow_mut().detail_network_ms, started);
+        }
         // 选集数据进详情视图模型（`DetailView.seasons/episodes`）：必须在取图片键
         // 之前填，集缩略图（`ImageKey::thumb`）才会一起进 Detail scope。
         let mut detail = detail;
@@ -2952,6 +3609,7 @@ impl Shell {
             return;
         }
         let generation = self.next_detail_generation();
+        *self.detail_started.borrow_mut() = Some(std::time::Instant::now());
         self.show_cached_detail(item_id, None);
         // 刮削按需触发：先用缓存贴一屏，再决定要不要问第三方（关闭时一个请求都不发）。
         self.spawn_scrape(item_id, generation);
@@ -2963,6 +3621,7 @@ impl Shell {
     /// 入口：`open_detail`（随后再联网刷新），以及退出播放时的
     /// [`Shell::apply_playback_settled`]（回拉的观看状态已写进缓存，或离线时保持原样）。
     fn show_cached_detail(&self, item_id: &str, selected_season: Option<&str>) {
+        let started = std::time::Instant::now();
         // 季 / 集同样先从缓存取：离线时详情页只能靠这一份（联网后 `spawn_detail`
         // 会拉季 + 默认季的集再重建）。`selected_season` 非空时保留用户选中的季
         // （退出播放返回 / 重建详情，不能把第 3 季重置成默认季）。
@@ -2992,6 +3651,7 @@ impl Shell {
                 state.detail = Some(detail);
                 state.series = series;
                 drop(state);
+                Timings::record(&mut self.timings.borrow_mut().detail_cache_ms, started);
                 self.after_view_applied();
             }
             Ok(None) => {
@@ -3109,6 +3769,8 @@ impl Shell {
     }
 
     fn play(self: &Rc<Self>, item_id: &str) {
+        // 记下"界面回调真的来了"：`debug_play` 靠它区分生产路径与测试装配。
+        self.play_requested.set(true);
         // 起播条目直接用**回调传进来的 id**：nova-ui 的 `play()` 已经按路由纠正过
         // （当前路由是 `Detail{id}` 时用路由里的 id，压 `Player{target}` 之后才回调），
         // 这里再按路由重算只会得到同一个值（以前那个“从播放页路由里取 id”的
@@ -3144,15 +3806,19 @@ impl Shell {
         }
         let post = self.post_handle();
         // 播放时用哪个版本：只认详情页里用户选中的版本（且只在详情 / 播放页上有效）。
-        // 离开详情页后那个选择属于上一条内容，带去播下一条是错的。
-        let source = self.selected_source.borrow().clone().filter(|_| {
-            matches!(
-                self.app.current_route(),
-                Some(Route::Detail { .. }) | Some(Route::Player { .. })
-            )
+        // 离开详情页后那个选择属于上一条内容，带去播下一条是错的。调试通道 `play`
+        // 一次性指定的版本优先（`--source` 的等价物），只能影响这一次起播。
+        let source = self.pending_source.take().or_else(|| {
+            self.selected_source.borrow().clone().filter(|_| {
+                matches!(
+                    self.app.current_route(),
+                    Some(Route::Detail { .. }) | Some(Route::Player { .. })
+                )
+            })
         });
-        tracing::debug!(?item_id, ?source, "开始播放条目");
-        self.play_item(item_id, source, prefs, &post);
+        let resume = self.pending_resume.take();
+        tracing::debug!(?item_id, ?source, ?resume, "开始播放条目");
+        self.play_item(item_id, source, resume, prefs, &post);
     }
 
     /// 记下进入播放时的详情页现场（剧集 id / 选中季 / 焦点）。
@@ -3445,6 +4111,7 @@ impl Shell {
     }
 
     fn activate_tab(&self, library_id: &str) {
+        let started = std::time::Instant::now();
         // `HOME_TAB_ID` 是「首页」标签：库标签要等刷新完成才出现，没有这个入口
         // 用户进了媒体库就回不到首页。
         //
@@ -3457,6 +4124,7 @@ impl Shell {
                 self.state.borrow_mut().home = home;
             }
             self.app.show_home();
+            Timings::record(&mut self.timings.borrow_mut().library_switch_ms, started);
             return;
         }
         let sort = *self.library_sort.borrow();
@@ -3468,6 +4136,7 @@ impl Shell {
             }
             Err(error) => tracing::warn!(%error, "构建媒体库视图失败"),
         }
+        Timings::record(&mut self.timings.borrow_mut().library_switch_ms, started);
     }
 
     /// 排序条：`最近添加 → 标题 A→Z → 标题 Z→A → 年份从新到旧` 循环。
@@ -4164,6 +4833,116 @@ fn spawn_scrape_task(
     });
 }
 
+/// 只读数据查询的统一回包（`Result` → JSON）。
+fn debug_reply(result: Result<serde_json::Value, String>) -> serde_json::Value {
+    match result {
+        Ok(value) => value,
+        Err(error) => serde_json::json!({ "ok": false, "error": error }),
+    }
+}
+
+/// 一帧像素的统计（亮度 / 方差 / 是否像真实画面）。
+fn frame_json(frame: &player::gl::Frame) -> serde_json::Value {
+    serde_json::json!({
+        "width": frame.width,
+        "height": frame.height,
+        "mean_luma": frame.stats.mean_luma,
+        "variance": frame.stats.variance,
+        "looks_like_video": frame.stats.looks_like_video(),
+    })
+}
+
+/// `metrics` 的回包：指标字段平铺，另加一帧画面统计。
+fn metrics_reply(
+    metrics: Option<serde_json::Value>,
+    frame: Option<&player::gl::Frame>,
+) -> serde_json::Value {
+    let mut value = metrics.unwrap_or_else(player::metrics::empty_metrics);
+    if let Some(object) = value.as_object_mut() {
+        object.insert("ok".to_owned(), serde_json::json!(true));
+        object.insert(
+            "frame".to_owned(),
+            frame.map(frame_json).unwrap_or(serde_json::Value::Null),
+        );
+    }
+    value
+}
+
+/// `capture` 的终局：回读那一拍取指标 → 按旧工具阈值判定 → 可选写 PNG。
+fn finish_capture(
+    policy: &player::capture::Policy,
+    metrics: &serde_json::Value,
+    frame: &player::gl::Frame,
+    path: Option<std::path::PathBuf>,
+) -> serde_json::Value {
+    let number = |key: &str| metrics.get(key).and_then(|value| value.as_u64());
+    let position = std::time::Duration::from_millis(number("position_ms").unwrap_or(0));
+    let duration = number("duration_ms").map(std::time::Duration::from_millis);
+    let first_frame = number("first_frame_ms").map(std::time::Duration::from_millis);
+    let advance = std::time::Duration::from_millis(number("advance_ms").unwrap_or(0));
+    let wall = std::time::Duration::from_millis(number("first_frame_at_ms").unwrap_or(0));
+    let sample = player::capture::Sample {
+        position,
+        duration,
+        first_frame,
+        advance,
+        wall,
+        frames: number("rendered_frames").unwrap_or(0),
+        dropped: number("frame_drop_count").unwrap_or(0),
+        hwdec: metrics
+            .get("hwdec_active")
+            .and_then(|value| value.as_str())
+            .unwrap_or("no")
+            .to_owned(),
+        stats: frame.stats,
+        window: (frame.width, frame.height),
+    };
+    let outcome = player::capture::judge(policy, &sample);
+    let mut saved = None;
+    if let Some(path) = &path {
+        match player::gl::write_png(path, frame) {
+            Ok(()) => saved = Some(path.display().to_string()),
+            Err(error) => tracing::warn!(%error, "capture 的 PNG 写盘失败"),
+        }
+    }
+    let mut value = metrics.clone();
+    if let Some(object) = value.as_object_mut() {
+        object.insert("ok".to_owned(), serde_json::json!(true));
+        object.insert("frame".to_owned(), frame_json(frame));
+        object.insert("capture".to_owned(), outcome.to_json());
+        object.insert(
+            "path".to_owned(),
+            saved
+                .map(serde_json::Value::String)
+                .unwrap_or(serde_json::Value::Null),
+        );
+    }
+    value
+}
+
+/// 刷新结果摘要（调试通道 `refresh` 的回包；不包含任何地址 / 令牌）。
+fn report_json(report: &refresh::RefreshReport) -> serde_json::Value {
+    serde_json::json!({
+        "status": report.status.headline(),
+        "connected": report.status.is_connected(),
+        "libraries": report.libraries.len(),
+        "libraries_detail": report.libraries.iter().map(|library| serde_json::json!({
+            "id": library.id.as_str(),
+            "name": library.name,
+            "kind": library.kind,
+        })).collect::<Vec<_>>(),
+        "item_count": report.item_count,
+        "synced": report.synced.iter().map(|sync| serde_json::json!({
+            "library": sync.library.as_str(),
+            "name": sync.name,
+            "total": sync.total,
+            "cached": sync.cached,
+            "removed": sync.removed,
+            "complete": sync.complete,
+        })).collect::<Vec<_>>(),
+    })
+}
+
 /// 首页 + 库页 + 调用点指定的详情键（详情页的键由 [`Shell::current_image_keys`] 定）。
 ///
 /// 详情页不直接要 [`DetailView::image_keys()`]：那是整季的剧照，只适合「一次拿全」
@@ -4258,6 +5037,10 @@ fn apply_message(message: UiMessage) {
         UiMessage::AddServer(outcome) => shell.apply_add_server(*outcome),
         UiMessage::Status(status) => shell.apply_status(status),
         UiMessage::PlaybackSettled => shell.apply_playback_settled(),
+        UiMessage::DebugReply(value, reply) => {
+            *shell.debug_refresh_pending.borrow_mut() = false;
+            let _ = reply.send(*value);
+        }
         UiMessage::Scrape {
             generation,
             item_id,
@@ -4454,7 +5237,7 @@ fn debug_scrape(shell: &Shell, enable: bool) -> serde_json::Value {
     }
     #[cfg(not(debug_assertions))]
     {
-        let _ = enable;
+        let _ = (shell, enable);
         serde_json::json!({ "ok": false, "error": "release 不支持" })
     }
 }
@@ -6126,11 +6909,11 @@ mod tests {
             .enable_all()
             .build()
             .expect("tokio runtime");
-        let shell = super::Shell::for_test(
+        let shell = Rc::new(super::Shell::for_test(
             Rc::clone(&app),
             Arc::clone(&local),
             runtime.handle().clone(),
-        );
+        ));
         let before = PlayerAudio::from_view(&app.player_view());
 
         let report = shell.sweep(false);
@@ -6173,11 +6956,11 @@ mod tests {
             .enable_all()
             .build()
             .expect("tokio runtime");
-        let shell = super::Shell::for_test(
+        let shell = Rc::new(super::Shell::for_test(
             Rc::clone(&app),
             Arc::clone(&local),
             runtime.handle().clone(),
-        );
+        ));
         let before = PlayerAudio::from_view(&app.player_view());
 
         let report = shell.sweep(false);
@@ -6254,11 +7037,11 @@ mod tests {
             .enable_all()
             .build()
             .expect("tokio runtime");
-        let shell = super::Shell::for_test(
+        let shell = Rc::new(super::Shell::for_test(
             Rc::clone(&app),
             Arc::clone(&local),
             runtime.handle().clone(),
-        );
+        ));
 
         let report = shell.sweep(false);
         assert_eq!(report["ok"], serde_json::json!(true), "{report}");
@@ -6321,11 +7104,11 @@ mod tests {
             .enable_all()
             .build()
             .expect("tokio runtime");
-        let shell = super::Shell::for_test(
+        let shell = Rc::new(super::Shell::for_test(
             Rc::clone(&app),
             Arc::clone(&local),
             runtime.handle().clone(),
-        );
+        ));
 
         // Esc 回首页：本层镜像被清空，`nova-ui` 的搜索视图还留着上一次的结果。
         shell.clear_search();
@@ -6383,11 +7166,11 @@ mod tests {
             .enable_all()
             .build()
             .expect("tokio runtime");
-        let shell = super::Shell::for_test(
+        let shell = Rc::new(super::Shell::for_test(
             Rc::clone(&app),
             Arc::clone(&local),
             runtime.handle().clone(),
-        );
+        ));
 
         let route = |id: &str, title: &str| {
             format!(
@@ -9767,5 +10550,343 @@ mod tests {
                 "内置 key 时不该给出 key 区目标：{target:?}"
             );
         }
+    }
+    // -----------------------------------------------------------------
+    // 调试通道新增命令（数据查询 / 服务器 / 刷新 / 取帧 / 计时）
+    // -----------------------------------------------------------------
+
+    /// 造一个有服务器 + 条目 + 播放源的临时目录与 Shell（离线、无令牌）。
+    fn debug_shell(dir: &tempfile::TempDir) -> (Rc<super::Shell>, Arc<crate::local::Local>) {
+        init_test_backend();
+        {
+            let db = nova_storage::Database::open(dir.path().join("nova.db")).expect("建库");
+            db.upsert_server(&server_info(), 1).expect("写服务器");
+            db.upsert_items(
+                &ServerId::new("srv-a"),
+                &[
+                    item("m1", "沙丘", "lib-movies"),
+                    item("m2", "降临", "lib-movies"),
+                ],
+                1,
+            )
+            .expect("写条目");
+            db.upsert_sources(
+                &ServerId::new("srv-a"),
+                &[nova_core::MediaSource {
+                    id: nova_core::SourceId::new("src-m1"),
+                    item_id: ItemId::new("m1"),
+                    name: Some("BluRay".to_owned()),
+                    container: Some("mkv".to_owned()),
+                    size: None,
+                    bitrate: None,
+                    runtime: Some(std::time::Duration::from_secs(600)),
+                    streams: Vec::new(),
+                }],
+            )
+            .expect("写播放源");
+            db.set_resume_order(&ServerId::new("srv-a"), &[ItemId::new("m2")])
+                .expect("写续播顺序");
+        }
+        let env = crate::env::Env {
+            data_dir: dir.path().to_path_buf(),
+            credentials: crate::env::CredentialMode::Memory,
+        };
+        let local = Arc::new(crate::local::Local::open_with(&env, None).expect("打开本地状态"));
+        local.set_libraries(vec![library("lib-movies", "电影")]);
+        let app = Rc::new(App::new_with(AppWindow::new().expect("窗口")));
+        app.ui()
+            .window()
+            .set_size(slint::LogicalSize::new(1280.0, 800.0));
+        app.ui().set_window_w(1280.0);
+        app.ui().set_window_h(800.0);
+        app.set_home(&local.home(None).expect("首页"));
+        app.show_home();
+        app.ui().show().expect("显示窗口");
+        i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(600));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let shell = Rc::new(super::Shell::for_test(
+            Rc::clone(&app),
+            Arc::clone(&local),
+            runtime.handle().clone(),
+        ));
+        (shell, local)
+    }
+
+    #[test]
+    fn debug_data_queries_read_only_the_cache_and_redact_addresses() {
+        init_test_backend();
+        let dir = tempfile::tempdir().expect("临时目录");
+        {
+            let db = nova_storage::Database::open(dir.path().join("nova.db")).expect("建库");
+            // 两台服务器：启动选「最近见到」的那台，`server` 命令用来切到另一台。
+            db.upsert_server(&server_info(), 1).expect("写服务器 a");
+            let mut other = server_info();
+            other.id = ServerId::new("srv-b");
+            other.name = "第二台".to_owned();
+            other.base_url = "https://link00.okemby.org:8443/emby?api_key=SECRET".to_owned();
+            db.upsert_server(&other, 2).expect("写服务器 b");
+            db.upsert_items(
+                &ServerId::new("srv-b"),
+                &[item("b1", "另一台的片子", "lib-b")],
+                2,
+            )
+            .expect("写条目");
+            db.upsert_items(
+                &ServerId::new("srv-a"),
+                &[
+                    item("m1", "沙丘", "lib-movies"),
+                    item("m2", "降临", "lib-movies"),
+                ],
+                1,
+            )
+            .expect("写条目");
+            db.set_resume_order(&ServerId::new("srv-a"), &[ItemId::new("m2")])
+                .expect("写续播顺序");
+        }
+        let env = crate::env::Env {
+            data_dir: dir.path().to_path_buf(),
+            credentials: crate::env::CredentialMode::Memory,
+        };
+        let local = Arc::new(crate::local::Local::open_with(&env, None).expect("打开本地状态"));
+        // 没记「上次使用」时用最近一次见到的那台（`created_at` / `last_seen_at` 最大）：
+        // srv-b。以前多台会停在 AmbiguousServer，现在不再问用户。
+        assert_eq!(
+            local.server_id().map(|id| id.as_str().to_owned()),
+            Some("srv-b".to_owned()),
+            "前提：多台服务器时选最近见到的那台"
+        );
+        let app = Rc::new(App::new_with(AppWindow::new().expect("窗口")));
+        app.ui()
+            .window()
+            .set_size(slint::LogicalSize::new(1280.0, 800.0));
+        app.ui().set_window_w(1280.0);
+        app.ui().set_window_h(800.0);
+        app.set_home(&local.home(None).expect("首页"));
+        app.ui().show().expect("显示窗口");
+        i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(300));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let shell = Rc::new(super::Shell::for_test(
+            Rc::clone(&app),
+            Arc::clone(&local),
+            runtime.handle().clone(),
+        ));
+
+        // servers：地址只给 host，令牌不出现，当前服务器是最近见到的那台。
+        let servers = shell.debug_execute(crate::debug::Command::Servers);
+        assert_eq!(servers["ok"], serde_json::json!(true), "{servers}");
+        assert_eq!(servers["count"], serde_json::json!(2), "{servers}");
+        assert_eq!(servers["current"], serde_json::json!("srv-b"), "{servers}");
+        let text = servers.to_string();
+        assert!(!text.contains("SECRET"), "servers 回包泄漏令牌：{text}");
+        assert!(!text.contains("api_key"), "servers 回包带 query：{text}");
+        assert!(
+            servers["servers"].as_array().is_some_and(|rows| rows
+                .iter()
+                .any(|row| row["host"] == "link00.okemby.org:8443")),
+            "host 只留主机 + 端口：{servers}"
+        );
+
+        // server：运行时切到 srv-a。
+        let switched = shell.debug_execute(crate::debug::Command::Server {
+            id: "srv-a".to_owned(),
+        });
+        assert_eq!(switched["ok"], serde_json::json!(true), "{switched}");
+        // 运行时真的换过去了（provider / 状态 / 媒体库都跟着走），同时记下
+        // 「下次启动用这台」。
+        assert_eq!(
+            local.server_id().map(|id| id.as_str().to_owned()),
+            Some("srv-a".to_owned())
+        );
+        assert_eq!(
+            local.db.preferences().expect("读偏好").active_server_id,
+            Some("srv-a".to_owned())
+        );
+        local.set_libraries(vec![library("lib-movies", "电影")]);
+
+        // libraries / items：都只读缓存。
+        let libraries = shell.debug_execute(crate::debug::Command::Libraries);
+        assert_eq!(libraries["ok"], serde_json::json!(true), "{libraries}");
+        assert_eq!(libraries["count"], serde_json::json!(1), "{libraries}");
+        assert_eq!(
+            libraries["libraries"][0]["id"],
+            serde_json::json!("lib-movies"),
+            "{libraries}"
+        );
+        let items = shell.debug_execute(crate::debug::Command::Items {
+            parent: "lib-movies".to_owned(),
+            limit: Some(1),
+            search: None,
+        });
+        assert_eq!(items["ok"], serde_json::json!(true), "{items}");
+        assert_eq!(items["returned"], serde_json::json!(1), "{items}");
+        assert_eq!(items["matched"], serde_json::json!(2), "{items}");
+        assert_eq!(items["data_source"], serde_json::json!("cache"), "{items}");
+
+        // info：续播顺序（resume_rank）、provider_ids、刮削字段都在。
+        let info = shell.debug_execute(crate::debug::Command::Info {
+            item: "m2".to_owned(),
+            remote: false,
+        });
+        assert_eq!(info["ok"], serde_json::json!(true), "{info}");
+        assert_eq!(info["item"]["id"], serde_json::json!("m2"), "{info}");
+        assert_eq!(info["resume_rank"], serde_json::json!(0), "{info}");
+        assert_eq!(info["data_source"], serde_json::json!("cache"), "{info}");
+        assert!(info["provider_ids"].is_object(), "{info}");
+        assert!(info["sources"].is_array(), "{info}");
+
+        // metrics：没有会话时是明确的空态，而不是失败。
+        let metrics = shell.debug_execute(crate::debug::Command::Metrics);
+        assert_eq!(metrics["ok"], serde_json::json!(true), "{metrics}");
+        assert_eq!(metrics["session"], serde_json::json!(false), "{metrics}");
+    }
+
+    /// `offline` 只在内存里换状态，关掉后恢复原状态；`log` 在没有 reload 订阅器时
+    /// 明确报错（不能假装成功）。
+    #[test]
+    fn debug_offline_and_log_toggles_report_their_real_state() {
+        init_test_backend();
+        let dir = tempfile::tempdir().expect("临时目录");
+        let (shell, local) = debug_shell(&dir);
+        let before = local.status();
+        let enabled = shell.debug_execute(crate::debug::Command::Offline { enable: true });
+        assert_eq!(enabled["ok"], serde_json::json!(true), "{enabled}");
+        assert_eq!(enabled["offline"], serde_json::json!(true), "{enabled}");
+        assert!(
+            !local.status().is_connected(),
+            "强制离线后所有联网路径都按离线处理"
+        );
+        let disabled = shell.debug_execute(crate::debug::Command::Offline { enable: false });
+        assert_eq!(disabled["offline"], serde_json::json!(false), "{disabled}");
+        assert_eq!(local.status(), before, "关掉后状态要放回去");
+
+        let log = shell.debug_execute(crate::debug::Command::Log {
+            level: "debug".to_owned(),
+            target: None,
+        });
+        // 测试进程没有 `logging::init()`（那是二进制入口装的）：必须报错而不是静默。
+        assert_eq!(log["ok"], serde_json::json!(false), "{log}");
+        assert!(
+            log["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("reload")),
+            "{log}"
+        );
+    }
+
+    /// `play` 把剧集解析成一集再起播（旧 `--play` 的"剧集 id 进错卡"回归）。
+    #[test]
+    fn debug_play_resolves_a_series_to_an_episode() {
+        init_test_backend();
+        let dir = tempfile::tempdir().expect("临时目录");
+        {
+            let db = nova_storage::Database::open(dir.path().join("nova.db")).expect("建库");
+            db.upsert_server(&server_info(), 1).expect("写服务器");
+            let mut series = item("series-1", "剧集", "lib-tv");
+            series.kind = MediaKind::Series;
+            let mut season = item("season-1", "第 1 季", "series-1");
+            season.kind = MediaKind::Season;
+            season.index_number = Some(1);
+            let mut episode = item("ep-1", "第 1 集", "season-1");
+            episode.kind = MediaKind::Episode;
+            episode.index_number = Some(1);
+            episode.parent_index_number = Some(1);
+            db.upsert_items(&ServerId::new("srv-a"), &[series, season, episode], 1)
+                .expect("写剧集");
+            db.upsert_sources(
+                &ServerId::new("srv-a"),
+                &[nova_core::MediaSource {
+                    id: nova_core::SourceId::new("src-ep1"),
+                    item_id: ItemId::new("ep-1"),
+                    name: None,
+                    container: None,
+                    size: None,
+                    bitrate: None,
+                    runtime: Some(std::time::Duration::from_secs(600)),
+                    streams: Vec::new(),
+                }],
+            )
+            .expect("写播放源");
+        }
+        let env = crate::env::Env {
+            data_dir: dir.path().to_path_buf(),
+            credentials: crate::env::CredentialMode::Memory,
+        };
+        let local = Arc::new(crate::local::Local::open_with(&env, None).expect("打开本地状态"));
+        assert_eq!(
+            crate::debug_data::resolve_play_target(&local, "series-1")
+                .expect("剧集要解析成一集")
+                .0,
+            "ep-1"
+        );
+        // 季不能直接播：明确报错，不猜。
+        assert!(crate::debug_data::resolve_play_target(&local, "season-1").is_err());
+
+        let app = Rc::new(App::new_with(AppWindow::new().expect("窗口")));
+        app.ui()
+            .window()
+            .set_size(slint::LogicalSize::new(1280.0, 800.0));
+        app.ui().set_window_w(1280.0);
+        app.ui().set_window_h(800.0);
+        app.set_home(&local.home(None).expect("首页"));
+        app.ui().show().expect("显示窗口");
+        i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(300));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let shell = Rc::new(super::Shell::for_test(
+            Rc::clone(&app),
+            Arc::clone(&local),
+            runtime.handle().clone(),
+        ));
+        let reply = shell.debug_execute(crate::debug::Command::Play {
+            item: "series-1".to_owned(),
+            source: Some("src-ep1".to_owned()),
+            resume: Some(std::time::Duration::from_millis(1500)),
+        });
+        assert_eq!(reply["ok"], serde_json::json!(true), "{reply}");
+        assert_eq!(reply["item"], serde_json::json!("ep-1"), "{reply}");
+        assert_eq!(reply["resume_ms"], serde_json::json!(1500), "{reply}");
+        assert_eq!(shell.app.page(), Page::Player, "起播要切到播放页");
+        let view = shell.debug_execute(crate::debug::Command::View);
+        assert_eq!(
+            view["route"],
+            serde_json::json!(format!(
+                "{:?}",
+                Some(Route::Player {
+                    item_id: "ep-1".to_owned()
+                })
+            )),
+            "路由里必须是那一集，不是剧集：{view}"
+        );
+    }
+
+    /// `timings`：切库后能看到耗时；没有发生过的项是 null。
+    #[test]
+    fn debug_timings_records_the_last_library_switch() {
+        init_test_backend();
+        let dir = tempfile::tempdir().expect("临时目录");
+        let (shell, _local) = debug_shell(&dir);
+        let empty = shell.debug_execute(crate::debug::Command::Timings);
+        assert_eq!(
+            empty["library_switch_ms"],
+            serde_json::Value::Null,
+            "{empty}"
+        );
+        let _ = shell.debug_execute(crate::debug::Command::Tab {
+            library: "lib-movies".to_owned(),
+        });
+        let timings = shell.debug_execute(crate::debug::Command::Timings);
+        assert_eq!(timings["ok"], serde_json::json!(true), "{timings}");
+        assert!(
+            timings["library_switch_ms"].as_u64().is_some(),
+            "切库耗时要记下来：{timings}"
+        );
     }
 }

@@ -168,6 +168,22 @@ impl Database {
         }
     }
 
+    /// 一条条目的「继续观看」顺序编号（`resume_rank`，越大越靠前）。
+    ///
+    /// 只给调试通道的 `info` 用：它是服务端 Resume 顺序的落库值，界面侧不直接读它
+    /// （「继续观看」整行按它排序，见 [`Database::continue_watching`]）。
+    pub fn resume_rank(&self, server_id: &ServerId, id: &ItemId) -> Result<Option<i64>> {
+        let conn = self.conn()?;
+        let mut stmt =
+            conn.prepare("SELECT resume_rank FROM items WHERE server_id = ?1 AND id = ?2")?;
+        let rank = stmt
+            .query_row(params![server_id.as_str(), id.as_str()], |row| {
+                row.get::<_, Option<i64>>(0)
+            })
+            .optional()?;
+        Ok(rank.flatten())
+    }
+
     /// 列出某个父项的子项，按**加入时间倒序**（"最近添加"用）。
     pub fn children_recent(
         &self,

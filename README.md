@@ -166,7 +166,8 @@ cargo fmt --all -- --check
 ```
 
 提交前请确保这三条都通过（CI 会检查同样的内容）。界面调试有一个本地调试通道
-（`nova-desktop --debug-socket <path>`），可以读取界面状态、模拟点击和截图，见
+（`nova-desktop --debug-socket <path>`），可以读取界面状态、模拟点击和截图，还能起播并查
+量化指标 / 回读判定（`play` / `metrics` / `capture`）、查服务器与缓存数据、手动刷新，见
 [`docs/debugging.md`](docs/debugging.md)；测试约定见 [`docs/testing.md`](docs/testing.md)。
 
 ## 许可证

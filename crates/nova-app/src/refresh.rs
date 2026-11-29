@@ -83,12 +83,28 @@ pub struct RefreshReport {
     pub synced: Vec<LibrarySync>,
 }
 
+/// 刷新的范围（调试通道 `{"cmd":"refresh","scope":...}`）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scope {
+    /// 只刷首页要用的数据：媒体库列表 + 服务端「继续观看」顺序。不翻库、不清理。
+    ///
+    /// 改首页 / 排续播时最快看到服务端变化；不会因为大库分页拖上几分钟。
+    Home,
+    /// 整库分页同步 + 清理 + 续播顺序（与界面后台刷新、`nova items` 的完整同步一致）。
+    Full,
+}
+
 /// 执行一次刷新。
 ///
 /// 前提是 `status` 已连接；否则原样返回（离线启动不应该发任何请求）。
 /// 用户主动点横幅上的「重试」走 [`refresh_forced`]。
 pub async fn refresh(local: Arc<Local>, status: Status) -> RefreshReport {
-    run(local, status, false).await
+    run(local, status, false, Scope::Full).await
+}
+
+/// 按范围刷新（调试通道 `refresh` 命令）。
+pub async fn refresh_scoped(local: Arc<Local>, status: Status, scope: Scope) -> RefreshReport {
+    run(local, status, false, scope).await
 }
 
 /// 用户主动点「重试」：即使当前状态不是 `Connected` 也真的发一次请求。
@@ -99,10 +115,10 @@ pub async fn refresh(local: Arc<Local>, status: Status) -> RefreshReport {
 /// 没有 provider 时下方直接返回，没有令牌时 provider 在发请求**之前**就报
 /// [`ProviderError::NoToken`]，因此离线启动“无令牌不联网”的语义不变。
 pub async fn refresh_forced(local: Arc<Local>, status: Status) -> RefreshReport {
-    run(local, status, true).await
+    run(local, status, true, Scope::Full).await
 }
 
-async fn run(local: Arc<Local>, status: Status, force: bool) -> RefreshReport {
+async fn run(local: Arc<Local>, status: Status, force: bool, scope: Scope) -> RefreshReport {
     if !force && !status.is_connected() {
         return RefreshReport {
             status,
@@ -141,6 +157,9 @@ async fn run(local: Arc<Local>, status: Status, force: bool) -> RefreshReport {
 
     let mut synced = Vec::with_capacity(libraries.len());
     for library in &libraries {
+        if scope == Scope::Home {
+            break;
+        }
         match sync_library(&local, provider, library).await {
             Ok(result) => synced.push(result),
             Err(error) => {
@@ -162,8 +181,9 @@ async fn run(local: Arc<Local>, status: Status, force: bool) -> RefreshReport {
 
     // 所有库都完整拉完之后，才清理"父项不可用"的死缓存（坏归属的电影 / 剧集 +
     // 层级断掉的季 / 集）：只要有一个库没拉全，就无从判断那些悬空条目是不是它
-    // 还在用的。
-    if !libraries.is_empty() && synced.iter().all(|result| result.complete) {
+    // 还在用的。`home` 范围不翻库，自然也不清理。
+    if scope == Scope::Full && !libraries.is_empty() && synced.iter().all(|result| result.complete)
+    {
         prune_unreachable(&local, &libraries).await;
     }
 
@@ -1490,5 +1510,44 @@ mod paging_tests {
         };
         let local = Local::open_with(&env, None).expect("打开状态目录");
         (Arc::new(local), dir)
+    }
+    /// `scope:"home"` 只刷媒体库列表 + 继续观看顺序：**一条条目分页请求都不发**。
+    ///
+    /// 调试通道 `{"cmd":"refresh","scope":"home"}` 的语义靠这条用例钉住：改首页 / 排
+    /// 续播时不该为了看一个数字把整个库翻一遍。
+    #[tokio::test]
+    async fn home_scope_refreshes_only_libraries_and_the_resume_order() {
+        let harness = Harness::new().await;
+        mount_views(&harness.server).await;
+        Mock::given(method("GET"))
+            .and(path(format!("/Users/{USER_ID}/Items")))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&harness.server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/Users/{USER_ID}/Items/Resume")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "Items": [],
+                "TotalRecordCount": 0,
+            })))
+            .expect(1)
+            .mount(&harness.server)
+            .await;
+
+        let report = refresh_scoped(
+            Arc::clone(&harness.local),
+            harness.local.status(),
+            Scope::Home,
+        )
+        .await;
+        harness.verify().await;
+        assert!(report.status.is_connected(), "{:?}", report.status);
+        assert_eq!(report.libraries.len(), 1, "媒体库列表还是要刷新的");
+        assert!(
+            report.synced.is_empty(),
+            "home 范围不翻库：{:?}",
+            report.synced
+        );
     }
 }
