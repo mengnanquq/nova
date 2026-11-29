@@ -717,6 +717,16 @@ hero 按钮行只剩「更多信息」；`pages::app` 的 `hero_slots` 随之变
   失败项照常落盘。worker **先把结果交回**再跑 `flush`，慢补发不会耗掉后台任务
   5 秒的预算。`report` 的 401 会作为 `ExitOutcome::NotSent { unauthorized }` 带回，
   由后台任务统一 `mark_expired`。
+- **一直没拿到 `PlaySessionId` 的会话（`ExitOutcome::NotReported`）**：退出时若仍
+  `awaiting_session_id`，后台任务在**同一个 5 秒预算里**再补取一次 `PlaybackInfo`
+  （自己限 2.5 秒）：取到了就用新标识正常发 `Stopped`，结果同样是 `Sent`；取不到就
+  什么都不发（`NotReported`，不猜标识）。`NotReported` **不回拉**——服务端那边是旧值，
+  拉回来只会把本地续播点盖掉。player 在交结果之前已经把**本次位置**写进本地缓存
+  （`cache_unsynced_position` → `Database::update_item_watch_state`，只回填
+  `resume_position`，`played` / `played_percentage` 保留、`updated_at` 不动），并记一条
+  `warn`「本次观看进度未同步到服务端」。局限：下一次与服务端同步（详情刷新 / 下次
+  退出回拉）时这个值会被服务端的旧值覆盖（Emby 会丢弃不带 `PlaySessionId` 的上报，
+  见 `docs/roadmap.md`）。
 - **确认送达** → 后台任务 `provider.item(正在播的条目)` 回拉一次，用
   `Local::refresh_item_watch_state` / `Database::update_item_watch_state` **只回填观看
   状态**（`played` / 续播点 / `played_percentage`，后者缺省时**保留缓存旧值**；不整行
@@ -1203,21 +1213,31 @@ hero 上那种深色圆钮（`rgba(22,22,22,.7)` + 描边）**不用于播放器
   （代号 `> 0`）绝不走这条路（见下一条）。
 - 起播前那次刷新有 400ms 上限（`refresh_before_play`）：超时 / 失败时**不猜标识**。
   条目上的“最近一次”属于上一次 `PlaybackInfo`，服务端还认不认它没有任何已验证的依据，
-  所以不用它上报。改为在后台再取一次 `PlaybackInfo`（`Player::spawn_session_id_refresh`）：
-  它给的标识与正常起播路径同源，结果在心跳里落地（`Player::adopt_refreshed_session_id`）。
-  在标识到达之前（`Player::awaiting_session_id`）：
-  1. **实时进度一条都不发**（没有标识的上报服务端会当成“无媒体信息的会话”丢掉，Jellyfin
-     实测）；标识到达后的第一条定时上报会把位置补齐，续播点只关心最终位置；
-  2. 换片 / 进程退出也不发这次会话的 `Progress` / `Stopped`；
-  3. **退出播放**仍要走完退出流程：`sink::Progress::submit_exit` 发 `Command::ExitWithoutReport`
-     （不猜标识，只补发旧队列），结果同样是 `ExitOutcome::Sent`，所以退出后照常回拉服务端
-     续播点。服务端没收到这次的进度，它的续播点就是旧值（事实）。
-  代价：后台补取也没拿到（或还没拿到）标识的那次播放，服务端续播点不更新。取直链
-  （`stream_target`）只按已有资源拼地址、不取 `PlaybackInfo`，所以这条补取是唯一机会。
+  所以不用它上报。**服务端在 `PlaybackInfo` 里本来就没给标识**（字段为空）也是同一
+  条路：两种情形都置 `Player::awaiting_session_id`，player 永远不会把
+  `play_session_id = None` 交给 provider 的上报路径。
+  随后在后台按退避重试取新标识（`Player::spawn_session_id_refresh` /
+  `Player::service_session_id_refresh`）：**5s → 15s → 45s → 之后每 60s 一次**，每次失败
+  记一条 debug，直到拿到标识或会话结束（`Exit` / 换片把 `id_refresh` 与
+  `awaiting_session_id` 清掉，晚到的结果没人接收；结束之后不再发请求）。
+  在标识到达之前（`awaiting_session_id`）实时进度一条都不发（没有标识的上报服务端会当
+  成“无媒体信息的会话”丢掉，Jellyfin 实测）。最终有三种结果：
+  1. **播放中补到标识**：正常上报（首报带新标识），退出时正常发 `Stopped`，回拉照常；
+  2. **退出时才补到**（退出后台流程最后再取一次 `PlaybackInfo`，见上一节）：只发
+     `Stopped`（带本次位置），不回补别的实时进度，结果 `Sent`，回拉照常；
+  3. **一直没补到**：不上报任何东西（`ExitOutcome::NotReported`），也**不回拉**；
+     本次位置写进本地缓存（只回填续播点），本次运行里的续播点是对的。已知限制：
+     下一次与服务端同步时会被服务端的值覆盖（Emby 会丢弃不带 `PlaySessionId` 的上报，
+     见 `docs/roadmap.md`）。
+  代价：第 3 种情形下服务端续播点不更新。取直链（`stream_target`）只按已有资源
+  拼地址、不取 `PlaybackInfo`，所以补取是拿标识的唯一机会。
   这条降级路径有单测（`player::tests::startup_refresh_timeout_*` 证明走的是 400ms
-  超时分支且等待期间零上报、拿到新标识后才上报；`a_session_without_a_session_id_never_reports`
-  证明补取没给标识就整场都不上报；`player::tests::startup_refresh_failure_*` 证明立即报错
-  分支不会跟着等满 400ms）。
+  超时分支且等待期间零上报、拿到新标识后才上报；
+  `session_id_refresh_retries_with_backoff_until_it_succeeds` 证明一次失败后会重试；
+  `playback_info_without_a_session_id_never_reports_a_none_progress` 证明服务端不给
+  标识时也不会上报；`session_id_result_arriving_after_exit_is_dropped` 证明退出后才
+  回来的标识不会落到已结束的会话；`exit_fetches_one_more_*` /
+  `exit_without_a_session_id_keeps_this_watch_in_the_local_cache` 证明退出时的两种结果）。
 - **起播前刷新成功时把 `item` + `sources` 写回缓存**（`Player::cache_refreshed` →
   `Local::cache_item_and_sources`）：**只写缓存，不碰界面模型**（`state.detail/series`、
   焦点都不动）。从首页 hero、继续观看、搜索、`--play` 直接起播的条目因此也能把播放源

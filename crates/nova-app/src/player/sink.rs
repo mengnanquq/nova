@@ -304,15 +304,17 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// 失败只落盘，不改这里的判定）。
 #[derive(Debug)]
 pub(crate) enum ExitOutcome {
-    /// 本会话的退出链路已经处理完：进度被服务端接受且 `stop` 成功（续播点已落盘），
-    /// 或者**本会话没有可上报的东西**（见 `Command::ExitWithoutReport`）。两种情况都可
-    /// 以回拉服务端续播点。
+    /// 本会话的退出链路已经处理完：进度被服务端接受且 `stop` 成功（续播点已落盘）。
+    /// 可以回拉服务端续播点。
     Sent,
     /// 本会话的进度没送达（进了补发队列 / 被拒 / 没有上报通道 / 不可重试）。
     NotSent {
         /// 没送达的原因是 401（登录失效）：上层要 `mark_expired`。
         unauthorized: bool,
     },
+    /// 退出时一直没拿到服务端会话标识：**没上报任何东西**（不猜标识），本次位置只有
+    /// 本地缓存里有。上层**不回拉**（服务端那边还是旧值，拉回来只会盖掉本地续播点）。
+    NotReported,
     /// 进度已送达，但结束会话（`stop`）失败。带上错误类别，供上层按 401 / 403 /
     /// NoToken 分别处理。
     StopFailed(ReportError),
@@ -328,9 +330,12 @@ enum Command {
     /// `Flush` 只知道补发队列清空没有，看不出**这一次** `Exit` 的 `report` / `stop`
     /// 有没有被服务端接受；回拉服务端续播点必须等这两个请求都有结果。
     ExitAndWait(PlaybackProgress, oneshot::Sender<ExitOutcome>),
-    /// 退出播放，但本会话**没有**服务端会话标识（起播前刷新超时 / 失败，且后台补取
-    /// 在退出前还没回来）：什么都不上报（不猜标识），只尽力补发旧队列，然后当
-    /// “可以回拉”把结果交回去。
+    /// 退出播放，但本会话**没有**服务端会话标识：什么都不上报（不猜标识），只尽力补发
+    /// 旧队列，然后把结果交回去。
+    ///
+    /// 正常退出路径不再走这里：player 在 `awaiting_session_id` 时会先做最后一次补取，
+    /// 取不到就是 [`ExitOutcome::NotReported`]。这条命令留着当兜底（会话代号 `0` 的
+    /// 旧进度 / 直接调 `submit_exit` 的调用方）。
     ExitWithoutReport(oneshot::Sender<ExitOutcome>),
     /// 退出前尽力补发，结果通过 oneshot 回来（只有测试用它观测补发结果）。
     #[cfg(test)]
@@ -343,6 +348,10 @@ enum Command {
 }
 
 /// 界面侧的句柄（`Send`，可以留在主线程结构里）。
+///
+/// `Clone` 是为了退出时的“最后补取”：后台任务拿到标识后要用同一个上报通道发
+/// `Stopped`（[`Player::spawn_exit_session_fetch`]）。
+#[derive(Clone)]
 pub(crate) struct Progress {
     commands: Option<UnboundedSender<Command>>,
     /// 测试：`flush()`（`cfg(test)`）用它 `block_on`；生产路径不在界面线程等上报。
@@ -587,8 +596,8 @@ impl Progress {
     ///
     /// **本进程的会话（代号 `> 0`）不走这条路**：条目上的“最近一次”属于上一次
     /// `PlaybackInfo`，服务端认不认它是未验证行为（见 `Player::awaiting_session_id`）。
-    /// 这类进度在 player 侧就不会提交（`Player::progress_reportable`），退出时走
-    /// [`Progress::submit_exit`] 的 `ExitWithoutReport`，不会经过 `stamp`。
+    /// 这类进度在 player 侧就不会提交（`Player::progress_reportable`），退出时由 player
+    /// 先做最后一次补取（`Player::spawn_exit_session_fetch`），不会经过 `stamp`。
     fn stamp(&self, mut progress: PlaybackProgress) -> PlaybackProgress {
         if progress.play_session_id.is_none() && progress.session_seq == 0 {
             if let Some(provider) = &self.provider {
@@ -602,9 +611,9 @@ impl Progress {
     ///
     /// 本进程的会话（代号 `> 0`）还没有服务端会话标识时**一条都不发**：没有标识的上报
     /// 服务端会当成“没有媒体信息的会话”丢掉（实测），带一个上一会话的旧标识则是靠
-    /// 未验证的服务端行为碰运气。player 在后台补取一次 `PlaybackInfo`
-    /// （`Player::id_refresh`），拿到**新的**标识之后才恢复上报；实时进度丢掉的那几秒
-    /// 由随后的定时上报补齐（续播点只关心最终位置）。
+    /// 未验证的服务端行为碰运气。player 按退避补取 `PlaybackInfo`
+    /// （`Player::id_refresh` / `Player::id_retry`），拿到**新的**标识之后才恢复上报；
+    /// 实时进度丢掉的那几秒由随后的定时上报补齐（续播点只关心最终位置）。
     ///
     /// 目前只用在退出路径（[`Progress::submit_exit`]）：实时进度由 player 侧在等待
     /// 标识期间就不提交（`Player::awaiting_session_id`）。
@@ -645,8 +654,9 @@ impl Progress {
         if Self::reportable(&progress) {
             commands.send(Command::ExitAndWait(progress, reply)).ok()?;
         } else {
-            // 没有标识就不发：`stop` 带旧标识是靠未验证的服务端行为碰运气，条目的
-            // 续播点这次不落盘，但退出流程照常回拉（结果仍然是 `Sent`）。
+            // 没有标识就不发：`stop` 带旧标识是靠未验证的服务端行为碰运气。
+            // 退出路径的调用方（`Player::end_session`）已经在等标识时先做过最后一次补取，
+            // 所以正常情况下走不到这里。
             commands.send(Command::ExitWithoutReport(reply)).ok()?;
         }
         Some(wait)

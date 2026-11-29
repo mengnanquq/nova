@@ -67,6 +67,12 @@ const PRESENT_STALL: Duration = Duration::from_millis(400);
 /// 兜底驱动的最小间隔（`take_snapshot()` 会把整帧读回 CPU，别跑太密）。
 const SNAPSHOT_INTERVAL: Duration = Duration::from_millis(16);
 
+/// 退出时**最后**补取一次 `PlaybackInfo` 的上限。
+///
+/// 整条退出链路受上层 `EXIT_REPORT_TIMEOUT`（5 秒）约束，这里只花 2.5 秒，剩下的
+/// 留给 `report` + `stop`：补取再快，超了 5 秒同样拿不到 `Sent`。
+const EXIT_SESSION_FETCH_TIMEOUT: Duration = Duration::from_millis(2500);
+
 /// 当位置贴在时长这么近以内时，就当作“已经停在片尾”。
 ///
 /// 拖动 / 跳到 100% 时 `Session::seek` 只把位置 clamp 到时长，状态还是 `Paused`
@@ -768,23 +774,31 @@ pub(crate) struct Player {
     /// "条目最近一次"映射：同一部片重播（或任何一次再取 `PlaybackInfo`）都会把
     /// 条目上的记录覆盖成别人的标识。
     ///
-    /// `None` 表示**不知道**（起播前刷新超时 / 失败，没有拿到 `PlaybackInfo`）。
-    /// 这时绝不拿条目上的旧标识顶替（见 [`Player::awaiting_session_id`]），也不发
-    /// 任何实时进度；由后台补取的那一次 `PlaybackInfo` 把新标识填进来。
+    /// `None` 表示**不知道**（起播前刷新超时 / 失败，或 `PlaybackInfo` 本来就没给
+    /// 标识）。这时绝不拿条目上的旧标识顶替（见 [`Player::awaiting_session_id`]），也不发
+    /// 任何实时进度；由后台补取（可重试）的那几次 `PlaybackInfo` 把新标识填进来。
     play_session_id: Option<String>,
-    /// 起播前刷新超时 / 失败后，后台补取的那一次 `PlaybackInfo` 的结果。
+    /// 起播前刷新超时 / 失败 / 服务端没给标识后，后台补取 `PlaybackInfo` 的结果。
     ///
     /// 为什么补取而不是拿条目上的“最近一次”顶替：那个标识属于**上一次** `PlaybackInfo`，
     /// 服务端还认不认它没有任何已验证的依据。补取得到的是一次**新的** `PlaybackInfo` 的
-    /// 标识，与正常起播路径同源。结果到达之前本会话不上报实时进度
-    /// （[`Player::awaiting_session_id`]），退出时也不发 `Progress` / `Stopped`
-    /// （`sink::Progress::submit_exit` 走 `Command::ExitWithoutReport`）。
+    /// 标识，与正常起播路径同源。一次没取到不算完：按退避（[`SessionIdRetry`]）继续取，
+    /// 直到拿到标识或会话结束。结果到达之前本会话不上报实时进度
+    /// （[`Player::awaiting_session_id`]）；退出时由
+    /// [`Player::spawn_exit_session_fetch`] 再补最后一次。
     id_refresh: Option<tokio::sync::oneshot::Receiver<Option<String>>>,
-    /// 本会话的服务端会话标识还在路上（`id_refresh` 已发出但结果未到 / 没有结果）。
+    /// 本会话的服务端会话标识还在路上（`id_refresh` 已发出但结果未到 / 没有结果
+    /// / 正在等下一次补取）。
     ///
     /// `true` 时实时进度一律不提交：没有标识的上报服务端会丢掉（实测），带旧标识
     /// 则是碰运气——两者都不做。
     awaiting_session_id: bool,
+    /// 播放期间补取会话标识的退避排期（`awaiting_session_id` 时才有意义）。
+    ///
+    /// 一次没取到不算完：服务端偶尔失败 / 第一次没给标识，后面再取通常就有了。
+    /// 会话结束（退出 / 换片）后由 [`Player::clear_session_id_refresh`] 清掉，
+    /// 所以结束之后不会再发请求。
+    id_retry: SessionIdRetry,
     /// 测试：替换 [`Local::provider_dyn`]。
     ///
     /// 真 provider 的会话标识只能从网络拿到（`PlaybackInfo`），player 级用例用假
@@ -841,6 +855,67 @@ struct StartPoint {
     source_id: Option<String>,
 }
 
+/// 播放期间补取 `PlaySessionId` 的退避计划。
+///
+/// 起播前刷新没拿到标识时本会话不能上报（[`Player::awaiting_session_id`]），但也不能
+/// 一直干等：服务端一次失败 / 第一次 `PlaybackInfo` 没给标识，隔一会儿再取通常就有。
+/// 默认 5s → 15s → 45s，之后每 60s 一次，直到拿到标识或会话结束。
+#[derive(Clone, Debug)]
+struct SessionIdRetry {
+    /// 依次的等待（用完后一律按 `interval`）。
+    steps: Vec<Duration>,
+    /// 退避用完之后的长间隔。
+    interval: Duration,
+    /// 已经失败过几次（决定下一次等多久）。
+    failures: u32,
+    /// 下一次补取的时刻；`None` 表示现在没有排期（没有请求在飞，也不等）。
+    at: Option<Instant>,
+}
+
+impl Default for SessionIdRetry {
+    fn default() -> Self {
+        Self {
+            steps: vec![
+                Duration::from_secs(5),
+                Duration::from_secs(15),
+                Duration::from_secs(45),
+            ],
+            interval: Duration::from_secs(60),
+            failures: 0,
+            at: None,
+        }
+    }
+}
+
+impl SessionIdRetry {
+    /// 一次补取没给出标识：按退避排下一次。
+    fn schedule(&mut self, now: Instant) {
+        let wait = self
+            .steps
+            .get(usize::try_from(self.failures).unwrap_or(usize::MAX))
+            .copied()
+            .unwrap_or(self.interval);
+        self.failures = self.failures.saturating_add(1);
+        self.at = Some(now + wait);
+        tracing::debug!(
+            failures = self.failures,
+            wait_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX),
+            "补取会话标识没拿到：按退避稍后再取"
+        );
+    }
+
+    /// 到点了吗（没有排期 = 否）。
+    fn due(&self, now: Instant) -> bool {
+        self.at.is_some_and(|at| now >= at)
+    }
+
+    /// 会话结束 / 拿到标识：清空排期。
+    fn clear(&mut self) {
+        self.failures = 0;
+        self.at = None;
+    }
+}
+
 impl Player {
     /// 新建控制器。`capture_options` 非空时启用 `--capture`。
     pub(crate) fn new(
@@ -878,6 +953,7 @@ impl Player {
             play_session_id: None,
             id_refresh: None,
             awaiting_session_id: false,
+            id_retry: SessionIdRetry::default(),
             #[cfg(test)]
             provider: None,
             capture: capture_options.map(capture::Capture::new),
@@ -950,6 +1026,7 @@ impl Player {
         self.play_session_id = None;
         self.id_refresh = None;
         self.awaiting_session_id = false;
+        self.id_retry.clear();
         self.error = None;
         self.saw_first_frame = false;
         self.last_session_state = SessionState::Idle;
@@ -1018,6 +1095,19 @@ impl Player {
         // 超时/失败一律退回缓存，绝不让起播卡在网络。
         let (item, sources, play_session_id) = self.refresh_before_play(item, sources);
         self.play_session_id = play_session_id;
+        if self.play_session_id.is_some() {
+            self.awaiting_session_id = false;
+            self.id_retry.clear();
+        } else {
+            // 刷新**成功但服务端没给标识**，或者刷新根本没回来：两种情形一样处理——
+            // 本会话进入“等新标识”，由心跳按退避补取。player 永远不会把
+            // `play_session_id = None` 交给 provider 的上报路径。
+            self.awaiting_session_id = true;
+            if self.id_refresh.is_none() {
+                // 刷新成功但没标识：没有请求在飞，直接排第一次补取。
+                self.id_retry.schedule(Instant::now());
+            }
+        }
         let Some(source) = pick_source(&sources, source_id.as_deref()) else {
             self.fail("这个条目没有可播放的版本：确认服务端上文件还在");
             return;
@@ -1140,7 +1230,7 @@ impl Player {
         self.ensure_open();
         self.pump_events();
         self.reconnect_if_due();
-        self.adopt_refreshed_session_id();
+        self.service_session_id_refresh();
 
         if let Some(error) = self.session.tick() {
             tracing::warn!(%error, "会话判定卡死");
@@ -1794,21 +1884,33 @@ impl Player {
         self.host.borrow_mut().pause(&runtime);
 
         let progress = self.build_progress();
+        // 会话要结束了：补取任务与排期一律作废。晚到的结果没人接收，不会落到已经
+        // 结束的会话上；结束之后也不会再发新请求（见 [`Player::service_session_id_refresh`]）。
+        let awaiting = self.awaiting_session_id && self.play_session_id.is_none();
+        self.clear_session_id_refresh();
         let exit = match how {
             // 离开播放页：只**提交**这一次 `Exit`（`report` + `stop`），把完成信号交给
             // 调用方在后台 `await`——界面线程不 `block_on`。续播点由服务端按它自己的
-            // 阈值裁剪，本地无法复刻，所以这里不写本地缓存。
-            SessionEnd::Exit => progress.and_then(|progress| self.progress.submit_exit(progress)),
+            // 阈值裁剪，本地无法复刻，所以回拉之前这里不写本地缓存。
+            SessionEnd::Exit => match progress {
+                // 一直没拿到会话标识：在退出后台流程里**最后补取一次** `PlaybackInfo`。
+                // 取到了就用新标识正常发 `Stopped`；取不到就只把本次位置写进本地缓存。
+                Some(progress) if awaiting => {
+                    let provider = self.provider();
+                    Some(self.spawn_exit_session_fetch(provider, progress))
+                }
+                _ => progress.and_then(|progress| self.progress.submit_exit(progress)),
+            },
             // 换片：界面线程一秒都不能停——用户在等着看新片。`Exit` 交给 worker 就是
             // fire-and-forget（worker 会先 `stop` 再补发积压），不回拉、不等待。
             SessionEnd::Switch => {
-                let submitted = self.progress_reportable()
+                let submitted = !awaiting
                     && progress
                         .map(|progress| self.progress.submit(ProgressTrigger::Exit, progress))
                         .unwrap_or(false);
                 tracing::debug!(
                     submitted,
-                    awaiting_session_id = self.awaiting_session_id,
+                    awaiting_session_id = awaiting,
                     "结束播放会话：进度已交给上报 worker（换片不等待补发）"
                 );
                 None
@@ -1910,9 +2012,10 @@ impl Player {
             }
             // 刷新失败 / 超时：拿不到本会话的标识。**不猜**：条目上的“最近一次”
             // （`stamp` 的兜底）属于上一次 `PlaybackInfo`，服务端认不认它没有任何
-            // 已验证的依据。改成在后台再取一次 `PlaybackInfo`：它给的标识与正常起播
+            // 已验证的依据。改成在后台补取 `PlaybackInfo`：它给的标识与正常起播
             // 路径同源，拿到之后才恢复上报（`awaiting_session_id`）；在那之前一条
-            // 实时进度都不发，退出时也不发 `Progress` / `Stopped`。
+            // 实时进度都不发。一次没取到就按退避继续试（`service_session_id_refresh`），
+            // 直到拿到或会话结束；退出时再补最后一次。
             // 直链（`stream_target`）只按已有资源拼地址、不再取 `PlaybackInfo`，所以
             // 这条补取是拿标识的唯一机会。
             None => {
@@ -1922,7 +2025,8 @@ impl Player {
         }
     }
 
-    /// 起播前刷新没拿到会话标识：在后台补取一次 `PlaybackInfo`。
+    /// 后台补取一次 `PlaybackInfo`（一次请求；失败后由 [`Player::service_session_id_refresh`]
+    /// 按退避再调）。
     ///
     /// 结果由 [`Player::adopt_refreshed_session_id`] 在心跳里落地。失败（或服务端
     /// 没给标识）时本会话一直停在“不知道”：不上报，也不拿旧标识顶替。
@@ -1934,6 +2038,8 @@ impl Player {
         let (sender, receiver) = tokio::sync::oneshot::channel();
         self.id_refresh = Some(receiver);
         self.awaiting_session_id = true;
+        // 请求在飞：排期先清掉，免得同一时刻发两次。
+        self.id_retry.at = None;
         self.runtime.spawn(async move {
             let session = match provider.sources_with_session(&id).await {
                 Ok(playback) => playback.play_session_id,
@@ -1941,18 +2047,62 @@ impl Player {
                     tracing::debug!(
                         %error,
                         item = id.as_str(),
-                        "起播刷新超时后的后台 PlaybackInfo 也失败了：本会话不猜会话标识"
+                        "后台补取会话标识失败：不猜标识，等下一次补取"
                     );
                     None
                 }
             };
             if sender.send(session).is_err() {
-                tracing::debug!("后台补取的会话标识无人接收（会话已经换掉）");
+                tracing::debug!("后台补取的会话标识无人接收（会话已经结束 / 换掉）");
             }
         });
     }
 
-    /// 心跳里落地后台补取的会话标识（一次）。
+    /// 心跳里推进会话标识的补取：落地结果，必要时按退避再发一次请求。
+    ///
+    /// 会话结束（`exit` / 换片）时字段已被 [`Player::clear_session_id_refresh`] 清空，
+    /// 这里直接返回：**结束之后不再发请求**。同理，`Ended` / `Failed` / `Idle` 的
+    /// 会话也不再补取（这次观看已经结束，退出时会再单独试一次）。
+    fn service_session_id_refresh(&mut self) {
+        if !self.awaiting_session_id {
+            return;
+        }
+        if self.id_refresh.is_some() {
+            self.adopt_refreshed_session_id();
+            return;
+        }
+        if self.play_session_id.is_some() {
+            self.awaiting_session_id = false;
+            self.id_retry.clear();
+            return;
+        }
+        if !matches!(
+            self.session.state(),
+            SessionState::Opening
+                | SessionState::Playing
+                | SessionState::Paused
+                | SessionState::Buffering
+        ) {
+            return;
+        }
+        if !self.id_retry.due(Instant::now()) {
+            return;
+        }
+        let Some(provider) = self.provider() else {
+            return;
+        };
+        let Some(item_id) = self.target.as_ref().map(|target| target.item_id.clone()) else {
+            return;
+        };
+        tracing::debug!(
+            item = item_id.as_str(),
+            failures = self.id_retry.failures,
+            "按退避补取会话标识"
+        );
+        self.spawn_session_id_refresh(provider, item_id);
+    }
+
+    /// 心跳里落地后台补取的会话标识，并排下一次补取。
     fn adopt_refreshed_session_id(&mut self) {
         let Some(mut receiver) = self.id_refresh.take() else {
             return;
@@ -1961,22 +2111,100 @@ impl Player {
             Ok(Some(session)) => {
                 self.play_session_id = Some(session);
                 self.awaiting_session_id = false;
+                self.id_retry.clear();
                 tracing::info!(
                     item = self.target.as_ref().map(|target| target.item_id.as_str()),
-                    "起播刷新超时：后台补取的会话标识已经拿到，本会话从这里开始上报进度"
+                    "后台补取的会话标识已经拿到，本会话从这里开始上报进度"
                 );
             }
             Ok(None) => {
-                // 服务端这次没给标识：保持“不知道”，整个会话都不上报。
-                tracing::debug!("后台补取的 PlaybackInfo 没有会话标识：本会话不上报进度");
+                // 服务端这次没给标识（或请求失败）：保持“不知道”，按退避再取。
+                self.id_retry.schedule(Instant::now());
             }
             Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
                 self.id_refresh = Some(receiver);
             }
             Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
-                tracing::debug!("后台补取的会话标识任务已结束但没有结果：本会话不上报进度");
+                tracing::debug!("后台补取的会话标识任务已结束但没有结果：按退避再取");
+                self.id_retry.schedule(Instant::now());
             }
         }
+    }
+
+    /// 会话结束：补取任务与退避排期一律作废。
+    ///
+    /// 晚到的结果没人接收（`id_refresh` 已丢），所以落不到已经结束的会话上；
+    /// `awaiting_session_id` 也清掉，否则下一段逻辑还会以为在等标识。
+    fn clear_session_id_refresh(&mut self) {
+        self.id_refresh = None;
+        self.awaiting_session_id = false;
+        self.id_retry.clear();
+    }
+
+    /// 退出时仍不知道会话标识：在退出后台流程里**最后补取一次** `PlaybackInfo`。
+    ///
+    /// 取到 → 用新标识正常发 `Stopped`（带本次位置），结果原样交回（`Sent` → 回拉照常）。
+    /// 取不到 → [`ExitOutcome::NotReported`]：不上报（不猜标识），把本次位置写进本地
+    /// 缓存（只回填续播点），并 warn 一句“本次进度未同步到服务端”。
+    fn spawn_exit_session_fetch(
+        &self,
+        provider: Option<Arc<dyn nova_provider::MediaProvider>>,
+        progress: PlaybackProgress,
+    ) -> tokio::sync::oneshot::Receiver<ExitOutcome> {
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let local = Arc::clone(&self.local);
+        let handle = self.progress.clone();
+        self.runtime.spawn(async move {
+            let item_id = progress.item_id.clone();
+            let session = match provider {
+                Some(provider) => match tokio::time::timeout(
+                    EXIT_SESSION_FETCH_TIMEOUT,
+                    provider.sources_with_session(&item_id),
+                )
+                .await
+                {
+                    Ok(Ok(playback)) => playback.play_session_id,
+                    Ok(Err(error)) => {
+                        tracing::debug!(
+                            %error,
+                            item = item_id.as_str(),
+                            "退出时补取会话标识失败：本次进度不猜标识"
+                        );
+                        None
+                    }
+                    Err(_) => {
+                        tracing::debug!(
+                            item = item_id.as_str(),
+                            "退出时补取会话标识超时：本次进度不猜标识"
+                        );
+                        None
+                    }
+                },
+                None => None,
+            };
+            let Some(session) = session else {
+                cache_unsynced_position(&local, &progress);
+                let _ = sender.send(ExitOutcome::NotReported);
+                return;
+            };
+            let mut progress = progress;
+            progress.play_session_id = Some(session);
+            let outcome = match handle.submit_exit(progress.clone()) {
+                Some(wait) => match wait.await {
+                    Ok(outcome) => outcome,
+                    Err(_) => ExitOutcome::NotSent {
+                        unauthorized: false,
+                    },
+                },
+                // 没有上报通道（离线 / 进程正在退出）：同样只能把进度留在本地。
+                None => ExitOutcome::NotReported,
+            };
+            if matches!(outcome, ExitOutcome::NotReported) {
+                cache_unsynced_position(&local, &progress);
+            }
+            let _ = sender.send(outcome);
+        });
+        receiver
     }
 
     /// 起播前刷新拿到的条目 / 播放源写回缓存。
@@ -2312,6 +2540,52 @@ fn pick_source(
         }
     }
     sources.first().cloned()
+}
+
+/// 本次进度没能同步到服务端（一直没拿到 `PlaySessionId`）：把**本次位置**写进本地缓存。
+///
+/// 只回填 `user_data.resume_position`（走 `Database::update_item_watch_state`，`played` /
+/// `played_percentage` 原样保留，`updated_at` 不动，所以「最近添加」的排序不会被一次
+/// 播放打乱），让本次运行里的续播点是对的。
+///
+/// **已知限制**：下一次与服务端同步时，这个值会被服务端的旧值覆盖——Emby 会丢弃不带
+/// `PlaySessionId` 的 `PlaybackStopped`（见 `docs/roadmap.md`）。
+fn cache_unsynced_position(local: &Local, progress: &PlaybackProgress) {
+    if let Some(server) = local.server_id() {
+        match local.db.item(&server, &progress.item_id) {
+            Ok(Some(mut item)) => {
+                item.user_data.resume_position = progress.position;
+                match local.db.update_item_watch_state(&server, &item) {
+                    Ok(written) => tracing::debug!(
+                        item = progress.item_id.as_str(),
+                        written,
+                        resume_ms =
+                            u64::try_from(progress.position.as_millis()).unwrap_or(u64::MAX),
+                        "本次进度没能同步到服务端，已把续播点写进本地缓存"
+                    ),
+                    Err(error) => tracing::warn!(
+                        %error,
+                        item = progress.item_id.as_str(),
+                        "本次续播点写本地缓存失败"
+                    ),
+                }
+            }
+            Ok(None) => tracing::debug!(
+                item = progress.item_id.as_str(),
+                "本次进度没能同步到服务端，条目也不在本地缓存里：无处可记续播点"
+            ),
+            Err(error) => tracing::warn!(
+                %error,
+                item = progress.item_id.as_str(),
+                "读本地条目失败，本次续播点无法记到缓存"
+            ),
+        }
+    }
+    tracing::warn!(
+        item = progress.item_id.as_str(),
+        position_ms = u64::try_from(progress.position.as_millis()).unwrap_or(u64::MAX),
+        "本次观看进度未同步到服务端（没拿到 PlaySessionId）：只在本地缓存里记录续播点"
+    );
 }
 
 #[cfg(test)]
@@ -3570,6 +3844,12 @@ mod tests {
         stalling: bool,
         /// `item()` 立刻返回 `Err`：模拟起播前刷新**立即报错**（`Ok(Err(..))` 分支）。
         failing: bool,
+        /// 接下来几次 `PlaybackInfo`（`sources_with_session`）直接失败（模拟补取第一次没取到）。
+        sources_failures: std::sync::Mutex<usize>,
+        /// 每次 `PlaybackInfo` 都先等一个许可（用例用它把补取卡到退出之后）。
+        sources_gate: Option<Arc<tokio::sync::Semaphore>>,
+        /// 一共发过几次 `PlaybackInfo`（看补取真的重试了几次）。
+        sources_calls: std::sync::Mutex<usize>,
     }
 
     impl SessionProvider {
@@ -3586,6 +3866,9 @@ mod tests {
                 interleaved: false,
                 stalling: false,
                 failing: false,
+                sources_failures: std::sync::Mutex::new(0),
+                sources_gate: None,
+                sources_calls: std::sync::Mutex::new(0),
             }
         }
 
@@ -3614,6 +3897,30 @@ mod tests {
                 Err(poisoned) => *poisoned.into_inner() = Some(session.to_owned()),
             }
             self
+        }
+
+        /// 用例：接下来 `times` 次 `PlaybackInfo` 直接失败（补取第一次没取到）。
+        fn fail_sources(self, times: usize) -> Self {
+            match self.sources_failures.lock() {
+                Ok(mut left) => *left = times,
+                Err(poisoned) => *poisoned.into_inner() = times,
+            }
+            self
+        }
+
+        /// 用例：每次 `PlaybackInfo` 先等一个许可（把补取卡到想要的时刻）。
+        fn gated(self, gate: Arc<tokio::sync::Semaphore>) -> Self {
+            let mut me = self;
+            me.sources_gate = Some(gate);
+            me
+        }
+
+        /// 发过几次 `PlaybackInfo`。
+        fn sources_calls(&self) -> usize {
+            match self.sources_calls.lock() {
+                Ok(guard) => *guard,
+                Err(poisoned) => *poisoned.into_inner(),
+            }
         }
 
         /// 取下一个标识，并把它记成条目上的"最近一次"（真 provider 的行为）。
@@ -3762,6 +4069,29 @@ mod tests {
             &self,
             id: &ItemId,
         ) -> Result<nova_provider::PlaybackSources, nova_provider::ProviderError> {
+            match self.sources_calls.lock() {
+                Ok(mut calls) => *calls += 1,
+                Err(poisoned) => *poisoned.into_inner() += 1,
+            }
+            if let Some(gate) = &self.sources_gate {
+                let _ = gate.acquire().await;
+            }
+            let failed = match self.sources_failures.lock() {
+                Ok(mut left) => {
+                    let failed = *left > 0;
+                    *left = left.saturating_sub(1);
+                    failed
+                }
+                Err(poisoned) => {
+                    let mut left = poisoned.into_inner();
+                    let failed = *left > 0;
+                    *left = left.saturating_sub(1);
+                    failed
+                }
+            };
+            if failed {
+                return Err(nova_provider::ProviderError::Network("补取失败".to_owned()));
+            }
             // 真实现的原子版本：资源与标识出自同一次 `PlaybackInfo`。
             let play_session_id = self.take_session();
             if self.interleaved {
@@ -4117,6 +4447,278 @@ mod tests {
             "一个没有标识的会话不能上报任何进度（旧标识也不能用）: {:?}",
             recorder.report_sessions()
         );
+    }
+
+    /// 起播前刷新超时 → 本会话进入“等会话标识”，并注入可观测的上报 sink。
+    ///
+    /// `steps` 替换补取的退避（用例要毫秒级的排期，不能真等 5 秒）。
+    fn awaiting_session_fixture(
+        provider: Arc<SessionProvider>,
+        steps: Vec<Duration>,
+    ) -> (
+        tempfile::TempDir,
+        Arc<Local>,
+        Player,
+        tokio::runtime::Runtime,
+        Arc<RecordingSink>,
+    ) {
+        let (dir, local, mut player, runtime) = switch_fixture();
+        player.provider = Some(Arc::clone(&provider) as Arc<dyn nova_provider::MediaProvider>);
+        let recorder = Arc::new(RecordingSink::default());
+        player.progress = sink::Progress::for_test_with_provider(
+            &local,
+            runtime.handle(),
+            Arc::clone(&recorder) as Arc<dyn ProgressSink>,
+            Arc::clone(&provider) as Arc<dyn nova_provider::MediaProvider>,
+        );
+        player.id_retry.interval = steps.last().copied().unwrap_or(Duration::from_millis(20));
+        player.id_retry.steps = steps;
+        let post: Post = Arc::new(|_| {});
+        player.begin("a", None, None, &post);
+        player.target = player.pending.take();
+        player.session.handle(EngineEvent::FirstFrame);
+        player.session.advance_position(Duration::from_secs(600));
+        (dir, local, player, runtime, recorder)
+    }
+
+    /// 审查：补取会话标识不能只试一次。第一次失败 → 按退避再取 → 拿到**新**标识后
+    /// 后续进度带它上报（旧实现一次失败就整场不上报，这次观看的进度全丢）。
+    #[test]
+    fn session_id_refresh_retries_with_backoff_until_it_succeeds() {
+        let provider = Arc::new(
+            SessionProvider::new(&["sess-late"])
+                .with_latest("sess-stale")
+                .stalling()
+                .fail_sources(1),
+        );
+        let (_dir, _local, mut player, _runtime, recorder) =
+            awaiting_session_fixture(Arc::clone(&provider), vec![Duration::from_millis(10)]);
+
+        assert!(player.awaiting_session_id, "起播前刷新超时：本会话在等标识");
+        // 第一次后台补取失败 → 排下一次（不能就此放弃）。
+        assert!(
+            wait_until(|| {
+                player.service_session_id_refresh();
+                player.id_refresh.is_none() && player.id_retry.at.is_some()
+            }),
+            "第一次补取失败后必须排下一次补取"
+        );
+        assert!(player.play_session_id.is_none());
+        player.report(ProgressTrigger::Seek);
+        assert!(
+            recorder.reports().is_empty(),
+            "还没有标识：一条都不能发: {:?}",
+            recorder.report_sessions()
+        );
+
+        // 退避到点：第二次补取拿到标识。
+        assert!(
+            wait_until(|| {
+                player.service_session_id_refresh();
+                player.play_session_id.is_some()
+            }),
+            "退避到点后必须再取一次并拿到标识"
+        );
+        assert_eq!(player.play_session_id.as_deref(), Some("sess-late"));
+        assert_eq!(provider.sources_calls(), 2, "失败一次 + 成功一次");
+        assert!(!player.awaiting_session_id, "拿到标识就不再等");
+        assert!(player.id_retry.at.is_none(), "拿到标识后不再排期");
+
+        player.report(ProgressTrigger::Seek);
+        assert!(
+            wait_until(|| recorder.report_sessions().len() == 1),
+            "拿到标识之后应当照常上报: {:?}",
+            recorder.report_sessions()
+        );
+        assert_eq!(
+            recorder.report_sessions(),
+            [Some("sess-late".to_owned())],
+            "补取到的标识属于本会话（不是条目上的旧标识 sess-stale）"
+        );
+    }
+
+    /// 审查：服务端本来就不给 `PlaySessionId`（`PlaybackInfo` **成功**但字段为空）时，
+    /// 也要进入“等标识”并走补取：player 永远不会把 `play_session_id = None` 交给 provider。
+    ///
+    /// 修前这条路径直接把 `None` 写进本会话，于是「每条实时进度都带 None」地提交上去
+    /// （`Progress::reportable` 只在退出路径拦），回拉时服务端的旧值再把本地盖掉。
+    #[test]
+    fn playback_info_without_a_session_id_never_reports_a_none_progress() {
+        let provider = Arc::new(SessionProvider::new(&[]).with_latest("sess-stale"));
+        let (_dir, _local, mut player, _runtime, recorder) =
+            awaiting_session_fixture(Arc::clone(&provider), vec![Duration::from_millis(10)]);
+
+        // 这次刷新是成功的（不是超时分支）：资源回来了，只是没给标识。
+        assert!(player.play_session_id.is_none());
+        assert!(
+            player.awaiting_session_id,
+            "服务端没给标识时也必须进入等待，不能把 None 交给 provider"
+        );
+        assert!(player.id_retry.at.is_some(), "要排一次补取");
+
+        player.report(ProgressTrigger::Seek);
+        player.session_ticks();
+        assert!(
+            recorder.reports().is_empty(),
+            "没有标识的进度一条都不能提交: {:?}",
+            recorder.report_sessions()
+        );
+
+        // 补取也只给 None：仍然一条都不发，并继续按退避排期。
+        assert!(
+            wait_until(|| {
+                player.service_session_id_refresh();
+                provider.sources_calls() >= 2
+            }),
+            "服务端不给标识也要真的再取一次"
+        );
+        assert!(player.id_retry.at.is_some(), "没拿到标识就继续排期");
+        player.report(ProgressTrigger::Seek);
+        player.session_ticks();
+        assert!(
+            recorder.reports().is_empty(),
+            "补取也没给标识时仍然一条都不发: {:?}",
+            recorder.report_sessions()
+        );
+    }
+
+    /// 审查：退出之后才回来的补取结果不能落到已经结束的会话上（代次 / 清字段守卫）。
+    #[test]
+    fn session_id_result_arriving_after_exit_is_dropped() {
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let provider = Arc::new(
+            SessionProvider::new(&["sess-late"])
+                .stalling()
+                .gated(Arc::clone(&gate)),
+        );
+        let (_dir, local, mut player, runtime) = switch_fixture();
+        player.provider = Some(Arc::clone(&provider) as Arc<dyn nova_provider::MediaProvider>);
+        let recorder = Arc::new(RecordingSink::default());
+        player.progress = sink::Progress::for_test_with_provider(
+            &local,
+            runtime.handle(),
+            Arc::clone(&recorder) as Arc<dyn ProgressSink>,
+            Arc::clone(&provider) as Arc<dyn nova_provider::MediaProvider>,
+        );
+
+        let post: Post = Arc::new(|_| {});
+        player.begin("a", None, None, &post);
+        assert!(player.awaiting_session_id);
+        assert!(
+            player.id_refresh.is_some(),
+            "补取请求已经在飞（卡在闸门上）"
+        );
+
+        // 还没出画：没有可上报的位置，退出不提交任何东西。
+        assert!(player.exit(Duration::ZERO).is_none());
+        assert!(
+            !player.awaiting_session_id && player.id_refresh.is_none(),
+            "退出必须清掉补取状态"
+        );
+
+        // 现在让那次补取回来：它带回的**是**一个新标识，但不能写进已经结束的会话。
+        gate.add_permits(1);
+        assert!(
+            wait_until(|| provider.served() == ["sess-late".to_owned()]),
+            "用例前提：晚到的那次补取真的取到了标识"
+        );
+        player.session_ticks();
+        player.service_session_id_refresh();
+        assert!(
+            player.play_session_id.is_none(),
+            "退出之后才回来的标识不能落到已经结束的会话上"
+        );
+        assert_eq!(provider.sources_calls(), 1, "会话结束后不再发请求");
+        assert!(
+            recorder.reports().is_empty() && recorder.stops().is_empty(),
+            "没有出画的会话退出时什么都不发"
+        );
+    }
+
+    /// 审查：退出时仍不知道标识 → 退出后台流程里**最后再取一次**。
+    /// 取到了就用新标识正常发 `Stopped`（带本次位置），结果 `Sent`。
+    #[test]
+    fn exit_fetches_one_more_session_id_and_reports_stopped_with_it() {
+        // 第一次补取失败（起播前刷新超时后的那一次），退出的那一次才拿到标识。
+        let provider = Arc::new(
+            SessionProvider::new(&["sess-exit"])
+                .stalling()
+                .fail_sources(1),
+        );
+        let (_dir, _local, mut player, runtime, recorder) =
+            awaiting_session_fixture(Arc::clone(&provider), vec![Duration::from_secs(60)]);
+        assert!(
+            wait_until(|| {
+                player.service_session_id_refresh();
+                player.id_refresh.is_none() && player.id_retry.at.is_some()
+            }),
+            "第一次补取失败后要排下一次（本用例不再触发它）"
+        );
+        assert!(player.play_session_id.is_none());
+
+        let exit = player
+            .exit(Duration::ZERO)
+            .expect("退出后台流程要交回完成信号");
+        let outcome = runtime.block_on(exit).expect("Exit 结果");
+        assert!(
+            matches!(outcome, ExitOutcome::Sent),
+            "取到标识后要照常上报（结果 Sent）: {outcome:?}"
+        );
+        assert_eq!(provider.sources_calls(), 2, "失败一次 + 退出时补取一次");
+        assert_eq!(
+            recorder.stop_sessions(),
+            [Some("sess-exit".to_owned())],
+            "Stopped 必须带退出时补到的新标识"
+        );
+        assert_eq!(
+            recorder.stops(),
+            [("a".to_owned(), Duration::from_secs(600))],
+            "Stopped 带本次位置"
+        );
+    }
+
+    /// 审查：退出时也补不到标识 → `NotReported`：不上报（不猜标识），
+    /// 但本次位置要留在本地缓存里（续播点），不能整段丢掉。
+    #[test]
+    fn exit_without_a_session_id_keeps_this_watch_in_the_local_cache() {
+        let provider = Arc::new(SessionProvider::new(&[]).stalling().fail_sources(1));
+        let (_dir, local, mut player, runtime, recorder) =
+            awaiting_session_fixture(Arc::clone(&provider), vec![Duration::from_secs(60)]);
+        assert!(
+            wait_until(|| {
+                player.service_session_id_refresh();
+                player.id_refresh.is_none() && player.id_retry.at.is_some()
+            }),
+            "第一次补取失败后要排下一次"
+        );
+
+        let exit = player
+            .exit(Duration::ZERO)
+            .expect("退出后台流程要交回完成信号");
+        let outcome = runtime.block_on(exit).expect("Exit 结果");
+        assert!(
+            matches!(outcome, ExitOutcome::NotReported),
+            "补不到标识只能不报: {outcome:?}"
+        );
+        assert!(
+            recorder.reports().is_empty(),
+            "不带标识的进度一条都不能发: {:?}",
+            recorder.report_sessions()
+        );
+        assert!(recorder.stops().is_empty(), "也不发 Stopped（不猜标识）");
+
+        let server = local.server_id().expect("服务器");
+        let item = local
+            .db
+            .item(&server, &ItemId::new("a"))
+            .expect("读条目")
+            .expect("条目在缓存里");
+        assert_eq!(
+            item.user_data.resume_position,
+            Duration::from_secs(600),
+            "本次位置必须写进本地缓存（本次运行里的续播点）"
+        );
+        assert!(!item.user_data.played, "只回填续播点，不把这次观看标成已看");
     }
 
     /// 起播前刷新的**立即失败**分支（`item()` 直接返回 `Err`）：同样退回缓存，

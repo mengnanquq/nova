@@ -4688,6 +4688,15 @@ fn spawn_resume_followup(runtime: tokio::runtime::Handle, followup: ResumeFollow
                 );
                 return;
             }
+            player::ExitOutcome::NotReported => {
+                // 退出时也没补到会话标识：本次什么都没发出去（不猜标识）。player 已经把
+                // 本次位置写进本地缓存，回拉只会拿服务端的旧值盖掉它，所以**不回拉**。
+                tracing::info!(
+                    item = played.as_str(),
+                    "退出播放：本次进度未同步到服务端，沿用本地续播点（不回拉）"
+                );
+                return;
+            }
             player::ExitOutcome::StopFailed(error) => {
                 // 401 = 令牌失效：与详情 / 刷新路径同一条规则，要把会话标成过期。
                 // NoToken / 403（Forbidden）不是登录过期，`ProviderSink` 已经记了
