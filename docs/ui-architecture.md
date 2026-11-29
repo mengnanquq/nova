@@ -344,7 +344,7 @@ export struct Target {
 
 `↑` / `↓` 在存在的槽之间移动（`SettingsView::move_focus`），`←` / `→` 不动（每槽一行）；
 Key 输入框里的 `↑` / `↓` / `Esc` 先把焦点还给全局键盘层再移动 / 退出。说明与来源
-许可（TVmaze / Wikidata / 维基 / Creative Commons）在开关与 key 区之后，每一行来源
+许可（TVmaze / Wikidata / 维基百科正文 / 维基自由许可图片）在开关与 key 区之后，每一行来源
 许可都是可点击链接（`settings.credit.N`，见下文「外部链接」）**并且占一个焦点槽**
 （`5` 起，顺序与 `credits` 一致，`url` 为空的行不占槽）：`↓` 从「返回」一路能走到
 最后一条，`Enter` 与鼠标点击走同一条 `credit-open` 回调。

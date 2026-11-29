@@ -71,9 +71,10 @@ pub fn credit_links() -> Vec<CreditLink> {
             "电影简介：维基百科（正文 CC BY-SA 4.0）",
             "https://www.wikipedia.org/",
         ),
+        // 维基图片不是统一许可：只用自由许可图，每张图的作者与许可随图显示在详情页署名里。
         CreditLink::new(
-            "图片许可：Creative Commons BY-SA 4.0",
-            "https://creativecommons.org/licenses/by-sa/4.0/",
+            "电影图片：维基百科的自由许可图片（作者与许可随图显示在详情页）",
+            "https://creativecommons.org/licenses/",
         ),
     ]
 }
