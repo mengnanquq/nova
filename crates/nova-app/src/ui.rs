@@ -5593,6 +5593,10 @@ mod tests {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
         let runtime_handle = runtime.handle().clone();
         let requests = loop {
+            // 标记在后台任务里先清掉、`ScrapeAction` 随后才投递：上面的 `drain_until`
+            // 可能在消息到达之前就返回，所以这里每一轮也要排空界面消息，否则重新调度
+            // 刮削的那条消息永远没人处理（慢机器上必现）。
+            super::channel_drain(&shell.channel);
             let seen = runtime_handle
                 .block_on(async { mock.received_requests().await.unwrap_or_default().len() });
             if seen > 0 {
