@@ -17,7 +17,8 @@ NOVA_SKIP_BUILD=1 packaging/appimage/build.sh   # 复用 target/release/nova-des
 
 - `build.sh` 在**任何文件操作或编译之前**检查 `NOVA_TMDB_KEY`：未设置或只有空白时
   直接 `die` 退出（提示怎么设置，**不回显 key**），不会留下半成品 AppDir，也不会触发
-  一次注定重来的 release 编译；
+  一次注定重来的 release 编译；空白只按首尾算（与 Rust `str::trim()` 同口径），中间带
+  空白的值照样交给 `build.rs`，由它判形状不合法；
 - key 通过环境变量传给 `cargo build --release`；`nova-app/build.rs` 输出
   `cargo:rerun-if-env-changed=NOVA_TMDB_KEY` 并校验形状（32 位十六进制或 `eyJ`
   开头的 JWT，与 `nova_scrape::TmdbKey::parse` 同口径）；不合法则**编译失败**，

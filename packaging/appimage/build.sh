@@ -44,15 +44,19 @@ die() { printf 'xx  %s\n' "$*" >&2; exit 1; }
 # 立即退出，不会留下半成品 AppDir，也不会触发一次注定要被重来的 release 编译。
 # key 只经环境变量交给 `cargo build` 与 `src/tmdb_key.rs` 的 `option_env!`；
 # 这条提示（以及整个脚本）绝不回显 key 本身、长度或前缀。
-_tmdb_key_stripped="${NOVA_TMDB_KEY:-}"
-_tmdb_key_stripped="${_tmdb_key_stripped//[[:space:]]/}"
-if [[ -z "$_tmdb_key_stripped" ]]; then
+# 只去**首尾**空白，和 Rust 的 `str::trim()` 同口径（`build.rs` 的 `is_valid`、
+# `tmdb_key::builtin_tmdb_key` 都会 trim）。中间的空格必须留着：带内部空白的值会被
+# `build.rs` 判成形状不合法而编译失败，不能在这里被擦干净骗过「非空」检查。
+TMDB_KEY_TRIMMED="${NOVA_TMDB_KEY:-}"
+TMDB_KEY_TRIMMED="${TMDB_KEY_TRIMMED#"${TMDB_KEY_TRIMMED%%[![:space:]]*}"}"
+TMDB_KEY_TRIMMED="${TMDB_KEY_TRIMMED%"${TMDB_KEY_TRIMMED##*[![:space:]]}"}"
+if [[ -z "$TMDB_KEY_TRIMMED" ]]; then
   die "NOVA_TMDB_KEY 未设置：发布包要内置 TMDB key。先导出环境变量再运行，例如：
   export NOVA_TMDB_KEY='<32 位十六进制的 v3 api_key，或 eyJ 开头的 v4 读取令牌>'
   packaging/appimage/build.sh
 没有 key 就留在开发构建里（设置页会显示 key 输入框）；发布包不接受空值。"
 fi
-unset _tmdb_key_stripped
+unset TMDB_KEY_TRIMMED
 
 # ---------------------------------------------------------------------------
 # “必须由宿主提供”的库：显卡驱动 / 显示服务器 / 字体栈 / 音频服务 / libc ABI。
