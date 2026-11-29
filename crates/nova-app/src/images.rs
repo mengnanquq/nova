@@ -777,6 +777,19 @@ impl ImageService {
             .collect()
     }
 
+    /// 某个来源**当前**的可见窗口（不排序；来源没有上报过时为空）。
+    ///
+    /// 会话恢复要重排预取时用它：详情页只能重排「海报 / 背景图 + 屏幕上的那几集」，
+    /// 不能拿整季的剧照（`DetailView::image_keys()`）去顶 `MAX_PREFETCH`。
+    pub fn visible_scope(&self, scope: ImageScope) -> Vec<ImageKey> {
+        let state = self.state();
+        state
+            .visible
+            .get(&scope)
+            .map(|keys| keys.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
     /// 解除"已请求"标记，让淘汰掉的图在重新进入视口时能再次装载。
     pub fn forget(&self, keys: &[ImageKey]) {
         let mut state = self.state();

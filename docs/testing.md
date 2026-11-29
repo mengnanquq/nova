@@ -119,6 +119,7 @@ CI 的 `tmdb-live` job 只在 master 的 push 上运行，从 GitHub environment
 | `nova-ui` `tests/image_window.rs::empty_season_requests_poster_and_backdrop_without_thumbnails` | 0 集的季同上：只剩常驻键，不请求任何剧照（补覆盖） |
 | `nova-ui` `tests/detail_episodes.rs::episode_rows_top_matches_the_first_row_position` | 选集面板的几何不变量：`episode-rows-top`（「内容块下沿 − 集行总高」反推）== 第一条集行的真实 y（±1px），覆盖季菜单展开 / 简介折行 / 800 宽；集行后面加 footer 或改行高即变红 |
 | `nova-ui` `tests/image_window.rs::detail_window_at_a_mid_scroll_position_covers_exactly_the_visible_rows` | 滚到第 ~50 行时请求的剧照**正好**是「可见行 ± 3」那一段（按 `episode-rows-top` + `detail-scroll-y` + `detail-viewport-h` 复算后逐行对账；off-by-one 或预取行数改了都变红） |
+| `nova-app` `ui::tests::session_recovery_prefetch_does_not_queue_the_whole_season` | 会话恢复重排预取时详情页只带「海报 / 背景图 + 可见窗口的剧照」（修复前整季 200 张 → 被 `MAX_PREFETCH` 截成 120 张排队） |
 
 依赖方向变了：`nova-app` 现在直接依赖 `nova-scrape`（转换行结构、按目标抓）与 `reqwest`
 （第三方图片的独立客户端）。`nova-storage` 仍然不依赖 `nova-scrape`。

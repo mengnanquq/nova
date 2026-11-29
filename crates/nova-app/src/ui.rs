@@ -2023,7 +2023,7 @@ impl Shell {
             .await;
             match build {
                 Ok(Ok((home, library))) => {
-                    let keys = image_keys(&home, library.as_ref(), None);
+                    let keys = image_keys(&home, library.as_ref(), &[]);
                     channel.post(UiMessage::Refreshed(Box::new(Refreshed {
                         status: report.status,
                         home,
@@ -2369,7 +2369,7 @@ impl Shell {
         // 默认值（R2-8）。
         let rebuilt = self.rebuild_library_after_refresh();
         // 图片预取：首页卡片 + 库页卡片（优先用刚重建的那份）。
-        let keys = image_keys(&home, rebuilt.as_ref().or(library.as_ref()), None);
+        let keys = image_keys(&home, rebuilt.as_ref().or(library.as_ref()), &[]);
         {
             let mut state = self.state.borrow_mut();
             state.home = home;
@@ -2738,10 +2738,22 @@ impl Shell {
         self.state.borrow_mut().status = status;
     }
 
-    /// 当前界面持有的视图里的全部图片键（首页 + 库页 + 详情页）。
+    /// 会话恢复时要重排的预取键（首页 + 库页 + 详情页）。
+    ///
+    /// 详情页只取「海报 + 背景图 + **当前可见窗口**里的剧照」：`DetailView::image_keys()`
+    /// 是整季（200 集 ⇒ 200 张），而 `request_prefetch` 按 [`crate::images::MAX_PREFETCH`]
+    /// 截断——直接交整季等于给一个 200 集的季排上 120 张屏幕上根本用不到的剧照，把
+    /// 预取名额（1 个，见 `MAX_CONCURRENT_PREFETCH`）全占满。可见窗口里的剧照本来就要
+    /// 重试（它们和别的键一样进了失败记录），由 `.slint` 上报的那份窗口负责。
     fn current_image_keys(&self) -> Vec<ImageKey> {
+        let window = self.images.visible_scope(ImageScope::Detail);
         let state = self.state.borrow();
-        image_keys(&state.home, state.library.as_ref(), state.detail.as_ref())
+        let mut detail_keys = Vec::new();
+        if let Some(detail) = state.detail.as_ref() {
+            detail_keys.extend(detail.static_image_keys());
+            detail_keys.extend(window);
+        }
+        image_keys(&state.home, state.library.as_ref(), &detail_keys)
     }
 
     /// 刷新落地时重建当前媒体库视图（按当前排序）并写进界面。
@@ -4269,18 +4281,20 @@ fn spawn_scrape_task(
     });
 }
 
+/// 首页 + 库页 + 调用点指定的详情键（详情页的键由 [`Shell::current_image_keys`] 定）。
+///
+/// 详情页不直接要 [`DetailView::image_keys()`]：那是整季的剧照，只适合「一次拿全」
+/// 的场景（快照 / forget 刮削键），不适合预取。
 fn image_keys(
     home: &HomeView,
     library: Option<&LibraryView>,
-    detail: Option<&DetailView>,
+    detail_keys: &[ImageKey],
 ) -> Vec<ImageKey> {
     let mut keys = home.image_keys();
     if let Some(library) = library {
         keys.extend(library.image_keys());
     }
-    if let Some(detail) = detail {
-        keys.extend(detail.image_keys());
-    }
+    keys.extend(detail_keys.iter().cloned());
     let mut seen = HashSet::new();
     keys.retain(|key| seen.insert(key.clone()));
     keys
@@ -5813,6 +5827,85 @@ mod tests {
             detail_keys().is_empty(),
             "离开详情页后延迟上报不能把键塞回已释放的 scope：{:?}",
             detail_keys()
+        );
+    }
+
+    /// 会话恢复重排预取时，详情页只交「海报 + 背景图 + 当前可见窗口里的剧照」。
+    ///
+    /// 修复前走的是 `DetailView::image_keys()`（海报 + 背景图 + **整季每一集**的剧照）：
+    /// `ImageService::request_prefetch` 会按 `MAX_PREFETCH`(120) 截断，等于给一个 200 集
+    /// 的季一次排上 120 张屏幕上根本用不到的剧照，把只有 1 个名额的预取池占满。
+    #[test]
+    fn session_recovery_prefetch_does_not_queue_the_whole_season() {
+        init_test_backend();
+        let dir = tempfile::tempdir().expect("临时目录");
+        let server_id = ServerId::new("srv-a");
+        let episodes_on_disk = 200usize;
+        {
+            let db = nova_storage::Database::open(dir.path().join("nova.db")).expect("建库");
+            db.upsert_server(&server_info(), 1).expect("写服务器");
+            let mut series = item("eff-s1", "邪恶力量", "");
+            series.kind = MediaKind::Series;
+            series.parent_id = None;
+            let mut season = item("eff-se1", "第 1 季", "eff-s1");
+            season.kind = MediaKind::Season;
+            season.index_number = Some(1);
+            season.child_count = Some(episodes_on_disk as u32);
+            let episodes: Vec<MediaItem> = (1..=episodes_on_disk)
+                .map(|number| {
+                    let mut episode = item(
+                        &format!("eff-e{number:03}"),
+                        &format!("第 {number} 集"),
+                        "eff-se1",
+                    );
+                    episode.kind = MediaKind::Episode;
+                    episode.index_number = Some(number as u32);
+                    episode
+                })
+                .collect();
+            db.upsert_items(&server_id, &[series, season], 1)
+                .expect("写剧集与季");
+            db.upsert_items(&server_id, &episodes, 1).expect("写集");
+        }
+        let env = crate::env::Env {
+            data_dir: dir.path().to_path_buf(),
+            credentials: crate::env::CredentialMode::Memory,
+        };
+        let local = Arc::new(crate::local::Local::open_with(&env, None, None).expect("打开状态"));
+        let runtime = multi_thread_runtime();
+        let app = Rc::new(App::new_with(AppWindow::new().expect("窗口")));
+        let shell = Rc::new(super::Shell::for_test(
+            Rc::clone(&app),
+            Arc::clone(&local),
+            runtime.handle().clone(),
+        ));
+        super::SHELL.with(|slot| *slot.borrow_mut() = Some(Rc::clone(&shell)));
+        super::install_callbacks(&shell);
+
+        app.open_detail("eff-s1");
+        app.ui().show().expect("显示窗口");
+        i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(400));
+
+        let keys = shell.current_image_keys();
+        assert!(
+            keys.contains(&ImageKey::poster("eff-s1"))
+                && keys.contains(&ImageKey::backdrop("eff-s1")),
+            "常驻的海报 / 背景图必须留在预取里（修复前失败说明这一键也不能丢）"
+        );
+        let thumbs = keys
+            .iter()
+            .filter(|key| key.kind == nova_ui::ImageKind::Thumb)
+            .count();
+        assert!(
+            thumbs <= 12,
+            "会话恢复的预取只该带可见窗口里的剧照（≤ 12 张），实际 {thumbs} 张；\
+             修复前是整季 200 张，被 `MAX_PREFETCH` 截成 120 张排队"
+        );
+        assert!(
+            !keys.contains(&ImageKey::thumb(format!(
+                "eff-e{episodes_on_disk:03}"
+            ))),
+            "最后一集在屏幕之外，不该进预取"
         );
     }
 
