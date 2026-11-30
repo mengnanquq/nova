@@ -35,7 +35,7 @@ component CardRow inherits Rectangle {
     // 用户点"查看全部"却进了某一部作品——假行为）。
     in property <string> library-id;
     in property <[CardData]> cards;
-    // 2:3 海报行（最近添加）；默认 16:9 横版行。
+    // 5:7 竖版海报行（最近添加）；默认 16:9 横版行。
     in property <bool> portrait: false;
     // 本行与上一块之间的间距（`HomePage` 把纵向布局的 `spacing` 归 0 后逐行下发）。
     //
@@ -1367,7 +1367,7 @@ export component HomePage inherits Rectangle {
                 }
             }
 
-            // ---- 最近添加（2:3 竖版海报）----
+            // ---- 最近添加（5:7 竖版海报）----
             row1 := CardRow {
                 width: parent.width;
                 visible: root.recent-count > 0;
