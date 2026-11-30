@@ -32,6 +32,9 @@ impl Player {
         let position = self.session.position();
         let duration = self.session.duration();
         let start = self.target.as_ref().or(self.pending.as_ref());
+        // 码率走 `Player::bitrate_bps()`：重试期间 `target` / `pending` 都可能为空，
+        // 还要靠最后一次起播的码率兜底（复审 🟡4）。
+        let bitrate_bps = self.bitrate_bps();
         let (engine, frames) = {
             let host = self.host.borrow();
             (host.engine_metrics(), host.rendered_frames())
@@ -54,7 +57,7 @@ impl Player {
             _ => None,
         };
         let (audio_track, subtitle_track) = live_tracks(&view);
-        let net = net_metrics(engine.as_ref(), start.and_then(|target| target.bitrate));
+        let net = net_metrics(engine.as_ref(), bitrate_bps);
         Some(json!({
             "session": true,
             "item": start.map(|target| target.item_id.as_str().to_owned()),

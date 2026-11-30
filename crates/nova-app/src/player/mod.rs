@@ -967,13 +967,17 @@ struct Target {
 
 /// 最后一次起播的参数（重试用）。
 ///
-/// 只存 [`Player::begin`] 需要的两样东西：条目与版本（`None` = 自动挑）。
+/// 存 [`Player::begin`] 需要的两样东西（条目与版本，`None` = 自动挑），外加所选资源的
+/// 码率：重试会重新取一次直链，那一段时间里 `target` / `pending` 都是 `None`，
+/// `metrics.net.bitrate_bps` 只能靠它（复审 🟡4）。
 /// 偏好**不存快照**：重试与重播一样传 `None`，由 `begin` 读数据库里的当前值——
 /// 运行中改过的偏好（续播阈值、轨道语言）不能因为一次重试就退回启动时间的快照。
 #[derive(Clone, Debug)]
 struct StartPoint {
     item_id: String,
     source_id: Option<String>,
+    /// 上次起播所用资源的码率（bps）；服务端没给过就是 `None`。
+    bitrate: Option<u64>,
 }
 
 /// 播放期间补取 `PlaySessionId` 的退避计划。
@@ -1217,6 +1221,9 @@ impl Player {
         self.last_start = Some(StartPoint {
             item_id: item_id.to_owned(),
             source_id: source_id.clone(),
+            // 上一次会话的码率先留着：这次取直链失败、`target` / `pending` 都清空之后，
+            // `metrics.net.bitrate_bps` 才有值（同一部片重试，码率不会变）。
+            bitrate: self.last_start.as_ref().and_then(|start| start.bitrate),
         });
         // 换片 / 重播：旧会话的 `Exit` 已在上面用**旧代号**交出去了，这里再递增。
         // 代号 `0` 留给"没有代号"的旧数据，所以从 1 开始。
@@ -1392,6 +1399,11 @@ impl Player {
             duration,
             bitrate: source.bitrate,
         });
+        if let Some(start) = self.last_start.as_mut()
+            && start.item_id == item_id
+        {
+            start.bitrate = source.bitrate.or(start.bitrate);
+        }
         self.target = None;
 
         // 标题先上界面（起播期间不黑屏、不留空白标题）。
@@ -1935,11 +1947,8 @@ impl Player {
             return;
         }
         self.last_net_log = Some(Instant::now());
-        let bitrate_bps = self
-            .target
-            .as_ref()
-            .or(self.pending.as_ref())
-            .and_then(|target| target.bitrate);
+        // 与 `metrics.net.bitrate_bps` 同一条取数逻辑（含重试的兜底）。
+        let bitrate_bps = self.bitrate_bps();
         tracing::info!(
             target: "nova_app",
             state = ?state,
@@ -2629,6 +2638,20 @@ impl Player {
     /// 界面宿主的 `has_player` / `live_player_view` 用它判断“还该不该报告一个会话”：
     /// 退出播放页后播放器对象**留在槽里**（复用引擎与音量 / 静音），但会话已经收尾
     /// （`Session::reset` → `Idle`），这时不能再拿它当一个正在播的会话（复审 🟡1）。
+    /// 当前会话资源声明的码率（bps）：`target` → `pending` → 最后一次起播
+    /// （[`StartPoint::bitrate`]）。
+    ///
+    /// 重试会重新取一次直链，这段时间 `target` / `pending` 都可能是 `None`，只看前两者
+    /// `metrics.net.bitrate_bps` 会变成 `null`（复审 🟡4）。最后一次起播的码率与本次
+    /// 会话同一个资源，重试、跨片之后都还能拿到。
+    fn bitrate_bps(&self) -> Option<u64> {
+        self.target
+            .as_ref()
+            .or(self.pending.as_ref())
+            .and_then(|target| target.bitrate)
+            .or_else(|| self.last_start.as_ref().and_then(|start| start.bitrate))
+    }
+
     pub(crate) fn session_alive(&self) -> bool {
         self.session.state() != SessionState::Idle
     }
@@ -3116,6 +3139,74 @@ mod tests {
         assert!(!view.playing);
         assert_eq!(view.rate, 1.0, "倍速随会话复位");
         assert_eq!(view.subtitle_delay, 0.0, "字幕延迟随会话复位");
+    }
+
+    /// 重试 / 跨片之后 `metrics.net.bitrate_bps` 仍然有值（复审 🟡4）。
+    ///
+    /// 修复前码率只从 `target.or(pending)` 取：重试会重新取一次直链，这一段时间两者
+    /// 都可能为空，`bitrate_bps` 变成 `null`，`throughput_ok` 也就没法判。现在用
+    /// 最后一次起播的码率兜底（同一资源、同一会话）。
+    #[test]
+    fn metrics_keep_the_bitrate_on_the_retry_path() {
+        init_test_backend();
+        let dir = tempfile::tempdir().expect("临时目录");
+        let env = crate::env::Env {
+            data_dir: dir.path().to_path_buf(),
+            credentials: crate::env::CredentialMode::Memory,
+        };
+        let local = Arc::new(Local::open_with(&env, None).expect("打开本地状态"));
+        let app = Rc::new(App::new_with(AppWindow::new().expect("窗口")));
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let host = Rc::new(RefCell::new(Host::new(true)));
+        let mut player = Player::new(app, local, runtime.handle().clone(), host);
+
+        // 重试路径的真实形态：已经起播过一次，`target` / `pending` 都空了，只剩
+        // 最后一次起播目标（重试靠它重跑准备流程）。
+        player.last_start = Some(StartPoint {
+            item_id: "item-1".to_owned(),
+            source_id: None,
+            bitrate: Some(8_000_000),
+        });
+        player
+            .session
+            .begin(Duration::ZERO, Some(Duration::from_secs(600)));
+        player.request = Some(nova_playback::OpenRequest::new("http://127.0.0.1:1/x.mkv"));
+
+        let metrics = player.metrics().expect("有活会话就该有指标");
+        assert_eq!(
+            metrics["net"]["bitrate_bps"],
+            serde_json::json!(8_000_000),
+            "重试路径上码率不能是 null：{metrics}"
+        );
+
+        // `target` 还在时以它为准（新片的码率不能被上一次起播的目标盖住）。
+        player.target = Some(Target {
+            item_id: nova_core::ItemId::new("item-1"),
+            source_id: nova_core::SourceId::new("src-1"),
+            title: "片名".to_owned(),
+            subtitle: None,
+            duration: Some(Duration::from_secs(600)),
+            bitrate: Some(5_000_000),
+        });
+        let metrics = player.metrics().expect("有活会话就该有指标");
+        assert_eq!(metrics["net"]["bitrate_bps"], serde_json::json!(5_000_000));
+
+        // 两边都没有码率时如实报 null（不猜）。
+        player.target = None;
+        player.last_start = Some(StartPoint {
+            item_id: "item-1".to_owned(),
+            source_id: None,
+            bitrate: None,
+        });
+        let metrics = player.metrics().expect("有活会话就该有指标");
+        assert!(
+            metrics["net"]["bitrate_bps"].is_null(),
+            "不知道码率就报 null：{metrics}"
+        );
     }
 
     /// 断流 → 自动重连排期期间，界面**不能**弹错误卡（复审 🔴2）。

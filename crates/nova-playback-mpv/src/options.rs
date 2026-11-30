@@ -7,7 +7,6 @@
 //! 加选项**：清单之外的项必须有实测依据才能进来。
 
 use std::path::PathBuf;
-use std::time::Duration;
 
 /// 网络读超时（秒）：多久没有新数据就判定“网络卡死”。
 ///
@@ -365,14 +364,14 @@ mod tests {
     /// `Player::schedule_reconnect` 接手，重连期间界面只显示“缓冲中”。
     #[test]
     fn network_timeout_stays_below_the_ui_stall_timeout() {
-        let network = Duration::from_secs(NETWORK_TIMEOUT_SECS);
+        let network = std::time::Duration::from_secs(NETWORK_TIMEOUT_SECS);
         assert!(
             network < nova_playback::STALL_TIMEOUT,
             "网络超时 {network:?} 必须短于界面卡死判定 {:?}",
             nova_playback::STALL_TIMEOUT
         );
         assert!(
-            nova_playback::STALL_TIMEOUT - network >= Duration::from_secs(2),
+            nova_playback::STALL_TIMEOUT - network >= std::time::Duration::from_secs(2),
             "余量太小：界面侧可能在网络看门狗之前触发"
         );
     }
