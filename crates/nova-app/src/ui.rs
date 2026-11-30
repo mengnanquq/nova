@@ -411,6 +411,12 @@ pub(crate) struct Shell {
     /// 只有用户明确点了「重试」，横幅才换成["正在重新连接…"](crate::status::refreshing_banner)
     /// 并收起按钮。
     retrying: Cell<bool>,
+    /// 一次性附加横幅（登录成功但系统密钥环不可用）：[`Shell::show_banner`] 优先显示它。
+    ///
+    /// 它不属于 `Status`（是“这次会话”的提示，不是连接状态），所以放在这里由
+    /// `show_banner` 一起算；下一次状态变化（`apply_status`）就清掉，与以前
+    /// 「下一次状态落地就把横幅交还给状态本身」的时序一致。
+    banner_notice: RefCell<Option<BannerData>>,
     /// 本轮 `App::play` 有没有真的回调到 [`Shell::play`]。
     ///
     /// `debug_play` 用它判断"是不是测试装配（没注册回调）"，避免失败路径被起播两次：
@@ -585,6 +591,7 @@ pub fn run_window(
         debug_refresh_pending: RefCell::new(false),
         refresh_in_flight: Cell::new(false),
         retrying: Cell::new(false),
+        banner_notice: RefCell::new(None),
         play_requested: Cell::new(false),
         search_generation: Arc::new(AtomicU64::new(0)),
         search_debounce: RefCell::new(None),
@@ -2325,6 +2332,7 @@ impl Shell {
             debug_refresh_pending: RefCell::new(false),
             refresh_in_flight: Cell::new(false),
             retrying: Cell::new(false),
+            banner_notice: RefCell::new(None),
             play_requested: Cell::new(false),
             search_generation: Arc::new(AtomicU64::new(0)),
             search_debounce: RefCell::new(None),
@@ -2539,6 +2547,10 @@ impl Shell {
     fn show_banner(&self) {
         let banner = if self.retrying.get() {
             Some(crate::status::refreshing_banner())
+        } else if let Some(notice) = self.banner_notice.borrow().clone() {
+            // 登录成功的一次性提示（密钥环不可用）优先于状态横幅，直到下一次
+            // `apply_status` 把它清掉。
+            Some(notice)
         } else {
             self.state.borrow().status.banner_data()
         };
@@ -2980,6 +2992,10 @@ impl Shell {
         match outcome {
             Ok(connected) => {
                 self.app.close_add_server();
+                // 登录成功 = 新的会话已经在连：上一次刷新失败留下的「重试」标记必须
+                // 现在清掉，否则横幅会一直停在「正在重新连接…」，等一个已经作废的刷新
+                // 的完成信号（它可能永远不来，见 `apply_status` 的兜底）。
+                self.retrying.set(false);
                 let status = self.local.status();
                 match self.local.home(None) {
                     Ok(home) => {
@@ -2995,15 +3011,20 @@ impl Shell {
                     Err(error) => tracing::warn!(%error, "登录成功但重建首页失败"),
                 }
                 // 钥匙环不可用：明确告知“本次会话有效”，不要静默。
+                //
+                // 走 `show_banner` 这条唯一的横幅写入口（它把 `retrying` / 状态 /
+                // 这条一次性提示一起算），不要直接 `set_banner`——绕过它就会把
+                // 「重试」的横幅状态和界面上的横幅写成两份互不一致的东西。
                 if !self.local.credentials_persistent {
-                    self.app.set_banner(Some(BannerData::new(
+                    *self.banner_notice.borrow_mut() = Some(BannerData::new(
                         format!(
                             "已连接 {}：系统密钥环不可用，本次会话有效，重启后需重新登录",
                             connected.info.name
                         ),
                         BannerLevel::Warning,
-                    )));
+                    ));
                 }
+                self.show_banner();
                 // 图片下载器跟着 `Local` 的即时状态取 provider，不必在这里切换；
                 // 直接后台刷新。
                 self.spawn_refresh(false);
@@ -3432,6 +3453,14 @@ impl Shell {
             self.images.clear_failures();
             self.prefetch_images(self.current_image_keys());
         }
+        // 已经 `Connected` 就说明会话在线了：上一次刷新失败留下的「重试」标记在这里
+        // 兜底清掉——后台任务 panic 导致 `RefreshFinished` 永远不来时，也不会一直
+        // 卡在「正在重新连接…」（横幅跟着交还给状态本身）。
+        if status.is_connected() && self.retrying.get() {
+            self.retrying.set(false);
+        }
+        // 登录成功时挂的一次性提示（密钥环不可用）已被这次状态变化取代。
+        self.banner_notice.borrow_mut().take();
         self.state.borrow_mut().status = status;
         // 「重试」在飞时横幅归 `retrying` 管：中途来的状态消息（刷新失败时 `Local`
         // 回写的那条，见 `refresh::failure_status`）不能把「正在重新连接…」提前换回
@@ -11719,6 +11748,67 @@ mod tests {
             "重试进行中再点不会发第二次请求"
         );
         assert_eq!(local.refresh_epoch(), 1, "只应该发起一次刷新");
+    }
+
+    /// 复审 🟡：「重试」的标记在登录成功时必须立刻清掉。
+    ///
+    /// 修复前 `apply_add_server` 既不清 `retrying` 也不重写横幅：用户看着「正在
+    /// 重新连接…」等一个**已经作废的刷新**的完成信号（那条刷新可能永远不发，
+    /// 也可能很久才回来），而新会话其实已经连上了。
+    #[test]
+    fn login_success_clears_the_retrying_flag_immediately() {
+        let runtime = multi_thread_runtime();
+        let dir = tempfile::tempdir().expect("临时目录");
+        let (shell, _local) = debug_shell_on(&dir, &runtime);
+        super::SHELL.with(|slot| *slot.borrow_mut() = Some(Rc::clone(&shell)));
+
+        // 前提：横幅是「正在重新连接…」（点过重试，那次刷新还没结束）。
+        shell.retrying.set(true);
+        shell.show_banner();
+        assert!(
+            retry_banner_text(&shell).contains("正在重新连接"),
+            "前提：横幅在重连态"
+        );
+
+        shell.apply_add_server(Ok(crate::connect::ConnectedServer {
+            info: server_info(),
+        }));
+        assert!(!shell.retrying.get(), "登录成功要立刻清掉 retrying");
+        assert!(
+            !retry_banner_text(&shell).contains("正在重新连接"),
+            "登录成功后横幅不能再停在重连态：{}",
+            retry_banner_text(&shell)
+        );
+        drain_until(&shell, "登录后的后台刷新结束", || {
+            !shell.refresh_in_flight.get()
+        });
+    }
+
+    /// 复审 🟡：收到 `Connected` 时也清掉 `retrying`（兜底）。
+    ///
+    /// 后台任务 panic 导致 `RefreshFinished` 永远不到时，`retrying` 再没人清，
+    /// 横幅就永远停在「正在重新连接…」且没有动作按钮——用户既不能重试也没提示。
+    #[test]
+    fn a_connected_status_clears_the_retrying_flag_as_a_fallback() {
+        init_test_backend();
+        let dir = tempfile::tempdir().expect("临时目录");
+        let (shell, _local) = debug_shell(&dir);
+        shell.retrying.set(true);
+        shell.show_banner();
+        assert!(retry_banner_text(&shell).contains("正在重新连接"));
+
+        shell.apply_status(Status::Connected {
+            server: "测试服务器".to_owned(),
+            base_url: "http://127.0.0.1:8096".to_owned(),
+        });
+        assert!(!shell.retrying.get(), "收到 Connected 要清掉 retrying");
+        let view = shell.debug_execute(crate::debug::Command::View);
+        assert_eq!(view["retrying"], serde_json::json!(false), "{view}");
+        assert_eq!(
+            view["banner"]["visible"],
+            serde_json::json!(false),
+            "已连接时横幅要收起：{view}"
+        );
     }
 
     /// 代次守卫：旧那次刷新的结果晚到，不能把已经成功（横幅已收起）的界面刷回
