@@ -393,6 +393,11 @@ const KNOWN_DEAD: &[(&str, &str, &str)] = &[
 
 **播放验收走调试通道**（没有 `--play` / `--capture` 这类启动参数）：
 
+> `play` 与手动点播放按钮**完全同一条路径**：会向服务端上报 `Started` / `Progress`，
+> 退出时发 `Stopped`，**会改真实的续播点**。在真实目录上验收前先记一份当时的续播点
+> （`{"cmd":"info","item":"<id>"}` 的 `resume_secs`），播完再记一次，确认差异是预期的
+> 那一段；不想动续播点就只在副本上跑。
+
 ```bash
 flock /tmp/nova-real.lock ./target/release/nova-desktop --debug-socket /tmp/nova.sock &
 printf '{"cmd":"resize","width":1280,"height":800}\n' | socat - UNIX-CONNECT:/tmp/nova.sock
