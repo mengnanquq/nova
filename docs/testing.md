@@ -395,15 +395,16 @@ const KNOWN_DEAD: &[(&str, &str, &str)] = &[
 |---|---|
 | `retrying_shows_reconnecting_and_hides_the_banner_when_it_succeeds` | 点下去**立刻**（不等后台任务）`banner.text` 含「正在重新连接」、`banner.action` 为空、`refreshing`/`retrying` 为真；刷新成功后横幅收起（`banner.visible:false`）、两个标志回 false |
 | `a_failed_retry_restores_the_failure_banner_and_the_retry_button` | 服务端 500 → 横幅回到「无法刷新服务器数据」且 `banner.action` 又是「重试」，用户不用再猜该做什么 |
-| `retrying_twice_only_refreshes_once` | 连点三次（键盘 Enter 落在同一个回调上）只发一次 `/Views` 请求：`refresh_in_flight` 挡住重入，`refresh_epoch` 只 +1 |
+| `retrying_twice_only_refreshes_once` | 连点三次只发一次 `/Views` 请求：`refresh_in_flight` 挡住重入，`refresh_epoch` 只 +1（横幅动作**不在键盘焦点链里**，键盘到不了「重试」，只能用鼠标连点） |
 | `a_stale_refresh_result_cannot_bring_the_failure_banner_back` | 旧代次的 `Refreshed`（失败）晚到，不能把已经成功、横幅已收起的界面刷回失败态 |
 | `a_tls_failure_has_no_retry_button`（+ `status.rs` 的同名单元测试、`refresh.rs` 的 `a_tls_failure_is_tagged_…`） | `ProviderError::Tls` → `RefreshFailed { kind: Tls }` → 横幅没有「重试」，动作换成「换地址」，文案说“信任证书 / 换地址”；普通网络失败仍有「重试」 |
 | `the_tls_banner_action_opens_the_add_server_dialog` | 证书横幅的「换地址」真的可点（`banner.action` 目标存在），点下去打开应用内的添加服务器对话框 |
 
 这几条都**在修复前必红**（重试不换横幅 → 文案断言失败；没有重入守卫 → 请求数 3≠1；
 没有代次守卫 → 横幅被刷回失败态；`Tls` 不分家 → 动作标签仍是非空的「重试」）。改横幅 /
-刷新入口时先跑它们。真机上后台自动刷新**不显示任何东西**（静默同步）：`view.refreshing:true`
-而 `view.banner.visible:false` 就是正常状态。
+刷新入口时先跑它们。真机上后台自动刷新**进行中不显示任何东西**（静默同步）：
+`view.refreshing:true` 而 `view.banner.visible:false` 是进行中的正常状态；**失败照常出横幅**
+（`view.banner.visible:true` + 失败文案），不会因为“是后台刷新”就静默掉。
 
 ## 真机测试用真实数据
 
