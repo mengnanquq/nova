@@ -3454,6 +3454,7 @@ dependencies = [
  "libmpv2-sys",
  "nova-core",
  "nova-playback",
+ "serde_json",
  "slint",
  "tempfile",
  "thiserror 2.0.21",

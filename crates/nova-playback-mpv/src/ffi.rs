@@ -136,6 +136,40 @@ pub(crate) struct RawTrack {
     pub frame_rate: Option<f32>,
 }
 
+/// 一个 `MPV_FORMAT_NODE_MAP` 属性（`demuxer-cache-state` 这类）的只读快照。
+///
+/// 数据是**安全的自有值**：已经解析成 `serde_json::Value`，不持有任何 mpv 指针。
+/// 只提供标量子项的读取；嵌套的 map / 数组（`ts-per-stream`、`seekable-ranges`）留在
+/// `Value` 里，本 crate 不消费。
+pub(crate) struct NodeMap(serde_json::Value);
+
+impl NodeMap {
+    /// 整数子项（`MPV_FORMAT_INT64`）。也接受 `MPV_FORMAT_DOUBLE`：mpv 的 JSON 输出对
+    /// 浮点值写 `1.560000` 这样的字面量，`as_i64` 拿不到，这里按 `f64` 取值再截断。
+    ///
+    /// 没有这个键 / 不是数字 → `None`（调用方用 `None` 表示“读不到”，不要用 0 冒充）。
+    pub(crate) fn int(&self, key: &str) -> Option<i64> {
+        match self.0.get(key)? {
+            serde_json::Value::Number(number) => number
+                .as_i64()
+                .or_else(|| number.as_f64().filter(|v| v.is_finite()).map(|v| v as i64)),
+            _ => None,
+        }
+    }
+
+    /// 布尔子项（`MPV_FORMAT_FLAG`，mpv 的 JSON 输出是 `true` / `false`）。
+    pub(crate) fn flag(&self, key: &str) -> Option<bool> {
+        self.0.get(key)?.as_bool()
+    }
+}
+
+/// 把 mpv 给 NODE_MAP 生成的 JSON 文本解析成 [`NodeMap`]（见 `Handle::node_map`）。
+///
+/// 解析失败 → `None`：宁可报“读不到”，也不要拿半份数据去驱动缓存/网络看门狗。
+fn parse_node_map(text: &str) -> Option<NodeMap> {
+    serde_json::from_str(text).ok().map(NodeMap)
+}
+
 /// 一个 mpv core 的句柄（`mpv_handle`）。
 ///
 /// libmpv 的 client API 是线程安全的（client.h「Threading」）：除 `mpv_wait_event` 之外的
@@ -263,61 +297,32 @@ impl Handle {
         Some(out)
     }
 
-    /// 读一个 `MPV_FORMAT_NODE_MAP` 属性的整数子项（`demuxer-cache-state/fw-bytes` 这类）。
+    /// 读一个 `MPV_FORMAT_NODE_MAP` 属性（`demuxer-cache-state` 这类）的只读快照：
+    /// 一次 `get_string` + 一次 JSON 解析，拿到的全是安全的自有数据。
     ///
-    /// mpv 0.42 **不支持**用 `属性/子键` 的形式 `get_property` 这些字段（实测：
-    /// `get_property demuxer-cache-state/fw-bytes` 回 `error accessing property`），
-    /// 只能整份读 NODE 再取 map。读不到（属性不可用 / 没有这个键 / 不是整数）返回 `None`。
-    pub(crate) fn get_map_i64(&self, name: &str, key: &str) -> Option<i64> {
-        self.map_entry_value(name, key, node_i64)
-    }
-
-    /// 读一个 `MPV_FORMAT_NODE_MAP` 属性的**布尔**子项（`demuxer-cache-state/eof` 这类）。
+    /// 为什么不用 `属性/子键`：mpv 0.42 **不支持**这种写法（实测
+    /// `get_property demuxer-cache-state/fw-bytes`、`.../total-bytes`、`.../eof` 都回
+    /// `error accessing property`，Lua 的 `mp.get_property()` 同一条路径）。
     ///
-    /// 这些子项在 map 里的节点格式是 `MPV_FORMAT_FLAG`，用
-    /// [`Self::get_map_i64`] 读会得到 `None`（它只认 INT64 / DOUBLE）。
-    pub(crate) fn get_map_flag(&self, name: &str, key: &str) -> Option<bool> {
-        self.map_entry_value(name, key, node_flag)
-    }
-
-    /// 读 `name` 这个 NODE_MAP 属性里 `key` 子项，交给 `convert` 转成 Rust 值。
-    fn map_entry_value<T>(
-        &self,
-        name: &str,
-        key: &str,
-        convert: unsafe fn(&raw::mpv_node) -> Option<T>,
-    ) -> Option<T> {
-        let name = CString::new(name).ok()?;
-        // mpv_node 是 POD：全零等于 MPV_FORMAT_NONE（=0），是合法的初值。
-        let mut node: raw::mpv_node = raw::mpv_node {
-            u: raw::mpv_node__bindgen_ty_1 { int64: 0 },
-            format: raw::mpv_format_MPV_FORMAT_NONE,
-        };
-        // SAFETY: node 在调用期间有效且可写；MPV_FORMAT_NODE 要求 data 指向 mpv_node。
-        let rc = unsafe {
-            raw::mpv_get_property(
-                self.ctx,
-                name.as_ptr(),
-                raw::mpv_format_MPV_FORMAT_NODE,
-                &mut node as *mut raw::mpv_node as *mut c_void,
-            )
-        };
-        if rc < 0 {
-            return None;
-        }
-        // SAFETY: node 由 mpv 填充，只在 mpv_free_node_contents 之前有效；
-        // 下面的查找只读键值并在返回前把整数拷贝出来。
-        let found = unsafe {
-            node_map(&node).and_then(|(keys, values, count)| {
-                (0..count).find_map(|index| {
-                    let (entry, value) = map_entry(keys, values, count, index)?;
-                    (entry == key).then(|| convert(value)).flatten()
-                })
-            })
-        };
-        // SAFETY: node 由 mpv_get_property(MPV_FORMAT_NODE) 填充，必须且只能释放一次。
-        unsafe { raw::mpv_free_node_contents(&mut node) };
-        found
+    /// 为什么也不用 `MPV_FORMAT_NODE`：那需要 `mpv_get_property(MPV_FORMAT_NODE)` +
+    /// 裸指针遍历 + `mpv_free_node_contents`，本 crate 只在 `track_list` 那里开了这一处
+    /// 读取/释放边界，不为一个诊断字段再加一处（项目硬约束：不新增 unsafe）。
+    ///
+    /// client.h「mpv_get_property」明确：`MPV_FORMAT_STRING` 对这类属性 “invokes a
+    /// string formatter”。mpv 0.42 实测（本地 HTTP 流，见 `docs/debugging.md`
+    /// 「net：网络与缓存」）输出的就是这个 JSON：
+    ///
+    /// ```text
+    /// {"cache-end":19.960000,"reader-pts":1.600000,"cache-duration":18.360000,
+    ///  "eof":true,"underrun":false,"idle":true,"total-bytes":2755040,
+    ///  "fw-bytes":2538704,"raw-input-rate":2262052,"ts-per-stream":[…],
+    ///  "bof-cached":true,"eof-cached":true,"seekable-ranges":[…]}
+    /// ```
+    ///
+    /// 属性不可用 / JSON 解析失败 → `None`；解析出来不是 map（比如数组）时，子项查找
+    /// 一律也是 `None`——“读不到”就是 `None`，不拿 0 冒充。
+    pub(crate) fn node_map(&self, name: &str) -> Option<NodeMap> {
+        parse_node_map(&self.get_string(name)?)
     }
 
     /// 观察一个属性；`id` 会作为事件的 `reply_userdata` 回来。
@@ -1173,5 +1178,67 @@ pub(crate) unsafe fn build_gl_functions(raw: RawGlTable) -> crate::gl::GlFunctio
         clear_color: cast!(raw.clear_color, extern "C" fn(f32, f32, f32, f32)),
         active_texture: cast!(raw.active_texture, extern "C" fn(u32)),
         get_string: cast!(raw.get_string, extern "C" fn(u32) -> *const u8),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// mpv 0.42 `get_property_string("demuxer-cache-state")` 的**原文**（本地 HTTP 服务，
+    /// 现生成的 20s 测试片；来源见 `Handle::node_map` 的文档）。
+    /// 原样拷进来是为了钉住"读法成立"这件事：子键读不到、整份 JSON 可解析。
+    const HTTP_STREAM_SNAPSHOT: &str = concat!(
+        r#"{"cache-end":19.960000,"reader-pts":1.600000,"cache-duration":18.360000,"#,
+        r#""eof":true,"underrun":false,"idle":true,"total-bytes":2755040,"#,
+        r#""fw-bytes":2538704,"raw-input-rate":2262052,"debug-low-level-seeks":0,"#,
+        r#""debug-byte-level-seeks":0,"debug-ts-last":19.991780,"#,
+        r#""ts-per-stream":[{"type":"video","cache-duration":18.360000,"reader-pts":1.600000,"cache-end":19.960000},"#,
+        r#"{"type":"audio","cache-duration":18.622000,"reader-pts":1.369780,"cache-end":19.991780}],"#,
+        r#""bof-cached":true,"eof-cached":true,"seekable-ranges":[{"start":0.000000,"end":19.991780}]}"#
+    );
+
+    /// 同一个属性在 `av://lavfi:` 源上的原文：没有 `raw-input-rate`（不是网络流），
+    /// `eof` 是 `false`。没这个键时调用方必须拿到 `None`，不能拿 0 当“读到了”。
+    const LAVFI_SNAPSHOT: &str = concat!(
+        r#"{"cache-end":1.560000,"reader-pts":0.600000,"cache-duration":0.960000,"#,
+        r#""eof":false,"underrun":false,"idle":false,"total-bytes":2974848,"#,
+        r#""fw-bytes":2974848,"debug-low-level-seeks":0,"debug-byte-level-seeks":0,"#,
+        r#""debug-ts-last":1.560000,"ts-per-stream":[{"type":"video","cache-duration":0.960000}],"#,
+        r#""bof-cached":false,"eof-cached":false,"seekable-ranges":[]}"#
+    );
+
+    #[test]
+    fn node_map_reads_integer_and_flag_entries() {
+        let map = parse_node_map(HTTP_STREAM_SNAPSHOT).expect("mpv 的 JSON 必须能解析");
+        assert_eq!(map.int("fw-bytes"), Some(2_538_704));
+        assert_eq!(map.int("total-bytes"), Some(2_755_040));
+        assert_eq!(map.int("raw-input-rate"), Some(2_262_052));
+        assert_eq!(map.flag("eof"), Some(true));
+        assert_eq!(map.flag("underrun"), Some(false));
+        assert_eq!(map.flag("bof-cached"), Some(true));
+        // mpv 把 DOUBLE 打成 `18.360000`：`as_i64` 拿不到，走 f64 截断。
+        assert_eq!(map.int("cache-duration"), Some(18));
+    }
+
+    #[test]
+    fn node_map_missing_key_or_wrong_type_is_none() {
+        let map = parse_node_map(LAVFI_SNAPSHOT).expect("mpv 的 JSON 必须能解析");
+        // 不是网络流：mpv 干脆不给这个键。
+        assert_eq!(map.int("raw-input-rate"), None);
+        assert_eq!(map.int("no-such-field"), None);
+        // 类型不对：数字不是 flag，数组 / 对象不是整数。
+        assert_eq!(map.flag("total-bytes"), None);
+        assert_eq!(map.int("ts-per-stream"), None);
+        assert_eq!(map.flag("seekable-ranges"), None);
+        // 这一份里 eof 是 false。
+        assert_eq!(map.flag("eof"), Some(false));
+    }
+
+    #[test]
+    fn node_map_rejects_unparseable_text() {
+        assert!(parse_node_map("").is_none());
+        assert!(parse_node_map("property unavailable").is_none());
+        assert!(parse_node_map(r#"{"eof":"yes"}"#).is_some_and(|map| map.flag("eof").is_none()));
     }
 }

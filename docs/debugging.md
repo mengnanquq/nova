@@ -321,6 +321,14 @@ printf '{"cmd":"metrics"}\n' | socat - UNIX-CONNECT:/tmp/nova.sock
 | `bitrate_bps` | `sources`（服务端给的 `MediaSource.BitRate`） | 该资源声明的总码率，**不是** mpv 读的值 |
 | `throughput_ok` | `peak_speed_bps × 8 >= bitrate_bps` | `null` = 任一侧拿不到（或码率是 0），不做判断。峰值读不到时退回 `speed_bps` |
 
+表里 `demuxer-cache-state/x` 的写法只是**字段名**，不是可用的 mpv 属性名：mpv 0.42
+不支持 `属性/子键` 的读法（实测 `demuxer-cache-state/fw-bytes`、`.../total-bytes`、
+`.../eof` 都回 `error accessing property`）。`demuxer-cache-state` 是 NODE_MAP，引擎
+每 250ms 用 `get_property_string` **整份读一次**、在 Rust 侧按 mpv 打出来的 JSON
+（`{"eof":true,…,"total-bytes":2755040,"fw-bytes":2538704,"raw-input-rate":2262052,…}`）
+取字段；这是 client.h 明写的 string formatter 路径，不需要把 `mpv_node` 的裸指针
+路径再开一处。整份解析失败或字段不存在时，上表对应项一律 `null`。
+
 判读方法：
 
 - **`throughput_ok:false`** → 线路吞吐低于码率，起播慢 / 卡顿是线路问题（换片源的上限

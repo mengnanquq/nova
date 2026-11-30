@@ -28,6 +28,9 @@ async-trait = { workspace = true }
 # 实现 `events()` 要求的 `dyn Stream`：直接实现 futures::Stream（与 nova-playback 一致）。
 futures = "0.3"
 thiserror = { workspace = true }
+# `demuxer-cache-state` 这类 NODE_MAP 属性：mpv 不支持 `属性/子键`，但 `MPV_FORMAT_STRING`
+# 会走它的 string formatter（mpv 0.42 实测就是 JSON）。只为解析这份 JSON 用；不新增 unsafe。
+serde_json = { workspace = true }
 tracing = { workspace = true }
 # 工作区 tokio 没有开 net / io-util（外挂字幕下载用），这里按需追加 feature，
 # 不改动根 Cargo.toml。

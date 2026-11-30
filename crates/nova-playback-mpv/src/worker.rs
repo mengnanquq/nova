@@ -1151,27 +1151,28 @@ impl Worker {
             .get_string("paused-for-cache")
             .is_some_and(|value| value == "yes");
         // 网络与缓存指标（调试通道 `metrics.net`）。`cache-speed` 手册写明客户端 API 是
-        // INT64 字节/秒；`demuxer-cache-state` 只能整份读 NODE（见 `get_map_i64`），
+        // INT64 字节/秒；`demuxer-cache-state` 是 NODE_MAP，mpv 0.42 不支持
+        // `属性/子键` 的读法（实测都回 `error accessing property`），所以每拍只整份读
+        // **一次**（`get_string` 拿到 mpv 的 JSON 形式，见 `Handle::node_map`）。
         // 缺哪个字段就报 `None`，不要用 0 冒充“读到了”。
         let non_negative = |value: Option<i64>| value.filter(|v| *v >= 0).map(|v| v as u64);
         let cache_speed_bps = non_negative(self.handle.get_i64("cache-speed"));
-        let fw_bytes = non_negative(self.handle.get_map_i64("demuxer-cache-state", "fw-bytes"));
-        let total_bytes = non_negative(
-            self.handle
-                .get_map_i64("demuxer-cache-state", "total-bytes"),
-        );
+        let cache_state = self.handle.node_map("demuxer-cache-state");
+        let fw_bytes = non_negative(cache_state.as_ref().and_then(|map| map.int("fw-bytes")));
+        let total_bytes = non_negative(cache_state.as_ref().and_then(|map| map.int("total-bytes")));
         let raw_input_rate_bps = non_negative(
-            self.handle
-                .get_map_i64("demuxer-cache-state", "raw-input-rate"),
+            cache_state
+                .as_ref()
+                .and_then(|map| map.int("raw-input-rate")),
         );
         let stream_pos = non_negative(self.handle.get_i64("stream-pos"));
         let file_size = non_negative(self.handle.get_i64("file-size"));
         // 缓存读满：`demuxer-cache-state/eof`（已经读到源末尾）或缓存达到
         // `demuxer-max-bytes` 的上限。两个都读不到时不当成满（看门狗宁可多一次
         // 保守计时，也不能把真挂死当成“缓存满了”放过）。
-        let cache_eof = self
-            .handle
-            .get_map_flag("demuxer-cache-state", "eof")
+        let cache_eof = cache_state
+            .as_ref()
+            .and_then(|map| map.flag("eof"))
             .unwrap_or(false);
         let cache_limit = self
             .handle
