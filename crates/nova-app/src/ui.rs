@@ -1704,249 +1704,7 @@ impl Shell {
         let shell = self;
         use crate::debug::Command as Cmd;
         match command {
-            Cmd::View => {
-                let state = shell.state.borrow();
-                let route = shell.app.current_route();
-                // 详情页几何探针（`ui/detail.slint` 的 `probe-*` → `AppWindow.detail-*`）：
-                // `body_y + body_height + 112 ≈ backdrop_height` 就是"内容块叠在 hero 下半部"，
-                // 详见 `tests/detail_layout.rs` 与 docs/ui-netflix-1to1.md §7。
-                let ui = shell.app.ui();
-                // 横幅探针单独建：塞进下面那个大 `json!` 会顶到宏的递归上限。
-                let banner_probe = serde_json::json!({
-                    "visible": ui.get_banner_visible(),
-                    "text": ui.get_banner_text().to_string(),
-                    "action": ui.get_banner_action_label().to_string(),
-                });
-                let detail_geometry = serde_json::json!({
-                    "body_y": ui.get_detail_body_y(),
-                    "body_height": ui.get_detail_body_height(),
-                    "backdrop_height": ui.get_detail_backdrop_height(),
-                    "title_top": ui.get_detail_title_top(),
-                    "title_bottom": ui.get_detail_title_bottom(),
-                    "overview_top": ui.get_detail_overview_top(),
-                    "overview_bottom": ui.get_detail_overview_bottom(),
-                    "buttons_top": ui.get_detail_buttons_top(),
-                    "buttons_bottom": ui.get_detail_buttons_bottom(),
-                });
-                serde_json::json!({
-                    "ok": true,
-                    // 当前页面名（`home` / `library` / `detail` / `player` / `search` /
-                    // `settings`，与 `targets` 回包的 `page` 同口径）。
-                    "page": page_name(shell.app.page()),
-                    "route": format!("{route:?}"),
-                    "status": format!("{:?}", state.status),
-                    // 状态的人话版本（原 `--print-view` 的 `status:` / `hint:` 两行）：
-                    // 横幅上显示的标题与下一步提示，脚本不用再解析 `Debug` 输出。
-                    "status_headline": state.status.headline(),
-                    "status_hint": state.status.hint(),
-                    // 刷新是否在飞（启动后的后台刷新、调试通道 `refresh`、横幅上的
-                    // 「重试」都算）：“界面上看不出正在刷新”的取证就靠它。
-                    // `retrying` 只是其中「用户点了重试」那一段：此时横幅是
-                    // “正在重新连接…”、没有动作按钮。
-                    "refreshing": shell.refresh_in_flight.get(),
-                    "retrying": shell.retrying.get(),
-                    // 横幅实际渲染成什么（文案 + 动作按钮；空字符串 = 没有按钮）。
-                    "banner": banner_probe,
-                    // 当前页焦点索引（键盘导航后在真机上验证焦点落点）。
-                    // `focus` 是 Rust 侧的镜像；`focus_ui` 是 `.slint` 属性（悬停会直接
-                    // 改它——R2-3 的"方向键从悬停卡继续"靠 UI 侧为准）。
-                    "focus": shell.app.focus_index(),
-                    "focus_ui": [
-                        ui.get_home_focus(),
-                        ui.get_library_focus(),
-                        ui.get_detail_focus(),
-                        ui.get_search_focus(),
-                    ],
-                    "nav_active": ui.get_nav_active(),
-                    // 键盘焦点层（体检 R2-2b）：`content` / `hero` / `navbar`。
-                    // 纯键盘 / 遥控器能不能到顶栏与 hero 按钮，就靠它 + `nav_focus`
-                    // 在真机上验证；`nav_focus`：0..标签数-1 = 库标签，
-                    // 标签数 = 搜索按钮，-1 = 不在顶栏。
-                    "focus_layer": shell.app.focus_layer().name(),
-                    "nav_focus": ui.get_nav_focus(),
-                    // hero 按钮行的焦点（0 = 播放、1 = 更多信息）；只在
-                    // `focus_layer == "hero"` 时有意义。
-                    "hero_focus": ui.get_hero_focus(),
-                    "nav_tabs": ui.get_debug_nav_tabs(),
-                    // 顶栏搜索框是否真的拿到了焦点（Ctrl+F / 点击搜索后的交接态）。
-                    // 以前只能靠输入字符是否落到框里间接判断（体检第二、三轮）。
-                    "search_focused": ui.get_search_focused(),
-                    // 网格滚动 / 焦点卡几何（`ui/library.slint`、`ui/search.slint` 的
-                    // `probe-*`）：验证"方向键移动焦点后网格自动滚动、焦点卡完全
-                    // 可见、有放大指示"。`focus_top/bottom` 是**视口相对**坐标
-                    // （内容坐标 + `scroll_y`，体检 R3-2），所以"焦点卡在视口内"就是
-                    // `0 <= top && bottom <= viewport_h`，不用再换算。
-                    "library_geometry": {
-                        "scroll_y": ui.get_library_scroll_y(),
-                        "viewport_h": ui.get_library_viewport_h(),
-                        "focus_top": ui.get_library_focus_top(),
-                        "focus_bottom": ui.get_library_focus_bottom(),
-                        "zoom_on": ui.get_library_zoom_on(),
-                    },
-                    "search_geometry": {
-                        "scroll_y": ui.get_search_scroll_y(),
-                        "viewport_h": ui.get_search_viewport_h(),
-                        "focus_top": ui.get_search_focus_top(),
-                        "focus_bottom": ui.get_search_focus_bottom(),
-                        "zoom_on": ui.get_search_zoom_on(),
-                    },
-                    // 顶栏键盘焦点的几何（`navbar.slint` 的 `probe-*`）：窄窗口下焦点
-                    // 移到被截断的标签上时，`focus_tab_left/right` 必须落在
-                    // `0..tabs_viewport_w` 里，`tabs_scroll_x` 变成非 0。
-                    "nav_geometry": {
-                        "focus_tab_left": ui.get_nav_focus_tab_left(),
-                        "focus_tab_right": ui.get_nav_focus_tab_right(),
-                        "tabs_viewport_w": ui.get_nav_tabs_viewport_w(),
-                        "tabs_scroll_x": ui.get_nav_tabs_scroll_x(),
-                    },
-                    "detail_drop_open": ui.get_detail_drop_open(),
-                    // 首页整页滚动 / 继续观看行放大（`ui/home.slint` 的 `scroll-y` /
-                    // `row0-zoom-on`）：验证滚轮真的滚了、悬停真的打开了放大层。
-                    "home_geometry": {
-                        "scroll_y": ui.get_home_scroll_y(),
-                        "row0_zoom_on": ui.get_row0_zoom_on(),
-                        // 键盘焦点行 / 焦点卡（体检 R2-2：首页纵向 + 行内横向跟随）。
-                        // `focus_top/bottom`（纵向）与 `focus_left/right`（焦点行自己的
-                        // 横向视口）都是**视口相对**坐标（体检 R3-2）：纵向加外层
-                        // `content-y`，横向加该行 `content-x`。所以"焦点卡在视口内"就是
-                        // `0 <= top && bottom <= viewport_h`（横向同理，上限换
-                        // `row_viewport_w`）；`scroll_y` / `row_scroll_x` 只报滚动偏移。
-                        "viewport_h": ui.get_home_viewport_h(),
-                        "focus_top": ui.get_home_focus_top(),
-                        "focus_bottom": ui.get_home_focus_bottom(),
-                        "row_scroll_x": ui.get_home_row_scroll_x(),
-                        "row_viewport_w": ui.get_home_row_viewport_w(),
-                        "focus_left": ui.get_home_focus_left(),
-                        "focus_right": ui.get_home_focus_right(),
-                    },
-                    "home": {
-                        "hero": state.home.hero.as_ref().map(|card| card.title.clone()),
-                        "hero_item": state.home.hero.as_ref().map(|card| card.item_id.clone()),
-                        "hero_overview_len": state.home.hero.as_ref()
-                            .and_then(|card| card.overview.as_ref())
-                            .map(|text| text.chars().count())
-                            .unwrap_or(0),
-                        "recent": state.home.recently_added.len(),
-                        "continue": state.home.continue_watching.len(),
-                        // 原 `--print-view` 打的是逐条标题（`continue[i]: ...`）；摘要只
-                        // 给数量时"首页为什么少了一部片"还得另找工具，这里一并给出。
-                        "continue_titles": state.home.continue_watching.iter()
-                            .map(|card| card.title.clone()).collect::<Vec<_>>(),
-                        "recent_titles": state.home.recently_added.iter()
-                            .map(|card| card.title.clone()).collect::<Vec<_>>(),
-                        "tabs": state.home.library_tabs.iter().map(|tab| tab.title.clone()).collect::<Vec<_>>(),
-                    },
-                    "library": state.library.as_ref().map(|view| serde_json::json!({
-                        "title": view.title,
-                        "count": view.cards.len(),
-                        "current_tab": view.current_tab,
-                        "sort": view.sort_label,
-                        "first": view.cards.first().map(|card| card.title.clone()),
-                    })),
-                    "detail": state.detail.as_ref().map(|view| serde_json::json!({
-                        "item": view.item_id,
-                        "title": view.title,
-                        // hero 播放按钮：起播条目（剧集是下一集的 id，电影是自身）与
-                        // 文案（`"播放 第1季第1集"` / `"继续 第1季第2集"`）。真机核对
-                        // 「打开剧集详情时按钮指向的是哪一集」用它。
-                        "play_target": view.play_target,
-                        "play_label": view.play_label,
-                        "playable": view.playable,
-                        // hero 的播放目标从哪来：`next_up`（服务端 NextUp）/
-                        // `local`（拿不到结论或服务端回空列表 → 本地规则）。
-                        // 真机核对“hero 到底按哪个口径算”用它。
-                        "play_source": shell.local.series_hero_play(&view.item_id)
-                            .map(|play| play.source.as_str()),
-                        // 是否已在「我的列表」（以界面属性为准：切换是即时生效的）。
-                        "in_my_list": ui.get_detail_in_my_list(),
-                        // 选集数据（剧集）：季号 + 每季集数、默认（选中）季、集数。
-                        // 与下面的 `episodes`（面板实际渲染的集）配套做真机核对。
-                        "seasons": state.series.as_ref().map(|series| series.seasons.iter()
-                            .map(|season| serde_json::json!({
-                                "index": season.index_number,
-                                "episodes": season.episode_count,
-                            }))
-                            .collect::<Vec<_>>())
-                            .unwrap_or_default(),
-                        "selected_season": state.series.as_ref().and_then(|series| series.selected_index),
-                        // 季菜单的展开态 / 光标位置（纯 `.slint` 局部状态，`view` 读即时属性）。
-                        // 真机核对“切季后焦点停在季选择器上”“Enter 重新打开菜单”用它。
-                        "season_open": ui.get_detail_season_open(),
-                        "season_cursor": ui.get_detail_season_cursor(),
-                        "episodes_count": state.series.as_ref().map(|series| series.episodes.len()).unwrap_or(0),
-                        // 选集面板实际渲染出来的集（id / 集号 / 进度）：核对"点第 3 集
-                        // 播的是第 3 集"与"进度条只在 progress > 0 时出现"用。
-                        "episodes": view.episodes.iter().map(|episode| serde_json::json!({
-                            "id": episode.item_id,
-                            "number": episode.number_label,
-                            "progress": episode.progress,
-                        })).collect::<Vec<_>>(),
-                        // 版本下拉：谁被选中（验证"选了版本再去播"是否真的生效）。
-                        "sources": view.sources.iter().map(|source| serde_json::json!({
-                            "id": source.source_id,
-                            "label": source.title,
-                            "selected": source.selected,
-                        })).collect::<Vec<_>>(),
-                        // 客户端刮削：开关 / 覆盖 / 解除匹配 / 各来源状态 / 实际补到
-                        // 哪些字段 / 署名行（S3a 起可用，S3b 只往里填 buttons）。
-                        "scrape": shell.local.server().map(|server| scrape::debug_json(
-                            &shell.local.db,
-                            &server.info.id,
-                            &shell.local.scrape_settings(),
-                            shell.local.scrape_override(),
-                            view,
-                        )),
-                    })),
-                    "detail_geometry": detail_geometry,
-                    "search": state.search.as_ref().map(|view| serde_json::json!({
-                        "term": view.term,
-                        "state": format!("{:?}", view.state),
-                        "count": view.cards.len(),
-                        "total": view.total,
-                    })),
-                    // 播放页状态：以前 `view` 读不到它，导致"点播放器按钮到底有没有
-                    // 生效"没法在运行中的进程里验证（审计里专门指出过这个缺口）。
-                    // 用**即时**视图，不要读 `state.player`：后者受 `VIEW_INTERVAL`
-                    // 节流，会把"正在播放"读成"暂停"，据它下结论会得到完全相反的判断。
-                    "player": shell.live_player_view().map(|view| serde_json::json!({
-                        "playing": view.playing,
-                        "buffering": view.buffering,
-                        "volume": view.volume,
-                        "muted": view.muted,
-                        "rate": view.rate,
-                        "subtitle_delay": view.subtitle_delay,
-                        "audio_menu": view.audio_menu_open,
-                        "subtitle_menu": view.subtitle_menu_open,
-                        "position_ms": view.position.as_millis() as u64,
-                        "ended": view.ended,
-                        // 控制层当前是否可见（体检 R9-C5：控制层隐藏 / 可见两条 Enter 路径）。
-                        // 隐藏时 `targets` 里 `player.*` 会大量消失（控制块不再布局），
-                        // 想点它们得先 `key Down` 等任意键唤醒。
-                        "controls_visible": view.controls_visible,
-                        // 窗口是否真的在全屏（体检 R9-C1）：以前 `view` 读不到，
-                        // “点了全屏到底有没有切换过去”无法验证。取窗口真实状态，
-                        // 不是 nova-ui 侧“想切”的标记。
-                        "fullscreen": ui.window().is_fullscreen(),
-                        "error": view.error,
-                        // 当前选中的音轨 / 字幕轨（引擎编号 + 菜单里的标签）。
-                        // `null` = 没有选中（字幕关闭）或引擎还没枚举到轨道。
-                        "audio_track": selected_track_probe(&view.audio_tracks),
-                        "subtitle_track": selected_track_probe(&view.subtitle_tracks),
-                    })),
-                    // 设置页：开关的两个口径 + 调试覆盖 + TMDB key 状态 + 凭证后端 +
-                    // 许可链接 + 焦点槽（下标 + 控件 id）+ 错误文案。**永不输出 key
-                    // 本身**：只有 `tmdb_key_set`（`settings::debug_json` 只给这些字段）。
-                    "settings": settings_debug_json(shell, ui),
-                    // 「添加服务器」对话框：密码只给长度，不回显明文。
-                    "dialog": dialog_probe(
-                        ui.get_add_server_open(),
-                        ui.get_add_server_address().as_str(),
-                        ui.get_add_server_user().as_str(),
-                        ui.get_add_server_password().as_str(),
-                        ui.get_add_server_error().as_str(),
-                    ),
-                })
-            }
+            Cmd::View => debug_view_json(shell),
             Cmd::Route { value, item } => match value.as_str() {
                 "home" => {
                     shell.activate_tab(crate::local::HOME_TAB_ID);
@@ -5155,6 +4913,366 @@ fn image_keys(
     let mut seen = HashSet::new();
     keys.retain(|key| seen.insert(key.clone()));
     keys
+}
+
+/// `{"cmd":"view"}` 的回包：当前页面 / 状态 / 焦点 / 几何 / 播放 / 设置 / 对话框探针。
+///
+/// 顶层逐项 `Map::insert`、每块由自己的函数构造。以前这里是一个巨大的
+/// `serde_json::json!` 字面量：`json!` 按值的嵌套层数递归展开，十几块嵌套对象叠在
+/// 一起就顶到宏的递归上限（`lib.rs` 曾为此挂着 `#![recursion_limit = "256"]`）。
+/// 拆开之后每块只有两三层，默认的 128 层够用。
+fn debug_view_json(shell: &Shell) -> serde_json::Value {
+    let state = shell.state.borrow();
+    let route = shell.app.current_route();
+    let ui = shell.app.ui();
+    let mut view = serde_json::Map::new();
+    view.insert("ok".to_owned(), serde_json::Value::Bool(true));
+    // 当前页面名（`home` / `library` / `detail` / `player` / `search` / `settings`，
+    // 与 `targets` 回包的 `page` 同口径）。
+    view.insert(
+        "page".to_owned(),
+        serde_json::json!(page_name(shell.app.page())),
+    );
+    view.insert("route".to_owned(), serde_json::json!(format!("{route:?}")));
+    view.insert(
+        "status".to_owned(),
+        serde_json::json!(format!("{:?}", state.status)),
+    );
+    // 状态的人话版本（原 `--print-view` 的 `status:` / `hint:` 两行）：
+    // 横幅上显示的标题与下一步提示，脚本不用再解析 `Debug` 输出。
+    view.insert(
+        "status_headline".to_owned(),
+        serde_json::json!(state.status.headline()),
+    );
+    view.insert(
+        "status_hint".to_owned(),
+        serde_json::json!(state.status.hint()),
+    );
+    // 刷新是否在飞（启动后的后台刷新、调试通道 `refresh`、横幅上的「重试」都算）：
+    // “界面上看不出正在刷新”的取证就靠它。`retrying` 只是其中「用户点了重试」那
+    // 一段：此时横幅是“正在重新连接…”、没有动作按钮。
+    view.insert(
+        "refreshing".to_owned(),
+        serde_json::json!(shell.refresh_in_flight.get()),
+    );
+    view.insert(
+        "retrying".to_owned(),
+        serde_json::json!(shell.retrying.get()),
+    );
+    // 横幅实际渲染成什么（文案 + 动作按钮；空字符串 = 没有按钮）。
+    view.insert("banner".to_owned(), banner_probe(ui));
+    // 当前页焦点索引（键盘导航后在真机上验证焦点落点）。
+    view.insert(
+        "focus".to_owned(),
+        serde_json::json!(shell.app.focus_index()),
+    );
+    // `focus` 是 Rust 侧的镜像；`focus_ui` 是 `.slint` 属性（悬停会直接改它——
+    // R2-3 的"方向键从悬停卡继续"靠 UI 侧为准）。
+    view.insert(
+        "focus_ui".to_owned(),
+        serde_json::json!([
+            ui.get_home_focus(),
+            ui.get_library_focus(),
+            ui.get_detail_focus(),
+            ui.get_search_focus(),
+        ]),
+    );
+    view.insert(
+        "nav_active".to_owned(),
+        serde_json::json!(ui.get_nav_active()),
+    );
+    // 键盘焦点层（体检 R2-2b）：`content` / `hero` / `navbar`。纯键盘 / 遥控器能不能
+    // 到顶栏与 hero 按钮，就靠它 + `nav_focus` 在真机上验证；`nav_focus`：
+    // 0..标签数-1 = 库标签，标签数 = 搜索按钮，-1 = 不在顶栏。
+    view.insert(
+        "focus_layer".to_owned(),
+        serde_json::json!(shell.app.focus_layer().name()),
+    );
+    view.insert(
+        "nav_focus".to_owned(),
+        serde_json::json!(ui.get_nav_focus()),
+    );
+    // hero 按钮行的焦点（0 = 播放、1 = 更多信息）；只在 `focus_layer == "hero"` 时
+    // 有意义。
+    view.insert(
+        "hero_focus".to_owned(),
+        serde_json::json!(ui.get_hero_focus()),
+    );
+    view.insert(
+        "nav_tabs".to_owned(),
+        serde_json::json!(ui.get_debug_nav_tabs()),
+    );
+    // 顶栏搜索框是否真的拿到了焦点（Ctrl+F / 点击搜索后的交接态）。
+    // 以前只能靠输入字符是否落到框里间接判断（体检第二、三轮）。
+    view.insert(
+        "search_focused".to_owned(),
+        serde_json::json!(ui.get_search_focused()),
+    );
+    view.insert("library_geometry".to_owned(), library_geometry(ui));
+    view.insert("search_geometry".to_owned(), search_geometry(ui));
+    view.insert("nav_geometry".to_owned(), nav_geometry(ui));
+    view.insert(
+        "detail_drop_open".to_owned(),
+        serde_json::json!(ui.get_detail_drop_open()),
+    );
+    view.insert("home_geometry".to_owned(), home_geometry(ui));
+    view.insert("home".to_owned(), home_probe(&state));
+    view.insert("library".to_owned(), library_probe(&state));
+    view.insert("detail".to_owned(), detail_probe(shell, &state, ui));
+    view.insert("detail_geometry".to_owned(), detail_geometry(ui));
+    view.insert("search".to_owned(), search_probe(&state));
+    view.insert("player".to_owned(), player_probe(shell, ui));
+    // 设置页：开关的两个口径 + 调试覆盖 + TMDB key 状态 + 凭证后端 +
+    // 许可链接 + 焦点槽（下标 + 控件 id）+ 错误文案。**永不输出 key
+    // 本身**：只有 `tmdb_key_set`（`settings::debug_json` 只给这些字段）。
+    view.insert("settings".to_owned(), settings_debug_json(shell, ui));
+    // 「添加服务器」对话框：密码只给长度，不回显明文。
+    view.insert(
+        "dialog".to_owned(),
+        dialog_probe(
+            ui.get_add_server_open(),
+            ui.get_add_server_address().as_str(),
+            ui.get_add_server_user().as_str(),
+            ui.get_add_server_password().as_str(),
+            ui.get_add_server_error().as_str(),
+        ),
+    );
+    serde_json::Value::Object(view)
+}
+
+/// 横幅探针：文案 + 动作按钮标签（空字符串 = 没有按钮）。
+fn banner_probe(ui: &AppWindow) -> serde_json::Value {
+    serde_json::json!({
+        "visible": ui.get_banner_visible(),
+        "text": ui.get_banner_text().to_string(),
+        "action": ui.get_banner_action_label().to_string(),
+    })
+}
+
+/// 详情页几何探针（`ui/detail.slint` 的 `probe-*` → `AppWindow.detail-*`）：
+/// `body_y + body_height + 112 ≈ backdrop_height` 就是"内容块叠在 hero 下半部"，
+/// 详见 `tests/detail_layout.rs` 与 docs/ui-netflix-1to1.md §7。
+fn detail_geometry(ui: &AppWindow) -> serde_json::Value {
+    serde_json::json!({
+        "body_y": ui.get_detail_body_y(),
+        "body_height": ui.get_detail_body_height(),
+        "backdrop_height": ui.get_detail_backdrop_height(),
+        "title_top": ui.get_detail_title_top(),
+        "title_bottom": ui.get_detail_title_bottom(),
+        "overview_top": ui.get_detail_overview_top(),
+        "overview_bottom": ui.get_detail_overview_bottom(),
+        "buttons_top": ui.get_detail_buttons_top(),
+        "buttons_bottom": ui.get_detail_buttons_bottom(),
+    })
+}
+
+/// 网格滚动 / 焦点卡几何（`ui/library.slint` 的 `probe-*`）：验证"方向键移动焦点后
+/// 网格自动滚动、焦点卡完全可见、有放大指示"。`focus_top/bottom` 是**视口相对**
+/// 坐标（内容坐标 + `scroll_y`，体检 R3-2），所以"焦点卡在视口内"就是
+/// `0 <= top && bottom <= viewport_h`，不用再换算。
+fn library_geometry(ui: &AppWindow) -> serde_json::Value {
+    serde_json::json!({
+        "scroll_y": ui.get_library_scroll_y(),
+        "viewport_h": ui.get_library_viewport_h(),
+        "focus_top": ui.get_library_focus_top(),
+        "focus_bottom": ui.get_library_focus_bottom(),
+        "zoom_on": ui.get_library_zoom_on(),
+    })
+}
+
+/// 搜索结果的同一组几何（`ui/search.slint` 的 `probe-*`）。
+fn search_geometry(ui: &AppWindow) -> serde_json::Value {
+    serde_json::json!({
+        "scroll_y": ui.get_search_scroll_y(),
+        "viewport_h": ui.get_search_viewport_h(),
+        "focus_top": ui.get_search_focus_top(),
+        "focus_bottom": ui.get_search_focus_bottom(),
+        "zoom_on": ui.get_search_zoom_on(),
+    })
+}
+
+/// 顶栏键盘焦点的几何（`navbar.slint` 的 `probe-*`）：窄窗口下焦点移到被截断的
+/// 标签上时，`focus_tab_left/right` 必须落在 `0..tabs_viewport_w` 里，
+/// `tabs_scroll_x` 变成非 0。
+fn nav_geometry(ui: &AppWindow) -> serde_json::Value {
+    serde_json::json!({
+        "focus_tab_left": ui.get_nav_focus_tab_left(),
+        "focus_tab_right": ui.get_nav_focus_tab_right(),
+        "tabs_viewport_w": ui.get_nav_tabs_viewport_w(),
+        "tabs_scroll_x": ui.get_nav_tabs_scroll_x(),
+    })
+}
+
+/// 首页整页滚动 / 继续观看行放大（`ui/home.slint` 的 `scroll-y` / `row0-zoom-on`）：
+/// 验证滚轮真的滚了、悬停真的打开了放大层。
+fn home_geometry(ui: &AppWindow) -> serde_json::Value {
+    serde_json::json!({
+        "scroll_y": ui.get_home_scroll_y(),
+        "row0_zoom_on": ui.get_row0_zoom_on(),
+        // 键盘焦点行 / 焦点卡（体检 R2-2：首页纵向 + 行内横向跟随）。
+        // `focus_top/bottom`（纵向）与 `focus_left/right`（焦点行自己的横向视口）都是
+        // **视口相对**坐标（体检 R3-2）：纵向加外层 `content-y`，横向加该行
+        // `content-x`。所以"焦点卡在视口内"就是 `0 <= top && bottom <= viewport_h`
+        // （横向同理，上限换 `row_viewport_w`）；`scroll_y` / `row_scroll_x` 只报滚动
+        // 偏移。
+        "viewport_h": ui.get_home_viewport_h(),
+        "focus_top": ui.get_home_focus_top(),
+        "focus_bottom": ui.get_home_focus_bottom(),
+        "row_scroll_x": ui.get_home_row_scroll_x(),
+        "row_viewport_w": ui.get_home_row_viewport_w(),
+        "focus_left": ui.get_home_focus_left(),
+        "focus_right": ui.get_home_focus_right(),
+    })
+}
+
+/// 首页探针：hero、两行的数量与标题（原 `--print-view` 打的是逐条标题；
+/// 摘要只给数量时"首页为什么少了一部片"还得另找工具，这里一并给出）、标签。
+fn home_probe(state: &UiState) -> serde_json::Value {
+    serde_json::json!({
+        "hero": state.home.hero.as_ref().map(|card| card.title.clone()),
+        "hero_item": state.home.hero.as_ref().map(|card| card.item_id.clone()),
+        "hero_overview_len": state.home.hero.as_ref()
+            .and_then(|card| card.overview.as_ref())
+            .map(|text| text.chars().count())
+            .unwrap_or(0),
+        "recent": state.home.recently_added.len(),
+        "continue": state.home.continue_watching.len(),
+        "continue_titles": state.home.continue_watching.iter()
+            .map(|card| card.title.clone()).collect::<Vec<_>>(),
+        "recent_titles": state.home.recently_added.iter()
+            .map(|card| card.title.clone()).collect::<Vec<_>>(),
+        "tabs": state.home.library_tabs.iter().map(|tab| tab.title.clone()).collect::<Vec<_>>(),
+    })
+}
+
+/// 媒体库页探针（没打开过库时为 `null`）。
+fn library_probe(state: &UiState) -> serde_json::Value {
+    state
+        .library
+        .as_ref()
+        .map(|view| {
+            serde_json::json!({
+                "title": view.title,
+                "count": view.cards.len(),
+                "current_tab": view.current_tab,
+                "sort": view.sort_label,
+                "first": view.cards.first().map(|card| card.title.clone()),
+            })
+        })
+        .unwrap_or(serde_json::Value::Null)
+}
+
+/// 详情页探针（不在详情页时为 `null`）：hero 播放目标、选集、版本、刮削。
+fn detail_probe(shell: &Shell, state: &UiState, ui: &AppWindow) -> serde_json::Value {
+    let Some(view) = state.detail.as_ref() else {
+        return serde_json::Value::Null;
+    };
+    serde_json::json!({
+        "item": view.item_id,
+        "title": view.title,
+        // hero 播放按钮：起播条目（剧集是下一集的 id，电影是自身）与
+        // 文案（`"播放 第1季第1集"` / `"继续 第1季第2集"`）。真机核对
+        // 「打开剧集详情时按钮指向的是哪一集」用它。
+        "play_target": view.play_target,
+        "play_label": view.play_label,
+        "playable": view.playable,
+        // hero 的播放目标从哪来：`next_up`（服务端 NextUp）/
+        // `local`（拿不到结论或服务端回空列表 → 本地规则）。
+        // 真机核对“hero 到底按哪个口径算”用它。
+        "play_source": shell.local.series_hero_play(&view.item_id)
+            .map(|play| play.source.as_str()),
+        // 是否已在「我的列表」（以界面属性为准：切换是即时生效的）。
+        "in_my_list": ui.get_detail_in_my_list(),
+        // 选集数据（剧集）：季号 + 每季集数、默认（选中）季、集数。
+        // 与下面的 `episodes`（面板实际渲染的集）配套做真机核对。
+        "seasons": state.series.as_ref().map(|series| series.seasons.iter()
+            .map(|season| serde_json::json!({
+                "index": season.index_number,
+                "episodes": season.episode_count,
+            }))
+            .collect::<Vec<_>>())
+            .unwrap_or_default(),
+        "selected_season": state.series.as_ref().and_then(|series| series.selected_index),
+        // 季菜单的展开态 / 光标位置（纯 `.slint` 局部状态，`view` 读即时属性）。
+        // 真机核对“切季后焦点停在季选择器上”“Enter 重新打开菜单”用它。
+        "season_open": ui.get_detail_season_open(),
+        "season_cursor": ui.get_detail_season_cursor(),
+        "episodes_count": state.series.as_ref().map(|series| series.episodes.len()).unwrap_or(0),
+        // 选集面板实际渲染出来的集（id / 集号 / 进度）：核对"点第 3 集
+        // 播的是第 3 集"与"进度条只在 progress > 0 时出现"用。
+        "episodes": view.episodes.iter().map(|episode| serde_json::json!({
+            "id": episode.item_id,
+            "number": episode.number_label,
+            "progress": episode.progress,
+        })).collect::<Vec<_>>(),
+        // 版本下拉：谁被选中（验证"选了版本再去播"是否真的生效）。
+        "sources": view.sources.iter().map(|source| serde_json::json!({
+            "id": source.source_id,
+            "label": source.title,
+            "selected": source.selected,
+        })).collect::<Vec<_>>(),
+        // 客户端刮削：开关 / 覆盖 / 解除匹配 / 各来源状态 / 实际补到
+        // 哪些字段 / 署名行（S3a 起可用，S3b 只往里填 buttons）。
+        "scrape": shell.local.server().map(|server| scrape::debug_json(
+            &shell.local.db,
+            &server.info.id,
+            &shell.local.scrape_settings(),
+            shell.local.scrape_override(),
+            view,
+        )),
+    })
+}
+
+/// 搜索页探针（不在搜索页时为 `null`）。
+fn search_probe(state: &UiState) -> serde_json::Value {
+    state
+        .search
+        .as_ref()
+        .map(|view| {
+            serde_json::json!({
+                "term": view.term,
+                "state": format!("{:?}", view.state),
+                "count": view.cards.len(),
+                "total": view.total,
+            })
+        })
+        .unwrap_or(serde_json::Value::Null)
+}
+
+/// 播放页探针（没有播放器时为 `null`）。
+///
+/// 用**即时**视图，不要读 `state.player`：后者受 `VIEW_INTERVAL` 节流，会把
+/// "正在播放"读成"暂停"，据它下结论会得到完全相反的判断。以前 `view` 读不到它，
+/// "点播放器按钮到底有没有生效"没法在运行中的进程里验证（审计里专门指出过）。
+fn player_probe(shell: &Shell, ui: &AppWindow) -> serde_json::Value {
+    let Some(view) = shell.live_player_view() else {
+        return serde_json::Value::Null;
+    };
+    serde_json::json!({
+        "playing": view.playing,
+        "buffering": view.buffering,
+        "volume": view.volume,
+        "muted": view.muted,
+        "rate": view.rate,
+        "subtitle_delay": view.subtitle_delay,
+        "audio_menu": view.audio_menu_open,
+        "subtitle_menu": view.subtitle_menu_open,
+        "position_ms": view.position.as_millis() as u64,
+        "ended": view.ended,
+        // 控制层当前是否可见（体检 R9-C5：控制层隐藏 / 可见两条 Enter 路径）。
+        // 隐藏时 `targets` 里 `player.*` 会大量消失（控制块不再布局），
+        // 想点它们得先 `key Down` 等任意键唤醒。
+        "controls_visible": view.controls_visible,
+        // 窗口是否真的在全屏（体检 R9-C1）：以前 `view` 读不到，
+        // “点了全屏到底有没有切换过去”无法验证。取窗口真实状态，
+        // 不是 nova-ui 侧“想切”的标记。
+        "fullscreen": ui.window().is_fullscreen(),
+        "error": view.error,
+        // 当前选中的音轨 / 字幕轨（引擎编号 + 菜单里的标签）。
+        // `null` = 没有选中（字幕关闭）或引擎还没枚举到轨道。
+        "audio_track": selected_track_probe(&view.audio_tracks),
+        "subtitle_track": selected_track_probe(&view.subtitle_tracks),
+    })
 }
 
 fn channel_drain(channel: &Arc<UiChannel>) {
@@ -10919,6 +11037,144 @@ mod tests {
             runtime.handle().clone(),
         ));
         (shell, local)
+    }
+
+    /// `view` 回包是好几块拼起来的（`debug_view_json` 逐项 `Map::insert`）：
+    /// 拆成子对象时最容易犯的错是**漏了一块**，而调用方（真机脚本 / 文档）只看得
+    /// 到少了一个键。这里把每个顶层键与几组探针的子键钉住。
+    ///
+    /// 附带的好处：拆块之前这个回包是一个巨大的 `json!` 字面量，按嵌套层数递归
+    /// 展开会顶到宏的递归上限（`lib.rs` 曾为此写着 `#![recursion_limit = "256"]`）；
+    /// 现在默认 128 层就够，这条用例保证拆完的键集不会静默缩水。
+    #[test]
+    fn the_view_probe_keeps_every_top_level_section() {
+        init_test_backend();
+        let dir = tempfile::tempdir().expect("临时目录");
+        let (shell, _local) = debug_shell(&dir);
+        let view = shell.debug_execute(crate::debug::Command::View);
+        let object = view.as_object().expect("view 回包是一个对象");
+
+        for key in [
+            "ok",
+            "page",
+            "route",
+            "status",
+            "status_headline",
+            "status_hint",
+            "refreshing",
+            "retrying",
+            "banner",
+            "focus",
+            "focus_ui",
+            "nav_active",
+            "focus_layer",
+            "nav_focus",
+            "hero_focus",
+            "nav_tabs",
+            "search_focused",
+            "library_geometry",
+            "search_geometry",
+            "nav_geometry",
+            "detail_drop_open",
+            "home_geometry",
+            "home",
+            "library",
+            "detail",
+            "detail_geometry",
+            "search",
+            "player",
+            "settings",
+            "dialog",
+        ] {
+            assert!(
+                object.contains_key(key),
+                "`view` 少了顶层键 `{key}`：{view}"
+            );
+        }
+
+        // 几组探针的子键（拆块时最容易漏掉的“叶子”）。
+        let groups = [
+            ("banner", &["visible", "text", "action"][..]),
+            (
+                "library_geometry",
+                &[
+                    "scroll_y",
+                    "viewport_h",
+                    "focus_top",
+                    "focus_bottom",
+                    "zoom_on",
+                ][..],
+            ),
+            (
+                "search_geometry",
+                &[
+                    "scroll_y",
+                    "viewport_h",
+                    "focus_top",
+                    "focus_bottom",
+                    "zoom_on",
+                ][..],
+            ),
+            (
+                "nav_geometry",
+                &[
+                    "focus_tab_left",
+                    "focus_tab_right",
+                    "tabs_viewport_w",
+                    "tabs_scroll_x",
+                ][..],
+            ),
+            (
+                "home_geometry",
+                &[
+                    "scroll_y",
+                    "row0_zoom_on",
+                    "viewport_h",
+                    "focus_top",
+                    "focus_bottom",
+                    "row_scroll_x",
+                    "row_viewport_w",
+                    "focus_left",
+                    "focus_right",
+                ][..],
+            ),
+            (
+                "detail_geometry",
+                &[
+                    "body_y",
+                    "body_height",
+                    "backdrop_height",
+                    "title_top",
+                    "title_bottom",
+                    "overview_top",
+                    "overview_bottom",
+                    "buttons_top",
+                    "buttons_bottom",
+                ][..],
+            ),
+            (
+                "home",
+                &[
+                    "hero",
+                    "hero_item",
+                    "hero_overview_len",
+                    "recent",
+                    "continue",
+                    "continue_titles",
+                    "recent_titles",
+                    "tabs",
+                ][..],
+            ),
+        ];
+        for (group, keys) in groups {
+            let nested = object[group].as_object().expect("探针是一块对象");
+            for key in keys {
+                assert!(
+                    nested.contains_key(*key),
+                    "`view.{group}` 少了子键 `{key}`：{view}"
+                );
+            }
+        }
     }
 
     #[test]
