@@ -1002,14 +1002,40 @@ fn library_cleanup_queries_and_tree_delete() {
     assert_eq!(again, 1, "上一批种子不能残留");
 }
 
-/// 分批删除期间，另一个线程的读必须能在有界时间内返回。
+/// 分批删除期间，另一个线程的读必须**在删除还没做完时就拿到结果**，而不是一路堵到最后。
 ///
 /// `Database` 是 `Mutex<Connection>`：一次删几万行会让界面线程的 `children` /
 /// 本地搜索全部堵在锁上（实测：整批删除 3.3 万行期间读要等几分钟）。刷新后的清理
-/// 因此按 200 行一批、批间释放锁；这里断言单次读的等待上限。
+/// 因此按 200 行一批、批间释放锁（`refresh::DELETE_BATCH`）。
+///
+/// **判据不用墙钟阈值**：旧版断言“单次读最长 < 500ms”，CI 上因此翻过红（548ms）——
+/// 慢盘 + 抢占会把一批 200 行的删除本身拖到几百毫秒（本机 `taskset -c 0` 实测最长
+/// 一批 1.5s），500ms 量的是 runner 的 I/O 和调度，不是“锁有没有按批释放”。
+/// 现在的判据是结构性的，与机器速度无关：
+///
+/// - 一次 `delete_items` 是**一个事务且整段持锁**，所以读者只可能看到“某一批删完、
+///   下一批还没开始”时的条目数。分批删除时读者必然能看到 `0 < count < 4000`；
+///   一次删完 4000 行（单事务）时，读者在删完之前只能看到 4000、之后只能看到 0，
+///   中间值**不可能**出现——这条断言必红。
+/// - 写线程删完一批后**等读者完整跑过一轮**（拿锁 → 两次查询 → 放锁）再删下一批：
+///   这就是“批间释放了锁”的直接证据，不靠调度运气，也不忙等（`Condvar` 阻塞）。
+///   等待有 5 秒上限：万一 `delete_items` 以后变成跨批持锁（不会让读者进来），
+///   用例是**失败**而不是挂死。
+/// - 读到中间条目数不止一次（`reads_mid > 1`）：读不是恰好挤进一次。
+///
+/// 真实调用方在批间 `await` 回到 tokio 事件循环（见 `refresh::delete_in_batches`），
+/// 界面线程就是在这个窗口里拿到锁的。
 #[test]
 fn chunked_deletes_keep_reads_responsive() {
-    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::{Arc, Condvar, Mutex};
+
+    /// 批间握手：写线程每删完一批把 `generation` 加一，然后等读者回报它在这一代
+    /// 上开始过一轮读。用 `Condvar` 等，不忙等（忙等会把读者饿死）。
+    struct Gate {
+        generation: u64,
+        completed: u64,
+    }
 
     let dir = tempfile::tempdir().expect("临时目录");
     let db = Arc::new(Database::open(dir.path().join("nova.db")).expect("建库"));
@@ -1026,37 +1052,104 @@ fn chunked_deletes_keep_reads_responsive() {
         .collect();
     db.upsert_items(&server_id(), &junk, 1).expect("写垃圾行");
 
-    let writer = {
+    const TOTAL: u64 = 4000;
+    let gate = Arc::new((
+        Mutex::new(Gate {
+            generation: 0,
+            completed: 0,
+        }),
+        Condvar::new(),
+    ));
+    let mid = Arc::new(AtomicU64::new(0));
+    let reads = Arc::new(AtomicU64::new(0));
+    let done = Arc::new(AtomicBool::new(false));
+
+    let reader = {
         let db = Arc::clone(&db);
         let sid = server_id();
-        let ids: Vec<ItemId> = junk.iter().map(|item| item.id.clone()).collect();
+        let gate = Arc::clone(&gate);
+        let mid = Arc::clone(&mid);
+        let reads = Arc::clone(&reads);
+        let done = Arc::clone(&done);
         std::thread::spawn(move || {
-            let tree = db.item_tree_ids(&sid, &ids).expect("展开后");
-            let mut removed = 0_u64;
-            for chunk in tree.chunks(200) {
-                removed = removed.saturating_add(db.delete_items(&sid, chunk).expect("删除"));
+            loop {
+                let generation = gate.0.lock().expect("批间门").generation;
+                let count = db.item_count(&sid).expect("读条目数");
+                // 换一张表再读一次：真实界面一轮是“条目数 + children”，也让读者
+                // 持锁时间接近真机，而不是一次纯内存 COUNT。
+                let _ = db.item(&sid, &ItemId::new("junk-0")).expect("读条目");
+                reads.fetch_add(1, Ordering::SeqCst);
+                if count > 0 && count < TOTAL {
+                    let seen = mid.fetch_add(1, Ordering::SeqCst) + 1;
+                    if seen <= 3 {
+                        println!("删除进行中读到条目数 {count}（第 {seen} 次）");
+                    }
+                }
+                {
+                    let mut state = gate.0.lock().expect("批间门");
+                    state.completed = state.completed.max(generation);
+                }
+                gate.1.notify_all();
+                if done.load(Ordering::SeqCst) {
+                    break;
+                }
             }
-            removed
         })
     };
 
-    let mut worst = Duration::ZERO;
-    let mut reads = 0_u32;
-    while !writer.is_finished() {
-        let started = Instant::now();
-        let _ = db.item_count(&server_id()).expect("读条目数");
-        worst = worst.max(started.elapsed());
-        reads += 1;
-    }
-    let removed = writer.join().expect("写线程");
-    println!("分批删除期间读 {reads} 次，单次最长 {worst:?}");
-    assert_eq!(removed, 4000, "垃圾行全部删掉");
+    let (removed, released_between_batches) = {
+        let db = Arc::clone(&db);
+        let sid = server_id();
+        let gate = Arc::clone(&gate);
+        let done = Arc::clone(&done);
+        let ids: Vec<ItemId> = junk.iter().map(|item| item.id.clone()).collect();
+        let tree = db.item_tree_ids(&sid, &ids).expect("展开后");
+        assert_eq!(tree.len(), 4000, "待删条目全部展开");
+        let batches = tree.chunks(200).count();
+        let mut removed = 0_u64;
+        let mut released = true;
+        for (index, chunk) in tree.chunks(200).enumerate() {
+            removed = removed.saturating_add(db.delete_items(&sid, chunk).expect("删除"));
+            if index + 1 == batches {
+                break;
+            }
+            // 批间：把本批的代次交给读者，等它在这一代上完整跑过一轮再删下一批。
+            let mut state = gate.0.lock().expect("批间门");
+            state.generation += 1;
+            let generation = state.generation;
+            let (state, wait) = gate
+                .1
+                .wait_timeout_while(state, Duration::from_secs(5), |state| {
+                    state.completed < generation
+                })
+                .expect("批间门");
+            released = !wait.timed_out();
+            drop(state);
+            if !released {
+                break;
+            }
+        }
+        done.store(true, Ordering::SeqCst);
+        (removed, released)
+    };
+
+    reader.join().expect("读线程");
+    let reads = reads.load(Ordering::SeqCst);
+    let reads_mid = mid.load(Ordering::SeqCst);
+    println!("分批删除期间读 {reads} 次，读到中间条目数 {reads_mid} 次");
+
+    assert!(
+        released_between_batches,
+        "删完一批后等了 5 秒也没等到读者拿到锁：删除期间锁没有释放"
+    );
+    assert_eq!(removed, TOTAL, "垃圾行全部删掉");
+    assert_eq!(db.item_count(&server_id()).expect("读条目数"), 0);
     assert!(reads > 0, "读线程至少跑过一次");
     assert!(
-        worst < Duration::from_millis(500),
-        "清理期间单次读最长等了 {worst:?}（分批删除应当让读最多等一批）"
+        reads_mid > 1,
+        "删除过程中只读到 {reads_mid} 次中间条目数（共 {reads} 次读）：\
+         读被堵到删除结束才拿到锁，删除没有按批释放锁"
     );
-    assert_eq!(db.item_count(&server_id()).expect("读条目数"), 0);
 }
 
 /// 「最近添加」：跨库按**服务端入库时间**倒序，只含电影 / 剧集。
