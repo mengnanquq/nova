@@ -90,7 +90,7 @@ video-sync=audio              # 最鲁棒，不依赖显示 vsync
 interpolation=no              # audio 模式下无效，显式关掉避免误解
 blend-subtitles=video         # 字幕进同一条色调映射链
 sub-auto=exact
-sub-ass-override=style
+sub-ass-override=yes          # mpv 0.42 只接受 no/yes/scale/force/strip（`style` 已移除）
 tone-mapping=auto             # HDR → SDR
 dither-depth=auto
 audio=yes                     # 测试用 ao=null
