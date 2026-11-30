@@ -45,11 +45,35 @@
 | `live_render_fills_whole_target_with_dirty_host_state` | GPU + ffmpeg（素材现生成） |
 
 ```bash
-# 本机实测：Bash 里带着显示会话的环境变量跑
+# 一键准备：起服务端（首次拉镜像 + 初始化 + 建库 + 生成样片，约 1–2 分钟）、
+# 导出 NOVA_JELLYFIN_*，然后跑全部 live 用例。
+./scripts/jellyfin-dev.sh up        # 幂等：连续跑两次都成功；库被删了会补建并重扫
+eval "$(./scripts/jellyfin-dev.sh env)"
+cargo test -p nova-playback-mpv --test live -- --ignored --test-threads=1
+
+# 单跑一条（这条不需要 Jellyfin：素材自己用 ffmpeg 生成）
 WAYLAND_DISPLAY=wayland-1 XDG_RUNTIME_DIR=/run/user/1000 \
   cargo test -p nova-playback-mpv --test live -- --ignored --test-threads=1 \
   live_short_clip_reports_ended_with_eof_position_and_survives_seeks
 ```
+
+**缺环境 = 失败，不是跳过**：三条 Jellyfin 用例（`live_first_frame_*` / `live_drop_*` /
+`live_hwdec_*`）在没设 `NOVA_JELLYFIN_URL` 时直接 `panic!` 并提示先跑
+`jellyfin-dev.sh up`，不再 `eprintln!("跳过…") + return` 把没跑的用例算进“全部通过”。
+它们本来就是 `#[ignore]`，只有显式 `--ignored` 才会执行；CI 只跑 `nova-scrape` 的
+`tmdb_live -- --ignored`，不跑这里，所以缺服务端不会把 CI 弄红。
+
+**报告 live 结果必须写「执行 N / 跳过 M / 失败 K」**（后面可以附命令与
+`test result:` 那一行）。`cargo test` 汇总里的 `N passed` 只数执行过的用例，
+没有任何字段能区分“跑过且通过”与“跳过”，所以只写“全部通过”不算报告。按现在的策略，
+正常情况下跳过是 **0**：8 条用例在环境齐备时全部执行。
+
+`live_hwdec_mismatch_is_reported` 钉两件事（`nova-playback::hwdec_is_acceptable` 的规则：
+`auto*` 只要没落回 `no` 就算成功；显式模式要求精确匹配）：请求 `auto` 时
+`is_hwdec_degraded()` 必须等于 `!hwdec_is_acceptable("auto", 实际值)`（本机 `auto`→`vaapi`，
+**不算**降级；旧版本硬断言“auto 必然降级”，与规则矛盾，修复前必红）；再请求一个本机
+不可能生效的具体模式（按 `auto` 的实际值换厂商 API，Intel 上就是 `nvdec`），此时必须
+降级且 `hwdec_notice()` 带上请求值与实际值。
 
 GL 上下文用 `libEGL` 的 surfaceless 平台建，音轨固定 `ao=null`（**绝不发出声音**），
 所以不需要窗口；带 `NOVA_JELLYFIN_URL` 的用例仍然要串行（`--test-threads=1`，同一
@@ -509,11 +533,20 @@ export CARGO_TARGET_DIR=$PWD/../../nova/target/w-<任务>   # 独立构建目录
 ## 起一个真实 Jellyfin
 
 ```bash
-scripts/jellyfin-dev.sh up      # 首次会拉镜像；建 Movies 库并扫描 target/testdata
-scripts/jellyfin-dev.sh env     # 打印环境变量
+scripts/jellyfin-dev.sh up      # 首次拉镜像；生成样片；确保 Movies 库存在并扫描 target/testdata
+scripts/jellyfin-dev.sh env     # 打印环境变量（可直接 eval）
 scripts/jellyfin-dev.sh down    # 停（保留数据）
 scripts/jellyfin-dev.sh reset   # 清库（下次 up 重新初始化）
 ```
+
+`up` 是幂等的：每次都重新确认容器在跑、样片存在且够长、Movies 库存在且指向容器内
+`/media`。库被手工删掉时 `up` 会查 `GET /Library/VirtualFolders` 发现缺失并用
+`POST /Library/VirtualFolders` 补建（`refreshLibrary=true`）再等扫描出条目，所以
+“连续两次 `up` 都成功”是可验证的验收项。注意两处路径口径：建库传的是**容器内**
+`/media`（传宿主路径时 Jellyfin 照收但扫出 0 个条目），宿主目录是 `target/testdata`。
+样片由脚本用 ffmpeg 生成一次（`testsrc_1080p60_10s.mp4`，10 秒 1080p60 + 音轨；
+`live_first_frame_hwdec_tracks_seek` 要播到 2.5s 再 seek 到中点，2 秒的素材不够），
+名字里带 `1080p60` 是因为 `pick_item` 按它挑条目、并要求至少一条音轨。
 
 它做的事，以及**为什么必须按这个顺序**（踩过）：
 
@@ -570,7 +603,9 @@ Jellyfin 的 `UpdatePlayState` 对**片长不足 300 秒**的条目直接标记"
 不读这个编译期变量，所以**设与不设都应当全绿**。TMDB 的 live 测试用另一个变量
 `NOVA_TMDB_LIVE_KEY`。
 
-真实集成测试通过环境变量找服务端（没有设置就跳过，不失败）：
+真实集成测试通过环境变量找服务端。`nova-playback-mpv` 的 live 用例缺环境就**失败**
+（见上文「缺环境 = 失败」）；`nova-app/tests/jellyfin_live.rs` 仍保留旧行为（三个变量
+缺一个就打印“跳过”并返回，算通过）。环境变量：
 
 ```bash
 export NOVA_JELLYFIN_URL=http://127.0.0.1:18096

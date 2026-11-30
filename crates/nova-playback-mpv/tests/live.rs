@@ -19,7 +19,10 @@
 //! cargo test -p nova-playback-mpv --test live -- --ignored --nocapture --test-threads=1
 //! ```
 //!
-//! 没有 `NOVA_JELLYFIN_URL` 时用例直接跳过（不失败），与 `docs/testing.md` 的策略一致。
+//! 没有 `NOVA_JELLYFIN_URL` 时**需要服务端的用例直接失败**（带明确提示），不算通过：
+//! 这些用例全部是 `#[ignore]`，只有显式 `--ignored` 跑 live 时才会执行，所以缺环境
+//! 本身就是“没准备好”，而不是“跳过”。CI 不跑 `nova-playback-mpv` 的 `--ignored`
+//! （只有 `nova-scrape` 的 `tmdb_live` job），因此这里失败不会把 CI 弄红。
 //! 必须 `--test-threads=1`：同一 DeviceId 再次登录会吊销旧令牌（Jellyfin 12 的行为）。
 //!
 //! 整个测试的音轨输出固定为 `ao=null`：**绝不发出声音**。
@@ -40,7 +43,7 @@ fn env(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|value| !value.is_empty())
 }
 
-/// 服务端环境；没有 `NOVA_JELLYFIN_URL` 就返回 `None`（用例跳过）。
+/// 服务端环境；没有 `NOVA_JELLYFIN_URL` 就返回 `None`。
 struct Server {
     base: String,
     user: String,
@@ -117,6 +120,21 @@ impl Server {
 
 fn token_header(token: &str) -> String {
     format!("MediaBrowser Token=\"{token}\"")
+}
+
+/// 取服务端环境；缺失时**直接失败**，不静默跳过。
+///
+/// 这些用例都是 `#[ignore]`：只有在显式 `--ignored` 跑 live 时才会执行，所以缺环境
+/// 不能算通过。旧写法是 `eprintln!("跳过…") + return`，测试报告里“全部通过”混着
+/// 三条根本没跑的用例，看不出到底验证了什么。
+fn require_server() -> Server {
+    Server::from_env().unwrap_or_else(|| {
+        panic!(
+            "没有设置 NOVA_JELLYFIN_URL：这条用例需要真实 Jellyfin。\n\
+             先跑 `./scripts/jellyfin-dev.sh up`，再 `eval \"$(./scripts/jellyfin-dev.sh env)\"`，\n\
+             然后 `cargo test -p nova-playback-mpv --test live -- --ignored --test-threads=1`。"
+        )
+    })
 }
 
 /// 极简 HTTP/1.1 客户端（测试用；避免为了两个请求引入依赖）。
@@ -377,10 +395,7 @@ fn drain(engine: &mut MpvEngine) -> Vec<EngineEvent> {
 #[test]
 #[ignore = "需要 NOVA_JELLYFIN_URL 与真实 GPU；见文件头的运行命令"]
 fn live_first_frame_hwdec_tracks_seek() {
-    let Some(server) = Server::from_env() else {
-        eprintln!("跳过：没有设置 NOVA_JELLYFIN_URL");
-        return;
-    };
+    let server = require_server();
     let token = server.authenticate().expect("登录失败");
     let (item, name) = server.pick_item(&token).expect("找条目失败");
     eprintln!("素材：{name}（{item}）");
@@ -576,10 +591,7 @@ fn live_first_frame_hwdec_tracks_seek() {
 #[test]
 #[ignore = "需要 NOVA_JELLYFIN_URL 与真实 GPU；见文件头的运行命令"]
 fn live_drop_without_close_is_clean() {
-    let Some(server) = Server::from_env() else {
-        eprintln!("跳过：没有设置 NOVA_JELLYFIN_URL");
-        return;
-    };
+    let server = require_server();
     let token = server.authenticate().expect("登录失败");
     let (item, _name) = server.pick_item(&token).expect("找条目失败");
     let url = server.stream_url(&item);
@@ -613,27 +625,88 @@ fn live_drop_without_close_is_clean() {
     assert!(std::thread::available_parallelism().is_ok());
 }
 
-/// ADR-0001 坑 1 的端到端验证：请求值与 `hwdec-current` 不一致时，诊断必须自己说出来。
+/// ADR-0001 坑 1 的端到端验证：请求本机**一定不可用**的具体硬解模式时，诊断必须自己说出来。
 ///
-/// 这里故意请求 `auto`（mpv 在本机实际给出 `vaapi`），于是 `is_hwdec_degraded()` 必须为真、
-/// `hwdec_notice()` 必须给出界面文案。真实"静默退回软解"的情形（请求 vaapi、实际 no）
-/// 需要把 DRM 参数拿掉才能复现，那种情况走的是同一条比对逻辑。
+/// 两段断言：
+///
+/// 1. 请求 `auto`：`is_hwdec_degraded()` 必须等于 `!hwdec_is_acceptable("auto", 实际值)`。
+///    这台机器（Arc B580）`auto` → `vaapi`，按规则**不算**降级；旧版本此处硬断言
+///    “请求 auto 必然降级”，与 `hwdec_is_acceptable` 直接矛盾，修复前必红。
+/// 2. 请求一个本机不可能生效的具体模式（Intel 机器上请求 `nvdec`）：必须降级、
+///    `hwdec_notice()` 必须给出界面文案（并带上请求值与实际值）。
+///
+/// “按实际值挑不可用模式”见 [`unavailable_hwdec_for`]：写死 `nvdec` 在 NVIDIA 机器上
+/// 会反而不降级，所以按 `auto` 的实际结果换到另一家的 API。
 #[test]
 #[ignore = "需要 NOVA_JELLYFIN_URL 与真实 GPU；见文件头的运行命令"]
 fn live_hwdec_mismatch_is_reported() {
-    let Some(server) = Server::from_env() else {
-        eprintln!("跳过：没有设置 NOVA_JELLYFIN_URL");
-        return;
-    };
+    let server = require_server();
     let token = server.authenticate().expect("登录失败");
     let (item, _name) = server.pick_item(&token).expect("找条目失败");
     let url = server.stream_url(&item);
 
+    // 1) `auto`：判定必须与 `hwdec_is_acceptable` 同口径（auto 落到具体硬解 = 成功）。
+    let auto = open_and_probe(&url, &token, "auto");
+    let active = auto
+        .active_hwdec
+        .clone()
+        .expect("首帧之后必须读到 hwdec-current");
+    assert_eq!(auto.requested_hwdec.as_deref(), Some("auto"));
+    let acceptable = nova_playback::hwdec_is_acceptable("auto", &active);
+    assert_eq!(
+        auto.is_hwdec_degraded(),
+        !acceptable,
+        "请求 auto、实际 {active}：诊断与 hwdec_is_acceptable 不一致"
+    );
+    assert_eq!(
+        auto.hwdec_notice().is_none(),
+        acceptable,
+        "提示必须且只在降级时出现（实际 {active}）"
+    );
+
+    // 2) 本机不可能生效的具体模式：必须降级并给出提示。
+    let unavailable = unavailable_hwdec_for(&active);
+    let mismatched = open_and_probe(&url, &token, unavailable);
+    let mismatched_active = mismatched
+        .active_hwdec
+        .clone()
+        .expect("首帧之后必须读到 hwdec-current");
+    assert_eq!(mismatched.requested_hwdec.as_deref(), Some(unavailable));
+    assert!(
+        !nova_playback::hwdec_is_acceptable(unavailable, &mismatched_active),
+        "请求 {unavailable} 居然生效了（实际 {mismatched_active}）——换一个不可用模式"
+    );
+    assert!(
+        mismatched.is_hwdec_degraded(),
+        "请求 {unavailable}、实际 {mismatched_active}，诊断应该判定为降级"
+    );
+    let notice = mismatched.hwdec_notice().expect("降级时必须给出界面提示");
+    assert!(notice.contains("硬件解码未生效"), "{notice}");
+    assert!(notice.contains(unavailable), "提示里没有请求值：{notice}");
+    assert!(
+        notice.contains(&mismatched_active),
+        "提示里没有实际值：{notice}"
+    );
+}
+
+/// 取一个本机不可能生效的具体硬解模式（按 `auto` 实际选中的模式换厂商 API）。
+fn unavailable_hwdec_for(active: &str) -> &'static str {
+    let family = active.split(['-', '_']).next().unwrap_or(active).trim();
+    match family {
+        // NVIDIA 专用 API 只有在 NVIDIA GPU 上才可用。
+        "vaapi" | "vdpau" | "no" | "" => "nvdec",
+        // Intel / AMD 的 API 在 NVIDIA 机器上不可用。
+        _ => "vaapi",
+    }
+}
+
+/// 用指定 `hwdec` 打开服务端直链，等到首帧 + `hwdec-current` 可读，返回诊断。
+fn open_and_probe(url: &str, token: &str, hwdec: &str) -> nova_playback::EngineDiagnostics {
     let (functions, _gl) = gl_functions();
-    let mut engine = MpvEngine::new(EngineOptions::new().audio_output("null").hwdec("auto"))
-        .expect("建引擎失败");
+    let mut engine =
+        MpvEngine::new(EngineOptions::new().audio_output("null").hwdec(hwdec)).expect("建引擎失败");
     engine.attach_gl(functions).expect("attach_gl 失败");
-    block_on(engine.open(OpenRequest::new(url).with_header("Authorization", token_header(&token))))
+    block_on(engine.open(OpenRequest::new(url).with_header("Authorization", token_header(token))))
         .expect("open 失败");
 
     let deadline = Instant::now() + Duration::from_secs(20);
@@ -660,15 +733,13 @@ fn live_hwdec_mismatch_is_reported() {
         diagnostics.is_hwdec_degraded(),
         diagnostics.hwdec_notice()
     );
-    assert!(first_frame, "没有首帧");
+    assert!(first_frame, "请求 {hwdec} 之后 20 秒内没有首帧");
     assert!(
-        diagnostics.is_hwdec_degraded(),
-        "请求 auto、实际 {:?}，诊断应该判定为降级",
-        diagnostics.active_hwdec
+        diagnostics.active_hwdec.is_some(),
+        "请求 {hwdec}：首帧之后仍读不到 hwdec-current"
     );
-    let notice = diagnostics.hwdec_notice().expect("降级时必须给出界面提示");
-    assert!(notice.contains("硬件解码未生效"), "{notice}");
     let _ = block_on(engine.close());
+    diagnostics
 }
 
 /// 诊断信息的展示辅助（测试里读字段用）。
