@@ -625,7 +625,7 @@ model，库行按 `library_id` 匹配，所以行内 `PosterCard` 实例不会�
   `max-lines: 2` + `overflow: elide`）。**没有缩略图时整块不实例化**（不占位，文字顶格）。
   行之间一条 `Theme.hairline` 分隔线，悬停时整行铺一层 `Theme.surface-raised`。
 - 尺寸全部是 `theme.slint` 的 token（`detail-episode-*` / `detail-season-*`），取值与
-  推导过程见 `docs/ui-netflix-1to1.md` §10.13（全部标「推导」：官方详情页要登录，
+  推导过程见 `docs/ui-netflix-1to1.md` §10.12（全部标「推导」：官方详情页要登录，
   拿不到一手 CSS）。
 - **焦点 / 滚动**：`episodes` 为空时只有 hero 行与季选择器两格（`episode-base` 仍是
   `1 + (seasons.length > 1)`，Rust 与 Slint 同一口径）；有集时 `↓` / `↑` 逐集移动
