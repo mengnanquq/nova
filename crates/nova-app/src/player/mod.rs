@@ -3212,9 +3212,8 @@ mod tests {
     /// 断流 → 自动重连排期期间，界面**不能**弹错误卡（复审 🔴2）。
     ///
     /// 修复前 `Session::tick` 的 15 秒 `Stalled` 与引擎的 `Network` 同值：先到的那个生效，
-    /// 错误卡会闪一下再被自动重连覆盖。现在引擎侧 12 秒先到（见
-    /// `options::tests::network_timeout_stays_below_the_ui_stall_timeout`），并且排期期间
-    /// 不显示会话错误、状态按“缓冲中”画。
+    /// 错误卡会闪一下再被自动重连覆盖。现在排期期间不显示会话错误、状态按“缓冲中”画；
+    /// 12 秒与 15 秒只是数值上的余量，两个计时器起点不同，不承诺网络永远先到。
     #[test]
     fn a_scheduled_reconnect_hides_the_error_card_and_keeps_buffering() {
         init_test_backend();
@@ -3287,6 +3286,43 @@ mod tests {
         let view = player.live_view();
         assert_eq!(view.error.as_deref(), Some("取播放地址失败"));
         assert_eq!(view.error_action.as_deref(), Some("重试"));
+    }
+
+    /// 12796：`Session::begin` 在取直链之前就开始了 15 秒计时，而首帧前的
+    /// `stream-pos` 进展只进引擎的网络看门狗、不进会话活性。这里走生产 `pump_events`：
+    /// 首帧迟迟不到但字节在涨时不能报 `Stalled`；字节停了仍然有界地报。
+    #[test]
+    fn byte_progress_before_the_first_frame_keeps_the_opening_session_alive() {
+        let (mut player, _dir) = silent_player();
+        let manual = Arc::new(ManualClock::new());
+        let clock: Arc<dyn nova_playback::Clock> = manual.clone();
+        player.session = Session::new(clock);
+        // 本次 open 已经下发（真实路径：`on_open_ready` → `enqueue_open`）。
+        player.request = Some(OpenRequest::new("http://127.0.0.1:1/Videos/b/stream"));
+        player
+            .session
+            .begin(Duration::from_secs(555), Some(Duration::from_secs(1400)));
+
+        for bytes in [64 * 1024, 128 * 1024, 192 * 1024] {
+            manual.advance(Duration::from_secs(10));
+            player
+                .host
+                .borrow_mut()
+                .push_event(EngineEvent::BytesRead(bytes));
+            player.pump_events();
+            assert_eq!(player.session.state(), SessionState::Opening);
+            assert_eq!(player.session.tick(), None, "字节还在涨就不能判卡死");
+        }
+        assert!(!player.session.started());
+        assert_eq!(player.session.reportable_position(), None);
+        assert_eq!(player.session.position(), Duration::from_secs(555));
+
+        // 字节真的停了：15 秒后仍然要报，不能被上一段进展无限续命。
+        manual.advance(nova_playback::STALL_TIMEOUT);
+        assert_eq!(
+            player.session.tick(),
+            Some(nova_playback::PlaybackError::Stalled)
+        );
     }
 
     type ResumeFixture = (

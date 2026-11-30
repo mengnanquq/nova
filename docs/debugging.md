@@ -315,7 +315,7 @@ printf '{"cmd":"metrics"}\n' | socat - UNIX-CONNECT:/tmp/nova.sock
 | `speed_mbps` | 上一条 ×8 / 1e6 | 兆比特/秒，与 `bitrate_bps` 同单位，可直接和码率比 |
 | `fw_bytes` | `demuxer-cache-state/fw-bytes` | 当前解码位置往后已缓冲的字节 |
 | `total_bytes` | `demuxer-cache-state/total-bytes` | 整个 demuxer 队列的字节（手册列在 “other fields”） |
-| `stream_pos` | `stream-pos` | 已经读到的源字节位置（**不是总下载量**，seek 后会往回走） |
+| `stream_pos` | `stream-pos` | 已经读到的源字节位置（**不是总下载量**，seek 后会往回走）；首帧前 worker 只在同一次打开里严格上涨时发 `EngineEvent::BytesRead` 给会话当活性证据，首帧后不参与卡死判定 |
 | `file_size` | `file-size` | 源总字节数（容器声明的大小） |
 | `raw_input_rate_bps` | `demuxer-cache-state/raw-input-rate` | 同 `speed_bps`，两个都留着（实测偶尔只有一份可读） |
 | `bitrate_bps` | `sources`（服务端给的 `MediaSource.BitRate`） | 该资源声明的总码率，**不是** mpv 读的值 |

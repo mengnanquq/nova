@@ -18,8 +18,10 @@
 //!   所以测试推进 [`ManualClock`](crate::ManualClock) 就能精确验证边界。
 //! - **15 秒卡死**：[`Session::tick`] 在"连续 [`STALL_TIMEOUT`] 没有任何引擎证据"
 //!   时返回 [`PlaybackError::Stalled`] 并把状态置为 `Failed`。证据指位置变化、新帧、
-//!   缓冲状态变化或丢帧报告——**本地插值不算**（[`Session::advance_position`] 不刷新计时器），
-//!   否则进度条自己的估算会把真正的卡死掩盖掉。
+//!   缓冲状态变化、丢帧报告，以及**首帧之前**同一次打开里 `stream-pos` 的严格增长
+//!   （[`EngineEvent::BytesRead`]）——**本地插值不算**（[`Session::advance_position`] 不刷新计时器），
+//!   否则进度条自己的估算会把真正的卡死掩盖掉。首帧之后字节进展也不再算证据：
+//!   持续下载不能掩盖解码 / 渲染卡死。
 //!
 //! 缓冲期间不推进本地位置：缓冲中引擎给出的位置不写回，用户拖动 seek 例外（那是明确意图）。
 //!
@@ -399,6 +401,15 @@ impl Session {
                 self.touch();
             }
             EngineEvent::FramePresented => self.touch(),
+            EngineEvent::BytesRead(_) => {
+                // 首帧之前，`stream-pos` 严格上涨说明引擎还在下数据 / 探测容器，
+                // 是引擎活着的证据（与首帧后的 `FramePresented` / `PositionChanged`
+                // 同理）。首帧之后**不算**：持续下载不能掩盖解码 / 渲染卡死，那时只
+                // 认帧与位置。字节进展不是播放位置，这里也不碰 `position` / `started`。
+                if !self.started {
+                    self.touch();
+                }
+            }
             EngineEvent::PositionChanged(position) => {
                 // 只有"本次打开已经出过画面"且"还在播（或暂停在同一点）"时才接受位置：
                 //
@@ -739,6 +750,64 @@ mod tests {
         session.handle(EngineEvent::PositionChanged(Duration::from_secs(14)));
         clock.advance(Duration::from_secs(14));
         assert_eq!(session.tick(), None);
+    }
+
+    /// 首帧迟迟不到、但同一次打开里字节在稳步增长：这是引擎还在下数据的证据，
+    /// 不能报 15 秒 `Stalled`。字节进展不是播放位置，首帧前仍然不能写续播点。
+    #[test]
+    fn byte_progress_before_the_first_frame_keeps_the_session_alive() {
+        let (mut session, clock) = session();
+        session.begin(Duration::from_secs(555), Some(Duration::from_secs(1400)));
+        for bytes in [64 * 1024, 128 * 1024, 192 * 1024] {
+            clock.advance(Duration::from_secs(10));
+            session.handle(EngineEvent::BytesRead(bytes));
+            assert_eq!(
+                session.tick(),
+                None,
+                "首帧前的有效字节进展算引擎证据：{bytes}"
+            );
+            assert_eq!(session.state(), SessionState::Opening);
+        }
+        assert!(!session.started(), "字节进展不能伪造首帧");
+        assert_eq!(
+            session.reportable_position(),
+            None,
+            "首帧之前一条进度都不能提交"
+        );
+        assert_eq!(session.position(), Duration::from_secs(555));
+
+        // 字节真的停了：仍然要有界地报卡死，不能无限续命。
+        clock.advance(STALL_TIMEOUT);
+        assert_eq!(session.tick(), Some(PlaybackError::Stalled));
+    }
+
+    /// 首帧之后不再拿字节进展当会话证据：持续下载不能掩盖解码 / 渲染卡死。
+    #[test]
+    fn bytes_after_the_first_frame_never_reset_the_stall_timer() {
+        let (mut session, clock) = playing(600);
+        clock.advance(Duration::from_secs(14));
+        session.handle(EngineEvent::BytesRead(1_000_000_000));
+        clock.advance(Duration::from_secs(14));
+        assert_eq!(
+            session.tick(),
+            Some(PlaybackError::Stalled),
+            "首帧后位置 / 帧不动时，下载再多也是卡死"
+        );
+    }
+
+    /// 新的一次打开（重连 / 换片）不能被上一次的字节进展续命：`begin` 重新起算，
+    /// 没有新证据就照常 15 秒报卡死。
+    #[test]
+    fn byte_progress_from_the_previous_open_does_not_keep_the_new_session_alive() {
+        let (mut session, clock) = session();
+        session.begin(Duration::ZERO, None);
+        clock.advance(Duration::from_secs(10));
+        session.handle(EngineEvent::BytesRead(8 * 1024 * 1024));
+        assert_eq!(session.tick(), None);
+
+        session.begin(Duration::ZERO, None);
+        clock.advance(STALL_TIMEOUT);
+        assert_eq!(session.tick(), Some(PlaybackError::Stalled));
     }
 
     #[test]

@@ -90,6 +90,12 @@ pub enum EngineEvent {
     FramePresented,
     /// 播放位置变化（引擎的权威位置）。
     PositionChanged(Duration),
+    /// 同一次打开里已读字节位置又涨了（`stream-pos` 严格增长）。
+    ///
+    /// 只在本次 open 的 `start-file` 之后、且比本窗口已见的最大值更大时发出；
+    /// 读不到、同值、回退（seek / 换片）都不发。它**不是**播放位置：首帧之前的字节
+    /// 进展只用来证明“引擎还在下数据”，不能写续播点，也不能当 `PositionChanged` 用。
+    BytesRead(u64),
     /// 进入 / 离开缓冲。
     Buffering(bool),
     /// 轨道集变化（首次枚举完成，或 seek / 重连后重新枚举）。

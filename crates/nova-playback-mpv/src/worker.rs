@@ -330,6 +330,59 @@ impl NetworkWatch {
     }
 }
 
+/// 一次打开内的 `stream-pos` 进展（首帧前会话活性的证据来源）。
+///
+/// 基线**在本次打开真正交给引擎时建立**（`open()` 先失效、`start-file` 后重新取第一
+/// 个读数），所以上一部片子的读数、缓存里的陈旧值、`None`、同值与回退都不会变成
+/// 本会话的字节进展。只有严格上涨才发出 [`EngineEvent::BytesRead`]；最后那个读数只
+/// 作为基线，不伪造“已经涨了”。`seek` 会回退字节位置，同样不发。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct StreamProgress {
+    /// 已经收到本次打开的 `start-file`（之前读到的 `stream-pos` 可能还是上一部片子的）。
+    active: bool,
+    /// 本窗口已见的最大字节位置。
+    last: Option<u64>,
+}
+
+impl StreamProgress {
+    /// 本次打开：先失效，等 `start-file` 再重新建立基线。
+    fn reset(&mut self) {
+        self.active = false;
+        self.last = None;
+    }
+
+    /// `start-file`：开始采样这一次交给引擎的文件。
+    fn begin(&mut self) {
+        self.active = true;
+        self.last = None;
+    }
+
+    /// seek：同一次打开里字节位置会回退 / 重新计，旧基线不能再拿来比。保留
+    /// `active`（仍然是同一个文件），只把下一个读数重新当基线，不拿 seek 本身续命。
+    fn rebase(&mut self) {
+        self.last = None;
+    }
+
+    /// 喂一个采样；只有在同一窗口里严格上涨时返回新位置。
+    fn observe(&mut self, sample: Option<u64>) -> Option<u64> {
+        if !self.active {
+            return None;
+        }
+        let bytes = sample?;
+        match self.last {
+            Some(previous) if bytes <= previous => None,
+            Some(_) => {
+                self.last = Some(bytes);
+                Some(bytes)
+            }
+            None => {
+                self.last = Some(bytes);
+                None
+            }
+        }
+    }
+}
+
 /// 网络看门狗的计时输入（纯数据，可直接单测）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct StallSignals {
@@ -695,6 +748,8 @@ pub(crate) struct Worker {
     last_network_activity: Instant,
     /// 最近一次采样的 `stream-pos`（用来判断有没有新字节进来）。
     last_stream_pos: Option<i64>,
+    /// 本次打开内的字节进展（`start-file` 之后基线，严格上涨才汇报给会话）。
+    stream_progress: StreamProgress,
     /// 网络看门狗的窗口（`open` → `end-file`，同一窗口只报一次）。
     network_watch: NetworkWatch,
 }
@@ -826,6 +881,7 @@ impl Worker {
             subtitle_margin: 0,
             last_network_activity: Instant::now(),
             last_stream_pos: None,
+            stream_progress: StreamProgress::default(),
             network_watch: NetworkWatch::default(),
         }
     }
@@ -874,6 +930,7 @@ impl Worker {
                 begin_seek(&mut self.ended);
                 // 拖进度会重新发 Range 请求：从现在重新计时，别把 seek 前的静默算进去。
                 self.last_network_activity = Instant::now();
+                self.stream_progress.rebase();
                 let seconds = position.as_secs_f64();
                 self.command(&["seek", &format!("{seconds:.3}"), "absolute"]);
             }
@@ -919,6 +976,7 @@ impl Worker {
         self.is_network_url = url.starts_with("http://") || url.starts_with("https://");
         self.last_network_activity = Instant::now();
         self.last_stream_pos = None;
+        self.stream_progress.reset();
         self.network_watch.begin();
         self.log_tail.clear();
         self.loaded = false;
@@ -963,7 +1021,11 @@ impl Worker {
 
     fn on_event(&mut self, event: MpvEvent) {
         match event {
-            MpvEvent::StartFile => self.trace_shared("start-file"),
+            MpvEvent::StartFile => {
+                self.trace_shared("start-file");
+                // 从这里起，`stream-pos` 属于这一次交给引擎的文件；基线重新取。
+                self.stream_progress.begin();
+            }
             MpvEvent::FileLoaded => {
                 self.loaded = true;
                 self.last_network_activity = Instant::now();
@@ -1030,8 +1092,9 @@ impl Worker {
 
     fn on_end_file(&mut self, reason: EndFileReason, error: i32) {
         // 这次打开到此为止：下一次 `open` 会重新开窗，看门狗与 `Session::tick` 的兜底
-        // 都不会在 end-file 之后误触发。
+        // 都不会在 end-file 之后误触发。字节进展窗口也一起关掉。
         self.network_watch.end();
+        self.stream_progress.reset();
         match reason {
             EndFileReason::Eof => {
                 if self.ended.on_end_file_eof() {
@@ -1215,6 +1278,9 @@ impl Worker {
                 .is_some_and(|mode| mode != "no" && !mode.is_empty());
             shared.dropped_frames = dropped;
             shared.decoder_dropped_frames = decoder_dropped;
+        }
+        if let Some(bytes) = self.stream_progress.observe(stream_pos) {
+            self.events.emit(EngineEvent::BytesRead(bytes));
         }
         self.note_network_activity(stream_pos);
         self.last_dropped = dropped;
@@ -2460,6 +2526,55 @@ mod tests {
         // 值里的逗号必须转义，否则 mpv 会把后面的头折成续行。
         assert_eq!(joined.matches("\\,").count(), 2, "{joined}");
         assert_eq!(join_http_headers(&[]), "");
+    }
+
+    /// 字节进展窗口：首个读数只建基线，严格上涨才上报；同值 / `None` / 回退不算。
+    #[test]
+    fn stream_progress_reports_only_strict_growth_within_one_open() {
+        let mut progress = StreamProgress::default();
+        assert_eq!(progress.observe(Some(1_000)), None, "start-file 之前不采样");
+
+        progress.begin();
+        assert_eq!(progress.observe(Some(1_000)), None, "首个读数只当基线");
+        assert_eq!(progress.observe(Some(1_000)), None, "同值不是进展");
+        assert_eq!(progress.observe(None), None, "读不到不是进展");
+        assert_eq!(progress.observe(Some(2_000)), Some(2_000), "上涨才上报");
+        assert_eq!(progress.observe(Some(1_500)), None, "回退（seek）不算");
+        assert_eq!(progress.observe(Some(2_000)), None, "回到旧值也不算");
+        assert_eq!(progress.observe(Some(2_500)), Some(2_500));
+    }
+
+    /// 新的一次打开必须重新建基线：上一部片子的高位不能把本片的低位进展吞掉，
+    /// 旧窗口也不能在 `open` 之后继续算。
+    #[test]
+    fn a_new_open_starts_from_a_fresh_byte_baseline() {
+        let mut progress = StreamProgress::default();
+        progress.begin();
+        assert_eq!(progress.observe(Some(8_000_000)), None);
+        assert_eq!(progress.observe(Some(9_000_000)), Some(9_000_000));
+
+        progress.reset();
+        assert_eq!(
+            progress.observe(Some(9_500_000)),
+            None,
+            "open 之后、start-file 之前读到的只能是上一部的陈旧值"
+        );
+
+        progress.begin();
+        assert_eq!(
+            progress.observe(Some(64 * 1024)),
+            None,
+            "新片自己重新建基线"
+        );
+        assert_eq!(
+            progress.observe(Some(128 * 1024)),
+            Some(128 * 1024),
+            "新片低位上涨也是真进展，不能被上一部的高位压住"
+        );
+
+        progress.rebase();
+        assert_eq!(progress.observe(Some(40_000)), None, "seek 后重新取基线");
+        assert_eq!(progress.observe(Some(44_000)), Some(44_000));
     }
 
     /// 网络看门狗的计时判据（复审 🔴1）。

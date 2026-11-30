@@ -20,9 +20,10 @@ use std::path::PathBuf;
 /// `CURLOPT_CONNECTTIMEOUT_MS`），所以它只能给“没有 libcurl、退回 FFmpeg http”的
 /// 构建兜底；真正生效的是 worker 里取这个值的网络看门狗（见 `worker::NETWORK_STALL_LIMIT`）。
 ///
-/// **12 秒 = 界面卡死判定（[`nova_playback::STALL_TIMEOUT`]，15 秒）减 3 秒**：两者原来
-/// 同为 15 秒、谁先到谁生效，界面的“卡死”错误卡会先闪一下再被自动重连接手。网络侧的
-/// 判定必须先于界面那条兜底，见下方 `network_timeout_stays_below_the_ui_stall_timeout`。
+/// **12 秒 = 界面卡死判定（[`nova_playback::STALL_TIMEOUT`]，15 秒）减 3 秒**：只是给
+/// 网络看门狗留一段余量，**不承诺网络侧永远先到**——网络计时从 worker 收到本次 `open`
+/// 后最近一次字节进展起算，界面的 15 秒从 `Session::begin` 起算，两个起点不同。界面那条
+/// 仍然是有界的兜底（首帧前有有效字节进展时不算卡死，见 `Session::tick`）。
 pub const NETWORK_TIMEOUT_SECS: u64 = 12;
 
 /// 平台默认的硬解模式。
@@ -372,8 +373,10 @@ mod tests {
         );
         assert!(
             nova_playback::STALL_TIMEOUT - network >= std::time::Duration::from_secs(2),
-            "余量太小：界面侧可能在网络看门狗之前触发"
+            "余量太小：两个计时器起点不同，界面侧可能先到"
         );
+        // 12 < 15 只是数值上的余量，不是“网络一定先到”的承诺：会话计时从 begin
+        // 开始，worker 的网络窗口从收到 open 之后才开始。
     }
 
     #[test]
