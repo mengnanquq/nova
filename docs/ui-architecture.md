@@ -1042,7 +1042,12 @@ Idle → Opening（黑底 + 标题 + 转圈，超过 400ms 才显示转圈，避
   数据库里的当前值）——没有快照时只能静默返回，表现就是“点了没反应”。这条重开
   **保留当前位置**：起播位置用当前会话已经播到的位置（`Session::reportable_position`），
   不从存储里重算续播点（否则本次已经播过的一段会被丢掉，位置跳回上次退出时服务端
-  记的值）；本次打开还没出过画面（没有可信位置）或已停在片尾时才沿用原规则。
+  记的值）；本次打开还没出过画面（没有可信位置）时沿用原规则。两条夹取与存储续播点
+  一致：**已停在片尾（`Player::at_end_of_media`）时明确从头重播**
+  （`StartResume::FromStart`；不依赖 `begin` 的重播启发式，那条要求 `target` /
+  `pending` 还指向同一条目，而错误卡形态下它们已经清空），**离片尾太近时也从头**
+  （`nova_playback::clamp_near_end`：剩余时长不大于 `finished_threshold` → 0，
+  与 `resume_position_for_item` 同一条规则）。
   起播位置的决定会打一条 `info!`（`item` / `resume_at_ms` / `reason` = `stored` /
   `current` / `replay-from-start`，不记直链与令牌），排查“按了播放却从头开始”先看它。
 - 续播判定在 `nova_playback::resume::resume_position`（纯函数）：续播点为空、或
