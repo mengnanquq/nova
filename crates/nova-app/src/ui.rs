@@ -96,7 +96,7 @@ enum UiMessage {
     RefreshFinished {
         /// 这次刷新是调试通道发起的（要一并清掉 `debug_refresh_pending`）。
         debug: bool,
-        /// 这次刷新的代次（见 [`Shell::refresh_epoch`]）：不是最新一次就整条忽略。
+        /// 这次刷新的代次（见 [`Local::refresh_epoch`]）：不是最新一次就整条忽略。
         refresh_epoch: u64,
     },
     /// 详情页数据（按需从服务端取回后重建）。
@@ -251,7 +251,7 @@ struct Refreshed {
     server_generation: u64,
     /// 这次刷新是调试通道发起的：耗时（后台任务里量到"刷新 + 重建视图"结束）。
     debug_elapsed_ms: Option<u64>,
-    /// 这次刷新的代次（见 [`Shell::refresh_epoch`]）：落地时不是最新一次就丢弃。
+    /// 这次刷新的代次（见 [`Local::refresh_epoch`]）：落地时不是最新一次就丢弃。
     ///
     /// 服务器代次管"刷新期间切了服务器"，这一层管"刷新期间又起了另一次刷新"：
     /// 旧那次晚到的结果（尤其是失败状态）不能把已经成功的新横幅刷回失败态。
@@ -411,11 +411,6 @@ pub(crate) struct Shell {
     /// 只有用户明确点了「重试」，横幅才换成["正在重新连接…"](crate::status::refreshing_banner)
     /// 并收起按钮。
     retrying: Cell<bool>,
-    /// 刷新代次：每发起一次刷新 +1。
-    ///
-    /// 落地（`apply_refresh`）与完成（`RefreshFinished`）都比对：不是最新一次就
-    /// 整份丢弃，避免旧结果把新状态盖回去。
-    refresh_epoch: Cell<u64>,
     /// 本轮 `App::play` 有没有真的回调到 [`Shell::play`]。
     ///
     /// `debug_play` 用它判断"是不是测试装配（没注册回调）"，避免失败路径被起播两次：
@@ -590,7 +585,6 @@ pub fn run_window(
         debug_refresh_pending: RefCell::new(false),
         refresh_in_flight: Cell::new(false),
         retrying: Cell::new(false),
-        refresh_epoch: Cell::new(0),
         play_requested: Cell::new(false),
         search_generation: Arc::new(AtomicU64::new(0)),
         search_debounce: RefCell::new(None),
@@ -2331,7 +2325,6 @@ impl Shell {
             debug_refresh_pending: RefCell::new(false),
             refresh_in_flight: Cell::new(false),
             retrying: Cell::new(false),
-            refresh_epoch: Cell::new(0),
             play_requested: Cell::new(false),
             search_generation: Arc::new(AtomicU64::new(0)),
             search_debounce: RefCell::new(None),
@@ -2606,15 +2599,15 @@ impl Shell {
         let server_snapshot = self.local.server_snapshot();
         // 刷新在飞：调试通道的 `refresh` 据此直接拒绝（不排队干等整库同步）。
         self.refresh_in_flight.set(true);
-        // 这次刷新的代次：落地 / 完成时比对，旧结果不盖新结果。
-        let refresh_epoch = self.refresh_epoch.get().wrapping_add(1);
-        self.refresh_epoch.set(refresh_epoch);
+        // 这次刷新的代次：落地 / 完成时比对，旧结果不盖新结果。发号器在 `Local` 上，
+        // 因为刷新自己（`refresh::run`）写状态前也要比对同一个值。
+        let refresh_epoch = self.local.begin_refresh();
         let was_debug = debug_reply.is_some();
         self.runtime.spawn(async move {
             let report = if force {
-                refresh::refresh_forced(Arc::clone(&local), status).await
+                refresh::refresh_forced(Arc::clone(&local), status, refresh_epoch).await
             } else {
-                refresh::refresh_scoped(Arc::clone(&local), status, scope).await
+                refresh::refresh_scoped(Arc::clone(&local), status, scope, refresh_epoch).await
             };
             tracing::info!(
                 items = report.item_count,
@@ -3053,10 +3046,10 @@ impl Shell {
         }
         // 代次守卫（第二层）：旧那次刷新的结果不能盖掉新刷新的结论——否则会出现
         // 「已经成功了，横幅又被旧的失败结果刷回失败态」。
-        if payload_epoch != self.refresh_epoch.get() {
+        if payload_epoch != self.local.refresh_epoch() {
             tracing::info!(
                 payload_epoch,
-                current = self.refresh_epoch.get(),
+                current = self.local.refresh_epoch(),
                 "刷新落地时已有更新的刷新，丢弃这次结果"
             );
             return;
@@ -5197,7 +5190,7 @@ fn apply_message(message: UiMessage) {
             refresh_epoch,
         } => {
             // 旧刷新的完成信号不能清掉新刷新的在飞标志（两次刷新重叠时才会发生）。
-            if refresh_epoch == shell.refresh_epoch.get() {
+            if refresh_epoch == shell.local.refresh_epoch() {
                 shell.refresh_in_flight.set(false);
                 // 「重试」的横幅要等这次刷新**结束**才交还给状态本身：成功 → 隐藏，
                 // 失败 → 恢复失败文案 +「重试」（不需要用户再点一次）。
@@ -11274,16 +11267,16 @@ mod tests {
     fn a_superseded_debug_refresh_still_clears_the_debug_pending_flag() {
         let runtime = multi_thread_runtime();
         let dir = tempfile::tempdir().expect("临时目录");
-        let (shell, _local) = debug_shell_on(&dir, &runtime);
+        let (shell, local) = debug_shell_on(&dir, &runtime);
         super::SHELL.with(|slot| *slot.borrow_mut() = Some(Rc::clone(&shell)));
 
         // 调试通道的 `refresh` 在飞（代次 0）。
         *shell.debug_refresh_pending.borrow_mut() = true;
         shell.refresh_in_flight.set(true);
-        assert_eq!(shell.refresh_epoch.get(), 0, "前提：这是第 0 代");
+        assert_eq!(local.refresh_epoch(), 0, "前提：这是第 0 代");
 
         // 登录 / 切服务器触发的刷新顶掉了代次（它自己也置了 in-flight）。
-        shell.refresh_epoch.set(1);
+        local.begin_refresh();
         shell.refresh_in_flight.set(true);
         super::enqueue(
             &shell.channel.queue,
@@ -11461,6 +11454,134 @@ mod tests {
             .to_owned()
     }
 
+    /// 第一条 `/Views` 挂 500 且延迟 500ms，之后的都是 200：制造「旧刷新先发、后失败，
+    /// 新刷新后发、先成功」的乱序。
+    fn mount_slow_failure_then_success(
+        runtime: &tokio::runtime::Runtime,
+        server: &wiremock::MockServer,
+    ) {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        runtime.block_on(async {
+            Mock::given(method("GET"))
+                .and(path("/Users/user-retry/Views"))
+                .respond_with(
+                    ResponseTemplate::new(500).set_delay(std::time::Duration::from_millis(500)),
+                )
+                .up_to_n_times(1)
+                .with_priority(1)
+                .mount(server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/Users/user-retry/Views"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "Items": [],
+                    "TotalRecordCount": 0,
+                })))
+                .with_priority(2)
+                .mount(server)
+                .await;
+        });
+    }
+
+    /// 复审 🟡（`Status` 旁路）：刷新自己写 `Local` 状态 / 发 `Status` 也必须看代次。
+    ///
+    /// 场景：启动后的刷新（代次 1）还在飞时用户登录 / 切服务器（这里用重叠的第二次
+    /// 刷新模拟），新的刷新（代次 2）先成功，旧刷新后失败。修复前 `failure_status`
+    /// 无条件 `Local::set_status`，旧刷新的失败就沿监听器 → `UiMessage::Status` →
+    /// `apply_status` 落到界面上：横幅重新点亮成失败，`Local::status()` 也退回
+    /// `RefreshFailed`（搜索 / 详情 / 图片全部被当成离线）。
+    #[test]
+    fn a_superseded_refresh_cannot_write_its_failure_into_the_status() {
+        let runtime = multi_thread_runtime();
+        let mock = runtime.block_on(wiremock::MockServer::start());
+        mount_slow_failure_then_success(&runtime, &mock);
+        let dir = tempfile::tempdir().expect("临时目录");
+        let (shell, local) = retry_shell(&dir, &mock.uri(), &runtime);
+        super::SHELL.with(|slot| *slot.borrow_mut() = Some(Rc::clone(&shell)));
+
+        // 起点拨回在线（`retry_shell` 的起点是「刷新失败 + 重试」）。
+        let connected = Status::Connected {
+            server: "测试".to_owned(),
+            base_url: mock.uri(),
+        };
+        local.set_status(connected.clone());
+        shell.apply_status(connected);
+        // 状态监听器：与 `run_window` 同一条广播路径（横幅就是靠它更新的）。
+        let channel = Arc::clone(&shell.channel);
+        local.set_status_listener(Arc::new(move |status: &Status| {
+            channel.post(super::UiMessage::Status(status.clone()));
+        }));
+
+        // 旧刷新（代次 1）先发出去，它的 `/Views` 要 500ms 后才失败。
+        let old_epoch = local.begin_refresh();
+        let status = local.status();
+        let old_local = Arc::clone(&local);
+        let old = shell
+            .runtime
+            .spawn(async move { crate::refresh::refresh(old_local, status, old_epoch).await });
+        // 等旧刷新的请求真的到了服务端（之后才发新的：保证 500 被它吃掉）。
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let received = runtime.block_on(async {
+                mock.received_requests()
+                    .await
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|request| request.url.path() == "/Users/user-retry/Views")
+                    .count()
+            });
+            if received >= 1 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "旧刷新的库列表请求一直没发出去"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        // 新的刷新（代次 2）此刻发起，立刻成功。
+        let new_epoch = local.begin_refresh();
+        let status = local.status();
+        let new_local = Arc::clone(&local);
+        let new = shell
+            .runtime
+            .spawn(async move { crate::refresh::refresh(new_local, status, new_epoch).await });
+        let new_report = runtime.block_on(new).expect("新刷新任务");
+        assert!(
+            new_report.status.is_connected(),
+            "前提：新刷新先成功：{:?}",
+            new_report.status
+        );
+
+        // 旧刷新后失败：它的结论已经过期，一个字都不能写。
+        let old_report = runtime.block_on(old).expect("旧刷新任务");
+        assert!(
+            matches!(old_report.status, Status::RefreshFailed { .. }),
+            "前提：旧刷新确实失败了：{:?}",
+            old_report.status
+        );
+        super::channel_drain(&shell.channel);
+
+        assert!(
+            local.status().is_connected(),
+            "旧刷新的失败不能写回 Local：{:?}",
+            local.status()
+        );
+        let view = shell.debug_execute(crate::debug::Command::View);
+        assert_eq!(
+            view["banner"]["visible"],
+            serde_json::json!(false),
+            "旧刷新的失败不能让横幅重新出现：{view}"
+        );
+        assert!(
+            shell.state.borrow().status.is_connected(),
+            "界面状态也必须是已连接：{:?}",
+            shell.state.borrow().status
+        );
+    }
+
     /// 复审 R9-B 💡：点「重试」后横幅立刻变成「正在重新连接…」，动作按钮消失
     /// （再点 / 键盘 Enter 都没有触发点），刷新成功后横幅收起。
     ///
@@ -11578,7 +11699,7 @@ mod tests {
         let mock = runtime.block_on(wiremock::MockServer::start());
         mount_views(&runtime, &mock, 200);
         let dir = tempfile::tempdir().expect("临时目录");
-        let (shell, _local) = retry_shell(&dir, &mock.uri(), &runtime);
+        let (shell, local) = retry_shell(&dir, &mock.uri(), &runtime);
 
         shell.retry_refresh();
         // 第一次重试还在飞：第二次（以及键盘 Enter 的同一条回调）必须无效。
@@ -11597,7 +11718,7 @@ mod tests {
             1,
             "重试进行中再点不会发第二次请求"
         );
-        assert_eq!(shell.refresh_epoch.get(), 1, "只应该发起一次刷新");
+        assert_eq!(local.refresh_epoch(), 1, "只应该发起一次刷新");
     }
 
     /// 代次守卫：旧那次刷新的结果晚到，不能把已经成功（横幅已收起）的界面刷回
@@ -11623,7 +11744,8 @@ mod tests {
         );
 
         // 已经有更新的一次刷新（代次 2）；下面这条是旧那次（代次 1）的失败结果。
-        shell.refresh_epoch.set(2);
+        local.begin_refresh();
+        local.begin_refresh();
         super::enqueue(
             &shell.channel.queue,
             super::UiMessage::Refreshed(Box::new(super::Refreshed {

@@ -87,7 +87,8 @@ async fn refresh_persists_items_and_images() {
     let local = Arc::new(local);
 
     let before = local.db.item_count(&info.id).expect("统计刷新前条目");
-    let report = refresh(Arc::clone(&local), local.status()).await;
+    let epoch = local.begin_refresh();
+    let report = refresh(Arc::clone(&local), local.status(), epoch).await;
     assert!(
         matches!(report.status, Status::Connected { .. }),
         "刷新应当保持已连接：{:?}",

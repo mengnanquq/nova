@@ -177,7 +177,8 @@ TLS：`reqwest` 使用 `rustls-tls-native-roots`，默认校验证书与主机�
   写回本地库（凭令牌恢复的会话 `user_name` 是空串，不会覆盖登录时存下的名字），
   并把 `Local::status()` 与界面一起置为 `Status::Connected`。
 - **刷新失败**（网络 / 5xx / 响应不合规）：刷新模块内的 `failure_status` 把
-  `Status::RefreshFailed` 回写 `Local`。`Status::is_connected()` 只有 `Connected` 为真，
+  `Status::RefreshFailed` 回写 `Local`（代次已过期的那次不写，见下面的「刷新代次」）。
+  `Status::is_connected()` 只有 `Connected` 为真，
   所以 `ui::online_provider` 之后不给搜索 / 详情 / 图片发请求，一律只读缓存
   （搜索失败页也不会再覆盖本地命中结果）。
 - **回到在线**：横幅上的「重试」调 `Shell::retry_refresh` → `refresh::refresh_forced`
@@ -187,9 +188,13 @@ TLS：`reqwest` 使用 `rustls-tls-native-roots`，默认校验证书与主机�
   后台自动刷新（启动后的那次）**不显示任何东西**——静默同步，不打扰正在浏览的用户。
   刷新一有结论横幅就交还给状态本身：成功 → 收起，失败 → 失败文案 +「重试」。
   重新刷新期间再点 / 键盘 Enter 不落到动作上（`refresh_in_flight` 为真直接返回）。
-- **刷新代次**（`Shell::refresh_epoch`，与服务器代次是两层）：每发起一次刷新 +1，
-  `UiMessage::Refreshed` / `RefreshFinished` 都带着它。落地时不是最新一次就整份丢弃，
-  所以旧那次晚到的失败结果**不能**把已经成功（横幅已收起）的界面刷回失败态。
+- **刷新代次**（`Local::refresh_epoch`，与服务器代次是两层，发号器在 `Local` 上）：
+  每发起一次刷新 +1（`Local::begin_refresh`），`UiMessage::Refreshed` /
+  `RefreshFinished` 都带着它，刷新自己写 `Local` 状态时也用 `Local::set_refresh_status`
+  比对代次。落地 / 写状态时不是最新一次就整份丢弃（也不广播 `UiMessage::Status`）：
+  旧那次晚到的失败结果**不能**把已经成功（横幅已收起）的界面刷回失败态，也不能把
+  `Local::status()` 从 `Connected` 翻回 `RefreshFailed`（那会让搜索 / 详情 / 图片一起
+  退回离线）。
 - **广播**：`Local::set_status` 写完状态就调注册的 `status_listener`（窗口模式在 `ui::run_window`
   里注册，投一条 `UiMessage::Status`），所以后台任务里的 `mark_expired` 也能立刻更新横幅，
   不必等下一次刷新或重启。
