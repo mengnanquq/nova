@@ -1275,13 +1275,15 @@ export component PlayerOverlay inherits Rectangle {
         height: root.scrim-height;
         // 底部 75% 是官方那条 `rgba(0,0,0,.7)` 不降的 plateau，上面 25% 才淡出：
         // 官方是纯线性 ramp，但我们的控制块（标题在顶、进度条、按钮）装不下 20% 的渐变，
-        // 标题会落在几乎透明的顶端 → 亮画面上直接糊掉。颜色 / 叠层仍是官方两个值，
-        // 只把 stop 位置往下拉（见 docs §11 的偏差记录）。
+        // 标题会落在几乎透明的顶端 → 亮画面上直接糊掉。颜色仍取官方两个值，只把
+        // stop 位置往下拉（见 docs §11 的偏差记录）；标题带再叠第三层修正遮罩（R7-C4）。
         background: @linear-gradient(0deg, Theme.player-scrim-bottom 0%, Theme.player-scrim-bottom 75%, Theme.player-scrim-top 100%);
 
         // 第二层（官方另一条同区渐变）：`.watch-video--bottom-controls-container-scrim{
         // background-image:linear-gradient(0deg,rgba(0,0,0,.3) 0,transparent)}`。
         // 两层叠起来底部 = 1-(1-.525)*(1-.3) ≈ .67，纯白画面上白字实测 8.3:1。
+        // 标题行所在的淡出段没有这么高：副标题在亮帧上只有约 3.7:1，所以下面再加一层
+        // 我们自己的 title-scrim（R7-C4）。
         Rectangle {
             x: 0;
             y: 0;
