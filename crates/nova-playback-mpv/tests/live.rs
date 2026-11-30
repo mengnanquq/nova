@@ -1390,7 +1390,6 @@ fn live_stalled_http_stream_reports_network_error_within_the_timeout() {
         |state| !state.errors.is_empty(),
     );
     let elapsed = started.elapsed();
-    let metrics = engine.metrics();
     // 看门狗从**最后一个新字节**开始计时，所以判据是“最后一次 stream-pos 变化 → 报错”
     // 约一个窗口；不是从 `open` 起算（起播本身可能已经播了几秒）。
     let mut last_move = Duration::ZERO;
