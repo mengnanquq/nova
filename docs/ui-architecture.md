@@ -581,6 +581,23 @@ model，库行按 `library_id` 匹配，所以行内 `PosterCard` 实例不会�
 `zoom-index` 的优先级顺序是 `hot` → （指针在放大层 / 箭头上时）锁存的 `latch` → 键盘焦点，
 所以鼠标与键盘同时存在时悬停优先。
 
+**启动时没有焦点指示（体检 R7-C3，设计行为，不改）**：`AppWindow.nav-active` 初值是 false。
+页面创建后全局 `keyboard` FocusScope 虽然已经拿到焦点、`*-focus` 也默认是 0，但：
+
+- 顶栏 / hero 的 `nav-focus` / `hero-focus` 在 `nav-active` 为假时按 `-1` 传给子组件，
+  所以画不出焦点环；
+- 首页行只把 `focused-index` 当放大来源的**第三优先级**，`nav-active` 为假时整行不放大。
+
+结果就是第一屏既没有焦点环也没有放大卡——与 Netflix 一致（首次按方向键后才出现焦点框）。
+第一次按键把 `nav-active` 置真（`app.slint` 的 `keyboard` FocusScope 里“任何按键都算用户
+开始操作”），之后焦点环 / 放大才出现；鼠标悬停只点亮放大、不画焦点环（鼠标优先）。
+不要为了“首屏有焦点”提前把 `nav-active` 置真，也不要让悬停去画焦点环。
+
+详情页 / 设置页这类静态页的焦点环从一开始就画在首槽上（`detail-focus` / `settings` 槽位
+不接 `nav-active` 门控）：整页一眼能看完，首槽就是 `Enter` 会激活的那个控件，让鼠标用户
+也能看见它；这是同一处取舍的另一面，qa8 / qa9 体检已按「初始未进入键盘导航不画焦点」
+列为已知不计，不算缺陷。
+
 ## 详情页：选集面板 + 按片源实例化的版本区
 
 **剧集的 hero 播放按钮起播的是「下一集」**（S4，规则见「剧集 hero 的播放按钮」）：
@@ -1283,6 +1300,14 @@ hero 上那种深色圆钮（`rgba(22,22,22,.7)` + 描边）**不用于播放器
 - 控制层可见时字幕上移让开按钮行（mpv `sub-pos`）。**已知限制（不处理）**：ASS 里用 `\pos` 等
   写死位置的排版/特效事件不受 `sub-pos` 影响，可能与控制层短暂重叠，控制层自动隐藏后即消失；
   强制 `sub-ass-override` 会抹掉这类字幕的样式与定位，代价不可接受。
+
+  这条限制在引擎侧有实测记录（`nova-playback-mpv` 的 `worker.rs`，`apply_subtitle_margin`
+  的文档注释）：`sub-margin-y` 只对**无样式**文本字幕生效，`sub-margin-y-offset` 同一条路径，
+  `sub-ass-force-margins` 只管黑边里的那一种情况；ASS 字幕（含 `\pos` 事件）只有 `sub-pos`
+  能抬动，而且只动**底部对齐**的事件（顶部 / 居中的事件不动，所以不会把特效字幕弄乱）。
+  Nova 的推送链路本身是通的：控制层布局 / 窗口高度变化 → `player-subtitle-reflow` →
+  `subtitle-safe-inset` → `sub-pos`；控制层隐藏时归零。所以「控制层可见但用 `\pos` 的
+  字幕没让开」不是 UI 没推，而是 mpv 不提供改这类事件位置的能力（体检 R6-6）。
 
 ## 进度与"继续观看"
 
