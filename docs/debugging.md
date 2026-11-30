@@ -176,7 +176,7 @@ UI 属性）；`view.focus` 是 Rust 侧镜像，只在键盘移动 / 确认时�
 | `search_focused` | 顶栏搜索框是否真的持有焦点（Ctrl+F / 点击搜索后的交接态） |
 | `focus_layer` | 键盘焦点层：`content` / `hero` / `navbar` / `banner`。纯键盘 / 遥控器能不能到顶栏、hero 按钮与横幅的动作按钮看它 |
 | `nav_focus` | 顶栏焦点下标：`0..nav_tabs-1` = 库标签，`nav_tabs` = 搜索按钮，`-1` = 不在顶栏 |
-| `banner_focus` | 横幅动作按钮的焦点槽：`0` = 那个按钮（`banner.action`），`-1` = 不在横幅层。只在 `focus_layer == "banner"` 时非负；横幅没有动作按钮时（`banner.action` 为空串，例如「正在重新连接…」）这一层不存在，`↑` 从顶栏也进不去 |
+| `banner_focus` | 横幅动作按钮的焦点槽：`0` = 那个按钮（`banner.action`）。只在 `focus_layer == "banner"` 时有意义——离开这一层时和 `nav_focus` 一样保留上次的槽位，所以判断“焦点在不在横幅上”看 `focus_layer`，不要看它是不是 `-1`。横幅没有动作按钮时（`banner.action` 为空串，例如「正在重新连接…」）这一层不存在，`↑` 从顶栏也进不去 |
 | `hero_focus` | hero 按钮行的焦点：`0` = 「▶ 播放」，`1` = 「更多信息」（只在 `focus_layer == "hero"` 时有意义）；主推是剧集且缓存里算不出一集时没有播放入口，只剩「更多信息」，它占 `0`。数据刷新后槽位会跟着走：有播放入口 → 没有时退回 `0`，反过来「更多信息」从 `0` 挪到 `1`、焦点也跟到 `1`（同一份视图重贴不动它） |
 | `nav_tabs` / `home.hero_item` / `home.hero_overview_len` | 顶栏标签个数；hero 的条目 id 与简介字符数（简介为 0 时 hero 没有按钮行，`↑` 会跳过 hero 层直接去顶栏——不是 bug） |
 | `nav_geometry.focus_tab_left` / `focus_tab_right` / `tabs_viewport_w` / `tabs_scroll_x` | 焦点标签（本体）在标签区视口里的左右沿与标签区滚动量。窄窗口下“焦点标签完整可见”要连焦点环一起算：`left - focus-offset ≥ 0 && right + focus-offset ≤ viewport_w`，`focus-offset` / `focus-width` 从 `Theme` 取（当前 4px / 2px），**不在探针里重复上报**。左右沿是**即时**值（内容坐标 + 当前 `content-x`），不受“按下方向键那一刻已经滚到哪儿”影响；标签行左右各留 `Theme.focus-offset` 内边距并算进 `content-width`，所以 800px 下滚到底时 `focus_tab_right == tabs_viewport_w - focus-offset`（环外沿贴住视口右沿） |

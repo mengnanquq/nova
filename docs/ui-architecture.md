@@ -263,7 +263,8 @@ item id 记下）。只有**真的离开搜索**（Esc 回首页 / 切换标签�
 时，停在横幅层的焦点同样退回顶栏（没有顶栏槽位时回内容层）。详情页与播放页没有
 chrome 层（也画不出顶栏），横幅在那两页仍只能鼠标点。
 
-调试通道：`view.focus_layer == "banner"`、`view.banner_focus == 0`，目标仍是
+调试通道：`view.focus_layer == "banner"`、`view.banner_focus == 0`（离开横幅层后这个槽位
+会保留上次的值，判断看 `focus_layer`），目标仍是
 `targets` 里的 `banner.action`。回归用例在 `crates/nova-ui/tests/banner_focus.rs`。
 
 ## 可交互目标清单（`Target`）：可点元素的事实来源
@@ -612,7 +613,8 @@ hero 的槽位在**数据刷新**时（`App::set_home`，与悬停规则同一�
 调试通道（`--debug-socket` 的 `view`）里的 `focus_layer`（`content` / `hero` / `navbar` /
 `banner`）、`nav_focus`（`0..标签数-1` = 库标签，`标签数` = 搜索按钮，`标签数+1` = 设置按钮，
 `-1` = 不在顶栏；搜索页只有「设置」槽，设置页只有标签）与 `banner_focus`（`0` = 横幅的
-动作按钮，`-1` = 不在横幅层）就是这条链路的真机探针。
+动作按钮，只在 `focus_layer == "banner"` 时有意义，离开这一层时保留上次的槽位）就是
+这条链路的真机探针。
 `nav-current-index` 另给当前高亮下标（搜索页 / 设置页为 `-1`）。
 
 ### 首页焦点模型
