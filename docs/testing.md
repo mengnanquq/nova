@@ -125,6 +125,16 @@ CI 的 `tmdb-live` job 只在 master 的 push 上运行，从 GitHub environment
 `scrape_urls_never_reach_the_provider_fetcher`（`nova-scrape://` 不走 `ProviderFetcher`，
 所以不可能带服务器令牌）。
 
+**没有 `Primary` 时的海报兜底**（`Primary` → 服务端 `Thumb` → `Backdrop` → 首字母）：
+
+| 用例 | 钉住什么 |
+|---|---|
+| `nova-app` `images::tests::poster_without_a_primary_falls_back_to_the_server_thumb` | 无 `Primary` 有 `Thumb`：界面键仍是海报、端点换成 `Images/Thumb`、宽度 640、版本 tag 取自 `Thumb` 地址（不是 `poster_tag`） |
+| `nova-app` `images::tests::poster_without_a_primary_or_thumb_falls_back_to_the_backdrop` | 只剩 `Backdrop`：用背景图（可能是父条目的）兜底，tag 取 `backdrop_tag` |
+| `nova-app` `images::tests::poster_with_a_primary_is_not_replaced_by_a_fallback` | 有 `Primary` 时兜底不生效（仍是 300 宽的 `Images/Primary`） |
+| `nova-app` `images::tests::poster_without_any_image_is_not_requested` | 三张都没有（或只有空串）→ 不发请求，卡片留首字母 |
+| `nova-ui` `tests/poster_fallback.rs::a_wide_fallback_poster_is_center_cropped_into_the_portrait_slot` | 16:9 兜底图按 `cover` 居中裁进 5:7 海报槽：图区内 0 个红像素（`contain` / `fill` 都会露出来）、图区宽高比 5:7（无黑边） |
+
 **可见窗口**（首页行 / 媒体库网格 / 详情页选集）的用例：
 
 | 用例 | 钉住什么 |

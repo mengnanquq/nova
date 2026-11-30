@@ -304,20 +304,36 @@ export struct Target {
 
 | kind | 宽度 | 服务端图源 | 没有图时 |
 |---|---|---|---|
-| `Poster` | 300（`POSTER_WIDTH`） | 条目的 `Primary` | 不请求，显示占位 |
+| `Poster` | 300（`POSTER_WIDTH`）；兜底图 640（`THUMB_WIDTH`） | 条目的 `Primary`；没有 Primary 时依次退到服务端的 `Thumb` 端点、`Backdrop`（可能是父条目的） | 不请求，显示首字母占位 |
 | `Backdrop` | 1280（`BACKDROP_WIDTH`） | 背景图，可能是父条目的 | 不请求，显示占位 |
 | `Thumb` | 640（`THUMB_WIDTH`，集卡缩略图逻辑宽 307px 的约 2×） | **条目自己的 `Primary`**（集的 Primary 就是 16:9 剧照），只缩到更小的宽度 | 不请求，**不显示缩略图** |
 | `Logo` | — | 阶段 3 不装载 | — |
+
+**没有 Primary 的卡片（`Poster` 的兜底）**：缓存里有条目没有 `Primary`（有 `Thumb` 或有
+父条目的 `Backdrop`）。`from_key` 按 **`Primary` → `Thumb` 端点 → `Backdrop`** 的顺序取图，
+三种都没有才返回 `None`（卡片上留首字母）。兜底图都是 16:9，宽度取 `THUMB_WIDTH`：按
+`image-fit: cover` 居中裁进竖版海报槽（`Theme.poster-ratio-w/h` = 5:7，240 宽时正好裁成
+约 249×349 的可见区），**不缩小加黑边**。缓存键的两个成分都没省：合成 URL 的段是
+`poster-thumb` / `poster-backdrop`（与服务端 `Poster` / `Backdrop` / 集缩略图都不同），
+版本 tag 取**被请求的那张图**的（`Thumb` 端点的 tag 只在这个 URL 里，从地址的查询串解析；
+`Backdrop` 用 `backdrop_tag`）。所以换图后会重新下载，也不会拿旧图顶替。
+
+刮削海报的优先级在生成 `CardView` / `DetailView` 时就定了（`scrape::Overlay::poster_kind`：
+服务端有海报用服务端的，否则用刮削键），所以完整顺序是
+**服务端 `Primary` → 刮削海报 → 服务端 `Thumb` / `Backdrop` 兜底 → 首字母占位**：
+刮削来的是真竖版海报（第三方给 2:3 图），比裁切出来的 16:9 更合适；刮削也没有时才轮到兜底。
+缓存清理不受影响：`scrape::purge` 只删除由 `nova-scrape://` 地址算出的刮削缓存键。
 
 **集缩略图（`Thumb`）**：选集面板里每一集的那张 16:9 小图，`ImageKey::thumb(item_id)`
 即集的 `item_id`。它与同一条目的 `Poster` 是**两张分开缓存的图**：合成 URL 的末段是
 `thumb`（不是 `poster`）且查询串带 `w=640`，两者的缓存键与磁盘文件名不同，面板不会拿
 300 宽的海报顶替缩略图（反之亦然）。
 
-**兜底**：`ImageSet` 里没有"父条目缩略图"这类字段；它的 `thumb` 是服务端另一个 `Thumb` 端点的图，
-版本 tag 只在 URL 查询串里、没有拆成单独字段，这里不复用它（不能拿 `poster_tag` 去拼缓存键，
-否则换图后会命中旧图）。所以集没有 `Primary` 时 `from_key` 直接返回 `None`：请求根本不发，
+**集缩略图的兜底**：`ImageSet` 里没有"父条目缩略图"这类字段；它的 `thumb` 是服务端另一个 `Thumb` 端点的图，
+版本 tag 只在 URL 查询串里、没有拆成单独字段，`ImageKind::Thumb` **不复用**它（不能拿 `poster_tag` 去拼缓存键，
+否则换图后会命中旧图）。所以集没有 `Primary` 时 `from_key` 的 `Thumb` 分支直接返回 `None`：请求根本不发，
 选集面板里那张缩略图**整个不实例化**（不留空位，文字顶格）。不借父剧集的海报/背景图充数。
+（上面的海报兜底只管 `ImageKind::Poster`——卡片、详情页竖版海报槽；选集面板的集缩略图不受影响。）
 
 失败记录按 `ImageKey`（条目 + kind）分开：同一集的海报下载失败不会让缩略图被跳过，
 反之亦然（`a_failed_poster_does_not_block_the_thumb_of_the_same_item`）。
@@ -960,7 +976,8 @@ hero 按钮行只剩「更多信息」；`pages::app` 的 `hero_slots` 随之变
 **字号/字重**：12 常规（元信息）/ 14 常规（正文）/ 16 中粗（卡片标题）/ 22 中粗（区块标题）/
 34 粗（页面标题）/ 48 粗（hero 标题）。字体族：`"Inter", "Noto Sans CJK SC", "PingFang SC", "DejaVu Sans"`。
 
-**圆角**：海报 6，面板 10，胶囊 999。**海报比例** 2:3；结果网格固定 6 列（`poster_grid.slint` 的 `columns` 属性，媒体库与搜索页共用同一份几何，不随窗口宽度减少列数；窗口变窄只让列宽变窄）。
+**圆角**：海报 6，面板 10，胶囊 999。**海报比例** 5:7（`Theme.poster-ratio-w/h`，三档官方尺寸
+150×210 / 184×257.6 / 240×336 都是 5:7）；结果网格固定 6 列（`poster_grid.slint` 的 `columns` 属性，媒体库与搜索页共用同一份几何，不随窗口宽度减少列数；窗口变窄只让列宽变窄）。
 
 **动效**：只做 120–160ms 的 opacity/位移过渡，用于焦点移动与页面切换；不做弹簧、不做视差。
 

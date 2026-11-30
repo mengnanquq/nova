@@ -164,9 +164,31 @@ impl ImageSpec {
         width: u32,
         tag: Option<String>,
     ) -> Option<Self> {
-        let provider_kind = provider_kind(kind)?;
+        Self::with_source(
+            key,
+            item_id,
+            kind_segment(kind)?,
+            provider_kind(kind)?,
+            width,
+            tag,
+        )
+    }
+
+    /// 按「合成 URL 段 + provider 端点」构造服务端图片请求。
+    ///
+    /// 段与端点分开传，因为海报兜底要的段（`poster-thumb` / `poster-backdrop`）
+    /// 不等于界面键的种类：槽位要的还是「一张海报」（界面键不换，卡片只管把
+    /// 送到这个键上的图画出来），图源却换成了服务端的 `Thumb` / `Backdrop` 端点。
+    fn with_source(
+        key: ImageKey,
+        item_id: String,
+        segment: &str,
+        provider_kind: ProviderImageKind,
+        width: u32,
+        tag: Option<String>,
+    ) -> Option<Self> {
         let tag = tag.filter(|tag| !tag.is_empty());
-        let url = synthetic_url(&item_id, kind, width, tag.as_deref())?;
+        let url = synthetic_url(&item_id, segment, width, tag.as_deref())?;
         Some(Self {
             key,
             url,
@@ -206,11 +228,8 @@ impl ImageSpec {
     /// 从条目与界面图片键构造；条目没有这张图时返回 `None`（不发注定 404 的请求）。
     pub fn from_key(key: &ImageKey, item: &MediaItem) -> Option<Self> {
         let (url, tag, width) = match key.kind {
-            ImageKind::Poster => (
-                item.images.poster.as_deref()?,
-                item.images.poster_tag.clone(),
-                POSTER_WIDTH,
-            ),
+            // 海报有自己的取图顺序（Primary → Thumb → Backdrop），单独展开。
+            ImageKind::Poster => return Self::poster(key, item),
             ImageKind::Backdrop => (
                 item.images.backdrop.as_deref()?,
                 item.images.backdrop_tag.clone(),
@@ -239,6 +258,54 @@ impl ImageSpec {
         // 图片地址里解析真实条目 id，而不是直接用 key 里的 item_id。
         let item_id = item_id_from_image_url(url).unwrap_or_else(|| key.item_id.clone());
         Self::with_key(key.clone(), item_id, key.kind, width, tag)
+    }
+
+    /// 海报槽位的取图顺序：服务端 `Primary` → 服务端 `Thumb` → 服务端 `Backdrop`。
+    ///
+    /// 缓存里有一批条目没有 `Primary`（动画电影里 31 条只有 `Thumb`、单集里 110 条
+    /// 只有父条目的 `Backdrop`），以前这里直接返回 `None`，卡片上就只剩首字母。
+    /// 两种兜底图都是 16:9，界面照样按 `image-fit: cover` 居中裁进竖版槽（见
+    /// `poster_card.slint`），所以不缩小黑边：裁完分辨率与 300 宽的海报相当。
+    ///
+    /// 兜底**只在本条没有 `Primary` 时生效**（刮削海报的优先级在生成 `CardView` 时
+    /// 就定了：服务端有海报就用服务端的，否则才轮到刮削图，见 `scrape::Overlay`）。
+    fn poster(key: &ImageKey, item: &MediaItem) -> Option<Self> {
+        let images = &item.images;
+        // 服务端偶尔给空串：按“没有”处理，不去请求一个必然 404 的地址。
+        if let Some(poster) = images.poster.as_deref().filter(|url| !url.is_empty()) {
+            let item_id = item_id_from_image_url(poster).unwrap_or_else(|| key.item_id.clone());
+            return Self::with_source(
+                key.clone(),
+                item_id,
+                "poster",
+                ProviderImageKind::Poster,
+                POSTER_WIDTH,
+                images.poster_tag.clone(),
+            );
+        }
+        if let Some(thumb) = images.thumb.as_deref().filter(|url| !url.is_empty()) {
+            let item_id = item_id_from_image_url(thumb).unwrap_or_else(|| key.item_id.clone());
+            return Self::with_source(
+                key.clone(),
+                item_id,
+                "poster-thumb",
+                ProviderImageKind::Thumb,
+                THUMB_WIDTH,
+                // 版本 tag 只在这个地址里（`ImageSet` 没给 `Thumb` 单独存一份），
+                // 拿 `poster_tag` 去拼会在换图后命中旧图。
+                tag_of_image_url(thumb),
+            );
+        }
+        let backdrop = images.backdrop.as_deref().filter(|url| !url.is_empty())?;
+        let item_id = item_id_from_image_url(backdrop).unwrap_or_else(|| key.item_id.clone());
+        Self::with_source(
+            key.clone(),
+            item_id,
+            "poster-backdrop",
+            ProviderImageKind::Backdrop,
+            THUMB_WIDTH,
+            images.backdrop_tag.clone(),
+        )
     }
 }
 
@@ -897,6 +964,10 @@ fn kind_from_segment(segment: &str) -> Option<(ImageKind, ProviderImageKind)> {
         "poster" => Some((ImageKind::Poster, ProviderImageKind::Poster)),
         "backdrop" => Some((ImageKind::Backdrop, ProviderImageKind::Backdrop)),
         "thumb" => Some((ImageKind::Thumb, ProviderImageKind::Poster)),
+        // 海报兜底：界面键仍是海报，端点换成服务端的 `Thumb` / `Backdrop`。
+        // 单独分段而不复用 `thumb` 是因为后者的端点是 `Images/Primary`（集剧照）。
+        "poster-thumb" => Some((ImageKind::Poster, ProviderImageKind::Thumb)),
+        "poster-backdrop" => Some((ImageKind::Poster, ProviderImageKind::Backdrop)),
         _ => None,
     }
 }
@@ -915,12 +986,11 @@ fn is_retryable(error: &ImageError) -> bool {
 }
 
 /// 构造仅在本进程内使用的合成 URL。
-fn synthetic_url(item_id: &str, kind: ImageKind, width: u32, tag: Option<&str>) -> Option<String> {
-    let kind = kind_segment(kind)?;
+fn synthetic_url(item_id: &str, segment: &str, width: u32, tag: Option<&str>) -> Option<String> {
     let mut url = Url::parse(&format!("{URL_SCHEME}://{URL_HOST}/item")).ok()?;
     {
         let mut segments = url.path_segments_mut().ok()?;
-        segments.push(item_id).push(kind);
+        segments.push(item_id).push(segment);
     }
     {
         let mut query = url.query_pairs_mut();
@@ -1167,6 +1237,19 @@ fn item_id_from_image_url(url: &str) -> Option<String> {
     }
 }
 
+/// 服务端图片地址里的版本 tag（查询串里的 `tag`）。
+///
+/// `ImageSet` 只给海报与背景图单独存了 tag；`Thumb` 端点的 tag 只在这个地址里
+/// （见 `mapping::image_url`），海报兜底要用它拼缓存键（`sha256(url ‖ 0x00 ‖ tag)`）：
+/// 不拿它，服务端换图后会永远命中旧文件。
+fn tag_of_image_url(url: &str) -> Option<String> {
+    let url = Url::parse(url).ok()?;
+    url.query_pairs()
+        .find(|(key, _)| key == "tag")
+        .map(|(_, value)| value.into_owned())
+        .filter(|tag| !tag.is_empty())
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1334,6 +1417,84 @@ mod tests {
         );
         item.images.thumb = Some("http://host/Items/own/Images/Thumb?tag=ttag".to_owned());
         assert!(ImageSpec::from_key(&ImageKey::thumb("item-1"), &item).is_none());
+    }
+
+    /// 没有 Primary 的竖版卡：用服务端 `Thumb`（该条目自己的 16:9 图）兜底。
+    ///
+    /// 界面键仍是海报键（槽位要的是"一张海报"），缓存键里的版本 tag 必须取自
+    /// `Thumb` 地址本身——拿 `poster_tag` 去拼会在换图后命中旧图。
+    #[test]
+    fn poster_without_a_primary_falls_back_to_the_server_thumb() {
+        let mut item = item_with_images(
+            None,
+            Some("http://host/Items/parent/Images/Backdrop?tag=btag"),
+        );
+        item.images.thumb = Some("http://host/Items/item-1/Images/Thumb?tag=ttag".to_owned());
+
+        let spec = ImageSpec::from_key(&ImageKey::poster("item-1"), &item).expect("兜底海报");
+        assert_eq!(spec.key, ImageKey::poster("item-1"), "界面键仍是海报槽位");
+        assert_eq!(spec.item_id, "item-1", "Thumb 属于条目自己");
+        assert_eq!(spec.width, THUMB_WIDTH, "16:9 兜底图按缩略图宽度请求");
+        assert_eq!(
+            spec.tag.as_deref(),
+            Some("ttag"),
+            "版本 tag 取自 Thumb 地址，不是 poster_tag"
+        );
+        let parsed = parse_synthetic_url(&spec.url).expect("应可解析");
+        assert_eq!(
+            parsed.provider_kind,
+            ProviderImageKind::Thumb,
+            "请求端点是 Images/Thumb：没有 Primary 时去要 Primary 必然 404"
+        );
+        assert_eq!(parsed.width, Some(THUMB_WIDTH));
+        assert_eq!(parsed.tag.as_deref(), Some("ttag"));
+    }
+
+    /// 没有 Primary、也没有 Thumb：用服务端 `Backdrop` 兜底（可能是父条目的）。
+    #[test]
+    fn poster_without_a_primary_or_thumb_falls_back_to_the_backdrop() {
+        let item = item_with_images(
+            None,
+            Some("http://host/Items/parent/Images/Backdrop?tag=btag"),
+        );
+
+        let spec = ImageSpec::from_key(&ImageKey::poster("item-1"), &item).expect("兜底海报");
+        assert_eq!(spec.key, ImageKey::poster("item-1"));
+        assert_eq!(spec.item_id, "parent", "背景图可能属于父条目");
+        assert_eq!(spec.width, THUMB_WIDTH);
+        assert_eq!(spec.tag.as_deref(), Some("btag"));
+        let parsed = parse_synthetic_url(&spec.url).expect("应可解析");
+        assert_eq!(parsed.provider_kind, ProviderImageKind::Backdrop);
+        assert_eq!(parsed.tag.as_deref(), Some("btag"));
+    }
+
+    /// 有 Primary 时兜底不生效（Thumb / Backdrop 都不能顶替真海报）。
+    #[test]
+    fn poster_with_a_primary_is_not_replaced_by_a_fallback() {
+        let mut item = item_with_images(
+            Some("http://host/Items/item-1/Images/Primary?tag=ptag"),
+            Some("http://host/Items/parent/Images/Backdrop?tag=btag"),
+        );
+        item.images.thumb = Some("http://host/Items/item-1/Images/Thumb?tag=ttag".to_owned());
+
+        let spec = ImageSpec::from_key(&ImageKey::poster("item-1"), &item).expect("海报");
+        assert_eq!(spec.item_id, "item-1");
+        assert_eq!(spec.width, POSTER_WIDTH);
+        assert_eq!(spec.tag.as_deref(), Some("ptag"));
+        let parsed = parse_synthetic_url(&spec.url).expect("应可解析");
+        assert_eq!(parsed.provider_kind, ProviderImageKind::Poster);
+    }
+
+    /// 三种图都没有（或只有空串）：不发请求，界面留首字母占位。
+    #[test]
+    fn poster_without_any_image_is_not_requested() {
+        let item = item_with_images(None, None);
+        assert!(ImageSpec::from_key(&ImageKey::poster("item-1"), &item).is_none());
+
+        // 服务端偶尔给空串：按"没有"处理，不去请求一个必然 404 的海报。
+        let mut blank = item_with_images(Some(""), Some(""));
+        blank.images.thumb = Some(String::new());
+        assert!(ImageSpec::from_key(&ImageKey::poster("item-1"), &blank).is_none());
     }
 
     /// 合成 URL 的 `thumb` 段能往返：解析回来必须还是 `ImageKind::Thumb`。
@@ -2360,8 +2521,7 @@ mod tests {
     async fn scrape_urls_never_reach_the_provider_fetcher() {
         // 没有会话的 `ProviderFetcher` 一律返回 `Unavailable`（连请求都不发）。
         let routing = RoutingFetcher::new(None);
-        let server_url =
-            synthetic_url("42", ImageKind::Poster, POSTER_WIDTH, None).expect("服务端");
+        let server_url = synthetic_url("42", "poster", POSTER_WIDTH, None).expect("服务端");
         assert!(
             matches!(
                 routing.fetch(&server_url).await,
