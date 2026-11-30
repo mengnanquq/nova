@@ -34,9 +34,11 @@
 //!   海报兜底例外：`poster-thumb` 永久失败会降到 `poster-backdrop`（同一界面键，
 //!   见 [`ImageSpec::fallback`]），两级都坏才算真失败；降级过的键记在
 //!   [`RequestState::levels`] 里，之后不再回头重试已经坏掉的上级；
-//!   临时失败（没有会话 / 网络 / 超时 / 5xx / 429）只 `forget` 本次请求，下次
-//!   进入视口（或会话恢复在线）时再试（见 [`is_retryable`]）；会话恢复在线时
-//!   [`ImageService::clear_failures`] 会把永久失败记录也清掉（重新登录后海报要能回来）；
+//!   临时失败（没有会话 / 网络 / 超时 / 5xx / 429）不是坏图，但也不立刻重发：
+//!   同一个键按 [`RETRY_BACKOFF`]（30s → 2min → 10min 封顶）退避，窗口内进出视口
+//!   只发一次请求（见 [`is_retryable`] 与 `RequestState::note_retry`）；会话恢复
+//!   在线时 [`ImageService::clear_failures`] 会把永久失败记录与退避排期一起清掉
+//!   （重新登录后海报要能回来）；
 //! - **按可见窗口请求**：界面把"当前视口内（± 缓冲行）的卡片"作为一批上报
 //!   （[`ImageScope`]），滚动时补发新进入视口的键；还没开始下载就滚出视口的
 //!   请求会被丢弃（[`RequestState::cancel_if_unwanted`]），所以快速滚动不会在
@@ -52,6 +54,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use nova_core::{ItemId, MediaItem};
 use nova_images::{
@@ -86,6 +89,18 @@ pub const MAX_PREFETCH: usize = 120;
 /// 用户随后打开大库时首屏海报用可见窗口的 4 个名额，不会被 119 个排队中的预取
 /// 堵在队头（体检 R6：预取与可见窗口共用一个 `Semaphore(4)` 时的队头阻塞）。
 pub const MAX_CONCURRENT_PREFETCH: usize = 1;
+
+/// 可重试失败（5xx / 429 / 网络 / 超时）的按键退避阶梯：30s → 2 分钟 → 封顶 10 分钟。
+///
+/// 这些失败不是“这张图坏了”，所以不能像永久失败那样记进 `failed`；但也不该一进
+/// 视口就重发：快速来回滚动会让同一个键一秒内进出视口好几次，服务端 5xx / 429 /
+/// 526（Cloudflare）时反复重发只会把限流越撞越久。只存内存，重启或会话恢复在线
+/// （[`ImageService::clear_failures`]）时清掉。
+const RETRY_BACKOFF: [Duration; 3] = [
+    Duration::from_secs(30),
+    Duration::from_secs(120),
+    Duration::from_secs(600),
+];
 
 /// 界面图片表（已解码的 `slint::Image`）的字节预算。
 ///
@@ -543,6 +558,25 @@ struct RequestState {
     /// 不再回头重试已经永久失败的上级，也就不会上下来回循环。条目图源变了（刷新后
     /// 有了 `Primary`）或会话恢复时清掉。
     levels: HashMap<ImageKey, PosterSource>,
+    /// 可重试失败（5xx / 429 / 网络 / 超时）的**按键**退避：键 → 排期。
+    ///
+    /// 只存内存：重启与 [`ImageService::clear_failures`]（会话恢复在线）时清掉。
+    retries: HashMap<ImageKey, Retry>,
+}
+
+/// 一个键的可重试失败记录。
+#[derive(Clone, Copy, Debug)]
+struct Retry {
+    /// 连续失败了几次（决定下一次等多久）。
+    failures: u32,
+    /// 这之前不再为这个键发请求。
+    at: Instant,
+}
+
+/// 第 `failures` 次连续失败之后要等多久（`failures` 从 1 开始数）。
+fn retry_delay(failures: u32) -> Duration {
+    let index = usize::try_from(failures.saturating_sub(1)).unwrap_or(usize::MAX);
+    RETRY_BACKOFF[index.min(RETRY_BACKOFF.len() - 1)]
 }
 
 impl RequestState {
@@ -606,13 +640,15 @@ impl RequestState {
     /// **只被预取排队的键会升级为可见窗口请求**：预取名额只有 1 个，可见键不能
     /// 排在预取队列后面（返回的 `fresh` 会交给可见窗口的 `load_window`）。
     fn begin_window(&mut self, scope: ImageScope, keys: &[ImageKey]) -> Vec<ImageKey> {
+        let now = Instant::now();
         let mut wanted = HashSet::with_capacity(keys.len());
         let mut fresh = Vec::new();
         for key in keys {
             if !wanted.insert(key.clone()) {
                 continue;
             }
-            if self.failed.contains(key) {
+            // 永久失败：这张图坏了。退避中：5xx / 网络错刚试过一次，窗口内不再重发。
+            if self.failed.contains(key) || self.backing_off(key, now) {
                 continue;
             }
             if self.started.insert(key.clone()) {
@@ -649,6 +685,39 @@ impl RequestState {
     fn forget(&mut self, key: &ImageKey) {
         self.started.remove(key);
         self.prefetched.remove(key);
+    }
+
+    /// 这个键是否还在可重试失败的退避窗口里。
+    fn backing_off(&self, key: &ImageKey, now: Instant) -> bool {
+        self.retries.get(key).is_some_and(|retry| now < retry.at)
+    }
+
+    /// 记一次可重试失败：解除"已请求"标记，排下一次重试。
+    ///
+    /// 解除标记与排期在同一把锁里做（一次上报要么看到"已请求"，要么看到
+    /// "在退避"），不会出现两者都看不到的缝让同一张图连发两次。
+    fn note_retry(&mut self, key: &ImageKey, now: Instant) {
+        let failures = self
+            .retries
+            .get(key)
+            .map_or(0, |retry| retry.failures)
+            .saturating_add(1);
+        let wait = retry_delay(failures);
+        self.started.remove(key);
+        self.prefetched.remove(key);
+        self.retries.insert(
+            key.clone(),
+            Retry {
+                failures,
+                at: now + wait,
+            },
+        );
+        tracing::debug!(
+            ?key,
+            failures,
+            wait_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX),
+            "图片临时失败：按键退避，窗口内不再重发"
+        );
     }
 }
 
@@ -786,6 +855,8 @@ impl ImageService {
             match outcome {
                 Ok(image) => {
                     drop(permit);
+                    // 这次拿到了：之前的退避阶梯从头算。
+                    self.state().retries.remove(&spec.key);
                     return Some((spec.key.clone(), image));
                 }
                 // 临时失败（没有会话 / 网络 / 超时 / 5xx）：只是这次没联网，不是“这张图
@@ -795,9 +866,9 @@ impl ImageService {
                     tracing::debug!(
                         endpoint = nova_images::endpoint_of(&spec.url),
                         %error,
-                        "图片本次跳过，恢复后重试"
+                        "图片本次跳过：按键退避后重试"
                     );
-                    self.state().forget(&spec.key);
+                    self.state().note_retry(&spec.key, Instant::now());
                     return None;
                 }
                 // 这一级永久失败（4xx / 解码错 / 空体）：兜底图源还有下一级就换一级
@@ -838,6 +909,9 @@ impl ImageService {
         // 兜底层级也一起清：那时记下的是“上级已经坏了”，会话恢复后要重新从
         // `Primary` / `Thumb` 开始试（也许之前只是权限不对）。
         state.levels.clear();
+        // 退避排期同理：之前的 5xx 多半是会话 / 网络的问题，恢复在线后立刻重试
+        // 才是用户预期的“海报回来了”。
+        state.retries.clear();
         for key in &failed {
             // 连“已请求”标记一起解除：否则重新上报可见窗口时 `begin_window` 看到
             // `started` 已有标记，不会真的重发下载。
@@ -886,9 +960,13 @@ impl ImageService {
         let mut seen = HashSet::new();
         let mut fresh = Vec::new();
         {
+            let now = Instant::now();
             let mut state = self.state();
             for key in keys {
-                if !seen.insert(key.clone()) || state.failed.contains(&key) {
+                if !seen.insert(key.clone())
+                    || state.failed.contains(&key)
+                    || state.backing_off(&key, now)
+                {
                     continue;
                 }
                 if state.started.insert(key.clone()) {
@@ -1024,6 +1102,19 @@ impl ImageService {
     /// 真正的 `request_window` 会去下载，键一旦失败就进 `failed`（`forget` 只清
     /// `started`），断言“能重新装载”时会被失败态干扰。这里只走同一份
     /// [`RequestState::begin_window`]，用它模拟“界面已经为这些图发过请求”。
+    /// 测试用：把所有退避窗口拨到现在（等价于“等够了”）。
+    ///
+    /// 退避的阶梯值另由 [`retry_delay`] 的单测盯住；这里只验证“窗口内不重发、
+    /// 窗口过后重发一次”的语义，不引入真实等待。
+    #[cfg(test)]
+    pub(crate) fn expire_retries_for_test(&self) {
+        let now = Instant::now();
+        let mut state = self.state();
+        for retry in state.retries.values_mut() {
+            retry.at = now;
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn begin_window_for_test(
         &self,
@@ -1460,13 +1551,20 @@ mod tests {
     /// 记录每一次请求的段，用来断言“每一级只请求一次”。
     struct SegmentFetcher {
         failing: Vec<&'static str>,
+        status: u16,
         calls: Mutex<Vec<String>>,
     }
 
     impl SegmentFetcher {
         fn new(failing: &[&'static str]) -> Self {
+            Self::with_status(404, failing)
+        }
+
+        /// 失败段返回指定状态码（退避测试用 5xx）。
+        fn with_status(status: u16, failing: &[&'static str]) -> Self {
             Self {
                 failing: failing.to_vec(),
+                status,
                 calls: Mutex::new(Vec::new()),
             }
         }
@@ -1489,7 +1587,7 @@ mod tests {
                 lock(&self.calls).push(segment.clone());
                 if self.failing.contains(&segment.as_str()) {
                     return Err(FetchError::Http {
-                        status: 404,
+                        status: self.status,
                         endpoint: nova_images::endpoint_of(url),
                     });
                 }
@@ -1577,6 +1675,82 @@ mod tests {
                 2,
                 "两级都失败后不再重试（每一级只请求一次）"
             );
+        });
+    }
+
+    /// 退避阶梯：30s → 2min → 10min 封顶（不是无限等待，也不会一次失败就封顶）。
+    #[test]
+    fn retry_delay_climbs_from_thirty_seconds_to_a_ten_minute_cap() {
+        assert_eq!(retry_delay(1), Duration::from_secs(30));
+        assert_eq!(retry_delay(2), Duration::from_secs(120));
+        assert_eq!(retry_delay(3), Duration::from_secs(600));
+        assert_eq!(retry_delay(99), Duration::from_secs(600), "之后一律封顶");
+    }
+
+    /// 等到下载器收到 `want` 次请求（轮询，不用固定 sleep）。
+    async fn wait_for_calls(fetcher: &SegmentFetcher, want: usize) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while fetcher.calls().len() < want {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "5 秒内没等到 {want} 次请求：{:?}",
+                fetcher.calls()
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }
+
+    /// 5xx（这里 526）属于可重试失败，但不能每次滚动都重发：同一个键在退避窗口内
+    /// 反复进入视口只发 1 次请求，窗口过后再发 1 次。
+    ///
+    /// 修复前没有退避：临时失败只 `forget` 已请求标记，下一次上报立刻又发，
+    /// 快速滚动时服务端会被同一个 5xx 键连撞好几下（Cloudflare 的 526 越撞越久）。
+    #[test]
+    fn a_526_is_requested_once_per_backoff_window() {
+        let runtime = runtime();
+        runtime.block_on(async {
+            let dir = tempfile::tempdir().expect("临时目录");
+            let local = local_with_items(dir.path(), &["m1".to_owned()]);
+            let fetcher = Arc::new(SegmentFetcher::with_status(526, &["poster"]));
+            let service = Arc::new(ImageService::new(
+                Arc::clone(&local.image_cache),
+                fetcher.clone() as Arc<dyn Fetcher>,
+            ));
+            let handle = runtime.handle().clone();
+            let key = ImageKey::poster("m1");
+            let window = std::slice::from_ref(&key);
+
+            service.request_window(&local, ImageScope::Library, window, &handle, |_, _| {});
+            wait_for_calls(&fetcher, 1).await;
+            assert!(
+                !service.was_requested(&key),
+                "526 是可重试失败，不能记成永久 failed"
+            );
+
+            // 反复进入视口（快速滚动）：退避窗口内一张都不重发。
+            for _ in 0..5 {
+                service.request_window(&local, ImageScope::Library, window, &handle, |_, _| {});
+            }
+            let resent = tokio::time::timeout(std::time::Duration::from_millis(200), async {
+                loop {
+                    if fetcher.calls().len() > 1 {
+                        return;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            })
+            .await;
+            assert!(
+                resent.is_err(),
+                "退避窗口内不应重发，实际请求了 {:?}",
+                fetcher.calls()
+            );
+
+            // 窗口过后（这里直接把排期拨到点）：只再发一次。
+            service.expire_retries_for_test();
+            service.request_window(&local, ImageScope::Library, window, &handle, |_, _| {});
+            wait_for_calls(&fetcher, 2).await;
+            assert_eq!(fetcher.calls(), vec!["poster".to_owned(); 2]);
         });
     }
 
