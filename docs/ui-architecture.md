@@ -1455,7 +1455,14 @@ hero 上那种深色圆钮（`rgba(22,22,22,.7)` + 描边）**不用于播放器
   （代号 `> 0`）绝不走这条路（见下一条）。provider 的上报路径**自己不查**这一份
   “最近一次”：连它也查不到时直接打一条 `warn`、不发这条上报，按不可发报错
   （`ProviderError::Unsupported`，sink 归为被拒：不重试、也不算送达）。
-- 起播前那次刷新有 400ms 上限（`refresh_before_play`）：超时 / 失败时**不猜标识**。
+- 起播前那次刷新的预算分两档（`refresh_before_play`，这段是同步阻塞起播的）：
+  本地缓存里**已有播放源**时用 400ms，到点退回缓存（片子照样能播，只是可能少一次
+  续播点刷新）；本地**没有播放源**时等 10s。后者是真机上剧集单集第一次起播的路径
+  （从没打开过详情，本地没有这一集的 `PlaybackInfo`）：400ms 一到退回空缓存就会报
+  「这个条目没有可播放的版本」，而重试时后台补取已经把缓存填上，看起来“重试就好了”。
+  本地无源而服务器 10s 也没回应时直接报错，文案区分「服务器没有响应（稍后重试）」与
+  「服务器说这个条目没有可播放的版本」（后者重试无意义）。
+  超时 / 失败时**不猜标识**。
   条目上的“最近一次”属于上一次 `PlaybackInfo`，服务端还认不认它没有任何已验证的依据，
   所以不用它上报。**服务端在 `PlaybackInfo` 里本来就没给标识**（字段为空）也是同一
   条路：两种情形都置 `Player::awaiting_session_id`，player 永远不会把
@@ -1483,8 +1490,12 @@ hero 上那种深色圆钮（`rgba(22,22,22,.7)` + 描边）**不用于播放器
      不带 `PlaySessionId` 的上报，见 `docs/roadmap.md`）。
   代价：第 3 种情形下服务端续播点不更新。取直链（`stream_target`）只按已有资源
   拼地址、不取 `PlaybackInfo`，所以补取是拿标识的唯一机会。
-  这条降级路径有单测（`player::tests::startup_refresh_timeout_*` 证明走的是 400ms
-  超时分支且等待期间零上报、拿到新标识后才上报；
+  这条降级路径有单测（`player::tests::startup_refresh_timeout_*` 证明本地**有**缓存
+  播放源时走 400ms 超时分支且等待期间零上报、拿到新标识后才上报；
+  `first_play_without_cached_sources_waits_for_a_slow_playback_info` 证明本地无源时
+  会等到慢（1s）的 `PlaybackInfo` 并正常起播，不再报“没有可播放的版本”；
+  `no_local_sources_with_an_empty_playback_info_reports_no_version` 锁住“服务器说
+  没有版本”与“服务器没响应”两条文案不同；
   `session_id_refresh_retries_with_backoff_until_it_succeeds` 证明一次失败后会重试；
   `playback_info_without_a_session_id_never_reports_a_none_progress` 证明服务端不给
   标识时也不会上报；`session_id_result_arriving_after_exit_is_dropped` 证明退出后才

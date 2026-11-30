@@ -124,6 +124,62 @@ const ENGINE_EOF_MIN_RATIO: f64 = 0.9;
 const NO_SERVER_PLAYBACK: &str =
     "还没有连接服务器：先在应用内连接（Ctrl+N，或首页「连接服务器」）再播放";
 
+/// 起播前刷新的短预算：本地缓存里**已经有播放源**时用它。
+///
+/// 这段是**同步阻塞起播**的。实测在真实 WAN 上的 Emby，2 秒超时会把首帧推到
+/// 2.001s；400ms 足够覆盖局域网，WAN 超时就退回缓存（片子照样能播）。
+const STARTUP_REFRESH_BUDGET: Duration = Duration::from_millis(400);
+
+/// 本地缓存里**没有**播放源时的上限（10 秒）。
+///
+/// 这时不能按短预算就退回缓存：空缓存等于没有可播版本。真机上剧集单集第一次
+/// 起播（本地从没存过这一集的 `PlaybackInfo`）就撞在这上面：400ms 一到退回空缓存，
+/// 报「这个条目没有可播放的版本」；重试时后台补取已经把缓存填上，所以看起来
+/// “重试就好了”。宁可多等一会儿，也要拿到服务器的明确答复（有版本 / 没版本）。
+const STARTUP_REFRESH_NO_SOURCE_BUDGET: Duration = Duration::from_secs(10);
+
+/// 本地无源、服务器说这条没有可播放版本时的文案（与 `pick_source` 失败同一句）。
+const NO_PLAYABLE_SOURCE_MESSAGE: &str = "这个条目没有可播放的版本：确认服务端上文件还在";
+
+/// 本地无源、起播前向服务器取播放信息**失败**（网络 / 服务端错误）时的文案。
+///
+/// 与上一条区分开：这里服务端可能只是暂时不可达，重试有意义。
+const STARTUP_REFRESH_FAILED_MESSAGE: &str =
+    "起播前向服务器取播放信息失败：服务器或网络没有响应，稍后重试";
+
+/// 本地无源、起播前向服务器取播放信息**超时**（[`STARTUP_REFRESH_NO_SOURCE_BUDGET`]）
+/// 时的文案。
+const STARTUP_REFRESH_TIMEOUT_MESSAGE: &str =
+    "起播前向服务器取播放信息超时（10 秒没有回应）：服务器没有响应，稍后重试";
+
+/// 起播前刷新没成功的原因（决定退回缓存还是直接报错）。
+#[derive(Clone, Copy, Debug)]
+enum RefreshMiss {
+    /// 请求失败（网络 / 服务端错误）。
+    Failed,
+    /// 到了预算上限还没回来。
+    Timeout,
+}
+
+/// 起播前刷新的结果。
+enum StartupRefresh {
+    /// 拿到服务器最新的条目 + 资源（非空）+ 本会话标识。
+    Refreshed(
+        nova_core::MediaItem,
+        Vec<nova_core::MediaSource>,
+        Option<String>,
+    ),
+    /// 用本地缓存的资源起播（服务器没刷到 / 没有 provider）。`session` 是服务器
+    /// 回了条目但没给资源时顺带拿到的标识。
+    Cached(
+        nova_core::MediaItem,
+        Vec<nova_core::MediaSource>,
+        Option<String>,
+    ),
+    /// 本地和服务器都没有可播版本：起播失败，文案已经区分过原因。
+    Unavailable(&'static str),
+}
+
 /// 后台 → 主线程的播放消息。
 pub(crate) enum Message {
     /// 取直链完成（或失败）。
@@ -1227,8 +1283,18 @@ impl Player {
         // 起播前向服务端要一次最新状态：**续播点只有服务端的是准的**，
         // 本地缓存里的 `resume_position` 可能是几分钟前（甚至 0）的快照，
         // 用它会导致"上次看到 45 秒，这次又从 0 开始"。
-        // 超时/失败一律退回缓存，绝不让起播卡在网络。
-        let (item, sources, play_session_id) = self.refresh_before_play(item, sources);
+        // 本地有缓存源时超时/失败一律退回缓存；**本地没有**源时必须等服务器的明确答复
+        // （预算见 `refresh_before_play`），否则会拿空缓存起播并报“没有可播放的版本”。
+        let (item, sources, play_session_id) = match self.refresh_before_play(item, sources) {
+            StartupRefresh::Refreshed(item, sources, session)
+            | StartupRefresh::Cached(item, sources, session) => (item, sources, session),
+            // 本地无源、服务器也没给出可播版本：不再走「用空缓存起播 → pick_source
+            // 失败」那条路，直接报已经区分过原因的文案。
+            StartupRefresh::Unavailable(message) => {
+                self.fail(message);
+                return;
+            }
+        };
         self.play_session_id = play_session_id;
         if self.play_session_id.is_some() {
             self.awaiting_session_id = false;
@@ -1244,7 +1310,7 @@ impl Player {
             }
         }
         let Some(source) = pick_source(&sources, source_id.as_deref()) else {
-            self.fail("这个条目没有可播放的版本：确认服务端上文件还在");
+            self.fail(NO_PLAYABLE_SOURCE_MESSAGE);
             return;
         };
 
@@ -2066,34 +2132,42 @@ impl Player {
         self.push_view(true);
     }
 
-    /// 起播前刷新条目与资源（best effort，400ms 上限）。
+    /// 起播前刷新条目与资源（best effort，短预算）。
     ///
     /// 为什么必须做：进度是**跨进程、跨设备**的状态，服务端才是事实来源。只读本地缓存会出现
     /// "上次播到 45s，这次从 0 开始"，以及"服务端已经标记看完，本地还显示继续观看"。
     ///
-    /// 第三个返回值是**本会话**的 `PlaySessionId`：它和资源出自**同一次**
-    /// `PlaybackInfo`（`MediaProvider::sources_with_session`），所以中间插不进别的
-    /// `PlaybackInfo`——旧实现是「先 `sources()`、再查"最近一次"」，播放期间的详情页
-    /// 刷新恰好夹在两次调用之间时，本会话就会拿到别人的标识。
-    /// 失败 / 超时才没有标识：拿条目上的旧记录顶替会让本会话的 `stop` 带旧标识。
+    /// 会话标识与资源出自**同一次** `PlaybackInfo`
+    /// （`MediaProvider::sources_with_session`），所以中间插不进别的 `PlaybackInfo`——
+    /// 旧实现是「先 `sources()`、再查"最近一次"」，播放期间的详情页刷新恰好夹在两次
+    /// 调用之间时，本会话就会拿到别人的标识。失败 / 超时才没有标识：拿条目上的旧记录
+    /// 顶替会让本会话的 `stop` 带旧标识。
+    ///
+    /// **预算分两档**（这段是同步阻塞起播的，所以平时必须短）：
+    /// - 本地缓存里已经有播放源：[`STARTUP_REFRESH_BUDGET`]（400ms）到点就退回缓存，
+    ///   片子照样能播，只是可能少一次续播点刷新；
+    /// - 本地**没有**播放源：[`STARTUP_REFRESH_NO_SOURCE_BUDGET`]（10s）。这时超时
+    ///   不是“退回缓存就好”，而是**根本播不了**——真机上剧集单集第一次起播（本地从没
+    ///   存过这一集的 `PlaybackInfo`）就撞在这上面：400ms 一到退回空缓存，报
+    ///   「这个条目没有可播放的版本」，而重试时后台补取已经把缓存填上了。
     fn refresh_before_play(
         &mut self,
         item: nova_core::MediaItem,
         sources: Vec<nova_core::MediaSource>,
-    ) -> (
-        nova_core::MediaItem,
-        Vec<nova_core::MediaSource>,
-        Option<String>,
-    ) {
+    ) -> StartupRefresh {
         let Some(provider) = self.provider() else {
-            return (item, sources, None);
+            return StartupRefresh::Cached(item, sources, None);
+        };
+        let local_playable = !sources.is_empty();
+        let budget = if local_playable {
+            STARTUP_REFRESH_BUDGET
+        } else {
+            STARTUP_REFRESH_NO_SOURCE_BUDGET
         };
         let id = item.id.clone();
         let item_id = item.id.clone();
         let refreshed = self.runtime.block_on(async {
-            // 上限必须小：这段是**同步阻塞起播**的。实测在真实 WAN 上的 Emby，
-            // 2 秒超时会把首帧推到 2.001s；400ms 足够覆盖局域网，WAN 超时就退回缓存。
-            match tokio::time::timeout(std::time::Duration::from_millis(400), async {
+            match tokio::time::timeout(budget, async {
                 let fresh = provider.item(&id).await?;
                 // 同一个响应里带回资源与会话标识：不再「先 `sources()`、再查最近一次」。
                 let playback = provider.sources_with_session(&id).await?;
@@ -2105,26 +2179,31 @@ impl Player {
             })
             .await
             {
-                Ok(Ok(pair)) => Some(pair),
+                Ok(Ok(pair)) => Ok(pair),
                 Ok(Err(error)) => {
-                    tracing::debug!(%error, "起播前刷新失败，使用本地缓存");
-                    None
+                    tracing::debug!(%error, "起播前刷新失败");
+                    Err(RefreshMiss::Failed)
                 }
                 Err(_) => {
-                    tracing::debug!("起播前刷新超时，使用本地缓存");
-                    None
+                    tracing::debug!(budget_ms = budget.as_millis(), "起播前刷新超时");
+                    Err(RefreshMiss::Timeout)
                 }
             }
         });
         match refreshed {
-            Some((fresh, fresh_sources, session)) if !fresh_sources.is_empty() => {
+            Ok((fresh, fresh_sources, session)) if !fresh_sources.is_empty() => {
                 self.cache_refreshed(&fresh, &fresh_sources);
-                (fresh, fresh_sources, session)
+                StartupRefresh::Refreshed(fresh, fresh_sources, session)
             }
-            Some((fresh, _fresh_sources, session)) => {
-                // 刷新有条目但没有播放源：条目照写，播放源沿用缓存里的（可能为空）。
+            Ok((fresh, _fresh_sources, session)) => {
+                // 服务器明确回了条目，但里面没有播放源。
                 self.cache_refreshed(&fresh, &sources);
-                (fresh, sources, session)
+                if local_playable {
+                    StartupRefresh::Cached(fresh, sources, session)
+                } else {
+                    // 服务器说没有版本：重试也没用，除非服务端上文件被补回。
+                    StartupRefresh::Unavailable(NO_PLAYABLE_SOURCE_MESSAGE)
+                }
             }
             // 刷新失败 / 超时：拿不到本会话的标识。**不猜**：条目上的“最近一次”
             // （`stamp` 的兜底）属于上一次 `PlaybackInfo`，服务端认不认它没有任何
@@ -2134,10 +2213,16 @@ impl Player {
             // 直到拿到或会话结束；退出时再补最后一次。
             // 直链（`stream_target`）只按已有资源拼地址、不再取 `PlaybackInfo`，所以
             // 这条补取是拿标识的唯一机会。
-            None => {
+            Err(_) if local_playable => {
                 self.spawn_session_id_refresh(provider, item_id);
-                (item, sources, None)
+                StartupRefresh::Cached(item, sources, None)
             }
+            // 本地也没有：没等到服务器的答复就没有任何可播的东西，直接报错。
+            // 文案区分“服务器没响应”（可重试）与“服务器说没有版本”（上一条分支）。
+            Err(miss) => StartupRefresh::Unavailable(match miss {
+                RefreshMiss::Failed => STARTUP_REFRESH_FAILED_MESSAGE,
+                RefreshMiss::Timeout => STARTUP_REFRESH_TIMEOUT_MESSAGE,
+            }),
         }
     }
 
@@ -4080,6 +4165,74 @@ mod tests {
         );
     }
 
+    /// 剧集单集第一次起播（真机 29013 S1E2）：本地缓存里没有这一集的播放源，而
+    /// 服务器的 `PlaybackInfo` 比 400ms 短预算慢。
+    ///
+    /// 修复前 400ms 一到就退回本地空缓存 → `pick_source` 失败 → 报
+    /// 「这个条目没有可播放的版本」；重试时后台补取已经把缓存填上，所以看起来
+    /// “重试就好了”。现在本地无源时等到服务器的明确答复（上限 10s）。
+    #[test]
+    fn first_play_without_cached_sources_waits_for_a_slow_playback_info() {
+        let (_dir, local, mut player, _runtime) = switch_fixture();
+        local_without_sources(&local, "a");
+        let provider =
+            Arc::new(SessionProvider::new(&["sess-slow"]).delayed(Duration::from_millis(1000)));
+        player.provider = Some(Arc::clone(&provider) as Arc<dyn nova_provider::MediaProvider>);
+        let post: Post = Arc::new(|_| {});
+
+        let started = Instant::now();
+        player.begin("a", None, None, &post);
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed >= Duration::from_millis(900),
+            "本地无源时必须等到慢的 PlaybackInfo（实际 {elapsed:?}）：短预算会退到空缓存"
+        );
+        assert_eq!(
+            player.error, None,
+            "拿到版本就不该报「没有可播放的版本」：{:?}",
+            player.error
+        );
+        assert_eq!(
+            player.play_session_id.as_deref(),
+            Some("sess-slow"),
+            "本会话的标识必须来自这次 PlaybackInfo"
+        );
+        assert!(
+            player.pending.is_some(),
+            "拿到版本后要真的进入起播（已经建好 pending 目标）"
+        );
+        let server = local.server_id().expect("服务器");
+        assert!(
+            !local
+                .db
+                .sources(&server, &ItemId::new("a"))
+                .expect("读播放源")
+                .is_empty(),
+            "这次 PlaybackInfo 拿到的播放源要写回缓存"
+        );
+    }
+
+    /// 本地无源且服务器**明确说没有版本**：不报“服务器没响应”，直接报没有版本
+    /// （两条文案要能区分开，否则用户不知道该不该重试）。
+    #[test]
+    fn no_local_sources_with_an_empty_playback_info_reports_no_version() {
+        let (_dir, local, mut player, _runtime) = switch_fixture();
+        local_without_sources(&local, "a");
+        player.provider = Some(Arc::new(SessionProvider::new(&[]).empty_sources())
+            as Arc<dyn nova_provider::MediaProvider>);
+        let post: Post = Arc::new(|_| {});
+
+        player.begin("a", None, None, &post);
+
+        assert_eq!(
+            player.error.as_deref(),
+            Some(NO_PLAYABLE_SOURCE_MESSAGE),
+            "服务器回空版本列表：报“没有版本”，不是“服务器没响应”"
+        );
+        assert!(player.pending.is_none(), "没有版本不能进入起播");
+    }
+
     /// 错误卡「重试」：第一次起播拿不到播放源，刷新成功后要能把缓存补上并继续。
     #[test]
     fn retry_after_no_source_self_heals_by_caching_sources() {
@@ -4235,8 +4388,13 @@ mod tests {
         /// 条目上的“最近一次”于是变成**别人的**标识（旧实现「先 `sources()`、再查最近一次」
         /// 就会拿到它）。
         interleaved: bool,
-        /// `item()` 永不返回：模拟起播前刷新撞上 400ms 上限。
+        /// `item()` 永不返回：模拟起播前刷新撞上短预算上限。
         stalling: bool,
+        /// `item()` 先等这么久再返回：模拟 WAN 上比 400ms 慢、但仍在 10s 内的
+        /// `PlaybackInfo`。
+        item_delay: Option<Duration>,
+        /// `PlaybackInfo` 回一条空版本列表：服务器明确说“这个条目没有可播放版本”。
+        empty_sources: bool,
         /// `item()` 立刻返回 `Err`：模拟起播前刷新**立即报错**（`Ok(Err(..))` 分支）。
         failing: bool,
         /// 接下来几次 `PlaybackInfo`（`sources_with_session`）直接失败（模拟补取第一次没取到）。
@@ -4262,6 +4420,8 @@ mod tests {
                 latest: std::sync::Mutex::new(None),
                 interleaved: false,
                 stalling: false,
+                item_delay: None,
+                empty_sources: false,
                 failing: false,
                 sources_failures: std::sync::Mutex::new(0),
                 sources_gate: None,
@@ -4282,9 +4442,21 @@ mod tests {
             self
         }
 
-        /// 用例：起播前刷新卡住（走到 400ms 超时分支）。
+        /// 用例：起播前刷新卡住（走到短预算的超时分支）。
         fn stalling(mut self) -> Self {
             self.stalling = true;
+            self
+        }
+
+        /// 用例：`item()` 先等 `delay` 再返回（比短预算慢、但仍在长上限内）。
+        fn delayed(mut self, delay: Duration) -> Self {
+            self.item_delay = Some(delay);
+            self
+        }
+
+        /// 用例：`PlaybackInfo` 回空版本列表（服务器说没有可播放版本）。
+        fn empty_sources(mut self) -> Self {
+            self.empty_sources = true;
             self
         }
 
@@ -4437,8 +4609,12 @@ mod tests {
             id: &ItemId,
         ) -> Result<nova_core::MediaItem, nova_provider::ProviderError> {
             if self.stalling {
-                // 起播前刷新有 400ms 上限：挂住就能稳定走到超时分支。
+                // 起播前刷新有短预算上限：挂住就能稳定走到超时分支。
                 tokio::time::sleep(Duration::from_secs(30)).await;
+            }
+            if let Some(delay) = self.item_delay {
+                // WAN 上比 400ms 慢的 `PlaybackInfo`：本地无源时必须等到它回来。
+                tokio::time::sleep(delay).await;
             }
             if self.failing {
                 // 立即失败分支：调用方应该马上退回缓存，而不是也等满 400ms。
@@ -4503,8 +4679,13 @@ mod tests {
                 // （重播 / 另一次 PlaybackInfo）：条目上的“最近一次”变成别人的标识。
                 self.take_session();
             }
+            let sources = if self.empty_sources {
+                Vec::new()
+            } else {
+                self.sources_for(id)
+            };
             Ok(nova_provider::PlaybackSources {
-                sources: self.sources_for(id),
+                sources,
                 play_session_id,
             })
         }
