@@ -385,9 +385,8 @@ printf '{"cmd":"info","item":"6489","remote":true}\n'             | socat - UNIX
   `docs/ui-architecture.md` 的「没有 Primary 时的海报兜底」）。读取图片服务的
   `RequestState::levels`：运行中永久失败降过级之后，这里报**降级后**的那一级
   （例如刮削海报 404 → `thumb`），不再是启动时静态选定的第一次请求那一级。
-- `has_poster`：保留字段名，语义是“**最终有图可显示**”（`poster_source != "none"`），
-  不再是“服务端 `images.poster` 非空”。只有 `Thumb` / `Backdrop` / 刮削海报兜底的条目
-  现在报 `true`——以前它们一路误报 `false`，而卡片上其实有图。
+- `has_poster`：“**最终有图可显示**”（`poster_source != "none"`），不是“服务端
+  `images.poster` 非空”：只有 `Thumb` / `Backdrop` / 刮削海报兜底的条目也报 `true`。
 - `info` 的字段：`item`（基础字段，含上面两个海报字段）、`played` / `play_count` / `favorite`、
   `resume_secs`（与起播同一套偏好判定）、`resume_rank`（服务端 Resume 顺序的落库值，越大
   越靠前）、`provider_ids`（tmdb / imdb / tvdb）、`date_created`、`last_played_date`、
