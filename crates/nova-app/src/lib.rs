@@ -47,6 +47,10 @@
 
 #![deny(unsafe_code)]
 #![warn(missing_docs)]
+// 调试通道 `view` 的回包是一个很大的 `serde_json::json!` 字面量；宏按嵌套层数
+// 递归展开，每加一个字段都吃一层，默认 128 层不够用（超了报
+// "recursion limit reached while expanding json_internal!"）。
+#![recursion_limit = "256"]
 
 pub mod args;
 pub mod connect;

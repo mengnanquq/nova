@@ -15,6 +15,30 @@ use nova_ui::{BannerData, BannerLevel};
 /// 状态卡使用的伪条目 id。
 pub const STATUS_ITEM_ID: &str = "nova-status";
 
+/// 刷新失败的类别：决定横幅上还有没有能做的事。
+///
+/// 只有消息文本区分不出“重试还有没有意义”：证书校验失败换多少次重试都是同一张
+/// 证书（见 `ProviderError::Tls`），所以单独记一类，横幅不给「重试」按钮，改说该
+/// 做什么。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RefreshFailure {
+    /// 网络 / 服务端 / 响应问题：过一会儿点「重试」有意义。
+    Retryable,
+    /// TLS 证书校验失败：重试无用，只能信任这张证书或换一个受信任的地址。
+    Tls,
+}
+
+/// 用户点了横幅上的「重试」、这次刷新还在跑时显示的横幅。
+///
+/// 没有动作按钮：这次刷新的结论（成功 → 横幅消失，失败 → 回到失败文案 +「重试」）
+/// 由 `UiMessage::RefreshFinished` 决定，中途再点一次没有意义。
+pub fn refreshing_banner() -> BannerData {
+    BannerData::new(
+        "正在重新连接…（刷新进行中：成功即收起横幅，失败会回到「重试」）",
+        BannerLevel::Warning,
+    )
+}
+
 /// 当前连接状态。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Status {
@@ -43,6 +67,8 @@ pub enum Status {
     RefreshFailed {
         /// 失败原因（已脱敏）。
         message: String,
+        /// 失败类别：证书问题没有「重试」按钮。
+        kind: RefreshFailure,
     },
 }
 
@@ -87,7 +113,15 @@ impl Status {
                 // 所以文案说按钮会做的事，不让用户去终端敲命令。
                 format!("用「重新登录」输入密码（{url}）；本地缓存仍可浏览")
             }
-            Self::RefreshFailed { message } => {
+            // 两种失败的可行动作相反：证书问题重试无用，要说清楚该去信任证书；
+            // 其余（网络 / 服务端）点「重试」就行。
+            Self::RefreshFailed {
+                message,
+                kind: RefreshFailure::Tls,
+            } => format!(
+                "{message}；在系统里信任这台服务器的证书，或换一个受信任的地址；本地缓存仍可浏览"
+            ),
+            Self::RefreshFailed { message, .. } => {
                 format!("{message}；本地缓存仍可浏览")
             }
         }
@@ -96,7 +130,8 @@ impl Status {
     /// 顶部横幅；已连接时返回 `None`（不显示）。
     ///
     /// 令牌问题（过期 / 缺失）是 warning，动作是重新登录；
-    /// 没配服务器是 info；刷新失败是 warning，动作是重试。
+    /// 没配服务器是 info；刷新失败是 warning，动作是重试（证书失败除外：
+    /// 重试无用，所以不给按钮）。
     pub fn banner_data(&self) -> Option<BannerData> {
         let text = format!("{}：{}", self.headline(), self.hint());
         match self {
@@ -105,6 +140,11 @@ impl Status {
             Self::MissingToken { .. } | Self::Expired { .. } => {
                 Some(BannerData::new(text, BannerLevel::Warning).with_action("重新登录"))
             }
+            // 证书失败不给「重试」：按钮点了只会得到同一张证书的同一个错误。
+            Self::RefreshFailed {
+                kind: RefreshFailure::Tls,
+                ..
+            } => Some(BannerData::new(text, BannerLevel::Warning)),
             Self::RefreshFailed { .. } => {
                 Some(BannerData::new(text, BannerLevel::Warning).with_action("重试"))
             }
@@ -152,6 +192,11 @@ mod tests {
             },
             Status::RefreshFailed {
                 message: "网络不可达".to_owned(),
+                kind: RefreshFailure::Retryable,
+            },
+            Status::RefreshFailed {
+                message: "TLS 证书校验失败：证书不受信任".to_owned(),
+                kind: RefreshFailure::Tls,
             },
         ] {
             let text = status.banner_data().expect("离线应有横幅").text;
@@ -208,11 +253,55 @@ mod tests {
 
         let failed = Status::RefreshFailed {
             message: "网络不可达".to_owned(),
+            kind: RefreshFailure::Retryable,
         }
         .banner_data()
         .expect("刷新失败应有横幅");
         assert_eq!(failed.level, BannerLevel::Warning);
         assert_eq!(failed.action_label.as_deref(), Some("重试"));
+    }
+
+    /// 证书失败与其它刷新失败的可行动作相反：横幅不给「重试」（重试只会得到同一张
+    /// 证书），文案要说“信任证书 / 换地址”。修复前两者都是同一个 `RefreshFailed`，
+    /// 横幅上一定有「重试」，点下去必然再错一次。
+    #[test]
+    fn a_tls_failure_offers_no_retry_but_says_what_to_do() {
+        let tls = Status::RefreshFailed {
+            message: "TLS 证书校验失败：证书不受信任（自签名或证书链不完整）".to_owned(),
+            kind: RefreshFailure::Tls,
+        };
+        let banner = tls.banner_data().expect("失败时应有横幅");
+        assert_eq!(
+            banner.action_label, None,
+            "证书问题重试无用：横幅不应有动作按钮"
+        );
+        assert!(
+            banner.text.contains("证书") && banner.text.contains("信任"),
+            "横幅要告诉用户去信任证书 / 换地址：{}",
+            banner.text
+        );
+        // 其它失败仍然可以重试。
+        let network = Status::RefreshFailed {
+            message: "网络错误：连接超时".to_owned(),
+            kind: RefreshFailure::Retryable,
+        };
+        assert_eq!(
+            network
+                .banner_data()
+                .expect("失败时应有横幅")
+                .action_label
+                .as_deref(),
+            Some("重试")
+        );
+    }
+
+    /// 「重试」进行中的横幅：没有动作按钮（避免重复点击）。
+    #[test]
+    fn the_refreshing_banner_has_no_action_button() {
+        let banner = refreshing_banner();
+        assert_eq!(banner.level, BannerLevel::Warning);
+        assert!(banner.text.contains("正在重新连接"), "{}", banner.text);
+        assert_eq!(banner.action_label, None, "刷新在飞时不能再点一次重试");
     }
 
     /// 刷新失败视为离线：搜索 / 详情 / 图片不去发注定失败的请求（见 `is_connected`
@@ -222,6 +311,7 @@ mod tests {
         assert!(
             !Status::RefreshFailed {
                 message: "网络错误".to_owned(),
+                kind: RefreshFailure::Retryable,
             }
             .is_connected()
         );

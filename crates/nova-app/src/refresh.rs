@@ -31,7 +31,7 @@ use nova_storage::library_items;
 
 use crate::error::AppError;
 use crate::local::Local;
-use crate::status::Status;
+use crate::status::{RefreshFailure, Status};
 
 /// 分页拉取的**页大小**。
 ///
@@ -131,6 +131,7 @@ async fn run(local: Arc<Local>, status: Status, force: bool, scope: Scope) -> Re
         return RefreshReport {
             status: Status::RefreshFailed {
                 message: "没有可用的服务端会话".to_owned(),
+                kind: RefreshFailure::Retryable,
             },
             libraries: Vec::new(),
             item_count: local_item_count(&local).await,
@@ -531,8 +532,14 @@ fn failure_status(local: &Local, error: &ProviderError) -> Status {
         tracing::debug!(status = status.headline(), "本机没有令牌，刷新未发出请求");
         return status;
     }
+    // 证书失败单独记一类：横幅据此隐藏「重试」（重试只会得到同一张证书）。
     let status = Status::RefreshFailed {
         message: error.to_string(),
+        kind: if matches!(error, ProviderError::Tls(_)) {
+            RefreshFailure::Tls
+        } else {
+            RefreshFailure::Retryable
+        },
     };
     // 必须回写到 `Local`，而不只是交给界面：`Local::status()` 是搜索 / 详情 /
     // 图片下载的联网门（`ui::online_provider`）。以前只返回 `RefreshFailed`，
@@ -1518,6 +1525,42 @@ mod paging_tests {
             .expect(2)
             .mount(server)
             .await;
+    }
+
+    /// 证书失败单独成一类：横幅据此隐藏「重试」（重试只会得到同一张证书）。
+    ///
+    /// 修复前 `failure_status` 只留 `error.to_string()`，界面分不出“证书写错了”
+    /// 和“网线掉了”，于是证书问题也摆一个点了必然再错的「重试」。
+    #[tokio::test]
+    async fn a_tls_failure_is_tagged_so_the_banner_can_drop_the_retry_button() {
+        let harness = Harness::new().await;
+
+        let tls = failure_status(&harness.local, &ProviderError::Tls("证书不受信任"));
+        match tls {
+            Status::RefreshFailed { kind, .. } => {
+                assert_eq!(kind, RefreshFailure::Tls, "证书失败要单独记一类");
+            }
+            other => panic!("证书失败应写成 RefreshFailed：{other:?}"),
+        }
+        assert_eq!(
+            tls.banner_data().expect("失败应有横幅").action_label,
+            None,
+            "证书失败不给「重试」"
+        );
+
+        // 其它失败仍然可以重试。
+        let http = failure_status(&harness.local, &ProviderError::Http { status: 500 });
+        match http {
+            Status::RefreshFailed { kind, .. } => assert_eq!(kind, RefreshFailure::Retryable),
+            other => panic!("500 应写成 RefreshFailed：{other:?}"),
+        }
+        assert_eq!(
+            http.banner_data()
+                .expect("失败应有横幅")
+                .action_label
+                .as_deref(),
+            Some("重试")
+        );
     }
 
     /// 断网 → 刷新失败 → 点「重试」→ 真的重发请求 → 恢复在线（图片、详情重新联网）。

@@ -111,7 +111,7 @@ TLS：`reqwest` 使用 `rustls-tls-native-roots`，默认校验证书与主机�
 |---|---|---|---|
 | 持久化认证状态 | `nova_core::AuthState`（`ServerInfo::auth`，`crates/nova-core/src/server.rs`） | `Unauthorized` / `Authorized { user_name, credential_key }` / `Expired { user_name }` | 是（SQLite `servers`） |
 | 请求错误 | `nova_provider::ProviderError`（`crates/nova-provider/src/error.rs`） | `NoToken` / `Unauthorized` / `Forbidden` / `NotFound` / `Http { status }` / `Network` / `Tls` / `Decode` / … | 否 |
-| 界面状态 | `nova_app::status::Status`（`crates/nova-app/src/status.rs`） | `Connected { server, base_url }` / `NoServer` / `MissingToken { url, note }` / `Expired { url }` / `RefreshFailed { message }` | 否（内存） |
+| 界面状态 | `nova_app::status::Status`（`crates/nova-app/src/status.rs`） | `Connected { server, base_url }` / `NoServer` / `MissingToken { url, note }` / `Expired { url }` / `RefreshFailed { message, kind }`（`kind`：`Retryable` / `Tls`） | 否（内存） |
 
 四个容易混的 `ProviderError` 变体（`Unauthorized` 只是 401，不等于"所有认证失败"）：
 
@@ -128,7 +128,10 @@ TLS：`reqwest` 使用 `rustls-tls-native-roots`，默认校验证书与主机�
   端口都不会变好。判定靠类型而不是错误文本：`network_error` 沿 `reqwest::Error` 的 source 链
   找 `rustls::Error::InvalidCertificate`（错误链是 `hyper-util Error → io::Error{Other} →
   io::Error{InvalidData} → rustls::Error`；`io::Error::source()` 会跳过被包裹的错误本身，
-  所以还要走 `io::Error::get_ref()`）。`is_transient()` 为假。
+  所以还要走 `io::Error::get_ref()`）。`is_transient()` 为假，并且 `failure_status`
+  把它写成 `RefreshFailed { kind: RefreshFailure::Tls }`：横幅据此**不给**「重试」按钮
+  （点了只会得到同一张证书的同一个错误），文案改成“在系统里信任这台服务器的证书，
+  或换一个受信任的地址”。其它失败是 `kind: Retryable`，横幅上仍有「重试」。
 
 > 证书错误只分类文案，**不做任何降级**：没有 `danger_accept_invalid_certs` 这类开关，也不
 > 自动信任自签名证书（见 `client.rs` 的 `build_http_client`）。
@@ -177,8 +180,16 @@ TLS：`reqwest` 使用 `rustls-tls-native-roots`，默认校验证书与主机�
   `Status::RefreshFailed` 回写 `Local`。`Status::is_connected()` 只有 `Connected` 为真，
   所以 `ui::online_provider` 之后不给搜索 / 详情 / 图片发请求，一律只读缓存
   （搜索失败页也不会再覆盖本地命中结果）。
-- **回到在线**：横幅上的「重试」调 `refresh::refresh_forced`（`force = true`，当前不是
-  `Connected` 也照发）；下次启动也会重新刷新。
+- **回到在线**：横幅上的「重试」调 `Shell::retry_refresh` → `refresh::refresh_forced`
+  （`force = true`，当前不是 `Connected` 也照发）；下次启动也会重新刷新。
+- **刷新期间的横幅**（`Shell::retrying` / `refresh_in_flight`，都是界面层的标志，不进
+  `Status`）：只有**用户点了「重试」**那一次把横幅换成「正在重新连接…」并收起按钮，
+  后台自动刷新（启动后的那次）**不显示任何东西**——静默同步，不打扰正在浏览的用户。
+  刷新一有结论横幅就交还给状态本身：成功 → 收起，失败 → 失败文案 +「重试」。
+  重新刷新期间再点 / 键盘 Enter 不落到动作上（`refresh_in_flight` 为真直接返回）。
+- **刷新代次**（`Shell::refresh_epoch`，与服务器代次是两层）：每发起一次刷新 +1，
+  `UiMessage::Refreshed` / `RefreshFinished` 都带着它。落地时不是最新一次就整份丢弃，
+  所以旧那次晚到的失败结果**不能**把已经成功（横幅已收起）的界面刷回失败态。
 - **广播**：`Local::set_status` 写完状态就调注册的 `status_listener`（窗口模式在 `ui::run_window`
   里注册，投一条 `UiMessage::Status`），所以后台任务里的 `mark_expired` 也能立刻更新横幅，
   不必等下一次刷新或重启。

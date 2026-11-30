@@ -41,7 +41,7 @@ use crate::env::Env;
 use crate::error::AppError;
 use crate::images::{IMAGE_CACHE_BUDGET, ImageSpec};
 use crate::scrape::{self, MAX_CACHE_AGE_SECONDS, Overlay, ScrapePlan, ScrapeSettings};
-use crate::status::Status;
+use crate::status::{RefreshFailure, Status};
 use crate::views;
 
 /// 「当前是哪台服务器」的取样（代次 + 服务器 id）。
@@ -1500,6 +1500,7 @@ impl Local {
             self.set_status(Status::RefreshFailed {
                 message: "调试通道已强制离线（{\"cmd\":\"offline\",\"enable\":false} 恢复）"
                     .to_owned(),
+                kind: RefreshFailure::Retryable,
             });
             true
         } else if let Some(previous) = saved {
@@ -1676,6 +1677,7 @@ fn build_session(
                 None,
                 Status::RefreshFailed {
                     message: format!("无法构造服务端会话：{error}"),
+                    kind: RefreshFailure::Retryable,
                 },
             )
         }

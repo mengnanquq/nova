@@ -169,7 +169,10 @@ UI 属性）；`view.focus` 是 Rust 侧镜像，只在键盘移动 / 确认时�
 |---|---|
 | `page` | 当前页面名：`home` / `library` / `detail` / `player` / `search` / `settings`（与 `targets` 回包的 `page` 同一口径；设置页就是 `settings`） |
 | `route` | 路由栈**顶**（`Some(Home)` / `Some(Library { id, title })` / …）。它跟随真实导航：`tab` 换库是**替换栈顶**，所以切库后这里就是新库的 id / 标题；`route` 还停在旧库 id 就是路由栈没更新 |
-| `status` | 连接状态（`nova_app::status::Status` 的 `Debug` 输出）：`Connected { … }` / `NoServer` / `MissingToken { … }` / `Expired { … }` / `RefreshFailed { … }`。横幅背后真正的状态，离线排查先看它 |
+| `status` | 连接状态（`nova_app::status::Status` 的 `Debug` 输出）：`Connected { … }` / `NoServer` / `MissingToken { … }` / `Expired { … }` / `RefreshFailed { message, kind }`（`kind` 是 `Retryable` 或 `Tls`）。横幅背后真正的状态，离线排查先看它 |
+| `refreshing` | 是否有一次刷新在飞（启动后的后台刷新、调试通道 `refresh`、横幅上的「重试」都算）。界面上**不显示**后台刷新；`refreshing:true` 只代表“库里正在同步”，不能当成有提示 |
+| `retrying` | 其中「用户点了横幅上的重试」那一段：此时横幅是「正在重新连接…」、没有动作按钮。与 `refreshing` 一起读就能分清“静默同步”和“用户正在等的重试” |
+| `banner.visible` / `banner.text` / `banner.action` | 横幅**实际渲染**成什么：是否显示、文案、动作按钮标签（空串 = 没有按钮，例如证书失败时没有「重试」）。核对“重试期间按钮该消失”“成功后横幅该收起”用这三个字段 |
 | `search_focused` | 顶栏搜索框是否真的持有焦点（Ctrl+F / 点击搜索后的交接态） |
 | `focus_layer` | 键盘焦点层：`content` / `hero` / `navbar`。纯键盘 / 遥控器能不能到顶栏与 hero 按钮看它 |
 | `nav_focus` | 顶栏焦点下标：`0..nav_tabs-1` = 库标签，`nav_tabs` = 搜索按钮，`-1` = 不在顶栏 |

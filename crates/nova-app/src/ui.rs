@@ -96,6 +96,8 @@ enum UiMessage {
     RefreshFinished {
         /// 这次刷新是调试通道发起的（要一并清掉 `debug_refresh_pending`）。
         debug: bool,
+        /// 这次刷新的代次（见 [`Shell::refresh_epoch`]）：不是最新一次就整条忽略。
+        refresh_epoch: u64,
     },
     /// 详情页数据（按需从服务端取回后重建）。
     Detail {
@@ -249,6 +251,11 @@ struct Refreshed {
     server_generation: u64,
     /// 这次刷新是调试通道发起的：耗时（后台任务里量到"刷新 + 重建视图"结束）。
     debug_elapsed_ms: Option<u64>,
+    /// 这次刷新的代次（见 [`Shell::refresh_epoch`]）：落地时不是最新一次就丢弃。
+    ///
+    /// 服务器代次管"刷新期间切了服务器"，这一层管"刷新期间又起了另一次刷新"：
+    /// 旧那次晚到的结果（尤其是失败状态）不能把已经成功的新横幅刷回失败态。
+    refresh_epoch: u64,
 }
 
 /// 取帧请求（调试通道 `metrics` / `capture` 共用）。
@@ -397,6 +404,18 @@ pub(crate) struct Shell {
     /// 自动刷新在跑时调试通道的 `refresh` 直接回「已有刷新在进行」而不是排队：
     /// 排队会让命令线程干等一次整库同步（几十秒），而用户看到的结果也没区别。
     refresh_in_flight: Cell<bool>,
+    /// 横幅上的「重试」发起的刷新是否在飞。
+    ///
+    /// 与 `refresh_in_flight` 分开：后台自动刷新也要置 in-flight（防重入），但正常
+    /// 在线时的后台刷新**不打扰用户**（Netflix 式静默同步），横幅一个字都不改。
+    /// 只有用户明确点了「重试」，横幅才换成["正在重新连接…"](crate::status::refreshing_banner)
+    /// 并收起按钮。
+    retrying: Cell<bool>,
+    /// 刷新代次：每发起一次刷新 +1。
+    ///
+    /// 落地（`apply_refresh`）与完成（`RefreshFinished`）都比对：不是最新一次就
+    /// 整份丢弃，避免旧结果把新状态盖回去。
+    refresh_epoch: Cell<u64>,
     /// 本轮 `App::play` 有没有真的回调到 [`Shell::play`]。
     ///
     /// `debug_play` 用它判断"是不是测试装配（没注册回调）"，避免失败路径被起播两次：
@@ -570,6 +589,8 @@ pub fn run_window(
         detail_started: RefCell::new(None),
         debug_refresh_pending: RefCell::new(false),
         refresh_in_flight: Cell::new(false),
+        retrying: Cell::new(false),
+        refresh_epoch: Cell::new(0),
         play_requested: Cell::new(false),
         search_generation: Arc::new(AtomicU64::new(0)),
         search_debounce: RefCell::new(None),
@@ -1689,6 +1710,12 @@ impl Shell {
                 // `body_y + body_height + 112 ≈ backdrop_height` 就是"内容块叠在 hero 下半部"，
                 // 详见 `tests/detail_layout.rs` 与 docs/ui-netflix-1to1.md §7。
                 let ui = shell.app.ui();
+                // 横幅探针单独建：塞进下面那个大 `json!` 会顶到宏的递归上限。
+                let banner_probe = serde_json::json!({
+                    "visible": ui.get_banner_visible(),
+                    "text": ui.get_banner_text().to_string(),
+                    "action": ui.get_banner_action_label().to_string(),
+                });
                 let detail_geometry = serde_json::json!({
                     "body_y": ui.get_detail_body_y(),
                     "body_height": ui.get_detail_body_height(),
@@ -1711,6 +1738,14 @@ impl Shell {
                     // 横幅上显示的标题与下一步提示，脚本不用再解析 `Debug` 输出。
                     "status_headline": state.status.headline(),
                     "status_hint": state.status.hint(),
+                    // 刷新是否在飞（启动后的后台刷新、调试通道 `refresh`、横幅上的
+                    // 「重试」都算）：“界面上看不出正在刷新”的取证就靠它。
+                    // `retrying` 只是其中「用户点了重试」那一段：此时横幅是
+                    // “正在重新连接…”、没有动作按钮。
+                    "refreshing": shell.refresh_in_flight.get(),
+                    "retrying": shell.retrying.get(),
+                    // 横幅实际渲染成什么（文案 + 动作按钮；空字符串 = 没有按钮）。
+                    "banner": banner_probe,
                     // 当前页焦点索引（键盘导航后在真机上验证焦点落点）。
                     // `focus` 是 Rust 侧的镜像；`focus_ui` 是 `.slint` 属性（悬停会直接
                     // 改它——R2-3 的"方向键从悬停卡继续"靠 UI 侧为准）。
@@ -2295,6 +2330,8 @@ impl Shell {
             detail_started: RefCell::new(None),
             debug_refresh_pending: RefCell::new(false),
             refresh_in_flight: Cell::new(false),
+            retrying: Cell::new(false),
+            refresh_epoch: Cell::new(0),
             play_requested: Cell::new(false),
             search_generation: Arc::new(AtomicU64::new(0)),
             search_debounce: RefCell::new(None),
@@ -2481,6 +2518,40 @@ impl Shell {
         self.spawn_refresh_with(force, refresh::Scope::Full, None);
     }
 
+    /// 横幅上的「重试」：立刻换成“正在重新连接…”，再强制刷新一次。
+    ///
+    /// 三件事保证不会重复触发（鼠标再点、键盘 Enter 都到此为止）：
+    ///
+    /// - 刷新在飞时直接返回（自动刷新 / 上一次重试都算），不排队；
+    /// - 横幅立即换成没有动作按钮的[“正在重新连接…”](crate::status::refreshing_banner)
+    ///   （按钮随 `action-label` 为空而不实例化）；
+    /// - `retrying` 只在这次刷新的完成信号（按代次比对）里清掉，晚到的旧结果
+    ///   不会把横幅提前改回失败态。
+    fn retry_refresh(self: &Rc<Self>) {
+        if self.refresh_in_flight.get() {
+            tracing::debug!("已有一次刷新在飞，忽略横幅上的重试");
+            return;
+        }
+        self.retrying.set(true);
+        self.show_banner();
+        tracing::info!("横幅动作：重新刷新");
+        // 状态还在 `RefreshFailed`，普通刷新会早退，必须强制重试。
+        self.spawn_refresh(true);
+    }
+
+    /// 按当前状态 + `retrying` 把横幅写进界面。
+    ///
+    /// 先在无借用作用域里算出 `BannerData`（不持 `state` 的借用去写 slint），
+    /// 再一次性 `set_banner`。
+    fn show_banner(&self) {
+        let banner = if self.retrying.get() {
+            Some(crate::status::refreshing_banner())
+        } else {
+            self.state.borrow().status.banner_data()
+        };
+        self.app.set_banner(banner);
+    }
+
     /// 调试通道 `refresh`：按范围刷新，并在结束时异步回包（结果 + 耗时）。
     fn spawn_debug_refresh(
         self: &Rc<Self>,
@@ -2535,6 +2606,9 @@ impl Shell {
         let server_snapshot = self.local.server_snapshot();
         // 刷新在飞：调试通道的 `refresh` 据此直接拒绝（不排队干等整库同步）。
         self.refresh_in_flight.set(true);
+        // 这次刷新的代次：落地 / 完成时比对，旧结果不盖新结果。
+        let refresh_epoch = self.refresh_epoch.get().wrapping_add(1);
+        self.refresh_epoch.set(refresh_epoch);
         let was_debug = debug_reply.is_some();
         self.runtime.spawn(async move {
             let report = if force {
@@ -2574,6 +2648,7 @@ impl Shell {
                         library,
                         server_generation: server_snapshot.generation(),
                         debug_elapsed_ms: debug_reply.as_ref().map(|_| elapsed_ms),
+                        refresh_epoch,
                     })));
                     prefetch_images(&images, &local, keys, &runtime, &channel);
                     if let Some(reply) = debug_reply {
@@ -2622,7 +2697,10 @@ impl Shell {
             }
             // 刷新这一次结束了：清掉 in-flight（以及调试通道的 pending）。放在最后、
             // 所有成功 / 失败分支都经过，`debug_refresh_pending` 就不会卡死。
-            channel.post(UiMessage::RefreshFinished { debug: was_debug });
+            channel.post(UiMessage::RefreshFinished {
+                debug: was_debug,
+                refresh_epoch,
+            });
         });
     }
 
@@ -2958,6 +3036,7 @@ impl Shell {
             library,
             server_generation,
             debug_elapsed_ms,
+            refresh_epoch: payload_epoch,
         } = payload;
         if let Some(elapsed) = debug_elapsed_ms {
             self.timings.borrow_mut().refresh_ms = Some(elapsed);
@@ -2972,6 +3051,20 @@ impl Shell {
             );
             return;
         }
+        // 代次守卫（第二层）：旧那次刷新的结果不能盖掉新刷新的结论——否则会出现
+        // 「已经成功了，横幅又被旧的失败结果刷回失败态」。
+        if payload_epoch != self.refresh_epoch.get() {
+            tracing::info!(
+                payload_epoch,
+                current = self.refresh_epoch.get(),
+                "刷新落地时已有更新的刷新，丢弃这次结果"
+            );
+            return;
+        }
+        // 这次刷新有结论了：「重试」的横幅交还给状态本身（成功 → 收起来，
+        // 失败 → 失败文案 +「重试」）。`RefreshFinished` 是兜底（重建视图失败时
+        // 只有它，没有 `Refreshed`）。
+        self.retrying.set(false);
         self.app.set_home(&home);
         // 刷新后的连接状态同步到顶部横幅（过期 / 断开时出现，恢复后消失）。
         self.apply_status(status);
@@ -3346,8 +3439,11 @@ impl Shell {
             self.images.clear_failures();
             self.prefetch_images(self.current_image_keys());
         }
-        self.app.set_banner(status.banner_data());
         self.state.borrow_mut().status = status;
+        // 「重试」在飞时横幅归 `retrying` 管：中途来的状态消息（刷新失败时 `Local`
+        // 回写的那条，见 `refresh::failure_status`）不能把「正在重新连接…」提前换回
+        // 失败文案，否则用户又看到一个可点的「重试」。
+        self.show_banner();
     }
 
     /// 会话恢复时要重排的预取键（首页 + 库页 + 详情页）。
@@ -4441,9 +4537,9 @@ fn install_callbacks(shell: &Rc<Shell>) {
                     .and_then(|banner| banner.action_label)
                     .unwrap_or_default();
                 if action == "重试" {
-                    tracing::info!("横幅动作：重新刷新");
-                    // 状态就在 `RefreshFailed`，普通刷新会早退，必须强制重试。
-                    shell.spawn_refresh(true);
+                    // 立刻换成「正在重新连接…」并收起按钮；再点 / 键盘 Enter 无效
+                    // （刷新在飞时直接返回）。
+                    shell.retry_refresh();
                 } else {
                     tracing::info!(action, "横幅动作：打开添加服务器对话框");
                     shell.open_add_server();
@@ -5096,8 +5192,22 @@ fn apply_message(message: UiMessage) {
     };
     match message {
         UiMessage::Refreshed(payload) => shell.apply_refresh(*payload),
-        UiMessage::RefreshFinished { debug } => {
+        UiMessage::RefreshFinished {
+            debug,
+            refresh_epoch,
+        } => {
+            // 旧刷新的完成信号不能清掉新刷新的在飞标志（两次刷新重叠时才会发生）。
+            if refresh_epoch != shell.refresh_epoch.get() {
+                tracing::debug!(refresh_epoch, "不是最新一次刷新的完成信号，忽略");
+                return;
+            }
             shell.refresh_in_flight.set(false);
+            // 「重试」的横幅要等这次刷新**结束**才交还给状态本身：成功 → 隐藏，
+            // 失败 → 恢复失败文案 +「重试」（不需要用户再点一次）。
+            if shell.retrying.get() {
+                shell.retrying.set(false);
+                shell.show_banner();
+            }
             if debug {
                 *shell.debug_refresh_pending.borrow_mut() = false;
             }
@@ -10187,6 +10297,7 @@ mod tests {
             },
             Status::RefreshFailed {
                 message: "网络错误".to_owned(),
+                kind: crate::status::RefreshFailure::Retryable,
             },
         ] {
             assert!(
@@ -10421,6 +10532,7 @@ mod tests {
     fn only_an_offline_to_online_transition_counts_as_recovery() {
         let offline = Status::RefreshFailed {
             message: "网络错误".to_owned(),
+            kind: crate::status::RefreshFailure::Retryable,
         };
         let expired = Status::Expired {
             url: "http://127.0.0.1:8096".to_owned(),
@@ -10470,6 +10582,7 @@ mod tests {
             &queue,
             UiMessage::Status(Status::RefreshFailed {
                 message: "第一次".to_owned(),
+                kind: crate::status::RefreshFailure::Retryable,
             }),
         );
         enqueue(
@@ -11123,7 +11236,10 @@ mod tests {
         shell.refresh_in_flight.set(true);
         super::enqueue(
             &shell.channel.queue,
-            super::UiMessage::RefreshFinished { debug: true },
+            super::UiMessage::RefreshFinished {
+                debug: true,
+                refresh_epoch: 0,
+            },
         );
         super::channel_drain(&shell.channel);
         assert!(
@@ -11158,6 +11274,338 @@ mod tests {
                 .as_str()
                 .is_some_and(|error| error.contains("刷新")),
             "{reply}"
+        );
+    }
+
+    /// 一个挂着 wiremock provider 的 Shell：起点是「刷新失败」，横幅上有「重试」。
+    ///
+    /// 「重试」走真实的 [`super::Shell::retry_refresh`]（= 横幅按钮的回调体，与
+    /// `refresh_forced` 同一条路径），不是造一条 `Refreshed` 消息假装刷新过。
+    fn retry_shell(
+        dir: &tempfile::TempDir,
+        mock_uri: &str,
+        runtime: &tokio::runtime::Runtime,
+    ) -> (Rc<super::Shell>, Arc<crate::local::Local>) {
+        use nova_provider::{Flavor, Provider, ProviderConfig, RetryPolicy};
+        use nova_secrets::{CredentialStore, MemoryStore, SecretString};
+
+        init_test_backend();
+        {
+            let db = nova_storage::Database::open(dir.path().join("nova.db")).expect("建库");
+            db.upsert_server(&server_info(), 1).expect("写服务器");
+        }
+        let env = crate::env::Env {
+            data_dir: dir.path().to_path_buf(),
+            credentials: crate::env::CredentialMode::Memory,
+        };
+        let mut local = crate::local::Local::open_with(&env, None).expect("打开本地状态");
+        // provider 与 `Local` 共用同一份凭证存储（令牌在内存里，不碰真的密钥环）。
+        let store: Arc<dyn CredentialStore> = {
+            let store = MemoryStore::new();
+            store
+                .set(
+                    "emby/srv-a/token",
+                    &SecretString::new("token-retry".to_owned()),
+                )
+                .expect("写令牌");
+            Arc::new(store)
+        };
+        let provider = Provider::new(
+            Flavor::Emby,
+            ProviderConfig::new(ServerId::new("srv-a"), mock_uri).with_user_id("user-retry"),
+            Arc::clone(&store),
+        )
+        .expect("wiremock 地址合法")
+        // 数请求次数时不能让重试把一次失败变成两次。
+        .with_retry_policy(RetryPolicy::none());
+        local.credentials = store;
+        *local.provider.lock().expect("provider 锁") = Some(Arc::new(provider));
+        let failed = Status::RefreshFailed {
+            message: "网络错误：连接超时".to_owned(),
+            kind: crate::status::RefreshFailure::Retryable,
+        };
+        local.set_status(failed.clone());
+        let local = Arc::new(local);
+
+        let app = Rc::new(App::new_with(AppWindow::new().expect("窗口")));
+        app.ui()
+            .window()
+            .set_size(slint::LogicalSize::new(1280.0, 800.0));
+        app.set_home(&local.home(None).expect("首页"));
+        app.set_banner(failed.banner_data());
+        app.ui().show().expect("显示窗口");
+        i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(300));
+        let shell = Rc::new(super::Shell::for_test(
+            Rc::clone(&app),
+            Arc::clone(&local),
+            runtime.handle().clone(),
+        ));
+        // 界面消息的落地要靠线程本地的 `SHELL`（`apply_message` 从它取回 Shell）。
+        super::SHELL.with(|slot| *slot.borrow_mut() = Some(Rc::clone(&shell)));
+        (shell, local)
+    }
+
+    /// wiremock 上挂一条 `/Users/{user}/Views`：`status` 决定这次刷新成功还是失败。
+    ///
+    /// 空库列表就够了：重试走的是整库刷新（`Scope::Full`），但没有任何库要翻页，
+    /// 「继续观看」那一端点的 404 在 `sync_resume_order` 里吞掉，成功路径仍然成立。
+    fn mount_views(runtime: &tokio::runtime::Runtime, server: &wiremock::MockServer, status: u16) {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        let template = if status == 200 {
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "Items": [],
+                "TotalRecordCount": 0,
+            }))
+        } else {
+            ResponseTemplate::new(status)
+        };
+        runtime.block_on(async {
+            Mock::given(method("GET"))
+                .and(path("/Users/user-retry/Views"))
+                .respond_with(template)
+                .mount(server)
+                .await;
+        });
+    }
+
+    /// 「重试」进行中的横幅文案（点下去之后立刻可读，不等任何后台任务）。
+    fn retry_banner_text(shell: &Rc<super::Shell>) -> String {
+        let view = shell.debug_execute(crate::debug::Command::View);
+        view["banner"]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned()
+    }
+
+    /// 复审 R9-B 💡：点「重试」后横幅立刻变成「正在重新连接…」，动作按钮消失
+    /// （再点 / 键盘 Enter 都没有触发点），刷新成功后横幅收起。
+    ///
+    /// 修复前：点「重试」后横幅一动不到，一直显示失败文案 +「重试」，直到 10–17 秒
+    /// 后整库刷新结束才变 Connected。
+    #[test]
+    fn retrying_shows_reconnecting_and_hides_the_banner_when_it_succeeds() {
+        let runtime = multi_thread_runtime();
+        let mock = runtime.block_on(wiremock::MockServer::start());
+        mount_views(&runtime, &mock, 200);
+        let dir = tempfile::tempdir().expect("临时目录");
+        let (shell, local) = retry_shell(&dir, &mock.uri(), &runtime);
+
+        // 前提：起点横幅是失败文案 +「重试」。
+        let before = shell.debug_execute(crate::debug::Command::View);
+        assert_eq!(
+            before["banner"]["visible"],
+            serde_json::json!(true),
+            "{before}"
+        );
+        assert_eq!(
+            before["banner"]["action"],
+            serde_json::json!("重试"),
+            "{before}"
+        );
+        assert_eq!(before["refreshing"], serde_json::json!(false), "{before}");
+
+        shell.retry_refresh();
+
+        // 点下去立刻可见：文案换了、按钮没了、状态还是失败但标记为“重试在飞”。
+        let during = shell.debug_execute(crate::debug::Command::View);
+        assert_eq!(during["retrying"], serde_json::json!(true), "{during}");
+        assert_eq!(during["refreshing"], serde_json::json!(true), "{during}");
+        assert!(
+            during["banner"]["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("正在重新连接")),
+            "重试期间横幅要说明正在重连：{during}"
+        );
+        assert_eq!(
+            during["banner"]["action"],
+            serde_json::json!(""),
+            "重试期间不能再点一次：{during}"
+        );
+
+        // 刷新成功 → 横幅收起、两个标志都回 false。
+        drain_until(&shell, "这次重试结束", || {
+            !shell.refresh_in_flight.get()
+        });
+        let after = shell.debug_execute(crate::debug::Command::View);
+        assert_eq!(after["refreshing"], serde_json::json!(false), "{after}");
+        assert_eq!(after["retrying"], serde_json::json!(false), "{after}");
+        assert_eq!(
+            after["banner"]["visible"],
+            serde_json::json!(false),
+            "成功之后横幅要收起：{after}"
+        );
+        assert!(
+            local.status().is_connected(),
+            "成功之后状态是已连接：{:?}",
+            local.status()
+        );
+        let views = runtime.block_on(async { mock.received_requests().await.unwrap_or_default() });
+        assert_eq!(
+            views
+                .iter()
+                .filter(|request| request.url.path() == "/Users/user-retry/Views")
+                .count(),
+            1,
+            "一次重试只发一次库列表请求"
+        );
+    }
+
+    /// 刷新失败 → 横幅恢复失败文案和「重试」按钮（用户不用再猜该做什么）。
+    #[test]
+    fn a_failed_retry_restores_the_failure_banner_and_the_retry_button() {
+        let runtime = multi_thread_runtime();
+        let mock = runtime.block_on(wiremock::MockServer::start());
+        mount_views(&runtime, &mock, 500);
+        let dir = tempfile::tempdir().expect("临时目录");
+        let (shell, _local) = retry_shell(&dir, &mock.uri(), &runtime);
+
+        shell.retry_refresh();
+        assert!(retry_banner_text(&shell).contains("正在重新连接"));
+
+        drain_until(&shell, "这次重试结束", || {
+            !shell.refresh_in_flight.get()
+        });
+        let after = shell.debug_execute(crate::debug::Command::View);
+        assert_eq!(after["refreshing"], serde_json::json!(false), "{after}");
+        assert_eq!(after["retrying"], serde_json::json!(false), "{after}");
+        assert_eq!(
+            after["banner"]["visible"],
+            serde_json::json!(true),
+            "{after}"
+        );
+        assert_eq!(
+            after["banner"]["action"],
+            serde_json::json!("重试"),
+            "失败之后要能再点一次：{after}"
+        );
+        assert!(
+            after["banner"]["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("无法刷新服务器数据")),
+            "失败文案要回来：{after}"
+        );
+    }
+
+    /// 重试进行中再点一次（或键盘 Enter 落到同一个回调上）不会发起第二次刷新：
+    /// wiremock 只收到一次库列表请求。修复前没有这个守卫，每次点击都再发一轮。
+    #[test]
+    fn retrying_twice_only_refreshes_once() {
+        let runtime = multi_thread_runtime();
+        let mock = runtime.block_on(wiremock::MockServer::start());
+        mount_views(&runtime, &mock, 200);
+        let dir = tempfile::tempdir().expect("临时目录");
+        let (shell, _local) = retry_shell(&dir, &mock.uri(), &runtime);
+
+        shell.retry_refresh();
+        // 第一次重试还在飞：第二次（以及键盘 Enter 的同一条回调）必须无效。
+        shell.retry_refresh();
+        shell.retry_refresh();
+
+        drain_until(&shell, "这次重试结束", || {
+            !shell.refresh_in_flight.get()
+        });
+        let views = runtime.block_on(async { mock.received_requests().await.unwrap_or_default() });
+        assert_eq!(
+            views
+                .iter()
+                .filter(|request| request.url.path() == "/Users/user-retry/Views")
+                .count(),
+            1,
+            "重试进行中再点不会发第二次请求"
+        );
+        assert_eq!(shell.refresh_epoch.get(), 1, "只应该发起一次刷新");
+    }
+
+    /// 代次守卫：旧那次刷新的结果晚到，不能把已经成功（横幅已收起）的界面刷回
+    /// 失败态。
+    ///
+    /// 服务器代次管不了这种情况（同一台服务器上两次刷新重叠）；修复前
+    /// `apply_refresh` 只比服务器代次，于是旧结果里带着的 `RefreshFailed` 会把横幅
+    /// 重新点亮成失败 +「重试」，用户看到「刚成功又失败了」。
+    #[test]
+    fn a_stale_refresh_result_cannot_bring_the_failure_banner_back() {
+        init_test_backend();
+        let dir = tempfile::tempdir().expect("临时目录");
+        let (shell, local) = debug_shell(&dir);
+        super::SHELL.with(|slot| *slot.borrow_mut() = Some(Rc::clone(&shell)));
+        shell.apply_status(Status::Connected {
+            server: "测试".to_owned(),
+            base_url: "http://127.0.0.1:8096".to_owned(),
+        });
+        assert_eq!(
+            shell.debug_execute(crate::debug::Command::View)["banner"]["visible"],
+            serde_json::json!(false),
+            "前提：已连接时没有横幅"
+        );
+
+        // 已经有更新的一次刷新（代次 2）；下面这条是旧那次（代次 1）的失败结果。
+        shell.refresh_epoch.set(2);
+        super::enqueue(
+            &shell.channel.queue,
+            super::UiMessage::Refreshed(Box::new(super::Refreshed {
+                status: Status::RefreshFailed {
+                    message: "网络错误：连接超时".to_owned(),
+                    kind: crate::status::RefreshFailure::Retryable,
+                },
+                home: super::HomeView::default(),
+                library: None,
+                server_generation: local.server_generation(),
+                debug_elapsed_ms: None,
+                refresh_epoch: 1,
+            })),
+        );
+        super::channel_drain(&shell.channel);
+
+        let after = shell.debug_execute(crate::debug::Command::View);
+        assert_eq!(
+            after["banner"]["visible"],
+            serde_json::json!(false),
+            "旧结果不能把横幅刷回失败态：{after}"
+        );
+        assert!(
+            shell.state.borrow().status.is_connected(),
+            "状态仍然是已连接：{:?}",
+            shell.state.borrow().status
+        );
+    }
+
+    /// 证书失败（`ProviderError::Tls`）重试无用：横幅只有文案，没有「重试」按钮。
+    #[test]
+    fn a_tls_failure_has_no_retry_button() {
+        init_test_backend();
+        let dir = tempfile::tempdir().expect("临时目录");
+        let (shell, _local) = debug_shell(&dir);
+        super::SHELL.with(|slot| *slot.borrow_mut() = Some(Rc::clone(&shell)));
+
+        shell.apply_status(Status::RefreshFailed {
+            message: "TLS 证书校验失败：证书不受信任（自签名或证书链不完整）".to_owned(),
+            kind: crate::status::RefreshFailure::Tls,
+        });
+        let tls = shell.debug_execute(crate::debug::Command::View);
+        assert_eq!(tls["banner"]["visible"], serde_json::json!(true), "{tls}");
+        assert_eq!(
+            tls["banner"]["action"],
+            serde_json::json!(""),
+            "证书失败不该给「重试」：{tls}"
+        );
+        assert!(
+            tls["banner"]["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("信任") && text.contains("证书")),
+            "证书失败要说该做什么：{tls}"
+        );
+
+        // 对照：普通网络失败仍然有「重试」。
+        shell.apply_status(Status::RefreshFailed {
+            message: "网络错误：连接超时".to_owned(),
+            kind: crate::status::RefreshFailure::Retryable,
+        });
+        let network = shell.debug_execute(crate::debug::Command::View);
+        assert_eq!(
+            network["banner"]["action"],
+            serde_json::json!("重试"),
+            "{network}"
         );
     }
 

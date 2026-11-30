@@ -384,6 +384,26 @@ const KNOWN_DEAD: &[(&str, &str, &str)] = &[
   就是"回调空实现"，它应该被修掉，而不是写进白名单。
 - 真机上的完整清单用 `--debug-socket` 的 `sweep` / `dead` 命令拿（见 `docs/debugging.md`）。
 
+## 横幅上的「重试」：刷新进行中与证书失败
+
+「重试」是**界面层**的状态，不进 `nova_app::status::Status`：`Shell::retrying` 管横幅文案，
+`Shell::refresh_in_flight` 管重入，`Shell::refresh_epoch` 管“旧结果不许盖新结果”。对应的
+回归测试都在 `crates/nova-app/src/ui.rs` 的 `tests` 里，用真实的 `retry_refresh` + wiremock
+（不是造一条 `Refreshed` 消息）：
+
+| 用例 | 钉住什么 |
+|---|---|
+| `retrying_shows_reconnecting_and_hides_the_banner_when_it_succeeds` | 点下去**立刻**（不等后台任务）`banner.text` 含「正在重新连接」、`banner.action` 为空、`refreshing`/`retrying` 为真；刷新成功后横幅收起（`banner.visible:false`）、两个标志回 false |
+| `a_failed_retry_restores_the_failure_banner_and_the_retry_button` | 服务端 500 → 横幅回到「无法刷新服务器数据」且 `banner.action` 又是「重试」，用户不用再猜该做什么 |
+| `retrying_twice_only_refreshes_once` | 连点三次（键盘 Enter 落在同一个回调上）只发一次 `/Views` 请求：`refresh_in_flight` 挡住重入，`refresh_epoch` 只 +1 |
+| `a_stale_refresh_result_cannot_bring_the_failure_banner_back` | 旧代次的 `Refreshed`（失败）晚到，不能把已经成功、横幅已收起的界面刷回失败态 |
+| `a_tls_failure_has_no_retry_button`（+ `status.rs` 的同名单元测试、`refresh.rs` 的 `a_tls_failure_is_tagged_…`） | `ProviderError::Tls` → `RefreshFailed { kind: Tls }` → 横幅没有「重试」，文案说“信任证书 / 换地址”；普通网络失败仍有「重试」 |
+
+这几条都**在修复前必红**（重试不换横幅 → 文案断言失败；没有重入守卫 → 请求数 3≠1；
+没有代次守卫 → 横幅被刷回失败态；`Tls` 不分家 → 动作标签仍是非空的「重试」）。改横幅 /
+刷新入口时先跑它们。真机上后台自动刷新**不显示任何东西**（静默同步）：`view.refreshing:true`
+而 `view.banner.visible:false` 就是正常状态。
+
 ## 真机测试用真实数据
 
 真机（Wayland 窗口 + 调试通道）验证一律用真实数据目录 `NOVA_DATA_DIR=$HOME/.local/share/nova`
