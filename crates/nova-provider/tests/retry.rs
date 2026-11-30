@@ -325,6 +325,48 @@ async fn five_xx_with_a_message_still_keeps_the_status_for_retry_classification(
     assert!(error.is_transient(), "503 对上层是暂时的");
 }
 
+/// 526（Cloudflare 的 SSL 握手失败，Jellyfin 挂在反代后面时很常见）是“服务端 / 反代
+/// 暂时不行”，**不是**登录问题：`PlaybackInfo` 的 526 必须原样保留状态码、算作可重试，
+/// 并且不能动登录状态（`AuthState` 仍是 `Authorized`、令牌不被清掉）。
+#[tokio::test]
+async fn a_526_from_playback_info_is_a_retryable_http_error_and_keeps_the_session() {
+    let server = MockServer::start().await;
+    let (provider, store) = build(&server, RetryPolicy::none());
+    common::mount_login(&server, Flavor::Jellyfin).await;
+    provider
+        .authenticate("tester", &SecretString::new("correct horse"))
+        .await
+        .expect("登录应当成功");
+
+    Mock::given(method("GET"))
+        .and(path(format!("/Items/{ITEM_ID}/PlaybackInfo")))
+        .respond_with(ResponseTemplate::new(526))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let error = provider
+        .sources(&ItemId::new(ITEM_ID))
+        .await
+        .expect_err("526 应当失败");
+    assert!(
+        matches!(error, ProviderError::Http { status: 526 }),
+        "526 必须原样保留给上层分类：{error:?}"
+    );
+    assert!(error.is_transient(), "526 对上层是暂时的，可以重试");
+    assert!(
+        provider.server_info().auth.is_authorized(),
+        "526 不是认证失败，登录状态不能变"
+    );
+    assert!(
+        store
+            .get("jellyfin/srv-1/token")
+            .expect("内存存储不会失败")
+            .is_some(),
+        "526 不能清掉令牌"
+    );
+}
+
 #[tokio::test]
 async fn undecodable_body_is_reported_as_decode_error() {
     let server = MockServer::start().await;

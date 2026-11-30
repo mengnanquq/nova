@@ -20,13 +20,15 @@ mod codes {
 
 /// 把 mpv 的 `MPV_END_FILE` 错误码分类。
 ///
-/// 规则（与任务书一致，另加一条 401/403 → `Auth` 的细化）：
+/// `log_tail` 的行格式是 `[level] prefix: text`（见 `worker::log_tail_line` 的写入处）：
+/// prefix 用来区分一行来自哪个 mpv 模块，**只有流 / 网络后端的状态码才算数**。
 ///
 /// | 条件 | 结果 |
 /// |---|---|
 /// | `NOT_IMPLEMENTED` / `UNSUPPORTED` / `UNKNOWN_FORMAT` / `NOTHING_TO_PLAY` | `Unsupported` |
-/// | `LOADING_FAILED` + 日志里有 401/403 | `Auth` |
-/// | `LOADING_FAILED` + 日志里有其他 4xx | `NotFound` |
+/// | `LOADING_FAILED` + 流后端日志里有 401/403 | `Auth` |
+/// | `LOADING_FAILED` + 流后端日志里有 429 或 5xx | `Network`（`is_retryable`） |
+/// | `LOADING_FAILED` + 流后端日志里有其他 4xx | `NotFound` |
 /// | `LOADING_FAILED` + URL 是 http(s) | `Network` |
 /// | 日志里有解码失败字样 | `Decode` |
 /// | 其余（含 VO 初始化失败） | `Engine("…")`，**不含 URL** |
@@ -40,7 +42,12 @@ pub(crate) fn classify(code: i32, is_network_url: bool, log_tail: &[String]) -> 
     }
     if code == codes::LOADING_FAILED {
         match http_status(log_tail) {
+            // 429 是服务端限流 / 过载：过一会儿再试就好了，绝不提示重新登录。
+            Some(429) => return PlaybackError::Network,
             Some(401 | 403) => return PlaybackError::Auth,
+            // 5xx 是服务端自己出错（526 = Cloudflare 的 SSL 握手失败，Jellyfin
+            // 挂在反代后面时很常见）：可重试的网络类，同样不是登录问题。
+            Some(500..=599) => return PlaybackError::Network,
             Some(400..=499) => return PlaybackError::NotFound,
             _ => {}
         }
@@ -61,25 +68,87 @@ pub(crate) fn classify(code: i32, is_network_url: bool, log_tail: &[String]) -> 
     ))
 }
 
-/// 日志尾部的 HTTP 状态码（mpv/ffmpeg 会打 `HTTP error 404 Not Found`）。
+/// 真正去拿流的那几个 mpv 模块 prefix（本机 mpv 0.42 实测，见下）。
+///
+/// 实测来源（`--msg-level=all=v`，对一个回 526 的直链）：
+///
+/// ```text
+/// [error] curl: HTTP error 526
+/// [error] stream: Failed to open http://…/videos/1/stream.
+/// [v] stream_callback: Opening http://…/videos/1/stream
+/// ```
+///
+/// 本地文件打开失败是 `[error] file: Cannot open file …`；HLS / 解复用 / 解码一侧
+/// 是 `lavf` / `demux` / `cache` / `ffmpeg`（`ffmpeg/video` 这类子前缀按第一段算）。
+///
+/// **`ytdl_hook` 不在表里**：它的 `HTTP Error 403: Forbidden` 是 yt-dlp 子进程的输出，
+/// 描述的是 yt-dlp 那一路请求，不是 mpv 真正拿流的那次请求，混进来会把 curl 的 526
+/// 覆盖成 403 → `Auth`（「登录状态已失效」）。我们本来就不需要 yt-dlp（`ytdl=no`）。
+const STREAM_PREFIXES: &[&str] = &[
+    "curl",
+    "stream",
+    "stream_callback",
+    "file",
+    "lavf",
+    "demux",
+    "cache",
+    "ffmpeg",
+];
+
+/// 日志尾部的 HTTP 状态码。
+///
+/// 只看流后端的行（[`STREAM_PREFIXES`]），且只认紧跟在 `HTTP error ` 后面的数字
+/// （mpv 0.42 的 `curl` 就是这么打的：`HTTP error 526`）。不扫整行：同一行里的
+/// 大小、端口、字节数之类同样是三位数字，扫全行会把它们当成状态码。
 pub(crate) fn http_status(log_tail: &[String]) -> Option<u16> {
     for line in log_tail.iter().rev() {
-        let lower = line.to_ascii_lowercase();
-        if !lower.contains("http") {
+        let Some((prefix, text)) = split_log_line(line) else {
+            continue;
+        };
+        if !is_stream_prefix(prefix) {
             continue;
         }
-        for token in lower.split(|c: char| !c.is_ascii_digit()) {
-            if token.len() != 3 {
-                continue;
-            }
-            if let Ok(status) = token.parse::<u16>() {
-                if (400..600).contains(&status) {
-                    return Some(status);
-                }
-            }
+        if let Some(status) = status_after_http_error(text) {
+            return Some(status);
         }
     }
     None
+}
+
+/// 拆出 `log_tail` 的一行：`[level] prefix: text`。
+///
+/// 解析不出来（比如旧格式、或者手工塞进来的裸字符串）就当没有状态码：宁可少分类，
+/// 也不能把无来源的数字当成 HTTP 状态。
+fn split_log_line(line: &str) -> Option<(&str, &str)> {
+    let rest = line.strip_prefix('[')?;
+    let (level, rest) = rest.split_once("] ")?;
+    if level.is_empty() {
+        return None;
+    }
+    rest.split_once(": ")
+}
+
+/// 这个 prefix 是否属于流 / 网络后端（`ffmpeg/video` 这类子前缀按第一段算）。
+fn is_stream_prefix(prefix: &str) -> bool {
+    let head = prefix.split('/').next().unwrap_or(prefix);
+    STREAM_PREFIXES.contains(&head)
+}
+
+/// 只取紧跟在 `HTTP error ` 后面的三位状态码，且必须是 4xx / 5xx。
+fn status_after_http_error(text: &str) -> Option<u16> {
+    const MARKER: &str = "http error ";
+    let lower = text.to_ascii_lowercase();
+    let start = lower.find(MARKER)? + MARKER.len();
+    let digits: String = text
+        .get(start..)?
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    if digits.len() != 3 {
+        return None;
+    }
+    let status = digits.parse::<u16>().ok()?;
+    (400..600).contains(&status).then_some(status)
 }
 
 fn mentions_decode(log_tail: &[String]) -> bool {
@@ -115,27 +184,86 @@ mod tests {
 
     #[test]
     fn loading_failed_is_classified_by_log_and_scheme() {
-        // 4xx 日志 → NotFound / Auth
+        // 4xx 日志 → NotFound / Auth（流后端的 prefix + `HTTP error`）
         assert_eq!(
-            classify(-13, true, &lines(&["[ffmpeg] HTTP error 404 Not Found"])),
+            classify(-13, true, &lines(&["[error] curl: HTTP error 404"])),
             PlaybackError::NotFound
         );
         assert_eq!(
-            classify(-13, true, &lines(&["[ffmpeg] HTTP error 401 Unauthorized"])),
+            classify(-13, true, &lines(&["[error] curl: HTTP error 401"])),
             PlaybackError::Auth
         );
         assert_eq!(
-            classify(-13, true, &lines(&["[ffmpeg] HTTP error 403 Forbidden"])),
+            classify(-13, true, &lines(&["[error] curl: HTTP error 403"])),
             PlaybackError::Auth
         );
         // 没有状态码但是网络地址 → Network
         assert_eq!(
-            classify(-13, true, &lines(&["Failed to open /videos/1/stream"])),
+            classify(
+                -13,
+                true,
+                &lines(&["[error] stream: Failed to open /videos/1/stream"])
+            ),
             PlaybackError::Network
         );
         // 本地文件加载失败不是网络问题
         assert!(matches!(
-            classify(-13, false, &lines(&["Failed to open file"])),
+            classify(-13, false, &lines(&["[error] file: Cannot open file"])),
+            PlaybackError::Engine(_)
+        ));
+    }
+
+    /// 真实 mpv 0.42 的日志尾部（526 直链，`--msg-level=all=v`）：curl 报 526，
+    /// 随后内置的 ytdl_hook 会把 yt-dlp 子进程的 `HTTP Error 403: Forbidden`
+    /// 原样打进日志。
+    ///
+    /// 修复前的实现扫**所有**含 http 的行、取最后一个 4xx/5xx：403 把 526 盖掉，
+    /// 分类变成 `Auth`，界面上就是「登录状态已失效，请重新登录服务器」。
+    #[test]
+    fn ytdl_forbidden_does_not_mask_the_curl_status() {
+        let log = lines(&[
+            "[v] stream_callback: Opening http://192.168.1.9:8096/videos/1/stream?api_key=SECRET",
+            "[error] curl: HTTP error 526",
+            "[error] stream: Failed to open http://192.168.1.9:8096/videos/1/stream",
+            "[v] cplayer: Running hook: ytdl_hook/on_load_fail",
+            "[error] ytdl_hook: ERROR: [generic] stream: Unable to download webpage: HTTP Error 403: Forbidden (caused by <HTTPError 403: Forbidden>)",
+            "[error] ytdl_hook: youtube-dl failed: unexpected error occurred",
+        ]);
+        assert_eq!(http_status(&log), Some(526), "只能认流后端的 526");
+        assert_eq!(
+            classify(-13, true, &log),
+            PlaybackError::Network,
+            "5xx 可重试，绝不提示重新登录"
+        );
+    }
+
+    /// 5xx（含 Cloudflare 的 526）与 429 都是「服务器暂时不行」：`Network`，可重试。
+    #[test]
+    fn server_side_and_rate_limit_errors_are_retryable_network_errors() {
+        for status in [500, 502, 503, 526, 599, 429] {
+            let log = lines(&[&format!("[error] curl: HTTP error {status}")]);
+            let error = classify(-13, true, &log);
+            assert_eq!(error, PlaybackError::Network, "{status} 应为 Network");
+            assert!(error.is_retryable(), "{status} 必须可重试");
+        }
+        // 其他 4xx 的分类保持现行不变。
+        assert_eq!(
+            classify(-13, true, &lines(&["[error] curl: HTTP error 400"])),
+            PlaybackError::NotFound
+        );
+    }
+
+    /// 只有 ytdl_hook 的行、没有任何流后端行时，不能被判成 `Auth`。
+    #[test]
+    fn ytdl_only_lines_never_become_auth() {
+        let log = lines(&[
+            "[error] ytdl_hook: ERROR: [generic] stream: HTTP Error 403: Forbidden",
+            "[error] ytdl_hook: youtube-dl failed: unexpected error occurred",
+        ]);
+        assert_eq!(http_status(&log), None, "ytdl_hook 不是流后端");
+        assert_eq!(classify(-13, true, &log), PlaybackError::Network);
+        assert!(matches!(
+            classify(-13, false, &log),
             PlaybackError::Engine(_)
         ));
     }
@@ -160,13 +288,43 @@ mod tests {
         assert!(!text.contains("api_key"), "{text}");
     }
 
+    /// 状态码必须来自流后端的行，且只取 `HTTP error ` 后面那个数字。
     #[test]
-    fn http_status_picks_the_last_status_in_the_tail() {
+    fn http_status_only_reads_stream_lines_and_the_number_after_the_marker() {
         assert_eq!(
-            http_status(&lines(&["HTTP error 500 boom", "HTTP error 404 Not Found"])),
+            http_status(&lines(&[
+                "[error] curl: HTTP error 500 boom",
+                "[error] curl: HTTP error 404 Not Found",
+            ])),
             Some(404)
         );
+        // 同一行里别的三位数字（大小 / 端口 / 字节数）不是状态码。
+        assert_eq!(
+            http_status(&lines(&["[warn] curl: HTTP error 403 size=526"])),
+            Some(403)
+        );
+        assert_eq!(
+            http_status(&lines(&["[v] curl: read 526 bytes, no error"])),
+            None
+        );
+        // 非流后端 / 不带 prefix 的行一律不算。
+        assert_eq!(
+            http_status(&lines(&["[error] cplayer: HTTP error 403"])),
+            None
+        );
+        assert_eq!(
+            http_status(&lines(&["[ffmpeg] HTTP error 403 Forbidden"])),
+            None
+        );
         assert_eq!(http_status(&lines(&["nothing here"])), None);
-        assert_eq!(http_status(&lines(&["HTTP error 200 OK"])), None);
+        assert_eq!(
+            http_status(&lines(&["[error] curl: HTTP error 200 OK"])),
+            None
+        );
+        // `ffmpeg/video` 这类子前缀算 ffmpeg。
+        assert_eq!(
+            http_status(&lines(&["[error] ffmpeg/demuxer: HTTP error 403"])),
+            Some(403)
+        );
     }
 }

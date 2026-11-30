@@ -89,6 +89,23 @@ GL 上下文用 `libEGL` 的 surfaceless 平台建，音轨固定 `ao=null`（**
 钉住“不误报”那半边：片尾前 1 秒暂停、片尾后拖回中段都不许报 `Ended`，而拖到 100%
 与真的播到片尾仍然要报。
 
+## 播放失败的错误分类（`err-526`）
+
+状态码分类的回归全部是单测 / wiremock，不需要真机（真实 mpv 0.42 的 prefix 是实测的，
+写在 `nova-playback-mpv/src/error.rs` 的 `STREAM_PREFIXES` 注释里）：
+
+| 用例 | 钉住什么 |
+|---|---|
+| `nova-playback-mpv` `error::tests::ytdl_forbidden_does_not_mask_the_curl_status` | 真实日志尾部（curl 526 + ytdl_hook 的 403）→ `http_status` 是 526、分类 `Network`（修复前是 403 → `Auth`） |
+| `error::tests::server_side_and_rate_limit_errors_are_retryable_network_errors` | 429 / 500 / 502 / 503 / 526 / 599 → `Network` 且 `is_retryable`；其他 4xx 仍是 `NotFound` |
+| `error::tests::ytdl_only_lines_never_become_auth` | 只有 ytdl_hook 行时不当成流后端，绝不判 `Auth` |
+| `error::tests::http_status_only_reads_stream_lines_and_the_number_after_the_marker` | 只看流后端 prefix、只取 `HTTP error ` 后面的三位数（同行里的大小 / 字节数不算） |
+| `options::tests::ytdl_hook_is_disabled_for_direct_urls` | `ytdl=no` 在默认选项里（外挂字幕的 `sub-auto` 不受影响） |
+| `worker::tests::log_tail_lines_carry_their_prefix_and_stay_redacted` | `log_tail` 行是 `[level] prefix: text` 且已脱敏 |
+| `nova-provider` `retry.rs::a_526_from_playback_info_is_a_retryable_http_error_and_keeps_the_session` | wiremock：`PlaybackInfo` 回 526 → `ProviderError::Http{526}`、`is_transient`、令牌与 `AuthState` 不变 |
+| `nova-app` `player::tests::a_526_from_the_stream_keeps_the_session_authorized` | 起播取直链 526 → 文案「服务器不可达」且不含「登录」，`AuthState` 仍是 `Authorized` |
+| `player::tests::server_side_errors_never_ask_the_user_to_log_in_again` | 5xx / 429 的播放页文案不说「登录」；只有 `Unauthorized`（401）说重新登录 |
+
 ## 元数据补全真机用例（`nova-scrape/tests/{live,tmdb_live}.rs`）
 
 两个文件都是 `#[ignore]`，默认不跑；离线行为全部由 `nova-scrape/tests/scrape.rs`

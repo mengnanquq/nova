@@ -96,6 +96,13 @@ dither-depth=auto
 audio=yes                     # 测试用 ao=null
 ```
 
+嵌入库还固定 `config=no` / `load-scripts=no`（不读用户配置、不跑脚本），并加
+`ytdl=no`：`load-scripts` 管不到内置的 ytdl_hook（它由 `--ytdl` 控制），而直链不需要
+yt-dlp。开着它时 yt-dlp 会再请求一次播放直链，并把子进程的 `HTTP Error 403` 写进
+mpv 日志，盖掉 curl 拿到的真实状态码（526 → 误报「登录状态已失效」；mpv 0.42 实测，
+见 `crates/nova-playback-mpv/src/error.rs` 的 `STREAM_PREFIXES`）。不影响外挂字幕：
+`sub-auto=exact` 走 mpv 自己的字幕加载。
+
 render API 参数：`ADVANCED_CONTROL=1`（渲染线程不等待 core）、`BLOCK_FOR_TARGET_TIME=1`（A/V 同步）、
 Linux 额外传 `DRM_DISPLAY_V2{render_fd}`。
 

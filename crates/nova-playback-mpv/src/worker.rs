@@ -822,12 +822,11 @@ impl Worker {
             MpvEvent::EndFile { reason, error } => self.on_end_file(reason, error),
             MpvEvent::PropertyChange { id, value } => self.on_property(id, value),
             MpvEvent::Log(line) => {
-                let text = format!("[{}] {}", line.level, line.text);
+                let text = log_tail_line(&line);
                 if self.log_tail.len() >= LOG_TAIL_LIMIT {
                     self.log_tail.pop_front();
                 }
-                // 日志里可能有播放直链（含令牌）：进缓冲区前先脱敏。
-                self.log_tail.push_back(redact_secrets(&text));
+                self.log_tail.push_back(text);
                 // 原始日志同样脱敏，级别按 mpv 自己的级别映射（见 [`log_mpv_line`]）。
                 log_mpv_line(&mut self.log_limiter, &line);
             }
@@ -1311,6 +1310,15 @@ fn log_level_for(level: &str) -> tracing::Level {
     }
 }
 
+/// 组装 `log_tail` 的一行：`[level] prefix: text`（并脱敏：里面可能有直链 / 令牌）。
+///
+/// prefix 标明这一行来自哪个 mpv 模块（`curl` / `stream` / `ffmpeg` / `ytdl_hook` …）：
+/// 错误分类（`error::http_status`）靠它区分“真正拿流的那次请求”与别的模块，只写
+/// `[level] text` 时两者分不开，ytdl_hook 的 403 就会盖掉 curl 的 526（体检 err-526）。
+fn log_tail_line(line: &crate::ffi::LogLine) -> String {
+    redact_secrets(&format!("[{}] {}: {}", line.level, line.prefix, line.text))
+}
+
 /// 把一条 mpv 日志按它自己的级别写出去（文本先脱敏：里面可能有直链 / 令牌）。
 ///
 /// `error` / `warn` 两级要过 [`LogLimiter`]：同一次解码失败（TrueHD / DTS 的
@@ -1624,6 +1632,30 @@ mod tests {
             "片尾位置要留着：位置守卫靠它区分“拖回中段”与“拖到 100%”"
         );
         assert!(!ended.reported, "“已报过片尾”仍要清零");
+    }
+
+    /// `log_tail` 的行必须带 mpv 的 prefix：错误分类靠它区分“真正拿流的请求”
+    /// （`curl`）与别的模块（`ytdl_hook` 的 403 不能盖掉 curl 的 526）。
+    /// 同一步里保留脱敏（直链 / 令牌不进缓冲区）。
+    #[test]
+    fn log_tail_lines_carry_their_prefix_and_stay_redacted() {
+        let line = crate::ffi::LogLine {
+            prefix: "curl".to_owned(),
+            level: "error".to_owned(),
+            text: "HTTP error 526".to_owned(),
+        };
+        assert_eq!(log_tail_line(&line), "[error] curl: HTTP error 526");
+
+        let leaky = crate::ffi::LogLine {
+            prefix: "stream".to_owned(),
+            level: "error".to_owned(),
+            text: "Failed to open http://192.168.1.9:8096/videos/1/stream?api_key=SECRET"
+                .to_owned(),
+        };
+        let text = log_tail_line(&leaky);
+        assert!(text.starts_with("[error] stream: Failed to open"), "{text}");
+        assert!(!text.contains("SECRET"), "{text}");
+        assert!(!text.contains("192.168"), "{text}");
     }
 
     /// 复审 🟡4：同一个 prefix 的 mpv `error` / `warn` 原文要限流。

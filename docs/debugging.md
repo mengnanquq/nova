@@ -564,6 +564,12 @@ mpv 自己的日志按**它自己的级别**落地（`worker::log_level_for`）�
 “已抑制 n 条”。TrueHD / DTS 那类不产生 `end-file` 的解码错误也走这条路：被抑制的原文
 把 `NOVA_LOG` 调到 `debug` 就能看到，`end-file` 的 `log_tail` 不受限流影响。
 
+`end-file` 的 `log_tail` 每行是 `[level] prefix: text`（`worker::log_tail_line`，已脱敏）：
+prefix 是 mpv 模块名（`curl` / `stream` / `ffmpeg` / `ytdl_hook` …），播放失败的分类只认
+流后端那几行（见 `ui-architecture.md`「缓冲与错误」）。内置 `ytdl_hook` 默认关掉
+（`EngineOptions` 的 `ytdl=no`）：直链不需要 yt-dlp，开着它会把 yt-dlp 子进程的
+`HTTP Error 403` 写进日志、盖掉 curl 的真实状态码（526 会被误报成「登录已失效」）。
+
 起播位置的决定有一条 **info**（`起播位置`）：`item`、`resume_at_ms` 与 `reason`——
 `stored`（服务端 / 缓存里的续播点）、`current`（重试保留当前会话的位置）、
 `replay-from-start`（播完重播，固定 0）。排查“按了播放却从头开始”先看这一条。

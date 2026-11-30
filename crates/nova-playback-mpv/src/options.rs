@@ -171,6 +171,12 @@ impl EngineOptions {
             // 不读用户配置、不跑脚本：库嵌入必须完全受控。
             ("config".into(), "no".into()),
             ("load-scripts".into(), "no".into()),
+            // `load-scripts=no` 管不到内置的 ytdl_hook（它由 `--ytdl` 控制）：直链不需要
+            // yt-dlp。开着它会让 yt-dlp 对播放直链再发一次请求，并把它的
+            // `HTTP Error 403: Forbidden` 写进 mpv 日志，把 curl 真正拿到的状态码
+            // （如 526）盖掉、误报成「登录状态已失效」（体检 err-526，mpv 0.42 实测）。
+            // 不影响外挂字幕（`sub-auto=exact` 走 mpv 自己的字幕加载）与其它选项。
+            ("ytdl".into(), "no".into()),
             ("terminal".into(), "no".into()),
             // 嵌入式渲染：VO 必须是 libmpv，否则 mpv 会自己开窗。
             ("vo".into(), "libmpv".into()),
@@ -247,6 +253,9 @@ mod tests {
         let expected = [
             ("config", "no"),
             ("load-scripts", "no"),
+            // 直链不需要 yt-dlp；开着它会把 yt-dlp 自己的 403 写进日志、盖掉真实的
+            // 状态码（见 `mpv_options`）。
+            ("ytdl", "no"),
             ("vo", "libmpv"),
             ("gpu-api", "opengl"),
             ("hwdec", default_hwdec()),
@@ -283,6 +292,16 @@ mod tests {
         // 字幕仍然交给 mpv 渲染（关 OSD 不能顺手关字幕）。
         assert_eq!(value_of(&options, "blend-subtitles"), Some("video"));
         assert_ne!(value_of(&options, "sub-visibility"), Some("no"));
+    }
+
+    /// 直链不需要 yt-dlp：内置的 ytdl_hook 会把 yt-dlp 子进程的 `HTTP Error 403`
+    /// 写进 mpv 日志，盖掉 curl 的真实状态码（526 → 403 → 误报「登录已失效」）。
+    #[test]
+    fn ytdl_hook_is_disabled_for_direct_urls() {
+        let options = EngineOptions::new().mpv_options();
+        assert_eq!(value_of(&options, "ytdl"), Some("no"));
+        // 外挂字幕不受影响：`sub-auto` 仍然开。
+        assert_eq!(value_of(&options, "sub-auto"), Some("exact"));
     }
 
     #[test]

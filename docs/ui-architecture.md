@@ -1477,6 +1477,15 @@ hero 上那种深色圆钮（`rgba(22,22,22,.7)` + 描边）**不用于播放器
   不是 Nova 的 bug；这期间画面与位置都不动是预期的，只有转圈必须一直在。
 - 连续 15 秒无进度且引擎无新帧 → 判定卡死，显示错误卡并提供"重试"（重新 open，不清进度）。
 - 网络错误文案要可行动（"服务器不可达，检查网络或服务器状态"），不要只打印 `reqwest` 原始错误。
+- **播放失败按状态码分类**（`nova-playback-mpv/src/error.rs`）：只看流后端那几行日志
+  （`curl` / `stream` / `stream_callback` / `file` / `lavf` / `demux` / `cache` / `ffmpeg`，
+  即 `log_tail` 里 `[level] prefix: text` 的 prefix），并且只取紧跟在 `HTTP error ` 后面的
+  数字。401 / 403 → 「登录状态已失效」；429 与 5xx（含反代的 526）→ 网络类且可重试；
+  其他 4xx → 「服务器上找不到这个文件」。**5xx 绝不提示重新登录**：登录状态没坏，重登
+  解决不了问题；**只有 provider 的 401 会把登录状态标成过期**（`AuthState::Expired`）。
+  取直链失败时 `ProviderError::Http { status }` 的 5xx / 429 走同一套网络文案，与
+  `ProviderError::is_transient()` 同口径。mpv 内置的 ytdl_hook 已关（`ytdl=no`）：直链
+  不需要 yt-dlp，否则它的 `HTTP Error 403` 会盖掉 curl 拿到的真实状态码。
 
 ## HDR（现实约束，写清楚免得返工）
 

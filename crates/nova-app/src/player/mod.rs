@@ -2679,6 +2679,8 @@ fn remember_language_in(prefs: &mut UserPreferences, audio: bool, language: &nov
 
 /// 把 provider 的错误翻译成可行动的中文（不含 URL / 令牌）。
 fn player_error_text(error: &nova_provider::ProviderError) -> String {
+    /// 网络类错误的统一文案（与 `PlaybackError::Network`、`Status` 的横幡同口径）。
+    const NETWORK_TEXT: &str = "服务器不可达，检查网络或服务器状态";
     match error {
         // 本机没有令牌：请求根本没发出去，说“未登录”而不是“状态已失效”。
         nova_provider::ProviderError::NoToken => "尚未登录，无法获取播放地址".to_owned(),
@@ -2686,7 +2688,13 @@ fn player_error_text(error: &nova_provider::ProviderError) -> String {
         nova_provider::ProviderError::NotFound => {
             "服务器上找不到这个文件，可能已被移动或删除".to_owned()
         }
-        nova_provider::ProviderError::Network(_) => "服务器不可达，检查网络或服务器状态".to_owned(),
+        nova_provider::ProviderError::Network(_) => NETWORK_TEXT.to_owned(),
+        // 5xx / 429 是“服务器暂时不行”（526 = 反代 SSL 握手失败也很常见），与
+        // `ProviderError::is_transient()` 同口径：可重试，**不能**提示重新登录——
+        // 登录状态没坏，这么写会让用户跑去重登而问题不在那里。
+        nova_provider::ProviderError::Http {
+            status: 429 | 500..=599,
+        } => NETWORK_TEXT.to_owned(),
         _ => "无法从服务器取得播放地址，稍后重试".to_owned(),
     }
 }
@@ -3945,9 +3953,34 @@ mod tests {
         Player,
         tokio::runtime::Runtime,
     ) {
+        fixture_with_server(test_server_info())
+    }
+
+    /// 会话状态为 `Authorized` 的同一套夹具：用来断言播放失败**不改登录状态**。
+    fn authorized_fixture() -> (
+        tempfile::TempDir,
+        Arc<Local>,
+        Player,
+        tokio::runtime::Runtime,
+    ) {
+        let mut server = test_server_info();
+        server.auth = nova_core::AuthState::Authorized {
+            user_name: "tester".to_owned(),
+            credential_key: format!("jellyfin/{}/token", server.id.as_str()),
+        };
+        fixture_with_server(server)
+    }
+
+    fn fixture_with_server(
+        server: nova_core::ServerInfo,
+    ) -> (
+        tempfile::TempDir,
+        Arc<Local>,
+        Player,
+        tokio::runtime::Runtime,
+    ) {
         init_test_backend();
         let dir = tempfile::tempdir().expect("临时目录");
-        let server = test_server_info();
         {
             let db = nova_storage::Database::open(dir.path().join("nova.db")).expect("建库");
             db.upsert_server(&server, 1).expect("写服务器");
@@ -4212,6 +4245,8 @@ mod tests {
         sources_gate: Option<Arc<tokio::sync::Semaphore>>,
         /// 一共发过几次 `PlaybackInfo`（看补取真的重试了几次）。
         sources_calls: std::sync::Mutex<usize>,
+        /// 取直链时直接回这个 HTTP 状态（`None` = 原来的 `NoToken`）。
+        stream_status: Option<u16>,
     }
 
     impl SessionProvider {
@@ -4231,7 +4266,14 @@ mod tests {
                 sources_failures: std::sync::Mutex::new(0),
                 sources_gate: None,
                 sources_calls: std::sync::Mutex::new(0),
+                stream_status: None,
             }
+        }
+
+        /// 取直链时回 `ProviderError::Http { status }`（服务端 / 反代拒绝）。
+        fn stream_status(mut self, status: u16) -> Self {
+            self.stream_status = Some(status);
+            self
         }
 
         /// 用例：在起播那次 `PlaybackInfo` 之后插一次别人的 `PlaybackInfo`。
@@ -4480,7 +4522,10 @@ mod tests {
             _source: &SourceId,
         ) -> Result<nova_provider::StreamTarget, nova_provider::ProviderError> {
             // 用例不看直链；失败只会让 `OpenReady` 带错误回来（`post` 是空的）。
-            Err(nova_provider::ProviderError::NoToken)
+            match self.stream_status {
+                Some(status) => Err(nova_provider::ProviderError::Http { status }),
+                None => Err(nova_provider::ProviderError::NoToken),
+            }
         }
 
         async fn report_started(
@@ -5954,6 +5999,66 @@ mod tests {
         assert!(
             NO_SERVER_PLAYBACK.contains("连接服务器"),
             "{NO_SERVER_PLAYBACK}"
+        );
+    }
+
+    /// 5xx / 429 在播放页不能说「登录状态已失效」：登录没坏，是服务端暂时不行。
+    /// 与 `ProviderError::is_transient()` 同口径（可重试）。
+    #[test]
+    fn server_side_errors_never_ask_the_user_to_log_in_again() {
+        for status in [500u16, 502, 503, 526, 599, 429] {
+            let text = player_error_text(&nova_provider::ProviderError::Http { status });
+            assert!(
+                text.contains("服务器不可达"),
+                "{status} 应归为网络类：{text}"
+            );
+            assert!(!text.contains("登录"), "{status} 不能提示重新登录：{text}");
+            assert!(text.contains("网络"), "{status} 文案要可行动：{text}");
+        }
+        // 401 仍是登录问题（与 provider 只把 401 当会话过期同口径）。
+        let unauthorized = player_error_text(&nova_provider::ProviderError::Unauthorized);
+        assert!(unauthorized.contains("重新登录"), "{unauthorized}");
+        // 其他 4xx 保持“稍后重试”，也不说登录。
+        let bad_request = player_error_text(&nova_provider::ProviderError::Http { status: 400 });
+        assert!(!bad_request.contains("登录"), "{bad_request}");
+    }
+
+    /// 起播取直链时服务端 / 反代回 526（Cloudflare 的 SSL 握手失败，Jellyfin 挂在
+    /// 反代后面时很常见）：播放页必须是网络类文案，且服务器的登录状态**仍是**
+    /// `Authorized`——526 不是认证问题，标成“会话过期”会让用户白跑一趟重登。
+    #[test]
+    fn a_526_from_the_stream_keeps_the_session_authorized() {
+        let (_dir, local, mut player, _runtime) = authorized_fixture();
+        let provider = Arc::new(SessionProvider::new(&["sess-1"]).stream_status(526));
+        player.provider = Some(Arc::clone(&provider) as Arc<dyn nova_provider::MediaProvider>);
+        let posted = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let post = post_to(&posted);
+
+        player.begin("a", None, None, &post);
+        let failure = match wait_for_open(&posted) {
+            Ok(_) => panic!("526 不该拿到直链"),
+            Err(failure) => failure,
+        };
+        assert!(
+            matches!(
+                failure,
+                OpenFailure::Provider(nova_provider::ProviderError::Http { status: 526 })
+            ),
+            "错误码要原样保留给上层分类：{failure:?}"
+        );
+        player.on_open_ready(player.generation, Err(failure));
+
+        let error = player.error.clone().expect("应停在错误卡");
+        assert!(error.contains("服务器不可达"), "526 归网络类：{error}");
+        assert!(!error.contains("登录"), "5xx 绝不提示重新登录：{error}");
+        assert!(
+            local.server().expect("服务器").info.auth.is_authorized(),
+            "526 不是认证失败，登录状态必须一直是 Authorized"
+        );
+        assert!(
+            !matches!(local.status(), crate::status::Status::Expired { .. }),
+            "526 不能把连接状态改成过期：{:?}",
+            local.status()
         );
     }
 
