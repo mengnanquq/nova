@@ -4307,7 +4307,12 @@ fn install_callbacks(shell: &Rc<Shell>) {
         });
     }
     {
-        // 横幅动作按钮：“重试”→ 重新刷新；“重新登录”（或其它）→ 打开添加服务器对话框。
+        // 横幅动作按钮。文案与动作一一对应（见 `status::Status::banner_data`）：
+        // - 「重试」→ 重新刷新；
+        // - 「重新登录」/「换地址」→ 打开添加服务器对话框（已预填最近一次地址）：
+        //   前者是输密码，后者是换一台受信任的服务器，但落到界面上都是这个对话框。
+        // 未知动作只记日志，不猜：把「重试」以外的一切都当“打开对话框”会让以后
+        // 新增的按钮悄悄做错事。
         let weak = Rc::downgrade(shell);
         shell.app.on_banner_action(move || {
             if let Some(shell) = weak.upgrade() {
@@ -4316,13 +4321,17 @@ fn install_callbacks(shell: &Rc<Shell>) {
                     .banner()
                     .and_then(|banner| banner.action_label)
                     .unwrap_or_default();
-                if action == "重试" {
-                    // 立刻换成「正在重新连接…」并收起按钮；再点 / 键盘 Enter 无效
-                    // （刷新在飞时直接返回）。
-                    shell.retry_refresh();
-                } else {
-                    tracing::info!(action, "横幅动作：打开添加服务器对话框");
-                    shell.open_add_server();
+                match action.as_str() {
+                    "重试" => {
+                        // 立刻换成「正在重新连接…」并收起按钮；再点 / 键盘 Enter
+                        // 无效（刷新在飞时直接返回）。
+                        shell.retry_refresh();
+                    }
+                    "重新登录" | "换地址" => {
+                        tracing::info!(action, "横幅动作：打开添加服务器对话框");
+                        shell.open_add_server();
+                    }
+                    other => tracing::warn!(action = other, "未知的横幅动作，忽略"),
                 }
             }
         });
@@ -12137,8 +12146,8 @@ mod tests {
         assert_eq!(tls["banner"]["visible"], serde_json::json!(true), "{tls}");
         assert_eq!(
             tls["banner"]["action"],
-            serde_json::json!(""),
-            "证书失败不该给「重试」：{tls}"
+            serde_json::json!("换地址"),
+            "证书失败不给「重试」，给「换地址」：{tls}"
         );
         assert!(
             tls["banner"]["text"]
@@ -12157,6 +12166,39 @@ mod tests {
             network["banner"]["action"],
             serde_json::json!("重试"),
             "{network}"
+        );
+    }
+
+    /// 💡 证书失败的横幅上「换地址」真的能点：它打开应用内的添加服务器对话框
+    ///（与「重新登录」同一个 `open_add_server`），用户不用回终端换配置。
+    ///
+    /// 修复前证书失败的横幅没有动作按钮（`action-label` 为空，按钮不实例化），
+    /// `banner.action` 目标根本不存在，用户只能看着一句“换一个受信任的地址”。
+    #[test]
+    fn the_tls_banner_action_opens_the_add_server_dialog() {
+        init_test_backend();
+        let dir = tempfile::tempdir().expect("临时目录");
+        let (shell, _local) = debug_shell(&dir);
+        super::SHELL.with(|slot| *slot.borrow_mut() = Some(Rc::clone(&shell)));
+        super::install_callbacks(&shell);
+
+        shell.apply_status(Status::RefreshFailed {
+            message: "TLS 证书校验失败：证书不受信任（自签名或证书链不完整）".to_owned(),
+            kind: crate::status::RefreshFailure::Tls,
+        });
+        // 目标登记要跑两轮（同 `interaction_sweep` 的 `scan`）。
+        for _ in 0..2 {
+            shell.app.refresh_targets();
+            i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(40));
+        }
+        let target = shell
+            .app
+            .click_target("banner.action")
+            .expect("「换地址」按钮要登记成可点目标");
+        assert_eq!(target.label, "换地址");
+        assert!(
+            shell.app.ui().get_add_server_open(),
+            "点「换地址」要打开添加服务器对话框"
         );
     }
 

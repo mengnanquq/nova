@@ -119,7 +119,7 @@ impl Status {
                 message,
                 kind: RefreshFailure::Tls,
             } => format!(
-                "{message}；在系统里信任这台服务器的证书，或换一个受信任的地址；本地缓存仍可浏览"
+                "{message}；在系统里信任这台服务器的证书，或用「换地址」连接一台受信任的服务器；本地缓存仍可浏览"
             ),
             Self::RefreshFailed { message, .. } => {
                 format!("{message}；本地缓存仍可浏览")
@@ -130,8 +130,9 @@ impl Status {
     /// 顶部横幅；已连接时返回 `None`（不显示）。
     ///
     /// 令牌问题（过期 / 缺失）是 warning，动作是重新登录；
-    /// 没配服务器是 info；刷新失败是 warning，动作是重试（证书失败除外：
-    /// 重试无用，所以不给按钮）。
+    /// 没配服务器是 info；刷新失败是 warning，动作是重试。证书失败（
+    /// [`RefreshFailure::Tls`]）重试无用，按钮换成「换地址」——同样打开应用内的
+    /// 添加服务器对话框（`ui.rs` 的 `on_banner_action`）。
     pub fn banner_data(&self) -> Option<BannerData> {
         let text = format!("{}：{}", self.headline(), self.hint());
         match self {
@@ -140,11 +141,12 @@ impl Status {
             Self::MissingToken { .. } | Self::Expired { .. } => {
                 Some(BannerData::new(text, BannerLevel::Warning).with_action("重新登录"))
             }
-            // 证书失败不给「重试」：按钮点了只会得到同一张证书的同一个错误。
+            // 证书失败不给「重试」（点了只会得到同一张证书的同一个错误），改给
+            // 「换地址」：换一台受信任的服务器是这个状态唯一能做的事。
             Self::RefreshFailed {
                 kind: RefreshFailure::Tls,
                 ..
-            } => Some(BannerData::new(text, BannerLevel::Warning)),
+            } => Some(BannerData::new(text, BannerLevel::Warning).with_action("换地址")),
             Self::RefreshFailed { .. } => {
                 Some(BannerData::new(text, BannerLevel::Warning).with_action("重试"))
             }
@@ -262,8 +264,8 @@ mod tests {
     }
 
     /// 证书失败与其它刷新失败的可行动作相反：横幅不给「重试」（重试只会得到同一张
-    /// 证书），文案要说“信任证书 / 换地址”。修复前两者都是同一个 `RefreshFailed`，
-    /// 横幅上一定有「重试」，点下去必然再错一次。
+    /// 证书），文案要说“信任证书 / 换地址”，按钮是「换地址」。修复前两者都是同一个
+    /// `RefreshFailed`，横幅上一定有「重试」，点下去必然再错一次。
     #[test]
     fn a_tls_failure_offers_no_retry_but_says_what_to_do() {
         let tls = Status::RefreshFailed {
@@ -272,8 +274,14 @@ mod tests {
         };
         let banner = tls.banner_data().expect("失败时应有横幅");
         assert_eq!(
-            banner.action_label, None,
-            "证书问题重试无用：横幅不应有动作按钮"
+            banner.action_label.as_deref(),
+            Some("换地址"),
+            "证书问题重试无用：按钮要换成「换地址」"
+        );
+        assert!(
+            banner.text.contains("换地址"),
+            "文案要指向那个按钮：{}",
+            banner.text
         );
         assert!(
             banner.text.contains("证书") && banner.text.contains("信任"),

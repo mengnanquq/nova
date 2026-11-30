@@ -1579,9 +1579,12 @@ mod paging_tests {
             other => panic!("证书失败应写成 RefreshFailed：{other:?}"),
         }
         assert_eq!(
-            tls.banner_data().expect("失败应有横幅").action_label,
-            None,
-            "证书失败不给「重试」"
+            tls.banner_data()
+                .expect("失败应有横幅")
+                .action_label
+                .as_deref(),
+            Some("换地址"),
+            "证书失败不给「重试」，改给「换地址」"
         );
 
         // 其它失败仍然可以重试。
