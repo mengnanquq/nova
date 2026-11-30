@@ -1003,9 +1003,14 @@ export component PlayerOverlay inherits Rectangle {
     // 标题行还没完成第一次布局（`absolute-position.y == 0`）时不画：否则局部坐标会是
     // 大负数，修正层会从屏幕外一直铺下来，第一帧整屏被压暗。
     property <bool> title-scrim-visible: title-row.absolute-position.y > 0px;
+    // 淡入高度 = max(2em, 22% 视口高)：固定 32px 在 1080p 上是一段 30px 的陡坡，
+    // 肉眼看成一条硬边；按高度取比例后，1080p 的过渡区坡度降到每行 1.1/255。
+    property <length> title-scrim-rise:
+        max(Theme.player-title-scrim-rise, root.height * Theme.player-title-scrim-rise-ratio);
+    // **绝对坐标**：这一层不再是底部渐变矩形的子项（淡入起点在 1080p 下比官方
+    // 渐变矩形上沿高出 ~160px，放在里面会被父级 clip 剪出一条新的硬边）。
     property <length> title-scrim-top:
-        title-row.absolute-position.y - (root.height - root.scrim-height)
-            - Theme.player-title-scrim-rise;
+        max(0px, title-row.absolute-position.y - root.title-scrim-rise);
 
     // 真实窗口：每 250ms 把时间增量交给视图模型（`pages::player::TICK_INTERVAL`）。
     // testing backend 不跑 Timer，测试直接调 `App::tick_player`。
@@ -1032,6 +1037,39 @@ export component PlayerOverlay inherits Rectangle {
         clicked => {
             root.input();
         }
+    }
+
+    // ---- 第三层：标题带修正遮罩（**我们的**，不是官方值）----
+    //
+    // 官方两层在标题行所在的“渐变淡出段”只合成到约 0.61，亮帧上副标题 `#ADADAD`
+    // 只有约 2.7:1（体检实测“几乎融入背景”）。这一层从标题行上沿上方
+    // `title-scrim-rise`（22% 视口高）处淡入、之后一直铺到窗口底边。
+    //
+    // **为什么是整窗独立图层**：淡入起点在 1080p 下比官方渐变矩形上沿还高 ~160px，
+    // 塞进那个矩形当子项会被父级 clip 剪出一条硬边。三层都是纯黑叠色，不透明度
+    // 相乘，所以先后顺序不影响合成结果（这层画在官方两层之前，但只在官方两层
+    // 之下的 alpha 上叠加）；放在这里还能让中央图标 / 错误卡画在它上面。
+    Rectangle {
+        visible: root.title-scrim-visible;
+        opacity: root.controls-fade;
+        x: 0;
+        y: root.title-scrim-top;
+        width: 100%;
+        height: root.title-scrim-rise;
+        // `0deg` = 从下往上：底部是满遮罩、顶部全透明。五个 stop 是 smoothstep
+        // 的采样（端点斜率为 0），淡入起点和标题行上沿都不会出现“折线”式的硬边。
+        background: @linear-gradient(0deg, Theme.player-title-scrim 0%, Theme.player-title-scrim-fade-3 25%, Theme.player-title-scrim-fade-2 50%, Theme.player-title-scrim-fade-1 75%, Theme.player-scrim-top 100%);
+    }
+
+    // 淡入区之下到窗口底边：不透明度恒为 `player-title-scrim`（标题带对比度靠它）。
+    Rectangle {
+        visible: root.title-scrim-visible;
+        opacity: root.controls-fade;
+        x: 0;
+        y: root.title-scrim-top + root.title-scrim-rise;
+        width: 100%;
+        height: root.height - self.y;
+        background: Theme.player-title-scrim;
     }
 
     // ---- 顶部渐变（官方 loading 层 `.gradient`：高 11.11111111em、rgba(0,0,0,.651)）----
@@ -1292,30 +1330,8 @@ export component PlayerOverlay inherits Rectangle {
             background: @linear-gradient(0deg, Theme.player-scrim-floor 0%, Theme.player-scrim-floor 75%, Theme.player-scrim-top 100%);
         }
 
-        // 第三层：**我们的修正层**，不是官方值。官方两层在标题行所在的
-        // 淡出段只合成到约 0.61，亮帧上副标题 `#ADADAD` 只有约 2.7:1（体检实测
-        // “几乎融入背景”）。这一层从标题行上沿上方 `player-title-scrim-rise` 处淡入，
-        // 之后一直铺到窗口底边：上沿没有硬边，底边与窗口边缘重合，不会出现横带。
-        // 取 0.75 是为了把**垫在字后面的纹理**（片头白字卡 / 白字幕）也压平：
-        // 合成约 0.91 后白条与米白底的差只剩 1/255，副标题对亮底 7.9:1。
-        // 颜色 / 淡入高度都是 theme token，官方两层仍原样叠在下面。
-        Rectangle {
-            visible: root.title-scrim-visible;
-            x: 0;
-            y: root.title-scrim-top;
-            width: 100%;
-            height: Theme.player-title-scrim-rise;
-            background: @linear-gradient(0deg, Theme.player-title-scrim 0%, Theme.player-scrim-top 100%);
-        }
-
-        Rectangle {
-            visible: root.title-scrim-visible;
-            x: 0;
-            y: root.title-scrim-top + Theme.player-title-scrim-rise;
-            width: 100%;
-            height: parent.height - self.y;
-            background: Theme.player-title-scrim;
-        }
+        // 第三层（我们的修正遮罩）在**整窗图层**里，见本组件靠上的同名注释：
+        // 它的淡入起点比这个矩形上沿还高，不能当这里的子项（会被 clip 成硬边）。
 
         VerticalLayout {
             // 左右留白与控制层同一个 token（官方 `.top-left-controls{margin:4.5em}`）。

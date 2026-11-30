@@ -290,3 +290,103 @@ fn player_page_targets_are_unique_and_stay_stable() {
         previous.push(id);
     }
 }
+
+/// 标题带遮罩的淡入区不许出现“横条”式的硬边。
+///
+/// 遮罩加深到 `#000000BF` 之后，2em（32px）的淡入距离在 1080p 上只占 3% 视口高：
+/// 那一段和官方底部渐变自己的 ramp 叠在一起，相邻行的亮度差到 4/255 —— 真机截图
+/// （960×540 缩略图）上标题带上沿出现一条明显的横边，画面下方约四分之一被压成
+/// 一块近黑的横条。现在淡入高度按视口高度取比例（`player-title-scrim-rise-ratio`），
+/// 曲线用 smoothstep 的五个 stop（端点斜率为 0）。这条用例钉住两件事：
+///
+/// - **坡度**：过渡区里任意 8 行跨度的平均亮度差 ≤ 2.5/255。用 8 行跨度而不是相邻
+///   两行，是因为 8-bit 合成每层都有 ±1 的四舍五入：相邻行差里混着量化噪声（旧版
+///   单行差 4/255 里约 1–2 级是噪声，同一段在 800×600 / 1280×800 / 1920×1080 上
+///   都恰好是 4）。8 行跨度把噪声压到 ±0.13，留下的是真实坡度。2.5/255 对应的
+///   视觉量级是“每 100px 掉 25 级”，已经低于人眼对渐变台阶的分辨能力；
+/// - **过渡区高度** ≥ 15% 视口高（上限 30%，挡住“把半屏都压暗”的反向错误）。
+///
+/// 实测（`#808080` 纯灰帧）：
+/// 9c13783（2em 淡入）→ 坡度 **2.62**/255、高度 6.7%（1080）/ 9.0%（800）/ 12.0%（600）；
+/// 现在 → 坡度 1.12 / 1.50 / 1.88，高度 21.9% / 21.9% / 21.8%。
+#[test]
+fn subtitle_scrim_fades_without_a_seam() {
+    for (width, height) in [(800.0, 600.0), (1280.0, 800.0), (1920.0, 1080.0)] {
+        let app = new_app(width, height);
+        let mut view = player_view();
+        // 不带标题 / 副标题：过渡区里只留遮罩，行均值就是遮罩本身。
+        view.title.clear();
+        view.subtitle = None;
+
+        app.set_detail(&detail_view());
+        app.open_detail("dune");
+        app.play("dune");
+        app.set_backdrop("dune", common::solid_frame(128));
+        app.set_player(&view);
+        app.ui().show().expect("显示窗口");
+        i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(260));
+        assert!(app.ui().get_player_title_top() > 0.0, "标题行几何没结算");
+
+        let snapshot = app.ui().window().take_snapshot().expect("无头快照");
+        let pixel_width = snapshot.width();
+        let pixel_height = snapshot.height();
+        let title_top = (f64::from(app.ui().get_player_title_top()).round() as u32)
+            .min(pixel_height.saturating_sub(1));
+
+        // 行均值只用中间 60% 的列：`Image{image-fit: contain}` 在 4:3 / 16:10 窗口里
+        // 会留黑边，整行平均会把黑边算进来。
+        let left = pixel_width / 5;
+        let right = pixel_width * 4 / 5;
+        let mut means = vec![0.0f32; pixel_height as usize];
+        for y in 0..pixel_height {
+            let mut sum = 0.0f32;
+            for x in left..right {
+                let pixel = snapshot.as_slice()[y as usize * pixel_width as usize + x as usize];
+                sum += f32::from(pixel.r);
+            }
+            means[y as usize] = sum / (right - left) as f32;
+        }
+
+        // 基准 = 全画面最亮的一行（纯灰帧就是没被任何遮罩覆盖的那一段）。
+        let base = means.iter().copied().fold(0.0f32, f32::max);
+        assert!(base > 100.0, "{width}x{height}: 基准行均值 {base:.0} 过暗");
+
+        // 过渡区起点：从标题行往上走，直到行均值回到基准（±0.5 级）。
+        let mut start = title_top as usize;
+        while start > 0 && means[start - 1] < base - 0.5 {
+            start -= 1;
+        }
+        let fade = (title_top as usize).saturating_sub(start);
+        let fade_ratio = fade as f32 / pixel_height as f32;
+        assert!(
+            fade_ratio >= 0.15,
+            "{width}x{height}: 遮罩淡入区只有 {fade}px（{:.1}% 视口高）< 15% —— \
+             过渡太短，会看成一整条横边",
+            fade_ratio * 100.0
+        );
+        assert!(
+            fade_ratio <= 0.30,
+            "{width}x{height}: 遮罩淡入区 {fade}px（{:.1}% 视口高）> 30% —— \
+             把太多画面压暗了",
+            fade_ratio * 100.0
+        );
+
+        // 坡度：8 行跨度的平均每行落差。
+        let mut worst = 0.0f32;
+        let mut worst_at = start;
+        let mut y = start;
+        while y + 8 <= title_top as usize {
+            let slope = (means[y] - means[y + 8]).abs() / 8.0;
+            if slope > worst {
+                worst = slope;
+                worst_at = y;
+            }
+            y += 1;
+        }
+        assert!(
+            worst <= 2.5,
+            "{width}x{height}: 淡入区在 y={worst_at} 的坡度 {worst:.2}/255 > 2.5/255 —— \
+             相邻行亮度跳得太快，会看到一条横边"
+        );
+    }
+}

@@ -74,9 +74,22 @@ export global Theme {
     // 修正量（见 docs/ui-netflix-1to1.md §11.6 的偏差行与
     // docs/ui-architecture.md「控制层」）。
     in property <color> player-title-scrim: #000000BF;
-    // 修正层在标题行上沿之上多高的范围内从透明淡入。太窄会露出硬边，
-    // 太宽会把上面一段画面压暗；2em（32px）在 800×600 / 1600×900 下都看不到接缝。
+    // 修正层从透明淡入到 `player-title-scrim` 的高度：**按视口高度取比例**，
+    // 不是固定 em。固定 2em（32px）在 1080p 上只占 3% 视口高，正好叠在官方渐变
+    // 自己的 ramp 上：那一段相邻行差 4/255，真机截图上就是标题带上沿一条横的
+    // 硬边（960×540 缩略图上在 y≈385）。22% 时 1080p 淡入 236px，过渡区坡度降到
+    // 每行 1.1/255（8 行跨度口径），`subtitle_scrim_fades_without_a_seam` 钉住
+    // “坡度 ≤ 2.5/255、过渡区高度 15%–30%”两条。
+    in property <float> player-title-scrim-rise-ratio: 0.22;
+    // 兜底最小淡入高度（极窄窗口）。正常尺寸下 `-rise-ratio` 说了算。
     in property <length> player-title-scrim-rise: root.player-unit * 2;
+    // 淡入曲线：smoothstep `0.75 × (3t² − 2t³)` 在 t = 1/4、1/2、3/4 的采样值
+    // （0x1E/255 ≈ 0.117、0x60/255 ≈ 0.375、0xA1/255 ≈ 0.633）。端点斜率为 0，
+    // 所以淡入起点与标题行上沿都没有“折线”式的硬边。
+    // **改 `player-title-scrim` 时这三个值要一起重算**（它们是它的 15.6% / 50% / 84.4%）。
+    in property <color> player-title-scrim-fade-1: #0000001E;
+    in property <color> player-title-scrim-fade-2: #00000060;
+    in property <color> player-title-scrim-fade-3: #000000A1;
     // 官方顶部渐变（loading 层）：`background:linear-gradient(180deg,rgba(0,0,0,.651),transparent)`；
     // 全屏层是 `linear-gradient(180deg,rgba(0,0,0,.7) 0,transparent)` + `height:20%` + `opacity:.75`。
     // 我们按 loading 层这条，全屏层那条记在 docs/ui-netflix-1to1.md §11.6（偏差与自定）。

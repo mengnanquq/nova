@@ -214,6 +214,23 @@ pub const SUBTITLE_BAND_HEIGHT: u32 = 50;
 ///
 /// `subtitle_top` 是烧在画面里的字幕带顶边：控制层可见时引擎会把字幕抬起
 /// （`sub-margin-y` ≈ 280px），快照里直接用抬升后的位置画，验证“字幕不再被传输行盖住”。
+/// 纯色假帧：整帧一个灰度值，亮度变化只可能来自覆盖层（遮罩 / 控件）。
+///
+/// 用来量遮罩的淡入曲线（`subtitle_scrim_has_no_seam`）：任何纹理都会把
+/// “这一行变暗了多少”搅进画面内容，纯灰帧里逐行亮度差就是遮罩本身的坡度。
+pub fn solid_frame(gray: u8) -> slint::Image {
+    let width = 1280u32;
+    let height = 800u32;
+    let mut buffer = SharedPixelBuffer::<Rgba8Pixel>::new(width, height);
+    buffer.make_mut_slice().fill(Rgba8Pixel {
+        r: gray,
+        g: gray,
+        b: gray,
+        a: 255,
+    });
+    slint::Image::from_rgba8(buffer)
+}
+
 pub fn bright_frame(subtitle_top: u32) -> slint::Image {
     let width = 1280u32;
     let height = 800u32;
