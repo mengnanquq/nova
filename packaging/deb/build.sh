@@ -61,7 +61,7 @@ install -d -m 0755 "$DOC"
 cat >"$DOC/copyright" <<EOF
 Format: https://www.debian.org/doc/policy-manual/appendix-c.html
 Upstream-Name: Nova
-Source: https://github.com/qqmr/nova
+Source: https://github.com/mengnanquq/nova
 
 Files: *
 Copyright: 2026 Nova contributors
@@ -126,7 +126,7 @@ Section: misc
 Priority: optional
 Installed-Size: $INSTALLED_SIZE
 Depends: $DEPENDS
-Homepage: https://github.com/qqmr/nova
+Homepage: https://github.com/mengnanquq/nova
 Description: Nova desktop media center
  Open-source cross-platform desktop media center with SQLite cache,
  scrapers and an mpv-based playback engine.

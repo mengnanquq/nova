@@ -81,7 +81,7 @@ run_makepkg() {
 nova_log "makepkg -f"
 run_makepkg >/dev/null
 
-PKGFILE=$(find "$BUILDDIR" -maxdepth 1 -name "$PKG_NAME-*.pkg.tar.*" -type f | head -n 1)
+PKGFILE=$(find "$BUILDDIR" -maxdepth 1 -name "$PKG_NAME-[0-9]*.pkg.tar.*" ! -name "$PKG_NAME-debug-*" -type f | head -n 1)
 [[ -n "$PKGFILE" ]] || nova_die "makepkg 没有产出 $PKG_NAME-*.pkg.tar.*"
 OUT="$DIST/$(basename "$PKGFILE")"
 rm -f "$OUT" "$OUT.sha256"

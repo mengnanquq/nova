@@ -19,7 +19,7 @@ Version:        @VERSION@
 Release:        @RELEASE@
 Summary:        Nova desktop media center
 License:        GPL-3.0-or-later
-URL:            https://github.com/qqmr/nova
+URL:            https://github.com/mengnanquq/nova
 BuildArch:      x86_64
 AutoReq:        yes
 Requires:       @MPVDEP@

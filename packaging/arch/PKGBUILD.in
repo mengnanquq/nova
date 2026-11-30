@@ -12,7 +12,7 @@ pkgver=@VERSION@
 pkgrel=@RELEASE@
 pkgdesc='Nova desktop media center'
 arch=('x86_64')
-url='https://github.com/qqmr/nova'
+url='https://github.com/mengnanquq/nova'
 license=('GPL-3.0-or-later')
 depends=(
   'glibc'          # libc.so.6 / ld-linux
@@ -24,6 +24,9 @@ depends=(
   'wayland'        # libwayland-client.so.0
 )
 source=()
+# 关掉 makepkg 的 debug 拆包：release 二进制没有调试信息，开着只会多出一个空的
+# nova-debug 包（archlinux 镜像的 makepkg.conf 默认 OPTIONS 含 debug）。
+options=('!debug')
 
 package() {
   cp -a "@STAGE@/." "${pkgdir}/"
