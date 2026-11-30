@@ -251,6 +251,27 @@ mod tests {
         assert!(outcome.passed(), "{:?}", outcome.failures);
     }
 
+    /// 真机 12796 片头（黑底 AMPLEX logo 卡）的回读：均值 5.3、方差 877。
+    ///
+    /// 旧判据（均值 > 8 且方差 > 100）把这一帧判成“捕获画面全黑”，而同一瞬间
+    /// `screenshot` 拿到的就是这一帧（同一条回读）——失败项实际不可信。
+    /// 暗但有结构的画面必须算有画面。
+    #[test]
+    fn a_dark_but_structured_frame_is_not_reported_as_black() {
+        let mut sample = sample();
+        sample.stats = PixelStats {
+            mean_luma: 5.309674542499431,
+            variance: 876.569197149554,
+        };
+        let outcome = judge(&Policy::new(5.0), &sample);
+        let text = outcome.failures.join("；");
+        assert!(
+            !text.contains("全黑"),
+            "暗画面（片头黑底 logo）不能报全黑：{text}"
+        );
+        assert!(outcome.passed(), "其余指标都达标，应整体通过：{text}");
+    }
+
     #[test]
     fn seconds_must_be_positive() {
         assert_eq!(Policy::new(-1.0).seconds, 5.0, "非法秒数回落到 5 秒");

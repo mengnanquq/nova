@@ -4849,7 +4849,14 @@ fn finish_capture(
     let number = |key: &str| metrics.get(key).and_then(|value| value.as_u64());
     let position = std::time::Duration::from_millis(number("position_ms").unwrap_or(0));
     let duration = number("duration_ms").map(std::time::Duration::from_millis);
-    let first_frame = number("first_frame_ms").map(std::time::Duration::from_millis);
+    // `first_frame_ms` 是**浮点**（`metrics` 用 `latency.as_secs_f64() * 1000.0` 输出，
+    // 真机上就是 `2907.6` 这种）。用 `as_u64()` 读会得到 `None`，判定落到
+    // `first_frame_s = -1.0`（“未知”）而**永远**判失败。按 f64 读，与输出口径一致。
+    let first_frame = metrics
+        .get("first_frame_ms")
+        .and_then(serde_json::Value::as_f64)
+        .filter(|ms| ms.is_finite() && *ms >= 0.0)
+        .map(|ms| std::time::Duration::from_secs_f64(ms / 1000.0));
     let advance = std::time::Duration::from_millis(number("advance_ms").unwrap_or(0));
     let wall = std::time::Duration::from_millis(number("first_frame_at_ms").unwrap_or(0));
     let sample = player::capture::Sample {
@@ -6320,7 +6327,7 @@ mod tests {
         let metrics = serde_json::json!({
             "position_ms": 4_000,
             "duration_ms": 600_000,
-            "first_frame_ms": 200,
+            "first_frame_ms": 200.0,
             "advance_ms": 3_800,
             "first_frame_at_ms": 4_000,
             "rendered_frames": 120,
@@ -6345,6 +6352,50 @@ mod tests {
                 .to_string()
                 .contains("丢帧 37 帧"),
             "{outcome}"
+        );
+    }
+
+    /// 复审 🟡：`first_frame_ms` 在 `metrics` 里是**浮点**（`as_secs_f64() * 1000.0`，
+    /// 真机上的 4K 首帧实测 `2907.6` 这种）。修复前 `finish_capture` 用 `as_u64()` 读，
+    /// 读不出来就当“未知”（`first_frame_s = -1.0`），首帧耗时这一项**永远**判失败。
+    #[test]
+    fn capture_reads_fractional_first_frame_latency() {
+        let frame = crate::player::gl::Frame {
+            width: 2,
+            height: 2,
+            rgba: vec![128; 16],
+            stats: crate::player::gl::PixelStats {
+                mean_luma: 120.0,
+                variance: 800.0,
+            },
+        };
+        let metrics = serde_json::json!({
+            "position_ms": 4_000,
+            "duration_ms": 600_000,
+            // 浮点：`2907.6` 不能被 `as_u64()` 读出来。
+            "first_frame_ms": 2_907.6,
+            "advance_ms": 3_800,
+            "first_frame_at_ms": 4_000,
+            "rendered_frames": 120,
+            "frame_drop_count": 0,
+            "decoder_frame_drop_count": 0,
+            "hwdec_active": "vaapi",
+        });
+        // 单独把首帧预算放宽到 5s：本用例只证“浮点被读出来了”，不是重证阈值。
+        let mut policy = crate::player::capture::Policy::new(4.0);
+        policy.max_first_frame = std::time::Duration::from_secs(5);
+        let outcome = super::finish_capture(&policy, &metrics, &frame, None);
+        let first_frame_s = outcome["capture"]["first_frame_s"]
+            .as_f64()
+            .expect("first_frame_s 是数字");
+        assert!(
+            (first_frame_s - 2.9076).abs() < 1e-3,
+            "浮点首帧耗时必须被读出来，不能落到 -1（未知）：{outcome}"
+        );
+        assert_eq!(
+            outcome["capture"]["passed"],
+            serde_json::json!(true),
+            "2.9s 首帧在 5s 预算内，应该通过：{outcome}"
         );
     }
 

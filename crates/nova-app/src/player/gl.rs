@@ -135,13 +135,25 @@ impl PixelStats {
         }
     }
 
-    /// 是否像一段真实画面（全黑 / 纯色画面不算）。
+    /// 是否像一段真实画面（全黑 / 空白缓冲不算）。
     ///
-    /// 调试通道 `capture` 的"通过 / 不通过"用它：阈值与已删除的
-    /// `--play --capture` 判定一致（均值 > 8、方差 > 100），换一套阈值会让历史结论
-    /// 失去可比性。
+    /// 调试通道 `capture` 的"通过 / 不通过"、`metrics.frame.looks_like_video` 都用它。
+    ///
+    /// 旧判据是"均值 > 8 **且** 方差 > 100"（沿自已删除的 `--play --capture`），
+    /// 真机验收发现它把合法的**暗画面**当成"全黑"：12796 的片头黑底 AMPLEX logo 卡
+    /// 实测均值 5.3、方差 877（画面里确实有内容，只是整体很暗），夹具里同一帧的
+    /// `screenshot` 也是这个数——两者走的是同一条回读（同一个 `AfterRendering`、
+    /// 同一个窗口 back buffer），所以"回读坏了"是假象，错的是阈值。
+    ///
+    /// 真正"什么都没画"的缓冲是**全 0**（均值 0、方差 0）；纯色亮底（均值 > 8、
+    /// 方差 0）也不是黑屏。所以两个信号只要有一个成立就算有画面：有结构（方差）
+    /// 或者不是暗场（均值）。
+    ///
+    /// 已知限制：它统计的是**整窗**回读（含控制层 / 标题层），不是视频像素本身。
+    /// "视频没合成上去、只剩界面文字"时方差同样 > 100，这一项识别不了；判断
+    /// "有没有出画"要看 `rendered_frames` / `first_frame_at_ms`。
     pub(crate) fn looks_like_video(&self) -> bool {
-        self.mean_luma > 8.0 && self.variance > 100.0
+        self.variance > 100.0 || self.mean_luma > 8.0
     }
 }
 
@@ -319,6 +331,40 @@ mod tests {
         let stats = PixelStats::from_rgba(&[0u8; 16]);
         assert_eq!(stats.mean_luma, 0.0);
         assert_eq!(stats.variance, 0.0);
+        assert!(!stats.looks_like_video());
+    }
+
+    /// 真机 12796 片头黑底 AMPLEX logo 卡的实测值（均值 5.3、方差 877）：它是**合法的
+    /// 暗画面**，不能判成"全黑"。修复前 `mean > 8 && variance > 100` 判 false。
+    #[test]
+    fn dark_frame_with_structure_still_looks_like_video() {
+        let stats = PixelStats {
+            mean_luma: 5.309674542499431,
+            variance: 876.569197149554,
+        };
+        assert!(
+            stats.looks_like_video(),
+            "暗但有的结构的画面不是全黑：{stats:?}"
+        );
+    }
+
+    /// 纯色亮底（淡入 / 闪白 / 字幕卡）方差是 0，但不是黑屏；旧判据也把它判成失败。
+    #[test]
+    fn flat_bright_frame_is_not_black() {
+        let stats = PixelStats {
+            mean_luma: 120.0,
+            variance: 0.0,
+        };
+        assert!(stats.looks_like_video(), "纯色亮底的方差是 0，但不是全黑");
+    }
+
+    /// 真"什么都没画"的缓冲：全 0。这一项必须继续判失败。
+    #[test]
+    fn uniform_zero_buffer_is_still_black() {
+        let stats = PixelStats {
+            mean_luma: 0.0,
+            variance: 0.0,
+        };
         assert!(!stats.looks_like_video());
     }
 

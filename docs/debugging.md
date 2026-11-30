@@ -273,11 +273,15 @@ printf '{"cmd":"metrics"}\n' | socat - UNIX-CONNECT:/tmp/nova.sock
 - 每项来源：位置 / 时长 / 状态来自播放会话（与界面同一份）；编码 / 硬解 / 丢帧 / 缓冲来自
   mpv（`EngineMetrics`）；`rendered_frames` / `fps` 是**本次会话**把 mpv 纹理画进窗口的
   次数与首帧以来的平均帧率（每次 `play` / 起播都会归零，换片后不会带着上一部片的帧数）；`frame` 是**当场 `glReadPixels` 回读**的亮度 / 方差
-  （`looks_like_video` = 均值 > 8 且方差 > 100，与原捕获判定同一阈值）。
+  （`looks_like_video` = 方差 > 100 **或** 均值 > 8：暗但有结构的画面算有画面，
+  纯色亮底也算，只有全 0 / 空白缓冲才是全黑。旧口径“均值 > 8 且方差 > 100”会把
+  真机片头黑底 logo 卡（实测均值 5.3、方差 877）误判成全黑）。
 - 没有会话时是明确的空态，不是失败：
   `{"ok":true,"session":false,"note":"没有播放会话：先用 {\"cmd\":\"play\",…} 起播"}`。
-- 无合成器 / 锁屏时回读会在 200ms 后改走 `take_snapshot()` 离屏渲染（与 `screenshot`
-  同一条兜底），所以只要窗口能渲染就还是拿得到 `frame`。
+- 回读时机与缓冲和 `screenshot` **完全是同一条**：`RenderingState::AfterRendering` 里对
+  窗口 back buffer 做 `glReadPixels`（`metrics` / `capture` / `screenshot` 共用
+  `Shell::take_frame`）。200ms 内没等到帧回调时改走 `take_snapshot()` 离屏渲染，与
+  `screenshot` 同一条兜底。
 - `capture` 判定里 `advance_ms` 是“首帧之后推进了多少”；`keep-open` 停在 EOF 时它是
   最后一个可信信号。
 
@@ -300,8 +304,11 @@ printf '{"cmd":"capture","seconds":5,"path":"/tmp/player.png"}\n'        | socat
 - `seconds`：**首帧之后**再播多少秒（1..300，默认 5）。命令按事件循环节拍轮询，不死睡；
   回包**只有一条**，在播够秒数并回读窗口之后发出（脚本等这一行；超时是 `seconds + 30` 秒）。
 - 判定口径与原 `--play --capture` 相同：首帧 < 1.5s（`max_first_frame` 可覆盖）、位置推进
-  ≥ 首帧后可播时长的 90%、`hwdec-current=vaapi`、画面非全黑、丢帧 ≤ 5（`dropped` =
+  ≥ 首帧后可播时长的 90%、`hwdec-current=vaapi`、画面非全黑（判据见上一节
+  `looks_like_video`：暗但有结构的画面不算全黑）、丢帧 ≤ 5（`dropped` =
   显示侧 `frame_drop_count` + 解码器侧 `decoder_frame_drop_count`，两侧都算）。
+- `first_frame_ms` 在回包里是**浮点**（毫秒，例如 `3854.885625`）；`capture` 的判定
+  按 f64 读它。整数写法（`200`）也认，别按整数解析负值 / 空值。
 - **播到素材结尾算通过**：`keep-open` 停在 EOF 时位置不再推进，这是必然现象而不是缺陷
   （旧工具把“请求 660s、素材 400s”误判成未通过）。回包里 `reached_end:true` 说明走了这条。
 - `path` 可选：给就顺带把窗口像素写成 PNG（与 `screenshot` 同一套回读 / 离屏兜底）。
