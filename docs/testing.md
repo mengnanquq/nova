@@ -586,7 +586,7 @@ scripts/jellyfin-dev.sh reset   # 清库（下次 up 重新初始化）
 2. `GET /Startup/User` 才会触发 `InitializeAsync()` 创建首个用户；`POST /Startup/User`
    只是给它改名设密码，没有用户时返回 **404**（Jellyfin 12 的行为，和 10.x 不同）。
 3. 先 `POST /Startup/Complete` 再建用户，会导致向导关闭后所有 `/Startup/*` 变 401，只能 `reset`。
-4. 就绪判断看日志里的 `Startup complete`，不要看 `/System/Info/Public`——那个接口在真正就绪前就会应答。
+4. 就绪判断看 HTTP：`/System/Info/Public` 应答之后，`/Users` 从 503（Kestrel 还没接管）变成 401/200 才算就绪；不要看日志里的 `Startup complete`（`docker start` 后旧日志里就有，跑久了又会滚出尾部）。`scripts/jellyfin-dev.sh` 的 `wait_ready` 就是这样判断的。
 
 ## 真实集成测试的已知环境特性
 
