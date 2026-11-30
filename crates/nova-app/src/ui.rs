@@ -4916,7 +4916,12 @@ fn finish_capture(
         advance,
         wall,
         frames: number("rendered_frames").unwrap_or(0),
-        dropped: number("frame_drop_count").unwrap_or(0),
+        // 丢帧要看两侧：显示侧（`frame-drop-count`）与解码器侧
+        // （`decoder-frame-drop-count`）。只算显示侧时，解码器来不及的会话会报
+        // "0 丢帧"通过验收，但画面其实在卡。
+        dropped: number("frame_drop_count")
+            .unwrap_or(0)
+            .saturating_add(number("decoder_frame_drop_count").unwrap_or(0)),
         hwdec: metrics
             .get("hwdec_active")
             .and_then(|value| value.as_str())
@@ -5958,6 +5963,51 @@ mod tests {
     use slint::Model as _;
 
     use crate::views;
+
+    /// 复审 🟡：`capture` 的丢帧判定要把解码器侧（`decoder-frame-drop-count`）也算上。
+    ///
+    /// 只算显示侧时，"解码器来不及、画面实际在卡"的会话会报 `dropped=0` 通过验收。
+    #[test]
+    fn capture_counts_decoder_side_frame_drops_too() {
+        let frame = crate::player::gl::Frame {
+            width: 2,
+            height: 2,
+            rgba: vec![128; 16],
+            stats: crate::player::gl::PixelStats {
+                mean_luma: 120.0,
+                variance: 800.0,
+            },
+        };
+        let metrics = serde_json::json!({
+            "position_ms": 4_000,
+            "duration_ms": 600_000,
+            "first_frame_ms": 200,
+            "advance_ms": 3_800,
+            "first_frame_at_ms": 4_000,
+            "rendered_frames": 120,
+            "frame_drop_count": 0,
+            "decoder_frame_drop_count": 37,
+            "hwdec_active": "vaapi",
+        });
+        let policy = crate::player::capture::Policy::new(4.0);
+        let outcome = super::finish_capture(&policy, &metrics, &frame, None);
+        assert_eq!(
+            outcome["capture"]["dropped"],
+            serde_json::json!(37),
+            "解码器侧丢帧必须算进 dropped：{outcome}"
+        );
+        assert_eq!(
+            outcome["capture"]["passed"],
+            serde_json::json!(false),
+            "37 帧丢帧不能通过验收：{outcome}"
+        );
+        assert!(
+            outcome["capture"]["failures"]
+                .to_string()
+                .contains("丢帧 37 帧"),
+            "{outcome}"
+        );
+    }
 
     #[test]
     fn stale_generation_is_rejected() {

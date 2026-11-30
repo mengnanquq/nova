@@ -481,6 +481,21 @@ impl Host {
         self.frames
     }
 
+    /// 新会话开始：渲染帧数归零。
+    ///
+    /// 以前它是进程级累计值（只在 `Host::new` 里是 0），于是**第二部片**的
+    /// `metrics.fps` = 两部的帧数 / 本部的首帧时长，看着像"播放器帧率飙升"；
+    /// `capture` 的 `frames` 也会带着上一部片的量。帧率只对**本次会话**有意义。
+    fn reset_rendered_frames(&mut self) {
+        self.frames = 0;
+    }
+
+    /// 测试：把渲染帧数摆成某个值（验证会话开始会归零）。
+    #[cfg(test)]
+    pub(crate) fn set_rendered_frames_for_test(&mut self, frames: u64) {
+        self.frames = frames;
+    }
+
     fn needs_redraw(&self) -> bool {
         self.engine
             .as_ref()
@@ -1091,6 +1106,8 @@ impl Player {
         start: StartResume,
         post: &Post,
     ) {
+        // 新会话：渲染帧数从 0 起算（帧率 / capture 的 `frames` 只对本次会话有意义）。
+        self.host.borrow_mut().reset_rendered_frames();
         // 切过服务器就先把进度上报重新绑到**当前** provider 上：上报通道的 provider
         // 在构造时固定，不重绑的话这次起播的 `Started` / `Progress` 会继续发给旧
         // 服务器（复审 🔴2）。
@@ -2763,6 +2780,48 @@ mod tests {
             runtime: Some(Duration::from_secs(30)),
             streams: Vec::new(),
         }
+    }
+
+    /// 复审 🟡：每次会话开始时渲染帧数归零（否则第二部片的 `metrics.fps`
+    /// = 两部片的总帧数 / 本部的首帧时长，`capture.frames` 也会带上上一部片的量）。
+    #[test]
+    fn a_new_session_resets_the_rendered_frame_counter() {
+        init_test_backend();
+        let dir = tempfile::tempdir().expect("临时目录");
+        {
+            let db = nova_storage::Database::open(dir.path().join("nova.db")).expect("建库");
+            db.upsert_server(&test_server_info(), 1).expect("写服务器");
+        }
+        let env = crate::env::Env {
+            data_dir: dir.path().to_path_buf(),
+            credentials: crate::env::CredentialMode::Memory,
+        };
+        let local = Arc::new(Local::open_with(&env, None).expect("打开本地状态"));
+        let app = Rc::new(App::new_with(AppWindow::new().expect("窗口")));
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let host = Rc::new(RefCell::new(Host::new(true)));
+        // 上一部片渲染过一万帧。
+        host.borrow_mut().set_rendered_frames_for_test(10_000);
+        let post: Post = Arc::new(|_| {});
+        let mut player = Player::new(
+            Rc::clone(&app),
+            Arc::clone(&local),
+            runtime.handle().clone(),
+            Rc::clone(&host),
+        );
+        host.borrow_mut().set_rendered_frames_for_test(10_000);
+        assert_eq!(host.borrow().rendered_frames(), 10_000);
+        // 条目不在缓存里 → 起播在碰引擎之前失败，但“新会话开始”的复位在它之前。
+        player.begin("999999999", None, None, &post);
+        assert_eq!(
+            host.borrow().rendered_frames(),
+            0,
+            "新会话必须从 0 开始数帧"
+        );
     }
 
     /// 切服务器之后起播：进度上报必须重新绑到新服务器（复审 🔴2）。
