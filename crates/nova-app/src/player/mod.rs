@@ -41,7 +41,7 @@ use nova_core::{ItemId, PlayMethod, PlaybackProgress, UserPreferences};
 use nova_playback::{
     EngineDiagnostics, EngineEvent, OpenRequest, PlaybackEngine, PlaybackError, ProgressTrigger,
     Session, SessionState, SubtitleSelection, SystemClock, TrackPlan, TrackSelector, TrackSet,
-    resume_position_for_item,
+    clamp_near_end, resume_position_for_item,
 };
 use nova_playback_mpv::{EngineOptions, GlFunctions, MpvEngine};
 use nova_ui::{App, AppWindow, PlayerView};
@@ -955,8 +955,11 @@ impl SessionIdRetry {
 }
 
 /// 起播位置的决定方式，同时作为日志里的 `reason`（便于排查“为什么从这个位置开始”）。
+///
+/// `pub(crate)`：`feat/debug-cmds` 的 `play` 命令要复用 [`Player::begin_from`] 与它
+/// （`--resume-at` / 从头起播两种语义），不想为它再复制一份起播流程。
 #[derive(Clone, Copy, Debug)]
-enum StartResume {
+pub(crate) enum StartResume {
     /// 按现有规则决定：存储里有效的续播点，或者播完之后从 0。
     Auto,
     /// 用调用方给出的位置（重试：当前会话已经播到的位置）。
@@ -1040,7 +1043,10 @@ impl Player {
     }
 
     /// [`Player::begin`] 的实现，多一个「起播位置怎么定」的入参。
-    fn begin_from(
+    ///
+    /// `pub(crate)`：调试命令（`feat/debug-cmds` 的 `play --resume-at` / 从头起播）
+    /// 直接走这条唯一入口，起播流程不复制第二份。
+    pub(crate) fn begin_from(
         &mut self,
         item_id: &str,
         source_id: Option<String>,
@@ -1197,7 +1203,13 @@ impl Player {
         };
         let (resume_at, reason) = match start {
             // 调用方给的当前位置优先：重试时用户已经播到别处，不能退回存储里的续播点。
-            StartResume::At(position) => (position, "current"),
+            // 但它同样要过“离片尾太近就从头开始”的夹取：口径与
+            // `resume_position_for_item` 完全一致（同一条规则、同一条阈值），否则
+            // “存储的续播点离片尾近 → 从 0”而“当前位置离片尾近 → 续在片尾前三秒、
+            // 一进去就结束”。
+            StartResume::At(position) => {
+                (clamp_near_end(position, item.runtime, &prefs), "current")
+            }
             StartResume::FromStart => (Duration::ZERO, "replay-from-start"),
             StartResume::Auto if replay => {
                 // 重播不读续播点：起播位置由 `Session::begin` / `OpenRequest` 的
@@ -1206,19 +1218,22 @@ impl Player {
             }
             StartResume::Auto => (resume_position_for_item(&item, &prefs), "stored"),
         };
-        // 起播位置的来源要能在默认日志里查到（“按了播放却从头开始”这类问题先看这条）。
+        let duration = source.runtime.or(item.runtime);
+        self.tracks = TrackSet::from_source(&source);
+        let plan = self.selector.reapply(&self.tracks, &prefs);
+        self.apply_plan_locally(&plan);
+        self.session.begin(resume_at, duration);
+        // 起播位置要能在默认日志里查到（“按了播放却从头开始”这类问题先看这条）。
+        // 记的是**夹取之后实际起播的位置**：`Session::begin` 还会把位置夹到时长
+        //（元数据比续播点短时），夹取之前的值不代表真正下发给引擎的起点。
         // 只记条目与位置，不记直链 / 令牌。
+        let resume_at = self.session.position();
         tracing::info!(
             item = %item_id,
             resume_at_ms = resume_at.as_millis(),
             reason,
             "起播位置"
         );
-        let duration = source.runtime.or(item.runtime);
-        self.tracks = TrackSet::from_source(&source);
-        let plan = self.selector.reapply(&self.tracks, &prefs);
-        self.apply_plan_locally(&plan);
-        self.session.begin(resume_at, duration);
 
         let title = item.title.clone();
         let subtitle = crate::views::subtitle_for(&item);
@@ -3090,6 +3105,46 @@ mod tests {
             reopened.resume_at,
             Duration::ZERO,
             "停在片尾的重试必须从头起播，不能续在存储的 45:47"
+        );
+    }
+
+    /// 复审 💡：`StartResume::At`（重试保留当前位置）也要过“离片尾太近就从头开始”。
+    ///
+    /// 修复前只有存储的续播点过这道阈值（`resume_position_for_item`），当前位置直接
+    /// 下发给引擎：在片尾前 30 秒断线、点重试就续在那里，一进去又结束。现在两边用
+    /// 同一个 `clamp_near_end`（剩的时长 ≤ `finished_threshold` → 0）。
+    #[test]
+    fn retrying_near_the_end_starts_over_like_a_stored_resume_point() {
+        let (_dir, _local, mut player, _runtime, posted) = resume_fixture(true);
+        let post = post_to(&posted);
+
+        player.begin("item-1", None, None, &post);
+        wait_for_open(&posted).expect("首次起播请求");
+        player.target = player.pending.take();
+        player.session.handle(EngineEvent::FirstFrame);
+        let duration = player.session.duration().expect("用例前提：时长已知");
+        // 片尾前 30 秒：剩的时长小于默认 `finished_threshold`（90s）。
+        let near_end = duration - Duration::from_secs(30);
+        assert!(player.session.seek(near_end));
+        assert!(!player.at_end_of_media(), "用例前提：还没到片尾");
+        assert!(
+            player.session.reportable_position().is_some(),
+            "用例前提：有可信的当前读数"
+        );
+        player.request = None;
+
+        player.retry();
+
+        let reopened = wait_for_open(&posted).expect("重试请求");
+        assert_eq!(
+            reopened.resume_at,
+            Duration::ZERO,
+            "离片尾不到 finished_threshold 的重试要从头起播"
+        );
+        assert_eq!(
+            player.session.position(),
+            Duration::ZERO,
+            "会话（也是界面上显示的起播点）要在 0"
         );
     }
 

@@ -32,13 +32,30 @@ pub fn resume_position(
     if resume.is_zero() || resume < prefs.resume_min_position {
         return Duration::ZERO;
     }
-    if let Some(total) = duration {
-        // 剩余时长不足阈值 = 已看完（片尾字幕 / 片尾曲）。
-        if total.saturating_sub(resume) <= prefs.finished_threshold {
-            return Duration::ZERO;
-        }
+    clamp_near_end(resume, duration, prefs)
+}
+
+/// “离片尾太近就从头开始”的夹取（纯函数）。
+///
+/// 这就是 [`resume_position`] 里 `finished_threshold` 那一条，抽出来给**调用方自己提供
+/// 位置**的路径复用（重试保留当前会话位置）：口径必须一致，否则“存储的续播点离片尾
+/// 太近 → 从 0 播”而“当前位置离片尾太近 → 续在片尾前三秒、一进去就结束”。
+///
+/// 剩余时长不多于 `finished_threshold` 就算已看完（片尾字幕 / 片尾曲）；位置越过时长
+/// （脏数据）同样归零。`duration` 未知时无法判“看完”，保守保留原位置。
+pub fn clamp_near_end(
+    position: Duration,
+    duration: Option<Duration>,
+    prefs: &UserPreferences,
+) -> Duration {
+    let Some(total) = duration else {
+        return position;
+    };
+    if position.is_zero() || total.saturating_sub(position) > prefs.finished_threshold {
+        position
+    } else {
+        Duration::ZERO
     }
-    resume
 }
 
 /// [`resume_position`] 的便捷版本：时长取条目自己的 `runtime`。
@@ -171,6 +188,57 @@ mod tests {
         assert_eq!(resume_label(Duration::ZERO), "播放");
         assert_eq!(resume_label(Duration::from_secs(754)), "从 12:34 继续");
         assert_eq!(resume_label(Duration::from_secs(3723)), "从 1:02:03 继续");
+    }
+
+    /// 复审 💡：“离片尾太近就从头开始”的夹取要能用、且与存储续播点的口径完全一致。
+    ///
+    /// 这条给**调用方自己提供位置**的路径（重试保留当前位置）复用。两边口径一旦分叉，
+    /// 就会出现“存储的续播点离片尾近 → 从 0；当前位置离片尾近 → 续在片尾前三秒”。
+    #[test]
+    fn clamp_near_end_matches_the_stored_resume_rule() {
+        let prefs = prefs();
+        let total = Duration::from_secs(7200);
+        // 剩的时长多于阈值：保留（判断标准是剩余时长，不是百分比）。
+        assert_eq!(
+            clamp_near_end(
+                total - prefs.finished_threshold - Duration::from_secs(1),
+                Some(total),
+                &prefs
+            ),
+            total - prefs.finished_threshold - Duration::from_secs(1)
+        );
+        // 正好等于阈值：算看完。
+        assert_eq!(
+            clamp_near_end(total - prefs.finished_threshold, Some(total), &prefs),
+            Duration::ZERO
+        );
+        // 片尾前三秒：同样从头。
+        assert_eq!(
+            clamp_near_end(total - Duration::from_secs(3), Some(total), &prefs),
+            Duration::ZERO
+        );
+        // 位置越界（服务端脏数据）：从头。
+        assert_eq!(
+            clamp_near_end(Duration::from_secs(9_000), Some(total), &prefs),
+            Duration::ZERO
+        );
+        // 0 还是 0；时长未知时无法判“看完”，保留原位置。
+        assert_eq!(
+            clamp_near_end(Duration::ZERO, Some(total), &prefs),
+            Duration::ZERO
+        );
+        let mid = Duration::from_secs(754);
+        assert_eq!(clamp_near_end(mid, None, &prefs), mid);
+
+        // 与 `resume_position` 同一条规则：同一组输入结果相同（撇开“太靠前不算进度”）。
+        for position in [0, 30, 754, 7109, 7110, 7197, 7200, 9000] {
+            let position = Duration::from_secs(position);
+            assert_eq!(
+                clamp_near_end(position, Some(total), &prefs),
+                resume_position(&user(false, position.as_secs()), Some(total), &prefs),
+                "{position:?} 的判定必须与存储续播点一致"
+            );
+        }
     }
 
     #[test]

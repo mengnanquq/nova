@@ -52,6 +52,6 @@ pub use fake::{EngineCommand, FakeEngine};
 pub use progress::{
     FlushOutcome, ProgressReporter, ProgressSink, ProgressTrigger, ReportError, ReportOutcome,
 };
-pub use resume::{resume_label, resume_position, resume_position_for_item};
+pub use resume::{clamp_near_end, resume_label, resume_position, resume_position_for_item};
 pub use session::{SPINNER_DELAY, STALL_TIMEOUT, Session, SessionState};
 pub use tracks::{SubtitleSelection, TrackPlan, TrackSelector, TrackSet};
