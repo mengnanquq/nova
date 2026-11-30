@@ -31,6 +31,9 @@
 //! - 同时最多 [`MAX_CONCURRENT_DOWNLOADS`] 张图在下载（`tokio::sync::Semaphore`）；
 //! - 每个 `ImageKey` 只发起一次；**永久**失败（404、解码错、空体）记进 `failed`
 //!   集合，之后不再重试，避免“坏图 → 重试 → 依然坏”的死循环，界面保留首字母占位；
+//!   海报兜底例外：`poster-thumb` 永久失败会降到 `poster-backdrop`（同一界面键，
+//!   见 [`ImageSpec::fallback`]），两级都坏才算真失败；降级过的键记在
+//!   [`RequestState::levels`] 里，之后不再回头重试已经坏掉的上级；
 //!   临时失败（没有会话 / 网络 / 超时 / 5xx / 429）只 `forget` 本次请求，下次
 //!   进入视口（或会话恢复在线）时再试（见 [`is_retryable`]）；会话恢复在线时
 //!   [`ImageService::clear_failures`] 会把永久失败记录也清掉（重新登录后海报要能回来）；
@@ -45,6 +48,7 @@
 //!   走**独立的** [`MAX_CONCURRENT_PREFETCH`] 名额池，永远不会占住可见窗口的
 //!   下载名额（以前两者共用 4 个名额，用户打开大库时首屏海报排在 120 个预取后面）。
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -127,6 +131,21 @@ pub enum ImageOrigin {
     Remote,
 }
 
+/// 海报槽位（`ImageKind::Poster`）的取图层级，从优到劣。
+///
+/// 界面键始终是 `ImageKey::Poster`：层级只决定「去哪要这张图」。启动时按条目
+/// 现有的图**静态选定**一级（见 [`ImageSpec::poster`]），装载时只有 `Thumb` 一级
+/// 永久失败才会降到下一级 `Backdrop`（见 [`ImageSpec::fallback`]）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PosterSource {
+    /// 条目自己的 `Primary`（真竖版海报）。
+    Primary,
+    /// 服务端 `Thumb` 端点（该条目的 16:9 图）。
+    Thumb,
+    /// 服务端 `Backdrop`（可能是父条目的）。
+    Backdrop,
+}
+
 /// 一张待装载的图片。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ImageSpec {
@@ -142,6 +161,13 @@ pub struct ImageSpec {
     pub width: u32,
     /// 服务端版本 tag（第三方图片没有）。
     pub tag: Option<String>,
+    /// 海报槽位用的是哪一级图源；非海报键为 `None`。
+    pub poster: Option<PosterSource>,
+    /// 同一界面键的下一级兜底图源（只有 `poster-thumb` 有）。
+    ///
+    /// 放在 spec 里而不是回头再查库：降级发生在下载任务里（`fill`），那里没有
+    /// `Local`；顺带也让“最多降一级”这件事在类型上就是有限的，不会来回循环。
+    fallback: Option<Box<ImageSpec>>,
 }
 
 impl ImageSpec {
@@ -196,7 +222,28 @@ impl ImageSpec {
             origin: ImageOrigin::Server(provider_kind),
             width,
             tag,
+            poster: None,
+            fallback: None,
         })
+    }
+
+    /// 同一界面键的下一级兜底图源；`None` 表示这一级已经是最后一级。
+    pub fn fallback(&self) -> Option<&Self> {
+        self.fallback.as_deref()
+    }
+
+    /// 从指定的海报层级开始的同一请求（该层不在本次链上时原样返回）。
+    ///
+    /// 用来把“这个键已经降到哪一级”的记忆（[`RequestState::poster_level`]）
+    /// 应用到新构造的 spec 上：降级后不再回头重试已经永久失败的上级。
+    pub fn start_at(&self, level: PosterSource) -> Self {
+        if self.poster == Some(level) {
+            return self.clone();
+        }
+        match self.fallback() {
+            Some(fallback) if fallback.poster == Some(level) => fallback.clone(),
+            _ => self.clone(),
+        }
     }
 
     /// 刮削图片请求：`real_url` 是第三方给的真实地址。
@@ -222,6 +269,8 @@ impl ImageSpec {
             origin: ImageOrigin::Remote,
             width,
             tag: None,
+            poster: None,
+            fallback: None,
         })
     }
 
@@ -265,47 +314,83 @@ impl ImageSpec {
     /// 缓存里有一批条目没有 `Primary`（动画电影里 31 条只有 `Thumb`、单集里 110 条
     /// 只有父条目的 `Backdrop`），以前这里直接返回 `None`，卡片上就只剩首字母。
     /// 两种兜底图都是 16:9，界面照样按 `image-fit: cover` 居中裁进竖版槽（见
-    /// `poster_card.slint`），所以不缩小黑边：裁完分辨率与 300 宽的海报相当。
+    /// `poster_card.slint`），所以不缩小黑边。
     ///
-    /// 兜底**只在本条没有 `Primary` 时生效**（刮削海报的优先级在生成 `CardView` 时
-    /// 就定了：服务端有海报就用服务端的，否则才轮到刮削图，见 `scrape::Overlay`）。
+    /// **从哪一级开始是启动时静态选定的**；只有 `Thumb` 一级在装载时永久失败才
+    /// 降到 `Backdrop`（见 [`ImageSpec::fallback`] 与 [`ImageService::fill`]），
+    /// `Primary` / 刮削海报失败不降级。
     fn poster(key: &ImageKey, item: &MediaItem) -> Option<Self> {
+        for source in [
+            PosterSource::Primary,
+            PosterSource::Thumb,
+            PosterSource::Backdrop,
+        ] {
+            let Some(spec) = Self::poster_source(key, item, source) else {
+                continue;
+            };
+            // 兜底图源是 16:9 的“借来”的图，服务端上这类条目经常有海报却没有
+            // `Thumb` 端点（或反过来），所以 Thumb 一级要留着降到 Backdrop 的后路。
+            let fallback = match source {
+                PosterSource::Thumb => Self::poster_source(key, item, PosterSource::Backdrop),
+                PosterSource::Primary | PosterSource::Backdrop => None,
+            };
+            return Some(Self {
+                fallback: fallback.map(Box::new),
+                ..spec
+            });
+        }
+        None
+    }
+
+    /// 海报槽位第 `source` 级的图源；该级没有图时返回 `None`。
+    fn poster_source(key: &ImageKey, item: &MediaItem, source: PosterSource) -> Option<Self> {
         let images = &item.images;
-        // 服务端偶尔给空串：按“没有”处理，不去请求一个必然 404 的地址。
-        if let Some(poster) = images.poster.as_deref().filter(|url| !url.is_empty()) {
-            let item_id = item_id_from_image_url(poster).unwrap_or_else(|| key.item_id.clone());
-            return Self::with_source(
-                key.clone(),
-                item_id,
-                "poster",
-                ProviderImageKind::Poster,
-                POSTER_WIDTH,
-                images.poster_tag.clone(),
-            );
-        }
-        if let Some(thumb) = images.thumb.as_deref().filter(|url| !url.is_empty()) {
-            let item_id = item_id_from_image_url(thumb).unwrap_or_else(|| key.item_id.clone());
-            return Self::with_source(
-                key.clone(),
-                item_id,
-                "poster-thumb",
-                ProviderImageKind::Thumb,
-                THUMB_WIDTH,
-                // 版本 tag 只在这个地址里（`ImageSet` 没给 `Thumb` 单独存一份），
-                // 拿 `poster_tag` 去拼会在换图后命中旧图。
-                tag_of_image_url(thumb),
-            );
-        }
-        let backdrop = images.backdrop.as_deref().filter(|url| !url.is_empty())?;
-        let item_id = item_id_from_image_url(backdrop).unwrap_or_else(|| key.item_id.clone());
-        Self::with_source(
-            key.clone(),
-            item_id,
-            "poster-backdrop",
-            ProviderImageKind::Backdrop,
-            THUMB_WIDTH,
-            images.backdrop_tag.clone(),
-        )
+        let spec = match source {
+            PosterSource::Primary => {
+                // 服务端偶尔给空串：按“没有”处理，不去请求一个必然 404 的地址。
+                let poster = images.poster.as_deref().filter(|url| !url.is_empty())?;
+                let item_id = item_id_from_image_url(poster).unwrap_or_else(|| key.item_id.clone());
+                Self::with_source(
+                    key.clone(),
+                    item_id,
+                    "poster",
+                    ProviderImageKind::Poster,
+                    POSTER_WIDTH,
+                    images.poster_tag.clone(),
+                )?
+            }
+            PosterSource::Thumb => {
+                let thumb = images.thumb.as_deref().filter(|url| !url.is_empty())?;
+                let item_id = item_id_from_image_url(thumb).unwrap_or_else(|| key.item_id.clone());
+                Self::with_source(
+                    key.clone(),
+                    item_id,
+                    "poster-thumb",
+                    ProviderImageKind::Thumb,
+                    THUMB_WIDTH,
+                    // 版本 tag 只在这个地址里（`ImageSet` 没给 `Thumb` 单独存一份），
+                    // 拿 `poster_tag` 去拼会在换图后命中旧图。
+                    tag_of_image_url(thumb),
+                )?
+            }
+            PosterSource::Backdrop => {
+                let backdrop = images.backdrop.as_deref().filter(|url| !url.is_empty())?;
+                let item_id =
+                    item_id_from_image_url(backdrop).unwrap_or_else(|| key.item_id.clone());
+                Self::with_source(
+                    key.clone(),
+                    item_id,
+                    "poster-backdrop",
+                    ProviderImageKind::Backdrop,
+                    THUMB_WIDTH,
+                    images.backdrop_tag.clone(),
+                )?
+            }
+        };
+        Some(Self {
+            poster: Some(source),
+            ..spec
+        })
     }
 }
 
@@ -452,9 +537,32 @@ struct RequestState {
     /// 如果可见键排在 100 个预取后面就会被队头阻塞（预取与可见窗口共用 `started`
     /// 标记，光看"已请求"无法区分优先级）。
     prefetched: HashSet<ImageKey>,
+    /// 海报键已经降到哪一级图源（`poster-thumb` 永久失败后记 `Backdrop`）。
+    ///
+    /// 这就是“这个键已经试过哪一级”的记录：之后的装载从这一级开始（[`ImageSpec::start_at`]），
+    /// 不再回头重试已经永久失败的上级，也就不会上下来回循环。条目图源变了（刷新后
+    /// 有了 `Primary`）或会话恢复时清掉。
+    levels: HashMap<ImageKey, PosterSource>,
 }
 
 impl RequestState {
+    /// 这个海报键当前从哪一级开始装载（没降过级时为 `None`）。
+    fn poster_level(&self, key: &ImageKey) -> Option<PosterSource> {
+        self.levels.get(key).copied()
+    }
+
+    /// 记下“这个键已经降到这一级”：之后的装载跳过已经永久失败的上级。
+    fn note_poster_level(&mut self, key: &ImageKey, level: Option<PosterSource>) {
+        match level {
+            Some(level) => {
+                self.levels.insert(key.clone(), level);
+            }
+            None => {
+                self.levels.remove(key);
+            }
+        }
+    }
+
     /// 释放某个来源的可见窗口（页面离屏 / 路由切走）。
     ///
     /// 只有**没有别的来源还在要**这些键时才解除"已请求"标记：首页 hero 与卡片可能
@@ -591,8 +699,20 @@ impl ImageService {
         if self.state().failed.contains(&spec.key) {
             return None;
         }
+        let spec = self.effective(spec);
         let permit = self.permits.acquire().await.ok()?;
-        self.fill(spec, permit).await
+        self.fill(&spec, permit).await
+    }
+
+    /// 这次装载实际从哪一级图源开始。
+    ///
+    /// 降级过的键（[`RequestState::levels`]）直接从已降到的那一级开始：已经永久
+    /// 失败的上级不用再试一次（“每一级只请求一次”）。
+    fn effective<'a>(&self, spec: &'a ImageSpec) -> Cow<'a, ImageSpec> {
+        match self.state().poster_level(&spec.key) {
+            Some(level) if spec.poster != Some(level) => Cow::Owned(spec.start_at(level)),
+            _ => Cow::Borrowed(spec),
+        }
     }
 
     /// 可见窗口里的装载：**拿到并发名额后**再确认一次仍然在视口内。
@@ -603,11 +723,12 @@ impl ImageService {
         if self.state().failed.contains(&spec.key) {
             return None;
         }
+        let spec = self.effective(spec);
         let permit = self.permits.acquire().await.ok()?;
         if self.state().cancel_if_unwanted(&spec.key) {
             return None;
         }
-        self.fill(spec, permit).await
+        self.fill(&spec, permit).await
     }
 
     /// 预取装载：先拿**预取专用**名额，拿到后再确认页面还在（代次没变）。
@@ -633,45 +754,75 @@ impl ImageService {
             // `started` 仍置位）：可见任务会负责这张图，预取直接退出。
             return None;
         }
-        let loaded = self.fill(spec, permit).await;
+        let loaded = self.effective(spec);
+        let loaded = self.fill(&loaded, permit).await;
         // 预取结束（成功或失败）后都不再是"排队中的预取"了。
         self.state().prefetched.remove(&spec.key);
         loaded
     }
 
     /// 已持名额时的真实装载（单张图不会在 `load` 与 `fill` 之间被重复请求）。
+    ///
+    /// 永久失败时如果 spec 带下一级兜底（`poster-thumb` → `poster-backdrop`），
+    /// 就换图源再试一次；两级都永久失败才算这个键坏了。降级只在**永久**失败时
+    /// 发生：5xx / 网络错不是“这张图坏了”，交给同一个键的退避重试（见
+    /// [`RETRY_BACKOFF`]），换图源只会多一次注定也失败的请求。
     async fn fill(
         &self,
         spec: &ImageSpec,
         permit: tokio::sync::SemaphorePermit<'_>,
     ) -> Option<(ImageKey, DecodedImage)> {
-        let request = ImageRequest::new(&spec.url).with_max_width(spec.width);
-        let request = match spec.tag.as_deref() {
-            Some(tag) => request.with_tag(Some(tag)),
-            None => request,
-        };
-        let outcome = self
-            .cache
-            .get_or_fetch(&request, self.fetcher.as_ref())
-            .await;
-        drop(permit);
-        match outcome {
-            Ok(image) => Some((spec.key.clone(), image)),
-            // 临时失败（没有会话 / 网络 / 超时 / 5xx）：只是这次没联网，不是“这张图
-            // 坏了”。解除已请求标记，下次进入视口（或会话恢复在线）还会重新尝试。
-            Err(error) if is_retryable(&error) => {
-                tracing::debug!(
-                    endpoint = nova_images::endpoint_of(&spec.url),
-                    %error,
-                    "图片本次跳过，恢复后重试"
-                );
-                self.state().forget(&spec.key);
-                None
-            }
-            Err(error) => {
-                tracing::warn!(endpoint = nova_images::endpoint_of(&spec.url), %error, "图片装载失败（不重试）");
-                self.state().failed.insert(spec.key.clone());
-                None
+        let mut current = Cow::Borrowed(spec);
+        loop {
+            let request = ImageRequest::new(&current.url).with_max_width(current.width);
+            let request = match current.tag.as_deref() {
+                Some(tag) => request.with_tag(Some(tag)),
+                None => request,
+            };
+            let outcome = self
+                .cache
+                .get_or_fetch(&request, self.fetcher.as_ref())
+                .await;
+            match outcome {
+                Ok(image) => {
+                    drop(permit);
+                    return Some((spec.key.clone(), image));
+                }
+                // 临时失败（没有会话 / 网络 / 超时 / 5xx）：只是这次没联网，不是“这张图
+                // 坏了”。解除已请求标记，下次进入视口（或会话恢复在线）还会重新尝试。
+                Err(error) if is_retryable(&error) => {
+                    drop(permit);
+                    tracing::debug!(
+                        endpoint = nova_images::endpoint_of(&spec.url),
+                        %error,
+                        "图片本次跳过，恢复后重试"
+                    );
+                    self.state().forget(&spec.key);
+                    return None;
+                }
+                // 这一级永久失败（4xx / 解码错 / 空体）：兜底图源还有下一级就换一级
+                // 再试，不要把整张卡片判死。
+                Err(error) => {
+                    let next = current.fallback().cloned();
+                    let Some(next) = next else {
+                        drop(permit);
+                        tracing::warn!(
+                            endpoint = nova_images::endpoint_of(&spec.url),
+                            %error,
+                            "图片装载失败（不重试）"
+                        );
+                        self.state().failed.insert(spec.key.clone());
+                        return None;
+                    };
+                    tracing::debug!(
+                        endpoint = nova_images::endpoint_of(&current.url),
+                        source = ?current.poster,
+                        %error,
+                        "兜底图源永久失败，降到下一级"
+                    );
+                    self.state().note_poster_level(&spec.key, next.poster);
+                    current = Cow::Owned(next);
+                }
             }
         }
     }
@@ -684,6 +835,9 @@ impl ImageService {
     pub fn clear_failures(&self) {
         let mut state = self.state();
         let failed: Vec<ImageKey> = state.failed.drain().collect();
+        // 兜底层级也一起清：那时记下的是“上级已经坏了”，会话恢复后要重新从
+        // `Primary` / `Thumb` 开始试（也许之前只是权限不对）。
+        state.levels.clear();
         for key in &failed {
             // 连“已请求”标记一起解除：否则重新上报可见窗口时 `begin_window` 看到
             // `started` 已有标记，不会真的重发下载。
@@ -1299,6 +1453,131 @@ mod tests {
                 Ok(PNG_1X1.to_vec())
             })
         }
+    }
+
+    /// 按合成 URL 的末段（`poster-thumb` / `poster-backdrop` …）决定成败的下载器。
+    ///
+    /// 记录每一次请求的段，用来断言“每一级只请求一次”。
+    struct SegmentFetcher {
+        failing: Vec<&'static str>,
+        calls: Mutex<Vec<String>>,
+    }
+
+    impl SegmentFetcher {
+        fn new(failing: &[&'static str]) -> Self {
+            Self {
+                failing: failing.to_vec(),
+                calls: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn calls(&self) -> Vec<String> {
+            lock(&self.calls).clone()
+        }
+    }
+
+    impl Fetcher for SegmentFetcher {
+        fn fetch<'a>(&'a self, url: &'a str) -> FetchFuture<'a> {
+            Box::pin(async move {
+                let segment = Url::parse(url)
+                    .ok()
+                    .and_then(|url| {
+                        url.path_segments()
+                            .and_then(|mut segments| segments.nth(2).map(str::to_owned))
+                    })
+                    .unwrap_or_default();
+                lock(&self.calls).push(segment.clone());
+                if self.failing.contains(&segment.as_str()) {
+                    return Err(FetchError::Http {
+                        status: 404,
+                        endpoint: nova_images::endpoint_of(url),
+                    });
+                }
+                Ok(PNG_1X1.to_vec())
+            })
+        }
+    }
+
+    /// 一个只带磁盘缓存的图片服务（不经过 `Local` / provider）。
+    fn service_with(dir: &std::path::Path, fetcher: Arc<dyn Fetcher>) -> ImageService {
+        let db = Arc::new(Database::open_in_memory().expect("内存库"));
+        let cache = Arc::new(
+            ImageCache::new(dir.join("images"), db, IMAGE_CACHE_BUDGET).expect("缓存目录"),
+        );
+        ImageService::new(cache, fetcher)
+    }
+
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("测试 runtime")
+    }
+
+    /// 只有 `Thumb` / `Backdrop` 的条目：`Thumb` 端点返回 404 时，同一个海报键要
+    /// 降到 `poster-backdrop`，而不是把整张卡判死（修复前这里直接进 `failed`，
+    /// 卡片永远停在首字母）。
+    #[test]
+    fn a_broken_fallback_thumb_falls_back_to_the_backdrop() {
+        runtime().block_on(async {
+            let dir = tempfile::tempdir().expect("临时目录");
+            let fetcher = Arc::new(SegmentFetcher::new(&["poster-thumb"]));
+            let service = service_with(dir.path(), fetcher.clone());
+            let mut item = item_with_images(
+                None,
+                Some("http://host/Items/parent/Images/Backdrop?tag=btag"),
+            );
+            item.images.thumb = Some("http://host/Items/item-1/Images/Thumb?tag=ttag".to_owned());
+            let spec = ImageSpec::from_key(&ImageKey::poster("item-1"), &item).expect("兜底海报");
+            assert!(
+                spec.url.contains("/poster-thumb?"),
+                "只有 Thumb / Backdrop 的条目先试 Thumb：{spec:?}"
+            );
+
+            let loaded = service
+                .load(&spec)
+                .await
+                .expect("Thumb 永久失败后应当降到 Backdrop");
+            assert_eq!(loaded.0, ImageKey::poster("item-1"), "界面键仍是海报槽位");
+            assert_eq!(
+                fetcher.calls(),
+                vec!["poster-thumb".to_owned(), "poster-backdrop".to_owned()],
+                "先试 Thumb，404 后降到 Backdrop，每级只请求一次"
+            );
+
+            // 降级成功后不再重发：再要一次命中 Backdrop 的磁盘缓存。
+            assert!(service.load(&spec).await.is_some());
+            assert_eq!(fetcher.calls().len(), 2, "成功之后不应再请求任何一级");
+        });
+    }
+
+    /// 两级都 404：卡片回到首字母，两级各只请求一次。
+    #[test]
+    fn a_broken_thumb_and_backdrop_leave_only_the_initials() {
+        runtime().block_on(async {
+            let dir = tempfile::tempdir().expect("临时目录");
+            let fetcher = Arc::new(SegmentFetcher::new(&["poster-thumb", "poster-backdrop"]));
+            let service = service_with(dir.path(), fetcher.clone());
+            let mut item = item_with_images(
+                None,
+                Some("http://host/Items/parent/Images/Backdrop?tag=btag"),
+            );
+            item.images.thumb = Some("http://host/Items/item-1/Images/Thumb?tag=ttag".to_owned());
+            let spec = ImageSpec::from_key(&ImageKey::poster("item-1"), &item).expect("兜底海报");
+
+            assert!(service.load(&spec).await.is_none(), "两级都坏：显示首字母");
+            assert_eq!(
+                fetcher.calls(),
+                vec!["poster-thumb".to_owned(), "poster-backdrop".to_owned()],
+                "两级各试一次"
+            );
+            assert!(service.load(&spec).await.is_none());
+            assert_eq!(
+                fetcher.calls().len(),
+                2,
+                "两级都失败后不再重试（每一级只请求一次）"
+            );
+        });
     }
 
     fn item_with_images(poster: Option<&str>, backdrop: Option<&str>) -> MediaItem {
