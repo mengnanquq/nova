@@ -204,6 +204,10 @@ pub(crate) struct Host {
     /// 测试：模拟引擎记下的片尾位置（`MpvEngine::eof_position`）。
     #[cfg(test)]
     engine_eof_position: Option<Duration>,
+    /// 测试：用假的引擎指标替换真引擎（脱敏用例要能在指标里塞一条带 `api_key`
+    /// 的地址；测试装配里没有 mpv）。
+    #[cfg(test)]
+    engine_metrics: Option<nova_playback_mpv::EngineMetrics>,
     /// 测试：与引擎 / 上报打交道的动作序列（`"pause"` / `"open:<url>"`）。
     ///
     /// 换片必须**先**停旧引擎、**再**上报进度：顺序错了用户就会听到两路声音，
@@ -240,6 +244,8 @@ impl Host {
             engine_eof: None,
             #[cfg(test)]
             engine_eof_position: None,
+            #[cfg(test)]
+            engine_metrics: None,
             #[cfg(test)]
             trace: Arc::new(std::sync::Mutex::new(Vec::new())),
         }
@@ -454,7 +460,20 @@ impl Host {
 
     /// 运行期量化指标（调试通道 `metrics` / `capture`）。
     fn engine_metrics(&self) -> Option<nova_playback_mpv::EngineMetrics> {
+        #[cfg(test)]
+        if let Some(metrics) = &self.engine_metrics {
+            return Some(metrics.clone());
+        }
         self.engine.as_ref().map(MpvEngine::metrics)
+    }
+
+    /// 测试：注入假的引擎指标（调试通道脱敏用例用，见 `player/metrics.rs`）。
+    #[cfg(test)]
+    pub(crate) fn set_engine_metrics_for_test(
+        &mut self,
+        metrics: nova_playback_mpv::EngineMetrics,
+    ) {
+        self.engine_metrics = Some(metrics);
     }
 
     /// 累计渲染进纹理的帧数（帧率 = 帧数 / 首帧以来的墙钟时间）。

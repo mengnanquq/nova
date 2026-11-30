@@ -28,6 +28,7 @@
 //!   重新求值），见 `ui.rs` 的调试定时器。
 
 use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::sync::mpsc;
@@ -622,6 +623,11 @@ pub(crate) fn serve(path: PathBuf, jobs: mpsc::Sender<Job>) {
             return;
         }
     };
+    // 只给当前用户：调试通道能读窗口、读缓存、能起播，不能让别人连上来。
+    // `bind` 之后立刻收紧（新建文件受 umask 影响，可能是 0644）。
+    if let Err(error) = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)) {
+        tracing::warn!(%error, path = %path.display(), "调试通道权限收紧失败（仍是 umask 默认）");
+    }
     tracing::info!(path = %path.display(), "调试通道已就绪（行分隔 JSON）");
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
@@ -690,11 +696,20 @@ pub(crate) fn sanitize(value: serde_json::Value) -> serde_json::Value {
 }
 
 /// 令牌标记：出现任意一个就把整串替换掉。
-const SECRET_MARKERS: [&str; 5] = [
+///
+/// 覆盖到实际会出现在回包里的几种写法：Emby / Jellyfin 的 `api_key=` 与
+/// `X-Emby-Token`、Jellyfin 的 `AccessToken`（表单里也写 `access_token`）、
+/// 播放直链与 Plex 风格的 `X-Plex-Token`、签名直链的 `signature=`、以及在错误文案
+/// 里偶尔出现的 `…password=…`。宁可把一整句删掉，也不让令牌漏出去。
+const SECRET_MARKERS: [&str; 9] = [
     "api_key=",
     "x-emby-token",
     "accesstoken",
+    "access_token",
+    "x-plex-token",
     "token=",
+    "signature=",
+    "password=",
     "bearer ",
 ];
 
@@ -747,11 +762,55 @@ fn scrub_one_url(url: &str) -> String {
     };
     let path_end = rest.find(['?', '#']);
     let path = &rest[..path_end.unwrap_or(rest.len())];
+    let path = scrub_path(path);
     if path_end.is_some() {
         format!("{scheme}://{path}?<已脱敏>")
     } else {
         format!("{scheme}://{path}")
     }
+}
+
+/// 令牌不只在 query 里：签名直链 / Plex 风格会把令牌**放进路径段**
+/// （`/library/parts/1234/<base64>/file.mkv`、`/d/<hex>/stream`）。路径里长度
+/// ≥ [`TOKEN_SEGMENT_MIN_LEN`] 的十六进制段或 base64 段一律当作令牌抹掉。
+fn scrub_path(path: &str) -> String {
+    if !path.contains('/') {
+        return path.to_owned();
+    }
+    let mut out = String::with_capacity(path.len());
+    for (index, segment) in path.split('/').enumerate() {
+        if index > 0 {
+            out.push('/');
+        }
+        if looks_like_a_token(segment) {
+            out.push_str("<已脱敏>");
+        } else {
+            out.push_str(segment);
+        }
+    }
+    out
+}
+
+/// 路径段多长以上才可能是令牌（普通文件名 / id 都比它短）。
+const TOKEN_SEGMENT_MIN_LEN: usize = 24;
+
+/// 这个路径段像不像一个令牌。
+///
+/// 两条判据（都要求长度 ≥ [`TOKEN_SEGMENT_MIN_LEN`]）：
+/// 1. 全是十六进制字符（签名直链常见）；
+/// 2. 全是 base64 字符**且含数字**（纯字母的普通单词 / 标题不抹，只有大小写数字
+///    混排的长串才按令牌处理）。
+fn looks_like_a_token(segment: &str) -> bool {
+    if segment.len() < TOKEN_SEGMENT_MIN_LEN {
+        return false;
+    }
+    if segment.chars().all(|ch| ch.is_ascii_hexdigit()) {
+        return true;
+    }
+    let base64 = segment
+        .chars()
+        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '+' | '/' | '=' | '-' | '_'));
+    base64 && segment.chars().any(|ch| ch.is_ascii_digit())
 }
 
 /// 把命令交给 UI 线程执行，并等结果。
@@ -1224,5 +1283,76 @@ mod tests {
             scrub_text("见 https://h/v?token=a 与 http://h:8096/emby"),
             "见 https://h/v?<已脱敏> 与 http://h:8096/emby"
         );
+    }
+
+    /// 复审 🟡：令牌标记补上 Plex / OAuth / 签名直链的写法，`password` 也不能漏。
+    #[test]
+    fn sanitize_covers_plex_signature_and_password_markers() {
+        // 非 URL 文本（错误文案 / 表单内容）：整句删掉。
+        for text in [
+            "请求失败：X-Plex-Token 无效",
+            "form: username=u&password=abc",
+            "Access-Token: access_token",
+        ] {
+            assert_eq!(scrub_text(text), "<已脱敏>", "{text}");
+        }
+        // URL：query 换成占位符（比整句删掉更便于排查）。
+        for url in [
+            "https://h/v?signature=abc",
+            "https://h/v?access_token=abc",
+            "https://h/v?AccessToken=abc",
+            "https://h/v?api_key=abc",
+        ] {
+            assert_eq!(scrub_text(url), "https://h/v?<已脱敏>", "{url}");
+        }
+    }
+
+    /// 复审 🟡：令牌也可能嵌在 URL **路径**里（签名直链 / Plex 风格），
+    /// 长度 ≥ 24 的十六进制段或「含数字的 base64 段」一律当作令牌抹掉；
+    /// 普通的长库名与带扩展名的文件名要留着。
+    #[test]
+    fn long_token_like_path_segments_are_redacted() {
+        assert_eq!(
+            scrub_text("https://h/library/parts/9f86d081884c7d659a2feaa0c55ad015/file.mkv"),
+            "https://h/library/parts/<已脱敏>/file.mkv",
+            "十六进制签名段"
+        );
+        assert_eq!(
+            scrub_text("https://h/d/AbCdEf0123456789AbCdEf0123456789/stream"),
+            "https://h/d/<已脱敏>/stream",
+            "含数字的 base64 段"
+        );
+        // 不抹：普通的长库名（纯字母）、正常文件名、短 id。
+        for url in [
+            "https://h/library/SomeVeryLongLibraryName/file.mkv",
+            "https://h/library/Documentaries2024/file.mkv",
+            "https://h/videos/1/stream",
+            "https://h/library/parts/abc/file.mkv",
+        ] {
+            assert_eq!(scrub_text(url), url, "{url}");
+        }
+        // query 仍然整体抹掉，和路径处理互不影响。
+        assert_eq!(
+            scrub_text(
+                "https://h/library/parts/9f86d081884c7d659a2feaa0c55ad015/f.mkv?static=true"
+            ),
+            "https://h/library/parts/<已脱敏>/f.mkv?<已脱敏>"
+        );
+    }
+
+    /// 复审 🟡：调试 socket 只给当前用户（新建文件受 umask 影响，可能是 0644）。
+    #[test]
+    fn the_debug_socket_is_private_to_the_user() {
+        let dir = tempfile::tempdir().expect("临时目录");
+        let path = dir.path().join("nova.sock");
+        let (jobs, _inbox) = std::sync::mpsc::channel();
+        serve(path.clone(), jobs);
+        let mode = std::fs::metadata(&path)
+            .expect("socket 已创建")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "调试通道不能被同机的其他用户连上");
+        let _ = std::fs::remove_file(&path);
     }
 }

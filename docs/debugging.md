@@ -448,13 +448,21 @@ printf '{"cmd":"timings"}\n' | socat - UNIX-CONNECT:/tmp/nova.sock
 `debug.rs` 在写回**任何**回包（包括解析错误）之前统一过一遍 `sanitize`：
 
 1. 文本里每个 URL 的 userinfo / query / fragment 换成 `<已脱敏>`（播放直链的令牌就在
-   query 里）；
-2. 仍然出现 `api_key=` / `X-Emby-Token` / `AccessToken` / `token=` / `Bearer` 的字符串
+   query 里）；URL **路径**里长度 ≥ 24 的十六进制段 / 含数字的 base64 段也换成
+   `<已脱敏>`（签名直链、Plex 风格把令牌放在路径里）；
+2. 仍然出现 `api_key=` / `X-Emby-Token` / `AccessToken` / `access_token` /
+   `X-Plex-Token` / `token=` / `signature=` / `password=` / `Bearer` 的字符串
    **整串**换成 `<已脱敏>`（预期之外的错误文案也不能泄漏）。
 
 对象键名与结构不动（脚本靠字段名读结果）。`crates/nova-app/src/debug.rs` 的
 `every_command_reply_is_redacted` 遍历**每一条命令**，给最坏情况的回包（URL 带
-`api_key`、头里带 `X-Emby-Token`、错误文案带 `token=`）断言输出里一个标记都不剩。
+`api_key`、头里带 `X-Emby-Token`、错误文案带 `token=`）断言输出里一个标记都不剩；
+`info_remote_reply_is_redacted_before_it_reaches_the_socket` 与
+`metrics_reply_is_redacted_before_it_reaches_the_socket` 走**真实命令**（服务端回的
+地址 / 引擎指标里塞的地址）验证同一层出口。
+
+socket 文件本身也会 `chmod 0600`（`serve` 在 `bind` 之后立刻收紧）：能连上它就能
+起播、读缓存、驱动界面，不能留给同机的其他用户。
 
 ### 1.1.8 release 构建里开放哪些命令
 

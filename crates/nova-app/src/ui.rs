@@ -10801,6 +10801,193 @@ mod tests {
         assert_eq!(metrics["session"], serde_json::json!(false), "{metrics}");
     }
 
+    /// 真正走命令的脱敏测试（复审 🟡）：`info remote:true` 的回包里带着**服务端
+    /// 给的字符串**——列表 / 详情的 `Name`、`PlaybackInfo` 的 `MediaSources[].Name`
+    /// 都可能是播放地址（带 `api_key` / `X-Plex-Token`，路径里还可能嵌着签名令牌）。
+    ///
+    /// socket 层对每条回包统一调 `debug::sanitize`（见 `debug::handle`）；这里走
+    /// 同一条命令路径取到回包，再过同一层，断言一个标记都不剩。
+    #[test]
+    fn info_remote_reply_is_redacted_before_it_reaches_the_socket() {
+        use nova_provider::{Flavor, Provider, ProviderConfig, RetryPolicy};
+        use nova_secrets::{CredentialStore, MemoryStore, SecretString};
+        use serde_json::json;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        const TOKEN_IN_PATH: &str = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15";
+
+        init_test_backend();
+        // tokio runtime 先建：mock 用 `block_on` 装（用例本身是同步的，界面轮询
+        // 要靠主线程不停地排空消息，不能 `block_on` 一整个 async 测试）。
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let mock = runtime.block_on(MockServer::start());
+        runtime.block_on(async {
+            // 详情：标题与简介里就带着播放地址（服务端把这些字段原样回给我们）。
+            Mock::given(method("GET"))
+                .and(path("/Users/user-redact/Items/m1"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "Id": "m1",
+                    "Name": "沙丘 https://h/videos/1/stream?api_key=SECRET-KEY",
+                    "Type": "Movie",
+                    "Overview": "PlaybackInfo 见 https://h/v/2?token=SECRET-KEY",
+                })))
+                .mount(&mock)
+                .await;
+            // 播放源：路径里嵌着签名令牌，query 里是 Plex 风格的令牌。
+            Mock::given(method("GET"))
+                .and(path("/Items/m1/PlaybackInfo"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "MediaSources": [{
+                        "Id": "src-1",
+                        "Name": format!(
+                            "https://h/library/parts/{TOKEN_IN_PATH}/file.mkv?X-Plex-Token=SECRET-KEY"
+                        ),
+                        "Container": "mkv",
+                    }],
+                    "PlaySessionId": "sess-redact",
+                })))
+                .mount(&mock)
+                .await;
+        });
+
+        let dir = tempfile::tempdir().expect("临时目录");
+        {
+            let db = nova_storage::Database::open(dir.path().join("nova.db")).expect("建库");
+            let mut info = server_info();
+            info.base_url = mock.uri();
+            db.upsert_server(&info, 1).expect("写服务器");
+        }
+        let env = crate::env::Env {
+            data_dir: dir.path().to_path_buf(),
+            credentials: crate::env::CredentialMode::Memory,
+        };
+        let mut local = crate::local::Local::open_with(&env, None).expect("打开本地状态");
+        let store: Arc<dyn CredentialStore> = {
+            let store = MemoryStore::new();
+            store
+                .set(
+                    "emby/srv-a/token",
+                    &SecretString::new("SECRET-KEY".to_owned()),
+                )
+                .expect("写令牌");
+            Arc::new(store)
+        };
+        let provider = Provider::new(
+            Flavor::Emby,
+            ProviderConfig::new(ServerId::new("srv-a"), mock.uri()).with_user_id("user-redact"),
+            Arc::clone(&store),
+        )
+        .expect("wiremock 地址合法")
+        .with_retry_policy(RetryPolicy::none());
+        local.credentials = store;
+        *local.provider.lock().expect("provider 锁") = Some(Arc::new(provider));
+        local.set_status(Status::Connected {
+            server: "脱敏测试".to_owned(),
+            base_url: mock.uri(),
+        });
+        let local = Arc::new(local);
+        let app = Rc::new(App::new_with(AppWindow::new().expect("窗口")));
+        app.ui()
+            .window()
+            .set_size(slint::LogicalSize::new(1280.0, 800.0));
+        app.set_home(&local.home(None).expect("首页"));
+        app.ui().show().expect("显示窗口");
+        i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(300));
+        let shell = Rc::new(super::Shell::for_test(
+            Rc::clone(&app),
+            Arc::clone(&local),
+            runtime.handle().clone(),
+        ));
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let immediate = shell.debug_execute_replying(
+            crate::debug::Command::Info {
+                item: "m1".to_owned(),
+                remote: true,
+            },
+            Some(tx),
+        );
+        assert!(immediate.is_none(), "info remote 是异步回包：{immediate:?}");
+        // 界面消息的落地要靠线程本地的 `SHELL`（`apply_message` 从它取回 Shell）。
+        super::SHELL.with(|slot| *slot.borrow_mut() = Some(Rc::clone(&shell)));
+        let reply = drain_until_value(&shell, "info remote:true 的回包", || rx.try_recv().ok());
+        assert_eq!(reply["ok"], serde_json::json!(true), "{reply}");
+
+        // 前提：服务端给的地址确实进了回包（否则下面的断言是空过）。
+        let raw = reply.to_string();
+        assert!(
+            raw.contains("api_key"),
+            "前提：回包里带着服务端给的地址：{raw}"
+        );
+        assert!(
+            raw.contains("SECRET-KEY"),
+            "前提：回包里真的带着令牌：{raw}"
+        );
+        assert!(
+            raw.contains(TOKEN_IN_PATH),
+            "前提：路径里真的嵌着令牌：{raw}"
+        );
+
+        // socket 层写回之前唯一的出口。
+        let clean = crate::debug::sanitize(reply).to_string();
+        let lowered = clean.to_lowercase();
+        for marker in [
+            "api_key",
+            "x-plex-token",
+            "secret-key",
+            "token=",
+            TOKEN_IN_PATH,
+        ] {
+            assert!(
+                !lowered.contains(&marker.to_lowercase()),
+                "info remote:true 的回包泄漏了 `{marker}`：{clean}"
+            );
+        }
+    }
+
+    /// `metrics` 回包里的引擎字段同样要过脱敏（复审 🟡）。
+    ///
+    /// 引擎指标里的编码 / 硬解名来自 mpv 属性，表面上"不会"带地址；但这里是调试
+    /// 通道，任何回包都必须过同一层。用例用假引擎指标塞一条带 `api_key` 的地址，
+    /// 断言 socket 层的出口把标记抹掉了。
+    #[test]
+    fn metrics_reply_is_redacted_before_it_reaches_the_socket() {
+        init_test_backend();
+        let dir = tempfile::tempdir().expect("临时目录");
+        let (shell, _local) = debug_shell(&dir);
+        super::SHELL.with(|slot| *slot.borrow_mut() = Some(Rc::clone(&shell)));
+        shell.install_player_for_test();
+        shell
+            .host
+            .borrow_mut()
+            .set_engine_metrics_for_test(nova_playback_mpv::EngineMetrics {
+                requested_hwdec: Some("https://h/videos/1?api_key=SECRET-KEY".to_owned()),
+                active_hwdec: Some(
+                    "https://h/library/parts/9f86d081884c7d659a2feaa0c55ad015/x".into(),
+                ),
+                ..Default::default()
+            });
+
+        let reply = shell.debug_execute(crate::debug::Command::Metrics);
+        assert_eq!(reply["ok"], serde_json::json!(true), "{reply}");
+        let raw = reply.to_string();
+        assert!(raw.contains("api_key"), "前提：指标里确实带着地址：{raw}");
+
+        let clean = crate::debug::sanitize(reply).to_string();
+        let lowered = clean.to_lowercase();
+        for marker in ["api_key", "secret-key", "9f86d081884c7d659a2feaa0c55ad015"] {
+            assert!(
+                !lowered.contains(marker),
+                "metrics 回包泄漏了 `{marker}`：{clean}"
+            );
+        }
+    }
+
     /// `offline` 只在内存里换状态，关掉后恢复原状态；`log` 在没有 reload 订阅器时
     /// 明确报错（不能假装成功）。
     #[test]
