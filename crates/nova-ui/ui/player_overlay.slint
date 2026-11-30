@@ -839,12 +839,12 @@ export component PlayerOverlay inherits Rectangle {
 
     // ---- 测试用几何探针 ----
     //
-    // 标题行的上下沿（窗口坐标）：R7-C4 的对比度回归测试按它裁剪快照。
+    // 标题行的上下沿（窗口坐标）：对比度回归测试按它裁剪快照。
     // 图标题行还没完成第一次布局时报 0（与 `subtitle-safe-inset` 同一口径）。
     out property <length> probe-title-row-top: title-row.absolute-position.y;
     out property <length> probe-title-row-bottom:
         title-row.absolute-position.y + title-row.height;
-    // 中央大播放图标的上下沿：R7-C5 断言它不侵入字幕安全区。
+    // 中央大播放图标的上下沿：断言它不侵入字幕安全区。
     out property <length> probe-center-play-top: root.center-play-y;
     out property <length> probe-center-play-bottom:
         root.center-play-y + Theme.player-icon-size;
@@ -984,7 +984,7 @@ export component PlayerOverlay inherits Rectangle {
     property <float> drag-ratio: 0;
     property <float> shown-ratio: root.scrubbing ? root.drag-ratio : root.data.progress;
     property <bool> show-center-play: !root.data.playing && !root.data.buffering && !root.data.has-error;
-    // 中央大播放图标的位置（R7-C5）：在**字幕安全区之上**的可用高度里垂直居中。
+    // 中央大播放图标的位置：在**字幕安全区之上**的可用高度里垂直居中。
     //
     // 此前它按整屏高度居中（`(height - icon) / 2`），800×600 下底边 344px 越过了
     // 字幕安全区顶边 334px（安全区 = 控制块顶边 + `player-subtitle-gap`），与画面
@@ -1276,14 +1276,14 @@ export component PlayerOverlay inherits Rectangle {
         // 底部 75% 是官方那条 `rgba(0,0,0,.7)` 不降的 plateau，上面 25% 才淡出：
         // 官方是纯线性 ramp，但我们的控制块（标题在顶、进度条、按钮）装不下 20% 的渐变，
         // 标题会落在几乎透明的顶端 → 亮画面上直接糊掉。颜色仍取官方两个值，只把
-        // stop 位置往下拉（见 docs §11 的偏差记录）；标题带再叠第三层修正遮罩（R7-C4）。
+        // stop 位置往下拉（见 docs §11 的偏差记录）；标题带再叠第三层修正遮罩。
         background: @linear-gradient(0deg, Theme.player-scrim-bottom 0%, Theme.player-scrim-bottom 75%, Theme.player-scrim-top 100%);
 
         // 第二层（官方另一条同区渐变）：`.watch-video--bottom-controls-container-scrim{
         // background-image:linear-gradient(0deg,rgba(0,0,0,.3) 0,transparent)}`。
         // 两层叠起来底部 = 1-(1-.525)*(1-.3) ≈ .67，纯白画面上白字实测 8.3:1。
         // 标题行所在的淡出段没有这么高：副标题在亮帧上只有约 3.7:1，所以下面再加一层
-        // 我们自己的 title-scrim（R7-C4）。
+        // 我们自己的 title-scrim。
         Rectangle {
             x: 0;
             y: 0;
@@ -1292,7 +1292,7 @@ export component PlayerOverlay inherits Rectangle {
             background: @linear-gradient(0deg, Theme.player-scrim-floor 0%, Theme.player-scrim-floor 75%, Theme.player-scrim-top 100%);
         }
 
-        // 第三层：**我们的修正层**（R7-C4），不是官方值。官方两层在标题行所在的
+        // 第三层：**我们的修正层**，不是官方值。官方两层在标题行所在的
         // 淡出段只合成到约 0.61，亮帧上副标题 `#ADADAD` 只有约 2.7:1（体检实测
         // “几乎融入背景”）。这一层从标题行上沿上方 `player-title-scrim-rise` 处淡入，
         // 之后一直铺到窗口底边：上沿没有硬边，底边与窗口边缘重合，不会出现横带。

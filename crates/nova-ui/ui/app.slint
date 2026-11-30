@@ -112,7 +112,7 @@ export component AppWindow inherits Window {
     // `pages::app::player_push_subtitle_margin` 读它，再交给引擎换算成 `sub-pos` 百分比。
     out property <length> player-subtitle-inset: player-page.subtitle-safe-inset;
     // 播放页几何探针（窗口坐标）：标题行上下沿、中央大播放图标上下沿。
-    // R7-C4 / R7-C5 的无头回归测试用它们裁剪快照 / 断言不相交。
+    // 无头回归测试用它们裁剪快照 / 断言不相交。
     out property <length> player-title-top: player-page.probe-title-row-top;
     out property <length> player-title-bottom: player-page.probe-title-row-bottom;
     out property <length> player-center-play-top: player-page.probe-center-play-top;
