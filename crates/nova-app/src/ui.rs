@@ -5197,17 +5197,20 @@ fn apply_message(message: UiMessage) {
             refresh_epoch,
         } => {
             // 旧刷新的完成信号不能清掉新刷新的在飞标志（两次刷新重叠时才会发生）。
-            if refresh_epoch != shell.refresh_epoch.get() {
+            if refresh_epoch == shell.refresh_epoch.get() {
+                shell.refresh_in_flight.set(false);
+                // 「重试」的横幅要等这次刷新**结束**才交还给状态本身：成功 → 隐藏，
+                // 失败 → 恢复失败文案 +「重试」（不需要用户再点一次）。
+                if shell.retrying.get() {
+                    shell.retrying.set(false);
+                    shell.show_banner();
+                }
+            } else {
                 tracing::debug!(refresh_epoch, "不是最新一次刷新的完成信号，忽略");
-                return;
             }
-            shell.refresh_in_flight.set(false);
-            // 「重试」的横幅要等这次刷新**结束**才交还给状态本身：成功 → 隐藏，
-            // 失败 → 恢复失败文案 +「重试」（不需要用户再点一次）。
-            if shell.retrying.get() {
-                shell.retrying.set(false);
-                shell.show_banner();
-            }
+            // `debug_refresh_pending` 属于**这条调试命令**，不属于刷新代次：登录 /
+            // 切服务器会顶掉代次，但那条命令确实已经结束，不在这里清掉它就只有
+            // 「重启」能再发下一次 `refresh`（调试通道会一直报「已有刷新在进行」）。
             if debug {
                 *shell.debug_refresh_pending.borrow_mut() = false;
             }
@@ -10825,7 +10828,23 @@ mod tests {
     // -----------------------------------------------------------------
 
     /// 造一个有服务器 + 条目 + 播放源的临时目录与 Shell（离线、无令牌）。
+    ///
+    /// runtime 只留下来一个 `Handle`（函数返回时就被丢弃）：用例只同步调
+    /// `debug_execute`（不需要后台任务真的跑）时用它。要等后台任务的用例用
+    /// [`debug_shell_on`] 自己持住 runtime。
     fn debug_shell(dir: &tempfile::TempDir) -> (Rc<super::Shell>, Arc<crate::local::Local>) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        debug_shell_on(dir, &runtime)
+    }
+
+    /// [`debug_shell`] 的显式 runtime 版本：调用方持住 `runtime`，后台任务真的会跑。
+    fn debug_shell_on(
+        dir: &tempfile::TempDir,
+        runtime: &tokio::runtime::Runtime,
+    ) -> (Rc<super::Shell>, Arc<crate::local::Local>) {
         init_test_backend();
         {
             let db = nova_storage::Database::open(dir.path().join("nova.db")).expect("建库");
@@ -10872,10 +10891,6 @@ mod tests {
         app.show_home();
         app.ui().show().expect("显示窗口");
         i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(600));
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("tokio runtime");
         let shell = Rc::new(super::Shell::for_test(
             Rc::clone(&app),
             Arc::clone(&local),
@@ -11247,6 +11262,74 @@ mod tests {
             "刷新结束要清 pending"
         );
         assert!(!shell.refresh_in_flight.get(), "刷新结束要清 in-flight");
+    }
+
+    /// 复审 🟡（刷新并发）：调试通道的 `refresh` 被别的刷新顶掉代次后，它自己的
+    /// 完成回包仍然要清 `debug_refresh_pending`。
+    ///
+    /// 修复前 `if debug {…}` 在代次守卫**之后**：登录 / 切服务器触发的刷新把代次
+    /// 推高了，调试命令的完成回包就被整条丢弃，`debug_refresh_pending` 永远是 true——
+    /// 之后的每一条 `refresh` 都只能得到「已有刷新在进行」，直到重启。
+    #[test]
+    fn a_superseded_debug_refresh_still_clears_the_debug_pending_flag() {
+        let runtime = multi_thread_runtime();
+        let dir = tempfile::tempdir().expect("临时目录");
+        let (shell, _local) = debug_shell_on(&dir, &runtime);
+        super::SHELL.with(|slot| *slot.borrow_mut() = Some(Rc::clone(&shell)));
+
+        // 调试通道的 `refresh` 在飞（代次 0）。
+        *shell.debug_refresh_pending.borrow_mut() = true;
+        shell.refresh_in_flight.set(true);
+        assert_eq!(shell.refresh_epoch.get(), 0, "前提：这是第 0 代");
+
+        // 登录 / 切服务器触发的刷新顶掉了代次（它自己也置了 in-flight）。
+        shell.refresh_epoch.set(1);
+        shell.refresh_in_flight.set(true);
+        super::enqueue(
+            &shell.channel.queue,
+            super::UiMessage::RefreshFinished {
+                debug: true,
+                refresh_epoch: 0,
+            },
+        );
+        super::channel_drain(&shell.channel);
+        assert!(
+            !*shell.debug_refresh_pending.borrow(),
+            "调试命令自己结束了就必须清 pending（代次被顶掉也一样）"
+        );
+        // 旧代次不能把新刷新的兄弟标志一起清掉。
+        assert!(
+            shell.refresh_in_flight.get(),
+            "新刷新的 in-flight 不能被旧的完成回包放行"
+        );
+
+        // 新刷新也结束（代次 1）：调试通道现在真的能再发一条。
+        super::enqueue(
+            &shell.channel.queue,
+            super::UiMessage::RefreshFinished {
+                debug: false,
+                refresh_epoch: 1,
+            },
+        );
+        super::channel_drain(&shell.channel);
+        assert!(!shell.refresh_in_flight.get(), "新刷新结束后放行");
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let immediate = shell.debug_execute_replying(
+            crate::debug::Command::Refresh {
+                scope: crate::debug::RefreshScope::Home,
+                force: false,
+            },
+            Some(tx),
+        );
+        assert!(immediate.is_none(), "异步命令：{immediate:?}");
+        let reply = drain_until_value(&shell, "这一条 refresh 的回包", || rx.try_recv().ok());
+        assert_ne!(
+            reply["ok"],
+            serde_json::json!(false),
+            "代次被顶掉的那次结束后，调试通道不能再报错：{reply}"
+        );
+        drain_until(&shell, "refresh 结束", || !shell.refresh_in_flight.get());
     }
 
     /// 复审 🟡（刷新并发）：自动刷新在跑时，调试通道的 `refresh` 直接拒绝（不排队）。
