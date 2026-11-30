@@ -1357,7 +1357,7 @@ fn faststart_clip(dir: &std::path::Path, name: &str, seconds: &str) -> Option<st
 /// 实测（mpv 0.42）：这种断流状态下 `paused-for-cache=false`、
 /// `cache-buffering-state=100`、`core-idle=true`，只看 `paused-for-cache` 会漏掉。
 #[test]
-#[ignore = "需要真实 libmpv + GPU 与 ffmpeg；起播阶段挂住的 HTTP 服务，约 15 秒内必须报 Network"]
+#[ignore = "需要真实 libmpv + GPU 与 ffmpeg；起播阶段挂住的 HTTP 服务，约 12 秒内必须报 Network"]
 fn live_stalled_http_stream_reports_network_error_within_the_timeout() {
     let dir = tempfile::Builder::new()
         .prefix("nm-net-stall-")
@@ -1421,12 +1421,12 @@ fn live_stalled_http_stream_reports_network_error_within_the_timeout() {
         state.errors
     );
     assert!(
-        stalled_for >= Duration::from_secs(13),
+        stalled_for >= Duration::from_secs(10),
         "报错太早（最后一次新字节后 {stalled_for:?}）：要等满一个超时窗口"
     );
     assert!(
-        stalled_for <= Duration::from_secs(18),
-        "报错太晚（最后一次新字节后 {stalled_for:?}）：网络看门狗的窗口是 15 秒"
+        stalled_for <= Duration::from_secs(15),
+        "报错太晚（最后一次新字节后 {stalled_for:?}）：网络看门狗的窗口是 12 秒"
     );
     let _ = block_on(engine.close());
 }
@@ -1508,12 +1508,12 @@ fn live_fast_local_stream_does_not_trip_the_network_watchdog() {
 }
 
 /// 播放中途断流（服务端发若干 MB 后挂住）：缓存吃完后进入 `paused-for-cache`，
-/// 再过一个超时窗口必须报 Network。
+/// 再过约一个超时窗口（12 秒，短于界面 15 秒卡死）必须报 Network。
 ///
 /// 这是“真的在等数据”的那一半判据；网络看门狗先于界面 15 秒卡死触发
 /// （`docs/ui-architecture.md`「网络超时与看门狗」）。
 #[test]
-#[ignore = "需要真实 libmpv + GPU 与 ffmpeg；播放中途断流，约 15 秒内必须报 Network"]
+#[ignore = "需要真实 libmpv + GPU 与 ffmpeg；播放中途断流，约 12 秒内必须报 Network"]
 fn live_stream_dying_mid_playback_reports_network_error() {
     let dir = tempfile::Builder::new()
         .prefix("nm-net-mid-")

@@ -7,6 +7,7 @@
 //! 加选项**：清单之外的项必须有实测依据才能进来。
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 /// 网络读超时（秒）：多久没有新数据就判定“网络卡死”。
 ///
@@ -18,9 +19,12 @@ use std::path::PathBuf;
 ///
 /// **0.42 默认的 libcurl 后端不读这个值**（`stream/stream_curl.c` 只设
 /// `CURLOPT_CONNECTTIMEOUT_MS`），所以它只能给“没有 libcurl、退回 FFmpeg http”的
-/// 构建兜底；真正生效的是 worker 里同样取这个值的网络看门狗（见
-/// `worker::NETWORK_STALL_LIMIT`）。
-pub const NETWORK_TIMEOUT_SECS: u64 = 15;
+/// 构建兜底；真正生效的是 worker 里取这个值的网络看门狗（见 `worker::NETWORK_STALL_LIMIT`）。
+///
+/// **12 秒 = 界面卡死判定（[`nova_playback::STALL_TIMEOUT`]，15 秒）减 3 秒**：两者原来
+/// 同为 15 秒、谁先到谁生效，界面的“卡死”错误卡会先闪一下再被自动重连接手。网络侧的
+/// 判定必须先于界面那条兜底，见下方 `network_timeout_stays_below_the_ui_stall_timeout`。
+pub const NETWORK_TIMEOUT_SECS: u64 = 12;
 
 /// 平台默认的硬解模式。
 ///
@@ -228,10 +232,11 @@ impl EngineOptions {
             // idle + keep-open：EOF 之后保持最后一帧并等待下一条命令，不销毁 VO。
             ("idle".into(), "yes".into()),
             ("keep-open".into(), "yes".into()),
-            // 网络读超时 15 秒：与界面侧 15 秒卡死判定同值。取值的时序说明见
-            // `docs/ui-architecture.md`「网络超时与看门狗」。默认 60 秒时，线路断了
-            // 要等一分钟才走自动重连；15 秒既够覆盖 WAN 起播读头部（实测 6 MB 附件
-            // + 8 Mbps 约 7.5 秒），又不会让用户对着卡住的画面干等。
+            // 网络读超时 12 秒：**必须短于**界面侧 15 秒卡死判定（`STALL_TIMEOUT`），
+            // 否则两条同值、先到的那个生效，界面的错误卡会闪一下再被自动重连接手。
+            // 时序说明见 `docs/ui-architecture.md`「网络超时与看门狗」。默认 60 秒时，
+            // 线路断了要等一分钟才走自动重连；12 秒既够覆盖 WAN 起播读头部（实测 6 MB
+            // 附件 + 8 Mbps 约 7.5 秒），又不会让用户对着卡住的画面干等。
             ("network-timeout".into(), NETWORK_TIMEOUT_SECS.to_string()),
         ];
         if let Some(ao) = &self.audio_output {
@@ -291,8 +296,8 @@ mod tests {
             ("audio", "auto"),
             ("idle", "yes"),
             ("keep-open", "yes"),
-            // 网络超时是无数据超时（不是总时长），与 worker 的网络看门狗同值。
-            ("network-timeout", "15"),
+            // 网络超时是无数据超时（不是总时长），比界面 15 秒卡死判定短 3 秒。
+            ("network-timeout", "12"),
         ];
         for (name, value) in expected {
             assert_eq!(value_of(&options, name), Some(value), "选项 {name} 不对");
@@ -342,15 +347,34 @@ mod tests {
         assert!(ao < extra);
     }
 
-    /// 网络读超时必须下发，值就是 [`NETWORK_TIMEOUT_SECS`]（15 秒，无数据超时）。
+    /// 网络读超时必须下发，值就是 [`NETWORK_TIMEOUT_SECS`]（12 秒，无数据超时）。
     ///
-    /// 默认 60 秒时线路断了要干等一分钟才走自动重连；15 秒既覆盖 WAN 起播读头部
-    /// （实测 6 MB 附件 + 8 Mbps 约 7.5 秒），又与界面侧 15 秒卡死判定同值。
+    /// 默认 60 秒时线路断了要干等一分钟才走自动重连；12 秒既覆盖 WAN 起播读头部
+    /// （实测 6 MB 附件 + 8 Mbps 约 7.5 秒），又比界面 15 秒卡死判定早 3 秒。
     #[test]
-    fn network_timeout_is_pinned_to_fifteen_seconds() {
+    fn network_timeout_is_pinned_to_twelve_seconds() {
         let options = EngineOptions::new().mpv_options();
-        assert_eq!(value_of(&options, "network-timeout"), Some("15"));
-        assert_eq!(NETWORK_TIMEOUT_SECS, 15);
+        assert_eq!(value_of(&options, "network-timeout"), Some("12"));
+        assert_eq!(NETWORK_TIMEOUT_SECS, 12);
+    }
+
+    /// 网络超时必须**严格短于**界面卡死判定，并留出足够余量（≥ 2 秒）。
+    ///
+    /// 两者同值时谁先到谁生效：界面那条 15 秒的 `Stalled` 会先把错误卡画出来，
+    /// 自动重连随后才到，用户看到的就是“错误卡闪一下”。网络侧先触发、再由
+    /// `Player::schedule_reconnect` 接手，重连期间界面只显示“缓冲中”。
+    #[test]
+    fn network_timeout_stays_below_the_ui_stall_timeout() {
+        let network = Duration::from_secs(NETWORK_TIMEOUT_SECS);
+        assert!(
+            network < nova_playback::STALL_TIMEOUT,
+            "网络超时 {network:?} 必须短于界面卡死判定 {:?}",
+            nova_playback::STALL_TIMEOUT
+        );
+        assert!(
+            nova_playback::STALL_TIMEOUT - network >= Duration::from_secs(2),
+            "余量太小：界面侧可能在网络看门狗之前触发"
+        );
     }
 
     #[test]

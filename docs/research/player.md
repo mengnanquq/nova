@@ -94,7 +94,7 @@ sub-ass-override=yes          # mpv 0.42 只接受 no/yes/scale/force/strip（`s
 tone-mapping=auto             # HDR → SDR
 dither-depth=auto
 audio=yes                     # 测试用 ao=null
-network-timeout=15            # 网络读超时（无数据 15 秒，不是总时长）；见下
+network-timeout=12            # 网络读超时（无数据 12 秒，不是总时长；短于界面 15 秒卡死）；见下
 ```
 
 `network-timeout` 的语义与后端差异（mpv 0.42 实测 + 源码）：
@@ -102,12 +102,13 @@ network-timeout=15            # 网络读超时（无数据 15 秒，不是总�
 - 它是**无数据超时**：`stream/stream_lavf.c` 把值乘 1e6 后作为 FFmpeg http 的 `timeout`
   （微秒），只在 socket I/O 没有数据时失败。实测 `--curl-enabled=no` + `network-timeout=15`
   时，服务端发完响应头就挂住，15 秒整报 `Connection timed out`；限速 200 KB/s 但一直有
-  数据的慢线路连续播 30 秒以上不报超时。
+  数据的慢线路连续播 30 秒以上不报超时。产品值取 **12 秒**：界面侧卡死判定是 15 秒
+  （`nova_playback::STALL_TIMEOUT`），网络侧必须先到。
 - **默认的 libcurl 后端不读它**：`stream/stream_curl.c` 只设
   `CURLOPT_CONNECTTIMEOUT_MS`（`--curl-connect-timeout`），网络读没有超时。实测
   `network-timeout=5` 时挂住的连接 2 分钟也不报错。所以 Nova 在 worker 里另有一个
-  15 秒网络看门狗（`NETWORK_STALL_LIMIT`，按 `stream-pos` 是否推进判定），不依赖后端；
-  `network-timeout` 留给没有 libcurl 的构建。
+  网络看门狗（`NETWORK_STALL_LIMIT` = 12 秒，只在“真的在等数据”时按 `stream-pos`
+  是否推进判），不依赖后端；`network-timeout` 留给没有 libcurl 的构建。
 - 不设 `curl-enabled=no`：那会把默认网络后端换成 FFmpeg http（丢 HTTP/2、压缩等），
   而看门狗已经覆盖了“挂住”的场景。
 

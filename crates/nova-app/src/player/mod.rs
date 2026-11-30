@@ -2720,7 +2720,11 @@ impl Player {
         // 显式的"播完"标志：时长未知时位置推不到时长，续播点贴片尾时位置又会
         // 在 Opening 首帧里就 >= 时长，两者都不能用 `position >= duration` 判定。
         view.ended = state == SessionState::Ended;
-        view.buffering = state == SessionState::Buffering || self.session.show_spinner();
+        // 自动重连排期中也算“缓冲中”：这时引擎刚报错、会话处于 `Failed`，否则界面会
+        // 在错误被压掉之后露出一个既不在播、也不在缓冲的空状态（复审 🔴2）。
+        view.buffering = state == SessionState::Buffering
+            || self.session.show_spinner()
+            || self.retry_at.is_some();
         view.playing = matches!(
             state,
             SessionState::Opening | SessionState::Playing | SessionState::Buffering
@@ -2734,10 +2738,15 @@ impl Player {
             view.subtitle = target.subtitle.clone();
         }
 
-        let message = self
-            .error
-            .clone()
-            .or_else(|| self.session.error().map(|error| error.hint().to_owned()));
+        // 自动重连排期中不显示会话里的错误（`Network` / `Stalled`）：重连马上就到，
+        // 错误卡只会闪一下再消失。用户明确的失败（`self.error`，如取直链失败）照常显示。
+        let message = self.error.clone().or_else(|| {
+            if self.retry_at.is_some() {
+                return None;
+            }
+            self.session.error().map(|error| error.hint().to_owned())
+        });
+
         match message {
             Some(message) => {
                 view.error = Some(message);
@@ -3107,6 +3116,89 @@ mod tests {
         assert!(!view.playing);
         assert_eq!(view.rate, 1.0, "倍速随会话复位");
         assert_eq!(view.subtitle_delay, 0.0, "字幕延迟随会话复位");
+    }
+
+    /// 断流 → 自动重连排期期间，界面**不能**弹错误卡（复审 🔴2）。
+    ///
+    /// 修复前 `Session::tick` 的 15 秒 `Stalled` 与引擎的 `Network` 同值：先到的那个生效，
+    /// 错误卡会闪一下再被自动重连覆盖。现在引擎侧 12 秒先到（见
+    /// `options::tests::network_timeout_stays_below_the_ui_stall_timeout`），并且排期期间
+    /// 不显示会话错误、状态按“缓冲中”画。
+    #[test]
+    fn a_scheduled_reconnect_hides_the_error_card_and_keeps_buffering() {
+        init_test_backend();
+        let dir = tempfile::tempdir().expect("临时目录");
+        let env = crate::env::Env {
+            data_dir: dir.path().to_path_buf(),
+            credentials: crate::env::CredentialMode::Memory,
+        };
+        let local = Arc::new(Local::open_with(&env, None).expect("打开本地状态"));
+        let app = Rc::new(App::new_with(AppWindow::new().expect("窗口")));
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let host = Rc::new(RefCell::new(Host::new(true)));
+        let post: Post = Arc::new(|_| {});
+        let mut player = Player::new(
+            Rc::new(App::new_with(AppWindow::new().expect("窗口"))),
+            Arc::clone(&local),
+            runtime.handle().clone(),
+            Rc::clone(&host),
+        );
+        let _ = app;
+        let _ = post;
+
+        // 本次打开已经在播：直链请求已下发，事件才会被接收（`pump_events` 的门）。
+        player.request = Some(nova_playback::OpenRequest::new("http://127.0.0.1:1/x.mkv"));
+        player
+            .session
+            .begin(Duration::from_secs(42), Some(Duration::from_secs(600)));
+        player
+            .session
+            .handle(nova_playback::EngineEvent::FirstFrame);
+        // 断流：引擎报 Network（可重试）→ 会话 Failed + 排一次自动重连。
+        host.borrow_mut()
+            .push_event(nova_playback::EngineEvent::Error(
+                nova_playback::PlaybackError::Network,
+            ));
+        player.pump_events();
+        assert!(player.retry_at.is_some(), "可重试错误必须排自动重连");
+
+        let view = player.live_view();
+        assert!(
+            view.error.is_none(),
+            "重连排期期间不能弹错误卡（修复前会闪一下）：{:?}",
+            view.error
+        );
+        assert!(view.error_action.is_none(), "{:?}", view.error_action);
+        assert!(view.buffering, "重连期间应显示“缓冲中”");
+        assert!(!view.playing, "重连期间不是“播放中”");
+
+        // 排期到点 → 重新 open（会话回到 Opening）：错误仍然不显示，转圈/缓冲继续。
+        player.retry_at = Some(std::time::Instant::now());
+        player.reconnect_if_due();
+        assert!(player.retry_at.is_none());
+        let view = player.live_view();
+        assert!(view.error.is_none(), "{:?}", view.error);
+        assert_eq!(player.session.state(), SessionState::Opening);
+        // `Opening` 的转圈有 400ms 阈值（起播太快时不闪），所以这里不要求缓冲标志；
+        // 引擎一报缓冲就必须显示。
+        player
+            .session
+            .handle(nova_playback::EngineEvent::Buffering(true));
+        assert!(
+            player.live_view().buffering,
+            "引擎报缓冲时必须显示“缓冲中”"
+        );
+
+        // 用户明确的失败（`self.error`，例如取直链失败）不受排期影响，照常显示。
+        player.retry_at = Some(std::time::Instant::now() + Duration::from_secs(5));
+        player.error = Some("取播放地址失败".to_owned());
+        let view = player.live_view();
+        assert_eq!(view.error.as_deref(), Some("取播放地址失败"));
+        assert_eq!(view.error_action.as_deref(), Some("重试"));
     }
 
     type ResumeFixture = (

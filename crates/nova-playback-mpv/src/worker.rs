@@ -56,9 +56,9 @@ const MPV_LOG_WINDOW: Duration = Duration::from_secs(10);
 /// 所以 Nova 在 worker 里自己判，到点报 [`PlaybackError::Network`]，让上层自动重连接手。
 /// `network-timeout` 仍然下发，给没有 libcurl 的 mpv 构建（FFmpeg http）兜底。
 ///
-/// **比界面的 [`nova_playback::STALL_TIMEOUT`]（15 秒）短**：两者原来同为 15 秒，先到的
-/// 那条生效，界面的"卡死"错误卡会先弹一下、再被自动重连接手（错误卡闪烁）；
-/// 网络看门狗必须先触发，界面侧那条 15 秒的兜底才不会先弹错误卡。
+/// **比界面的 [`nova_playback::STALL_TIMEOUT`]（15 秒）短 3 秒**（12 秒）：两者原来同为
+/// 15 秒，先到的那条生效，界面的“卡死”错误卡会先闪一下再被自动重连接手。网络看门狗
+/// 必须先触发，界面侧那条 15 秒的兜底才不会先弹出错误卡。
 const NETWORK_STALL_LIMIT: Duration = Duration::from_secs(crate::options::NETWORK_TIMEOUT_SECS);
 /// 缓存"读满"的判据：`demuxer-cache-state/total-bytes` 到这个比例的
 /// `demuxer-max-bytes`（mpv 0.42 默认 150 MiB）就算满。
