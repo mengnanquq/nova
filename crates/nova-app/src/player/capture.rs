@@ -76,8 +76,11 @@ pub(crate) struct Sample {
     pub(crate) stats: PixelStats,
     /// 窗口物理尺寸。
     pub(crate) window: (u32, u32),
-    /// 实测下载速度（字节/秒，`metrics.net.speed_bps`）；读不到时 `None`。
-    pub(crate) speed_bps: Option<u64>,
+    /// 实测下载速度峰值（字节/秒，`metrics.net.peak_speed_bps`）；读不到时 `None`。
+    ///
+    /// 用峰值而不是单次采样：`cache-speed` 是 1 秒窗口的瞬时值，首秒的小样本会把
+    /// 快线判成“吞吐不够”（复审 🟡3）。
+    pub(crate) peak_speed_bps: Option<u64>,
     /// 所选资源声明的码率（bps）；服务端没给时 `None`。
     pub(crate) bitrate_bps: Option<u64>,
 }
@@ -105,7 +108,7 @@ pub(crate) struct Outcome {
     pub(crate) window: (u32, u32),
     /// 是否播到了素材结尾（"推进不足"在这种情况下不算失败）。
     pub(crate) reached_end: bool,
-    /// `throughput_ok`：下载速度 ≥ 码率；两侧任一未知时是 `None`。
+    /// `throughput_ok`：下载速度**峰值** ≥ 码率；两侧任一未知时是 `None`。
     pub(crate) throughput_ok: Option<bool>,
     /// 未达标的指标（空 = 通过）。
     pub(crate) failures: Vec<String>,
@@ -197,7 +200,7 @@ pub(crate) fn judge(policy: &Policy, sample: &Sample) -> Outcome {
         variance: sample.stats.variance,
         window: sample.window,
         reached_end,
-        throughput_ok: match (sample.speed_bps, sample.bitrate_bps) {
+        throughput_ok: match (sample.peak_speed_bps, sample.bitrate_bps) {
             (Some(speed), Some(bitrate)) if bitrate > 0 => Some(speed.saturating_mul(8) >= bitrate),
             _ => None,
         },
@@ -207,10 +210,10 @@ pub(crate) fn judge(policy: &Policy, sample: &Sample) -> Outcome {
 
 /// 线路吞吐不足的失败文案；拿不到速度 / 码率或吞吐够用时是 `None`。
 ///
-/// 判据与 `metrics.net.throughput_ok` 完全一致（`speed * 8 >= bitrate`），两份口径
+/// 判据与 `metrics.net.throughput_ok` 完全一致（`peak_speed * 8 >= bitrate`），两份口径
 /// 不能各算各的：调试通道看到 `throughput_ok: false`，`capture` 就必须说明原因。
 pub(crate) fn throughput_failure(sample: &Sample) -> Option<String> {
-    let speed = sample.speed_bps?;
+    let speed = sample.peak_speed_bps?;
     let bitrate = sample.bitrate_bps.filter(|bps| *bps > 0)?;
     if speed.saturating_mul(8) >= bitrate {
         return None;
@@ -245,7 +248,7 @@ mod tests {
             hwdec: "vaapi".to_owned(),
             stats: video_stats(),
             window: (1280, 800),
-            speed_bps: None,
+            peak_speed_bps: None,
             bitrate_bps: None,
         }
     }
@@ -320,7 +323,7 @@ mod tests {
     fn slow_line_is_named_in_the_failure_reason() {
         let mut sample = sample();
         // 6.2 Mbps 的实测下载速度 vs 11.3 Mbps 的码率。
-        sample.speed_bps = Some(775_000);
+        sample.peak_speed_bps = Some(775_000);
         sample.bitrate_bps = Some(11_300_000);
         // 首帧超预算（> 1.5s）已经判失败：这时才把线路吞吐写成原因。
         sample.first_frame = Some(Duration::from_secs(3));
@@ -342,7 +345,7 @@ mod tests {
     #[test]
     fn throughput_failure_is_silent_when_ok_or_unknown() {
         let mut sample = sample();
-        sample.speed_bps = Some(2_000_000);
+        sample.peak_speed_bps = Some(2_000_000);
         sample.bitrate_bps = Some(11_300_000);
         assert!(throughput_failure(&sample).is_none(), "16 Mbps ≥ 11.3 Mbps");
         let outcome = judge(&Policy::new(5.0), &sample);
@@ -350,10 +353,10 @@ mod tests {
         assert!(outcome.passed(), "{:?}", outcome.failures);
 
         // 只有一侧：`throughput_ok` 是 null，不写失败原因。
-        sample.speed_bps = None;
+        sample.peak_speed_bps = None;
         assert_eq!(throughput_failure(&sample), None);
         assert_eq!(judge(&Policy::new(5.0), &sample).throughput_ok, None);
-        sample.speed_bps = Some(1);
+        sample.peak_speed_bps = Some(1);
         sample.bitrate_bps = None;
         assert_eq!(throughput_failure(&sample), None);
         assert_eq!(judge(&Policy::new(5.0), &sample).throughput_ok, None);
@@ -361,6 +364,28 @@ mod tests {
         sample.bitrate_bps = Some(0);
         assert_eq!(throughput_failure(&sample), None);
         assert_eq!(judge(&Policy::new(5.0), &sample).throughput_ok, None);
+    }
+
+    /// 判定用**峰值**速度：起播第一秒的小样本之后速度爬升，判定必须是 ok（复审 🟡3）。
+    ///
+    /// `capture` 播 5 秒就判定，`cache-speed` 的 1 秒窗口恰好最容易读到起播小样本；
+    /// 修复前这里拿小样本比码率，快线也会报“线路吞吐不够”。
+    #[test]
+    fn throughput_is_judged_from_the_peak_speed() {
+        let mut sample = sample();
+        sample.first_frame = Some(Duration::from_millis(700));
+        sample.bitrate_bps = Some(11_300_000);
+        // 起播第一秒：0.775 MB/s ≈ 6.2 Mbps，低于 11.3 Mbps 的码率。
+        sample.peak_speed_bps = Some(775_000);
+        assert_eq!(judge(&Policy::new(5.0), &sample).throughput_ok, Some(false));
+        assert!(throughput_failure(&sample).is_some());
+
+        // 同一个会话的峰值爬到 2.4 MB/s ≈ 19.2 Mbps：判定 ok，不再写吞吐失败。
+        sample.peak_speed_bps = Some(2_400_000);
+        let outcome = judge(&Policy::new(5.0), &sample);
+        assert_eq!(outcome.throughput_ok, Some(true));
+        assert!(throughput_failure(&sample).is_none());
+        assert!(outcome.passed(), "{:?}", outcome.failures);
     }
 
     #[test]

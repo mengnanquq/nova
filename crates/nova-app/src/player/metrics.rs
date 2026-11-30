@@ -106,7 +106,9 @@ impl Player {
 /// 来源都是 mpv 属性（见 `docs/debugging.md`「net：网络与缓存」）：
 ///
 /// - `speed_bps`：`cache-speed`（**字节/秒**，mpv 的 1 秒窗口 I/O 速率）；
-/// - `speed_mbps`：换算成**兆比特/秒**（×8 / 1e6），与 `bitrate_bps` 同一单位，
+/// - `peak_speed_bps`：本次打开见过的最大 `cache-speed`（起播第一秒的瞬时值常常远
+///   低于线路真实吞吐，`throughput_ok` 用峰值判）；
+/// - `speed_mbps`：当前速度换算成**兆比特/秒**（×8 / 1e6），与 `bitrate_bps` 同一单位，
 ///   方便直接和码率比；
 /// - `fw_bytes` / `total_bytes`：`demuxer-cache-state` 的两个字节数（后者是 mpv
 ///   文档里的 “other field”，读不到就是 `null`）；
@@ -122,12 +124,18 @@ fn net_metrics(
         metrics.cache_speed_bps.or(metrics.raw_input_rate_bps)
     });
     let speed_mbps = speed_bps.map(|bps| bps as f64 * 8.0 / 1_000_000.0);
-    let throughput_ok = match (speed_bps, bitrate_bps) {
+    // 判定与 `capture` 用同一个口径：**峰值**速度（`cache-speed` 是 1 秒窗口的瞬时值，
+    // 起播第一秒的小样本会把快线误判成吞吐不够）。读不到峰值时退回当前速度。
+    let peak_speed_bps = engine
+        .and_then(|metrics| metrics.peak_cache_speed_bps)
+        .or(speed_bps);
+    let throughput_ok = match (peak_speed_bps, bitrate_bps) {
         (Some(speed), Some(bitrate)) if bitrate > 0 => Some(speed.saturating_mul(8) >= bitrate),
         _ => None,
     };
     json!({
         "speed_bps": speed_bps,
+        "peak_speed_bps": peak_speed_bps,
         "speed_mbps": speed_mbps,
         "fw_bytes": engine.and_then(|metrics| metrics.fw_bytes),
         "total_bytes": engine.and_then(|metrics| metrics.total_bytes),
@@ -174,6 +182,7 @@ mod tests {
     fn engine(speed: Option<u64>, raw: Option<u64>) -> nova_playback_mpv::EngineMetrics {
         nova_playback_mpv::EngineMetrics {
             cache_speed_bps: speed,
+            peak_cache_speed_bps: speed,
             raw_input_rate_bps: raw,
             fw_bytes: Some(1_048_576),
             total_bytes: Some(2_097_152),
@@ -198,6 +207,29 @@ mod tests {
 
         let fast = net_metrics(Some(&engine(Some(2_000_000), None)), Some(11_300_000));
         assert_eq!(fast["throughput_ok"], serde_json::json!(true));
+    }
+
+    /// 判定看**峰值**速度：首秒小样本之后速度爬升，`throughput_ok` 必须是 ok（复审 🟡3）。
+    #[test]
+    fn throughput_uses_the_peak_not_a_single_sample() {
+        let mut metrics = engine(Some(120_000), None);
+        assert_eq!(metrics.peak_cache_speed_bps, Some(120_000));
+        metrics.peak_cache_speed_bps = Some(2_400_000);
+        let net = net_metrics(Some(&metrics), Some(11_300_000));
+        assert_eq!(net["speed_bps"], serde_json::json!(120_000));
+        assert_eq!(net["peak_speed_bps"], serde_json::json!(2_400_000));
+        assert_eq!(
+            net["throughput_ok"],
+            serde_json::json!(true),
+            "2.4 MB/s ≈ 19.2 Mbps ≥ 11.3 Mbps：只看单次采样会误判成不够"
+        );
+
+        // 峰值读不到（旧引擎 / 刚 open）时退回当前速度，不因为少一个字段就放弃判定。
+        let mut metrics = engine(Some(2_000_000), None);
+        metrics.peak_cache_speed_bps = None;
+        let net = net_metrics(Some(&metrics), Some(11_300_000));
+        assert_eq!(net["peak_speed_bps"], serde_json::json!(2_000_000));
+        assert_eq!(net["throughput_ok"], serde_json::json!(true));
     }
 
     /// 拿不到值一律 `null`：没有引擎指标、没有码率、或者码率是 0（脏数据）。

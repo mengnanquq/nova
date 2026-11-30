@@ -311,6 +311,7 @@ printf '{"cmd":"metrics"}\n' | socat - UNIX-CONNECT:/tmp/nova.sock
 | 字段 | 来源（mpv 0.42 手册） | 含义 |
 |---|---|---|
 | `speed_bps` | `cache-speed`（读不到时退回 `demuxer-cache-state/raw-input-rate`） | 下层（网络）的读取速度，**字节/秒**，1 秒窗口 |
+| `peak_speed_bps` | 本次打开见过的最大 `cache-speed` | 峰值速度，**字节/秒**；`throughput_ok` 与 `capture` 都用它判（起播第一秒的小样本会低于线路真实吞吐） |
 | `speed_mbps` | 上一条 ×8 / 1e6 | 兆比特/秒，与 `bitrate_bps` 同单位，可直接和码率比 |
 | `fw_bytes` | `demuxer-cache-state/fw-bytes` | 当前解码位置往后已缓冲的字节 |
 | `total_bytes` | `demuxer-cache-state/total-bytes` | 整个 demuxer 队列的字节（手册列在 “other fields”） |
@@ -318,7 +319,7 @@ printf '{"cmd":"metrics"}\n' | socat - UNIX-CONNECT:/tmp/nova.sock
 | `file_size` | `file-size` | 源总字节数（容器声明的大小） |
 | `raw_input_rate_bps` | `demuxer-cache-state/raw-input-rate` | 同 `speed_bps`，两个都留着（实测偶尔只有一份可读） |
 | `bitrate_bps` | `sources`（服务端给的 `MediaSource.BitRate`） | 该资源声明的总码率，**不是** mpv 读的值 |
-| `throughput_ok` | `speed_bps × 8 >= bitrate_bps` | `null` = 任一侧拿不到（或码率是 0），不做判断 |
+| `throughput_ok` | `peak_speed_bps × 8 >= bitrate_bps` | `null` = 任一侧拿不到（或码率是 0），不做判断。峰值读不到时退回 `speed_bps` |
 
 判读方法：
 

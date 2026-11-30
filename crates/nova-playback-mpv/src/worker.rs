@@ -138,6 +138,12 @@ pub(crate) struct SharedState {
     pub cache_duration: Option<f64>,
     /// `cache-speed`（字节/秒）。
     pub cache_speed_bps: Option<u64>,
+    /// 本次打开（= 本次会话）见过的最大 `cache-speed`。
+    ///
+    /// `cache-speed` 是 1 秒窗口的瞬时值：起播第一秒读到的是几百 KB，之后才爬到线路
+    /// 真实吞吐；只看单次采样会把“线路够快”判成“吞吐不够”（复审 🟡3）。峰值只在
+    /// 换片时清零，`metrics.net.throughput_ok` 与 `capture` 都用它判定。
+    pub peak_cache_speed_bps: Option<u64>,
     /// `demuxer-cache-state/fw-bytes`。
     pub fw_bytes: Option<u64>,
     /// `demuxer-cache-state/total-bytes`。
@@ -192,6 +198,7 @@ impl SharedState {
             decoder_dropped_frames: 0,
             cache_duration: None,
             cache_speed_bps: None,
+            peak_cache_speed_bps: None,
             fw_bytes: None,
             total_bytes: None,
             raw_input_rate_bps: None,
@@ -254,6 +261,7 @@ impl SharedState {
         // 网络 / 缓存指标跨片绝不清零之外的处理：换片时旧读数必须清掉，否则新片刚开
         // 始起播、`metrics` 报的还是上一部的速度与已读字节。
         self.cache_speed_bps = None;
+        self.peak_cache_speed_bps = None;
         self.fw_bytes = None;
         self.total_bytes = None;
         self.raw_input_rate_bps = None;
@@ -267,6 +275,16 @@ impl SharedState {
         self.last_render = self.opened_at;
         self.trace.clear();
         self.hwdec_warned = false;
+    }
+}
+
+/// 把一次采样并进“本次打开的最大值”（`None` 不覆盖旧值）。
+///
+/// `cache-speed` 是 1 秒窗口的瞬时值：起播第一秒可能只有几百 KB/s，第二秒才爬到线路
+/// 真实吞吐。峰值只升不降，读到 `None`（mpv 暂时读不到）时保留上一个峰值。
+pub(crate) fn update_peak(peak: &mut Option<u64>, sample: Option<u64>) {
+    if let Some(sample) = sample {
+        *peak = Some(peak.map_or(sample, |previous: u64| previous.max(sample)));
     }
 }
 
@@ -1133,6 +1151,10 @@ impl Worker {
             shared.audio_codec = audio_codec;
             shared.cache_duration = cache_duration;
             shared.cache_speed_bps = cache_speed_bps;
+            update_peak(
+                &mut shared.peak_cache_speed_bps,
+                cache_speed_bps.or(raw_input_rate_bps),
+            );
             shared.fw_bytes = fw_bytes;
             shared.total_bytes = total_bytes;
             shared.raw_input_rate_bps = raw_input_rate_bps;
@@ -2492,6 +2514,31 @@ mod tests {
             assert!(!signals.waiting_for_data());
             assert!(!network_stall_due(signals, Duration::from_secs(600)));
         }
+    }
+
+    /// 峰值速度只升不降、读不到时保留旧值、换片清零（复审 🟡3）。
+    ///
+    /// `cache-speed` 是 1 秒窗口的瞬时值：起播第一秒的小样本之后才爬到线路真实吞吐，
+    /// 所以判定必须用峰值。修复前 `throughput_ok` 只看单次采样。
+    #[test]
+    fn peak_speed_keeps_the_maximum_across_samples() {
+        let mut peak = None;
+        update_peak(&mut peak, Some(120_000));
+        assert_eq!(peak, Some(120_000), "第一次采样就是峰值");
+        update_peak(&mut peak, Some(2_400_000));
+        assert_eq!(peak, Some(2_400_000), "之后爬升要更新峰值");
+        update_peak(&mut peak, None);
+        assert_eq!(peak, Some(2_400_000), "读不到时不能把峰值清掉");
+        update_peak(&mut peak, Some(900_000));
+        assert_eq!(peak, Some(2_400_000), "峰值只升不降");
+
+        let mut shared = SharedState::new("no".to_owned());
+        update_peak(&mut shared.peak_cache_speed_bps, Some(2_400_000));
+        shared.begin_open();
+        assert_eq!(
+            shared.peak_cache_speed_bps, None,
+            "换片 / 新会话必须从 0 重新统计峰值"
+        );
     }
 
     /// 缓存满的判据：源读到末尾，或缓存字节达到上限的 95%。

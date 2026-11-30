@@ -99,6 +99,11 @@ pub struct EngineMetrics {
     pub demuxer_cache_duration: Option<f64>,
     /// `cache-speed`（字节/秒；mpv 的 1 秒窗口 I/O 速率）。
     pub cache_speed_bps: Option<u64>,
+    /// 本次打开见过的最大 `cache-speed`（字节/秒）。
+    ///
+    /// `cache-speed` 是 1 秒窗口的瞬时值，起播第一秒通常远低于线路真实吞吐；
+    /// `throughput_ok` / `capture` 的判定用这个峰值，不看单次采样（复审 🟡3）。
+    pub peak_cache_speed_bps: Option<u64>,
     /// `demuxer-cache-state/fw-bytes`（当前解码位置往后的缓冲字节数）。
     pub fw_bytes: Option<u64>,
     /// `demuxer-cache-state/total-bytes`（整个 demuxer 队列的字节数）。
@@ -441,6 +446,7 @@ impl MpvEngine {
             paused_for_cache: shared.paused_for_cache,
             demuxer_cache_duration: shared.cache_duration,
             cache_speed_bps: shared.cache_speed_bps,
+            peak_cache_speed_bps: shared.peak_cache_speed_bps,
             fw_bytes: shared.fw_bytes,
             total_bytes: shared.total_bytes,
             raw_input_rate_bps: shared.raw_input_rate_bps,

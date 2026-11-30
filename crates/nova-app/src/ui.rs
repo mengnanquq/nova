@@ -4914,8 +4914,12 @@ fn finish_capture(
         // 只看视频区：整窗统计会把控制层文字当成画面（见 `PixelStats::looks_like_video`）。
         stats: frame.video_stats(video_size_of(metrics)),
         window: (frame.width, frame.height),
-        // 线路吞吐：与 `metrics.net` 同一份数据（速度读不到就是 `None`，判定报 null）。
-        speed_bps: net_field(metrics, "speed_bps").and_then(|value| value.as_u64()),
+        // 线路吞吐：与 `metrics.net` 同一份数据，取**峰值**速度（单次采样是 1 秒窗口的
+        // 瞬时值，首秒小样本会把快线判成吞吐不够）。读不到峰值时退回当前速度；
+        // 两者都读不到就是 `None`，判定报 null。
+        peak_speed_bps: net_field(metrics, "peak_speed_bps")
+            .or_else(|| net_field(metrics, "speed_bps"))
+            .and_then(|value| value.as_u64()),
         bitrate_bps: net_field(metrics, "bitrate_bps").and_then(|value| value.as_u64()),
     };
     let outcome = player::capture::judge(policy, &sample);
@@ -6472,7 +6476,9 @@ mod tests {
             "decoder_frame_drop_count": 0,
             "hwdec_active": "vaapi",
             "net": {
+                // 当前速度只有 6.2 Mbps（首秒小样本），峰值是 19.2 Mbps：判定用峰值。
                 "speed_bps": 775_000,
+                "peak_speed_bps": 775_000,
                 "bitrate_bps": 11_300_000,
                 "throughput_ok": false,
             },
@@ -11754,6 +11760,7 @@ mod tests {
         let net = reply.get("net").expect("回包里必须有 net");
         for key in [
             "speed_bps",
+            "peak_speed_bps",
             "speed_mbps",
             "fw_bytes",
             "file_size",
@@ -11773,12 +11780,19 @@ mod tests {
             .borrow_mut()
             .set_engine_metrics_for_test(nova_playback_mpv::EngineMetrics {
                 cache_speed_bps: Some(775_000),
+                // 起播第一秒的小样本之后速度爬到 2.4 MB/s：两个值都要原样给出。
+                peak_cache_speed_bps: Some(2_400_000),
                 stream_pos: Some(3_145_728),
                 file_size: Some(12_000_000),
                 ..Default::default()
             });
         let reply = shell.debug_execute(crate::debug::Command::Metrics);
         assert_eq!(reply["net"]["speed_bps"], serde_json::json!(775_000));
+        assert_eq!(
+            reply["net"]["peak_speed_bps"],
+            serde_json::json!(2_400_000),
+            "峰值速度必须单独给出（低判定的口径见 capture）"
+        );
         assert_eq!(reply["net"]["stream_pos"], serde_json::json!(3_145_728));
         assert_eq!(reply["net"]["file_size"], serde_json::json!(12_000_000));
         // 会话里没有资源码率 → 不做判定。
