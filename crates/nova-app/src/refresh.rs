@@ -99,10 +99,10 @@ pub enum Scope {
 /// 前提是 `status` 已连接；否则原样返回（离线启动不应该发任何请求）。
 /// 用户主动点横幅上的「重试」走 [`refresh_forced`]。
 ///
-/// `epoch` 是这次刷新的代次（[`Local::begin_refresh`]）：刷新自己写状态之前比对，
+/// `generation` 是这次刷新的代次（[`Local::begin_refresh`]）：刷新自己写状态之前比对，
 /// 被更新的一次刷新顶掉就不再写（见 [`Local::set_refresh_status`]）。
-pub async fn refresh(local: Arc<Local>, status: Status, epoch: u64) -> RefreshReport {
-    run(local, status, false, Scope::Full, epoch).await
+pub async fn refresh(local: Arc<Local>, status: Status, generation: u64) -> RefreshReport {
+    run(local, status, false, Scope::Full, generation).await
 }
 
 /// 按范围刷新（调试通道 `refresh` 命令）。
@@ -110,9 +110,9 @@ pub async fn refresh_scoped(
     local: Arc<Local>,
     status: Status,
     scope: Scope,
-    epoch: u64,
+    generation: u64,
 ) -> RefreshReport {
-    run(local, status, false, scope, epoch).await
+    run(local, status, false, scope, generation).await
 }
 
 /// 用户主动点「重试」：即使当前状态不是 `Connected` 也真的发一次请求。
@@ -122,8 +122,8 @@ pub async fn refresh_scoped(
 /// 以前一次请求都不会发，状态永远停在刷新失败上。这里只放开“状态门”：
 /// 没有 provider 时下方直接返回，没有令牌时 provider 在发请求**之前**就报
 /// [`ProviderError::NoToken`]，因此离线启动“无令牌不联网”的语义不变。
-pub async fn refresh_forced(local: Arc<Local>, status: Status, epoch: u64) -> RefreshReport {
-    run(local, status, true, Scope::Full, epoch).await
+pub async fn refresh_forced(local: Arc<Local>, status: Status, generation: u64) -> RefreshReport {
+    run(local, status, true, Scope::Full, generation).await
 }
 
 async fn run(
@@ -131,7 +131,7 @@ async fn run(
     status: Status,
     force: bool,
     scope: Scope,
-    epoch: u64,
+    generation: u64,
 ) -> RefreshReport {
     if !force && !status.is_connected() {
         return RefreshReport {
@@ -161,7 +161,7 @@ async fn run(
         Ok(libraries) => libraries,
         Err(error) => {
             return RefreshReport {
-                status: failure_status(&local, &error, epoch),
+                status: failure_status(&local, &error, generation),
                 libraries: local.libraries(),
                 item_count: local_item_count(&local).await,
                 synced: Vec::new(),
@@ -195,7 +195,7 @@ async fn run(
                 // 令牌失效后后面的库只会继续 401，直接停下；已写入的缓存不清。
                 if matches!(error, ProviderError::Unauthorized)
                     && local.still_current(&snapshot)
-                    && local.is_current_refresh(epoch)
+                    && local.is_current_refresh(generation)
                 {
                     local.mark_expired();
                 }
@@ -225,7 +225,7 @@ async fn run(
     // 「已连接」——否则搜索 / 详情 / 图片会照旧发一堆注定 401 的请求。
     if let Err(error) = sync_resume_order(&local, provider, &snapshot).await {
         tracing::warn!(%error, "拉取继续观看顺序时令牌失效");
-        if local.still_current(&snapshot) && local.is_current_refresh(epoch) {
+        if local.still_current(&snapshot) && local.is_current_refresh(generation) {
             local.mark_expired();
         }
         return RefreshReport {
@@ -245,7 +245,7 @@ async fn run(
     // `Local::status()` 的即时值；只更新界面状态会让它们永远停在“离线”。
     // 只有仍是最新一次刷新时才能写：旧刷新的结论不能盖掉新刷新的（见
     // [`Local::set_refresh_status`]）。
-    local.set_refresh_status(epoch, status.clone());
+    local.set_refresh_status(generation, status.clone());
     RefreshReport {
         status,
         libraries,
@@ -539,9 +539,9 @@ async fn delete_in_batches(
     removed
 }
 
-fn failure_status(local: &Local, error: &ProviderError, epoch: u64) -> Status {
+fn failure_status(local: &Local, error: &ProviderError, generation: u64) -> Status {
     if matches!(error, ProviderError::Unauthorized) {
-        if local.is_current_refresh(epoch) {
+        if local.is_current_refresh(generation) {
             local.mark_expired();
         }
         return local.status();
@@ -569,7 +569,7 @@ fn failure_status(local: &Local, error: &ProviderError, epoch: u64) -> Status {
     //
     // 过期的那次刷新不写：它在被顶掉之前发请求、后回到失败，新刷新已经成功了，
     // 写下去会把「已连接」和横幅一起翻回失败（也就多了一条 `UiMessage::Status`）。
-    local.set_refresh_status(epoch, status.clone());
+    local.set_refresh_status(generation, status.clone());
     status
 }
 
@@ -683,8 +683,8 @@ mod tests {
             credentials: CredentialMode::Memory,
         };
         let local = Arc::new(Local::open_with(&env, None).expect("打开状态目录"));
-        let epoch = local.begin_refresh();
-        let report = refresh(Arc::clone(&local), Status::NoServer, epoch).await;
+        let generation = local.begin_refresh();
+        let report = refresh(Arc::clone(&local), Status::NoServer, generation).await;
         assert!(matches!(report.status, Status::NoServer));
         assert_eq!(report.item_count, 0);
         assert!(report.libraries.is_empty());
@@ -724,13 +724,13 @@ mod tests {
                 .expect("写条目");
         }
         let local = Arc::new(Local::open_with(&env, None).expect("打开状态目录"));
-        let epoch = local.begin_refresh();
+        let generation = local.begin_refresh();
         let report = refresh(
             Arc::clone(&local),
             Status::Expired {
                 url: "http://127.0.0.1:1".to_owned(),
             },
-            epoch,
+            generation,
         )
         .await;
         assert!(matches!(report.status, Status::Expired { .. }));
@@ -889,8 +889,8 @@ mod paging_tests {
         }
 
         async fn refresh(&self) -> RefreshReport {
-            let epoch = self.local.begin_refresh();
-            refresh(Arc::clone(&self.local), self.local.status(), epoch).await
+            let generation = self.local.begin_refresh();
+            refresh(Arc::clone(&self.local), self.local.status(), generation).await
         }
 
         fn seed(&self, items: &[MediaItem]) {
@@ -1042,11 +1042,11 @@ mod paging_tests {
             .mount(&harness.server)
             .await;
 
-        let epoch = harness.local.begin_refresh();
+        let generation = harness.local.begin_refresh();
         let refreshing = tokio::spawn(refresh(
             Arc::clone(&harness.local),
             harness.local.status(),
-            epoch,
+            generation,
         ));
         // 等刷新真的发出请求，再切服务器。
         tokio::time::sleep(std::time::Duration::from_millis(150)).await;
@@ -1468,8 +1468,8 @@ mod paging_tests {
             "有令牌就应该按 Connected 启动（交给刷新验证）：{:?}",
             local.status()
         );
-        let epoch = local.begin_refresh();
-        let report = refresh(Arc::clone(&local), local.status(), epoch).await;
+        let generation = local.begin_refresh();
+        let report = refresh(Arc::clone(&local), local.status(), generation).await;
         server.verify().await;
 
         assert!(
@@ -1502,8 +1502,8 @@ mod paging_tests {
             .mount(&server)
             .await;
 
-        let epoch = local.begin_refresh();
-        let report = refresh(Arc::clone(&local), local.status(), epoch).await;
+        let generation = local.begin_refresh();
+        let report = refresh(Arc::clone(&local), local.status(), generation).await;
         server.verify().await;
 
         assert!(
@@ -1570,8 +1570,12 @@ mod paging_tests {
     async fn a_tls_failure_is_tagged_so_the_banner_can_drop_the_retry_button() {
         let harness = Harness::new().await;
 
-        let epoch = harness.local.begin_refresh();
-        let tls = failure_status(&harness.local, &ProviderError::Tls("证书不受信任"), epoch);
+        let generation = harness.local.begin_refresh();
+        let tls = failure_status(
+            &harness.local,
+            &ProviderError::Tls("证书不受信任"),
+            generation,
+        );
         match tls {
             Status::RefreshFailed { kind, .. } => {
                 assert_eq!(kind, RefreshFailure::Tls, "证书失败要单独记一类");
@@ -1588,7 +1592,11 @@ mod paging_tests {
         );
 
         // 其它失败仍然可以重试。
-        let http = failure_status(&harness.local, &ProviderError::Http { status: 500 }, epoch);
+        let http = failure_status(
+            &harness.local,
+            &ProviderError::Http { status: 500 },
+            generation,
+        );
         match http {
             Status::RefreshFailed { kind, .. } => assert_eq!(kind, RefreshFailure::Retryable),
             other => panic!("500 应写成 RefreshFailed：{other:?}"),
@@ -1662,9 +1670,13 @@ mod paging_tests {
 
         // 网络恢复，用户点横幅上的「重试」。
         fail.store(false, Ordering::SeqCst);
-        let epoch = harness.local.begin_refresh();
-        let report =
-            refresh_forced(Arc::clone(&harness.local), harness.local.status(), epoch).await;
+        let generation = harness.local.begin_refresh();
+        let report = refresh_forced(
+            Arc::clone(&harness.local),
+            harness.local.status(),
+            generation,
+        )
+        .await;
 
         assert!(
             report.status.is_connected(),
@@ -1757,12 +1769,12 @@ mod paging_tests {
             .mount(&harness.server)
             .await;
 
-        let epoch = harness.local.begin_refresh();
+        let generation = harness.local.begin_refresh();
         let report = refresh_scoped(
             Arc::clone(&harness.local),
             harness.local.status(),
             Scope::Home,
-            epoch,
+            generation,
         )
         .await;
         harness.verify().await;

@@ -192,7 +192,7 @@ TLS：`reqwest` 使用 `rustls-tls-native-roots`，默认校验证书与主机�
   `refresh_in_flight` 是在飞刷新的**条数**而不是 bool：登录 / 切服务器触发的刷新不查
   这个闸门就直接起，两次刷新可以真的重叠；计数让先结束的那次只减自己那一份，
   不会在旧刷新还在写库时就放行第三条。
-- **刷新代次**（`Local::refresh_epoch`，与服务器代次是两层，发号器在 `Local` 上）：
+- **刷新代次**（`Local::refresh_generation`，与服务器代次是两层，发号器在 `Local` 上）：
   每发起一次刷新 +1（`Local::begin_refresh`），`UiMessage::Refreshed` /
   `RefreshFinished` 都带着它，刷新自己写 `Local` 状态时也用 `Local::set_refresh_status`
   比对代次。落地 / 写状态时不是最新一次就整份丢弃（也不广播 `UiMessage::Status`）：

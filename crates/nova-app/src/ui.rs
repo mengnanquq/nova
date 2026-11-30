@@ -96,8 +96,8 @@ enum UiMessage {
     RefreshFinished {
         /// 这次刷新是调试通道发起的（要一并清掉 `debug_refresh_pending`）。
         debug: bool,
-        /// 这次刷新的代次（见 [`Local::refresh_epoch`]）：不是最新一次就整条忽略。
-        refresh_epoch: u64,
+        /// 这次刷新的代次（见 [`Local::refresh_generation`]）：不是最新一次就整条忽略。
+        refresh_generation: u64,
     },
     /// 详情页数据（按需从服务端取回后重建）。
     Detail {
@@ -251,11 +251,11 @@ struct Refreshed {
     server_generation: u64,
     /// 这次刷新是调试通道发起的：耗时（后台任务里量到"刷新 + 重建视图"结束）。
     debug_elapsed_ms: Option<u64>,
-    /// 这次刷新的代次（见 [`Local::refresh_epoch`]）：落地时不是最新一次就丢弃。
+    /// 这次刷新的代次（见 [`Local::refresh_generation`]）：落地时不是最新一次就丢弃。
     ///
     /// 服务器代次管"刷新期间切了服务器"，这一层管"刷新期间又起了另一次刷新"：
     /// 旧那次晚到的结果（尤其是失败状态）不能把已经成功的新横幅刷回失败态。
-    refresh_epoch: u64,
+    refresh_generation: u64,
 }
 
 /// 取帧请求（调试通道 `metrics` / `capture` 共用）。
@@ -2382,13 +2382,13 @@ impl Shell {
             .set(self.refresh_in_flight.get().saturating_add(1));
         // 这次刷新的代次：落地 / 完成时比对，旧结果不盖新结果。发号器在 `Local` 上，
         // 因为刷新自己（`refresh::run`）写状态前也要比对同一个值。
-        let refresh_epoch = self.local.begin_refresh();
+        let refresh_generation = self.local.begin_refresh();
         let was_debug = debug_reply.is_some();
         self.runtime.spawn(async move {
             let report = if force {
-                refresh::refresh_forced(Arc::clone(&local), status, refresh_epoch).await
+                refresh::refresh_forced(Arc::clone(&local), status, refresh_generation).await
             } else {
-                refresh::refresh_scoped(Arc::clone(&local), status, scope, refresh_epoch).await
+                refresh::refresh_scoped(Arc::clone(&local), status, scope, refresh_generation).await
             };
             tracing::info!(
                 items = report.item_count,
@@ -2422,7 +2422,7 @@ impl Shell {
                         library,
                         server_generation: server_snapshot.generation(),
                         debug_elapsed_ms: debug_reply.as_ref().map(|_| elapsed_ms),
-                        refresh_epoch,
+                        refresh_generation,
                     })));
                     prefetch_images(&images, &local, keys, &runtime, &channel);
                     if let Some(reply) = debug_reply {
@@ -2473,7 +2473,7 @@ impl Shell {
             // 所有成功 / 失败分支都经过，`debug_refresh_pending` 就不会卡死。
             channel.post(UiMessage::RefreshFinished {
                 debug: was_debug,
-                refresh_epoch,
+                refresh_generation,
             });
         });
     }
@@ -2819,7 +2819,7 @@ impl Shell {
             library,
             server_generation,
             debug_elapsed_ms,
-            refresh_epoch: payload_epoch,
+            refresh_generation: payload_generation,
         } = payload;
         if let Some(elapsed) = debug_elapsed_ms {
             self.timings.borrow_mut().refresh_ms = Some(elapsed);
@@ -2836,10 +2836,10 @@ impl Shell {
         }
         // 代次守卫（第二层）：旧那次刷新的结果不能盖掉新刷新的结论——否则会出现
         // 「已经成功了，横幅又被旧的失败结果刷回失败态」。
-        if payload_epoch != self.local.refresh_epoch() {
+        if payload_generation != self.local.refresh_generation() {
             tracing::info!(
-                payload_epoch,
-                current = self.local.refresh_epoch(),
+                payload_generation,
+                current = self.local.refresh_generation(),
                 "刷新落地时已有更新的刷新，丢弃这次结果"
             );
             return;
@@ -5354,7 +5354,7 @@ fn apply_message(message: UiMessage) {
         UiMessage::Refreshed(payload) => shell.apply_refresh(*payload),
         UiMessage::RefreshFinished {
             debug,
-            refresh_epoch,
+            refresh_generation,
         } => {
             // 在飞计数按「这次刷新自己的结束」减一份，不看代次：两次刷新重叠时
             // 先结束的那次只放行自己，不能把还在飞的那次一起放行（否则第三条刷新
@@ -5364,7 +5364,7 @@ fn apply_message(message: UiMessage) {
                 .refresh_in_flight
                 .set(shell.refresh_in_flight.get().saturating_sub(1));
             // 旧刷新的完成信号不能清掉新刷新的「重试」横幅（两次刷新重叠时才会发生）。
-            if refresh_epoch == shell.local.refresh_epoch() {
+            if refresh_generation == shell.local.refresh_generation() {
                 // 「重试」的横幅要等这次刷新**结束**才交还给状态本身：成功 → 隐藏，
                 // 失败 → 恢复失败文案 +「重试」（不需要用户再点一次）。
                 if shell.retrying.get() {
@@ -5372,7 +5372,7 @@ fn apply_message(message: UiMessage) {
                     shell.show_banner();
                 }
             } else {
-                tracing::debug!(refresh_epoch, "不是最新一次刷新的完成信号，忽略");
+                tracing::debug!(refresh_generation, "不是最新一次刷新的完成信号，忽略");
             }
             // `debug_refresh_pending` 属于**这条调试命令**，不属于刷新代次：登录 /
             // 切服务器会顶掉代次，但那条命令确实已经结束，不在这里清掉它就只有
@@ -11557,7 +11557,7 @@ mod tests {
             &shell.channel.queue,
             super::UiMessage::RefreshFinished {
                 debug: true,
-                refresh_epoch: 0,
+                refresh_generation: 0,
             },
         );
         super::channel_drain(&shell.channel);
@@ -11584,7 +11584,7 @@ mod tests {
         // 调试通道的 `refresh` 在飞（代次 0）。
         *shell.debug_refresh_pending.borrow_mut() = true;
         shell.refresh_in_flight.set(1);
-        assert_eq!(local.refresh_epoch(), 0, "前提：这是第 0 代");
+        assert_eq!(local.refresh_generation(), 0, "前提：这是第 0 代");
 
         // 登录 / 切服务器触发的刷新顶掉了代次（它自己也占一个在飞名额）。
         local.begin_refresh();
@@ -11593,7 +11593,7 @@ mod tests {
             &shell.channel.queue,
             super::UiMessage::RefreshFinished {
                 debug: true,
-                refresh_epoch: 0,
+                refresh_generation: 0,
             },
         );
         super::channel_drain(&shell.channel);
@@ -11613,7 +11613,7 @@ mod tests {
             &shell.channel.queue,
             super::UiMessage::RefreshFinished {
                 debug: false,
-                refresh_epoch: 1,
+                refresh_generation: 1,
             },
         );
         super::channel_drain(&shell.channel);
@@ -11660,7 +11660,7 @@ mod tests {
             &shell.channel.queue,
             super::UiMessage::RefreshFinished {
                 debug: false,
-                refresh_epoch: newest,
+                refresh_generation: newest,
             },
         );
         super::channel_drain(&shell.channel);
@@ -11694,7 +11694,7 @@ mod tests {
             &shell.channel.queue,
             super::UiMessage::RefreshFinished {
                 debug: false,
-                refresh_epoch: 1,
+                refresh_generation: 1,
             },
         );
         super::channel_drain(&shell.channel);
@@ -11909,12 +11909,12 @@ mod tests {
         }));
 
         // 旧刷新（代次 1）先发出去，它的 `/Views` 要 500ms 后才失败。
-        let old_epoch = local.begin_refresh();
+        let old_generation = local.begin_refresh();
         let status = local.status();
         let old_local = Arc::clone(&local);
         let old = shell
             .runtime
-            .spawn(async move { crate::refresh::refresh(old_local, status, old_epoch).await });
+            .spawn(async move { crate::refresh::refresh(old_local, status, old_generation).await });
         // 等旧刷新的请求真的到了服务端（之后才发新的：保证 500 被它吃掉）。
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
@@ -11937,12 +11937,12 @@ mod tests {
         }
 
         // 新的刷新（代次 2）此刻发起，立刻成功。
-        let new_epoch = local.begin_refresh();
+        let new_generation = local.begin_refresh();
         let status = local.status();
         let new_local = Arc::clone(&local);
         let new = shell
             .runtime
-            .spawn(async move { crate::refresh::refresh(new_local, status, new_epoch).await });
+            .spawn(async move { crate::refresh::refresh(new_local, status, new_generation).await });
         let new_report = runtime.block_on(new).expect("新刷新任务");
         assert!(
             new_report.status.is_connected(),
@@ -12113,7 +12113,7 @@ mod tests {
             1,
             "重试进行中再点不会发第二次请求"
         );
-        assert_eq!(local.refresh_epoch(), 1, "只应该发起一次刷新");
+        assert_eq!(local.refresh_generation(), 1, "只应该发起一次刷新");
     }
 
     /// 复审 🟡：「重试」的标记在登录成功时必须立刻清掉。
@@ -12213,7 +12213,7 @@ mod tests {
                 library: None,
                 server_generation: local.server_generation(),
                 debug_elapsed_ms: None,
-                refresh_epoch: 1,
+                refresh_generation: 1,
             })),
         );
         super::channel_drain(&shell.channel);

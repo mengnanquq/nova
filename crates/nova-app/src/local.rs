@@ -116,7 +116,7 @@ pub struct Local {
     /// 结束，用户登录 / 切服务器又起了一次）。刷新写状态——以及由此广播出去的
     /// `UiMessage::Status`——之前都比对：不是最新一次就一个字都不写，否则旧刷新
     /// 晚到的失败结论会把新刷新刚写下的 `Connected` 顶掉，横幅闪一次失败。
-    refresh_epoch: AtomicU64,
+    refresh_generation: AtomicU64,
     status: Mutex<Status>,
     /// 状态变化回调（窗口模式用它把新状态投给界面）。
     status_listener: Mutex<Option<StatusListener>>,
@@ -284,7 +284,7 @@ impl Local {
             provider: Mutex::new(provider),
             offline_saved: Mutex::new(None),
             server_generation: AtomicU64::new(0),
-            refresh_epoch: AtomicU64::new(0),
+            refresh_generation: AtomicU64::new(0),
             status: Mutex::new(status),
             status_listener: Mutex::new(None),
             libraries: Mutex::new(libraries),
@@ -1470,28 +1470,28 @@ impl Local {
     /// 要把返回值一路带着：刷新写状态时用 [`Local::set_refresh_status`] 比对，
     /// 落地时用 [`Local::is_current_refresh`] 丢弃旧结论。
     pub fn begin_refresh(&self) -> u64 {
-        self.refresh_epoch.fetch_add(1, Ordering::SeqCst) + 1
+        self.refresh_generation.fetch_add(1, Ordering::SeqCst) + 1
     }
 
     /// 最新一次刷新的代次。
-    pub fn refresh_epoch(&self) -> u64 {
-        self.refresh_epoch.load(Ordering::SeqCst)
+    pub fn refresh_generation(&self) -> u64 {
+        self.refresh_generation.load(Ordering::SeqCst)
     }
 
     /// 这个代次的刷新仍是最新一次吗？
-    pub fn is_current_refresh(&self, epoch: u64) -> bool {
-        self.refresh_epoch() == epoch
+    pub fn is_current_refresh(&self, generation: u64) -> bool {
+        self.refresh_generation() == generation
     }
 
     /// 刷新写状态：只有仍是最新一次时才写（并广播给状态监听器）。
     ///
     /// 返回是否真的写进去了。过期的刷新既不写 `Local`，也不发 `UiMessage::Status`：
     /// 它的失败结论不能把新刷新刚写下的 `Connected` 顶掉（横幅会闪一次失败）。
-    pub fn set_refresh_status(&self, epoch: u64, status: Status) -> bool {
-        if !self.is_current_refresh(epoch) {
+    pub fn set_refresh_status(&self, generation: u64, status: Status) -> bool {
+        if !self.is_current_refresh(generation) {
             tracing::info!(
-                epoch,
-                current = self.refresh_epoch(),
+                generation,
+                current = self.refresh_generation(),
                 "刷新已被更新的一次顶掉，丢弃它的状态"
             );
             return false;
@@ -1873,6 +1873,42 @@ mod tests {
         // 记录指向已删掉的服务器：回退到 last_seen_at 最新的那台。
         let (server, _) = select_server(two, Some("gone"));
         assert_eq!(server.as_ref().map(|s| s.info.id.as_str()), Some("b"));
+    }
+
+    /// 两层代次各管一套号：`server_generation` 只在换服务器时 +1，
+    /// `refresh_generation` 只在发起刷新时 +1（改名与 `server_generation` 并列之后，
+    /// 别把两者当成同一个东西用）。
+    #[test]
+    fn refresh_and_server_generations_are_independent() {
+        let dir = tempfile::tempdir().expect("临时目录");
+        let env = Env {
+            data_dir: dir.path().to_path_buf(),
+            credentials: CredentialMode::Memory,
+        };
+        {
+            let db = Database::open(dir.path().join("nova.db")).expect("建库");
+            db.upsert_server(&info("srv-a"), 1).expect("写服务器");
+        }
+        let local = Local::open_with(&env, None).expect("打开状态目录");
+        let server_before = local.server_generation();
+        assert_eq!(local.refresh_generation(), 0);
+
+        let first = local.begin_refresh();
+        assert_eq!(first, 1, "代次从 1 开始（0 = 还没发起过刷新）");
+        assert!(local.is_current_refresh(first));
+        assert_eq!(
+            local.server_generation(),
+            server_before,
+            "发起刷新不动服务器代次"
+        );
+
+        let second = local.begin_refresh();
+        assert_eq!(second, first + 1);
+        assert!(
+            !local.is_current_refresh(first),
+            "旧代次的刷新不再是最新一次"
+        );
+        assert_eq!(local.server_generation(), server_before, "仍然不动");
     }
 
     /// 两台服务器 + 上次使用记录 → 启动选中记录里的那台（回归：以前多台时报错、
