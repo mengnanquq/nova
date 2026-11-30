@@ -71,7 +71,7 @@ WAYLAND_DISPLAY=wayland-1 XDG_RUNTIME_DIR=/run/user/1000 \
 `live_hwdec_mismatch_is_reported` 钉两件事（`nova-playback::hwdec_is_acceptable` 的规则：
 `auto*` 只要没落回 `no` 就算成功；显式模式要求精确匹配）：请求 `auto` 时
 `is_hwdec_degraded()` 必须等于 `!hwdec_is_acceptable("auto", 实际值)`（本机 `auto`→`vaapi`，
-**不算**降级；旧版本硬断言“auto 必然降级”，与规则矛盾，修复前必红）；再请求一个本机
+**不算**降级）；再请求一个本机
 不可能生效的具体模式（按 `auto` 的实际值换厂商 API，Intel 上就是 `nvdec`），此时必须
 降级且 `hwdec_notice()` 带上请求值与实际值。
 
