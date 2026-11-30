@@ -11,7 +11,7 @@
 
 mod common;
 
-use common::{bright_frame, detail_view, init_backend, player_view};
+use common::{bright_frame, bright_text_card, detail_view, init_backend, player_view};
 use nova_ui::{App, AppWindow, Page, PlayerView};
 use slint::ComponentHandle;
 
@@ -147,6 +147,108 @@ fn title_row_metadata_stays_readable_on_a_bright_frame() {
              （背景亮度 {background:.3}、字色亮度 {foreground:.3}）"
         );
     }
+}
+
+/// 标题带里的（字色亮度，**最坏背景**亮度）：副标题压在带纹理的亮字卡上。
+///
+/// 上一个用例（`title_row_metadata_stays_readable_on_a_bright_frame`）取整行背景的
+/// **中位数**和**纯色**亮底，所以只要遮罩够暗就一定能过；真机上的难点是底色自带高频
+/// 亮纹理（片头字卡 / 烧在画面里的白字幕），亮条正从灰字笔画旁边穿过。这里：
+///
+/// - 背景帧 = `common::bright_text_card()`（满屏米白 + 2px 白条纹理，模拟字卡笔画）；
+/// - 字色亮度 = 标题带里最亮的像素（标题留空，带里只有副标题 `#ADADAD`）；
+/// - **最坏背景** = 标题带里除字形（含 1px 抗锯齿边缘）之外最亮的像素；
+/// - 断言对比度 ≥ **7:1**（WCAG 2.2 SC 1.4.6 正文 AAA）。
+///
+/// 阈值比上一个用例（AA 4.5:1）严的理由：底色是高对比纹理而不是单一亮色，
+/// “整行中位数够 4.5”并不代表最亮的那条白条也够——副标题边缘正好挨上白条时，
+/// 人眼看到的还是糊。AAA 7:1 留出的余量覆盖纹理起伏。
+///
+/// 实测（800×600 / 1280×800 都是这两个数）：
+/// `player-title-scrim: #00000080` → 最坏背景 47/255，**5.97:1**（红）；
+/// `#000000BF` → 最坏背景 24/255，**7.93:1**；白条与米白底的差只剩 1/255，
+/// 也就是“垫在字后面的纹理”被压平了。
+#[test]
+fn subtitle_stays_readable_on_a_textured_bright_frame() {
+    for (width, height) in [(800.0, 600.0), (1280.0, 800.0)] {
+        let app = new_app(width, height);
+
+        let mut view = player_view();
+        view.title.clear();
+        view.subtitle = Some("2001 · 家庭 / 动画".to_owned());
+
+        app.set_detail(&detail_view());
+        app.open_detail("dune");
+        app.play("dune");
+        app.set_backdrop("dune", bright_text_card());
+        app.set_player(&view);
+        app.ui().show().expect("显示窗口");
+        i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(260));
+
+        let (foreground, background) = title_row_worst_background(&app);
+        let ratio = contrast_ratio(foreground, background);
+        assert!(
+            ratio >= 7.0,
+            "{width}x{height}: 副标题对最坏背景像素的对比度 {ratio:.2}:1 < 7:1\
+             （最坏背景亮度 {background:.3}、字色亮度 {foreground:.3}）"
+        );
+    }
+}
+
+/// 返回（字色亮度，最坏背景亮度）。
+///
+/// “背景”= 字形（亮度 ≥ 0.5×字色，细笔画的核心像素也算字）1px 膨胀之外的像素。
+/// 把抗锯齿边缘剔除掉是必须的：边缘像素的亮度随字形覆盖率连续变化，“排除字色
+/// 之后最亮的像素”会恰好落在分类阈值上，量出来的是阈值而不是遮罩。剔除后剩下的
+/// 像素才是“副标题这一带真正垫在字后面的东西”。
+fn title_row_worst_background(app: &App) -> (f32, f32) {
+    let top = f64::from(app.ui().get_player_title_top()).round().max(0.0) as u32;
+    let bottom = f64::from(app.ui().get_player_title_bottom()).round() as u32;
+    assert!(bottom > top, "标题行几何没结算：{top}..{bottom}");
+    let snapshot = app.ui().window().take_snapshot().expect("无头快照");
+    let width = snapshot.width();
+    let height = snapshot.height();
+    let bottom = bottom.min(height);
+    assert!(top < height, "标题行 {top} 越出快照高 {height}");
+    let rows = (bottom - top) as usize;
+    let columns = width as usize;
+
+    let mut luma = vec![0.0f32; rows * columns];
+    for y in 0..rows {
+        for x in 0..columns {
+            let pixel = snapshot.as_slice()[(top as usize + y) * columns + x];
+            luma[y * columns + x] = relative_luminance(pixel.r, pixel.g, pixel.b);
+        }
+    }
+    let foreground = luma.iter().copied().fold(0.0, f32::max);
+    assert!(
+        foreground > 0.3,
+        "标题带里没找到字色像素：最亮 {foreground:.3}"
+    );
+
+    // 字形像素（字色的一半亮度的都算，细笔画的核心像素也进得来）的 1px 膨胀 =
+    // 字形 + 抗锯齿边缘，整个当成“字”，从背景里剔掉。
+    let mut glyph = vec![false; rows * columns];
+    for y in 0..rows {
+        for x in 0..columns {
+            if luma[y * columns + x] < foreground * 0.5 {
+                continue;
+            }
+            for dy in y.saturating_sub(1)..=(y + 1).min(rows - 1) {
+                for dx in x.saturating_sub(1)..=(x + 1).min(columns - 1) {
+                    glyph[dy * columns + dx] = true;
+                }
+            }
+        }
+    }
+
+    let mut background = 0.0f32;
+    for index in 0..luma.len() {
+        if !glyph[index] {
+            background = background.max(luma[index]);
+        }
+    }
+    (foreground, background)
 }
 
 /// `player_shell.slint` 的画布 `Rectangle` 里曾重复声明 `targets` 与 `background`

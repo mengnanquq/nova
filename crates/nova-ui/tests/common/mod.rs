@@ -177,6 +177,34 @@ pub fn backdrop(seed: &str) -> slint::Image {
     slint::Image::from_rgba8(buffer)
 }
 
+/// 亮色**字卡**假帧：满屏亮底 + 白色笔画状纹理（横向 2px 白条，每 6px 一行、
+/// 每 7px 一断），用来模拟“片头字卡 / 白字幕压在副标题后面”的文字叠文字场景。
+///
+/// 纯色底（`bright_frame`）只能验证“单一亮色底”的对比度；真实难读的场景是
+/// 底色本身有高频亮纹理：亮条正巧从副标题笔画旁边穿过时，灰字与白条的边缘互相吃掉。
+/// 纹理只画在亮底上（不画深色），所以这是比纯白更严苛、但仍可重复的一帧。
+pub fn bright_text_card() -> slint::Image {
+    let width = 1280u32;
+    let height = 800u32;
+    let mut buffer = SharedPixelBuffer::<Rgba8Pixel>::new(width, height);
+    let pixels = buffer.make_mut_slice();
+    for y in 0..height {
+        // 底色是米白（与 `bright_frame` 的沙地同亮度级别），白条再亮一档。
+        let streak = (y % 6) < 2;
+        for x in 0..width {
+            let on = streak && (x % 7) < 4;
+            let rgb = if on { [255, 255, 255] } else { [246, 240, 228] };
+            pixels[(y * width + x) as usize] = Rgba8Pixel {
+                r: rgb[0],
+                g: rgb[1],
+                b: rgb[2],
+                a: 255,
+            };
+        }
+    }
+    slint::Image::from_rgba8(buffer)
+}
+
 /// 假字幕带的几何（真实影片字幕的常驻区：底部 12%）。
 pub const SUBTITLE_BAND_TOP: u32 = 730;
 /// 假字幕带高度（两行字幕）。

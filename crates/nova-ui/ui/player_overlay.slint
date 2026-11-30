@@ -1296,6 +1296,8 @@ export component PlayerOverlay inherits Rectangle {
         // 淡出段只合成到约 0.61，亮帧上副标题 `#ADADAD` 只有约 2.7:1（体检实测
         // “几乎融入背景”）。这一层从标题行上沿上方 `player-title-scrim-rise` 处淡入，
         // 之后一直铺到窗口底边：上沿没有硬边，底边与窗口边缘重合，不会出现横带。
+        // 取 0.75 是为了把**垫在字后面的纹理**（片头白字卡 / 白字幕）也压平：
+        // 合成约 0.91 后白条与米白底的差只剩 1/255，副标题对亮底 7.9:1。
         // 颜色 / 淡入高度都是 theme token，官方两层仍原样叠在下面。
         Rectangle {
             visible: root.title-scrim-visible;

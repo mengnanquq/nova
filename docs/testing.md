@@ -357,6 +357,7 @@ cargo test -p nova-app --lib library_overview_timing -- --ignored --nocapture
 |---|---|
 | `center_play_icon_never_reaches_into_the_subtitle_safe_area` | 暂停态中央大播放图标与字幕安全区（`subtitle-safe-inset` 顶边）**两矩形不相交**；800×600 / 1280×720 / 1280×800 / 1600×900 四个尺寸。探针是 `AppWindow::player-center-play-top/bottom`。修复前 800×600 下下沿 344 > 安全区顶边 333.6，必红 |
 | `title_row_metadata_stays_readable_on_a_bright_frame` | 亮帧（`common::bright_frame`）上标题行的副标题 `#ADADAD` 对底色的 WCAG 对比度 ≥ 4.5:1；标题留空，保证测的是元信息而不是白标题。按 `player-title-top/bottom` 裁 `take_snapshot()`，算 sRGB 相对亮度（背景取中位数、字色取最大值）。去掉 `player-title-scrim` 修正层后实测约 3.7:1，必红 |
+| `subtitle_stays_readable_on_a_textured_bright_frame` | 同一行文字压在**带纹理的亮字卡**上（`common::bright_text_card`：米白底 + 2px 白条，模拟片中白字卡 / 白字幕）：副标题 `#ADADAD` 对**最坏背景像素**（整带最亮、剔除字形与 1px 抗锯齿边缘）的对比度 ≥ 7:1（AAA；纹理底不给 AA 的余量）。修复前 `player-title-scrim: #00000080` 实测 5.97:1（红），`#000000BF` 后 7.93:1 |
 | `player_page_targets_are_unique_and_stay_stable` | 删掉 `player_shell.slint` 画布里的重复 `targets` / `background` 声明后，`targets` 清单逐字段不变（打印 `TARGET id x y w h`，修改前后可直接 diff）；同时钉住 id 不重复、传输行目标仍在 |
 
 ASS `\pos` 字幕不受 `sub-pos` 影响、启动时无焦点指示，这两条是**已知限制 /
