@@ -3188,10 +3188,7 @@ mod tests {
         player
             .session
             .handle(nova_playback::EngineEvent::Buffering(true));
-        assert!(
-            player.live_view().buffering,
-            "引擎报缓冲时必须显示“缓冲中”"
-        );
+        assert!(player.live_view().buffering, "引擎报缓冲时必须显示“缓冲中”");
 
         // 用户明确的失败（`self.error`，例如取直链失败）不受排期影响，照常显示。
         player.retry_at = Some(std::time::Instant::now() + Duration::from_secs(5));
