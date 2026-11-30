@@ -133,14 +133,37 @@ impl Status {
     /// 没配服务器是 info；刷新失败是 warning，动作是重试。证书失败（
     /// [`RefreshFailure::Tls`]）重试无用，按钮换成「换地址」——同样打开应用内的
     /// 添加服务器对话框（`ui.rs` 的 `on_banner_action`）。
+    ///
+    /// 文案一律**以状态本身开头**：不叠 [`headline`](Self::headline) 那层标题，
+    /// 也不带「本地缓存仍可浏览」这类补充说明——横幅只有一行，重复的标题与旁枝
+    /// 会把“该做什么”挤出 800 宽的窗口（几何断言见
+    /// `tests/banner_copy_fit.rs`）。完整提示（含凭证后端的说明）仍在
+    /// [`hint`](Self::hint) 里，调试通道与设置页 / 添加服务器对话框照常显示。
     pub fn banner_data(&self) -> Option<BannerData> {
-        let text = format!("{}：{}", self.headline(), self.hint());
         match self {
             Self::Connected { .. } => None,
-            Self::NoServer => Some(BannerData::new(text, BannerLevel::Info)),
-            Self::MissingToken { .. } | Self::Expired { .. } => {
-                Some(BannerData::new(text, BannerLevel::Warning).with_action("重新登录"))
-            }
+            // 没配服务器：没有动作按钮，文案直接说共存的两条入口。
+            Self::NoServer => Some(BannerData::new(
+                "还没有连接服务器；用 Ctrl+N 或首页「连接服务器」",
+                BannerLevel::Info,
+            )),
+            // 令牌问题：原因（令牌没了 / 过期）在前，按钮会做的事在后。按钮
+            // 「重新登录」打开的是应用内的添加服务器对话框（已预填地址与用户名），
+            // 所以文案说按钮会做的事，不让用户去终端敲命令。
+            Self::MissingToken { url, .. } => Some(
+                BannerData::new(
+                    format!("访问令牌不在凭证存储里；用「重新登录」输入密码（{url}）"),
+                    BannerLevel::Warning,
+                )
+                .with_action("重新登录"),
+            ),
+            Self::Expired { url } => Some(
+                BannerData::new(
+                    format!("登录已过期；用「重新登录」输入密码（{url}）"),
+                    BannerLevel::Warning,
+                )
+                .with_action("重新登录"),
+            ),
             // 证书失败不给「重试」（点了只会得到同一张证书的同一个错误），改给
             // 「换地址」：换一台受信任的服务器是这个状态唯一能做的事。
             //
@@ -158,9 +181,10 @@ impl Status {
                 )
                 .with_action("换地址"),
             ),
-            Self::RefreshFailed { .. } => {
-                Some(BannerData::new(text, BannerLevel::Warning).with_action("重试"))
-            }
+            Self::RefreshFailed { message, .. } => Some(
+                BannerData::new(format!("{message}；本地缓存仍可浏览"), BannerLevel::Warning)
+                    .with_action("重试"),
+            ),
         }
     }
 }
