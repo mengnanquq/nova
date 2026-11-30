@@ -2237,32 +2237,29 @@ impl Player {
         if language.is_undetermined() {
             return;
         }
-        let mut prefs = self.prefs.clone();
-        let list = if audio {
-            &mut prefs.audio_languages
-        } else {
-            &mut prefs.subtitle_languages
-        };
-        list.retain(|existing| !existing.matches(language));
-        list.insert(0, language.clone());
-        if !audio {
-            prefs.subtitle_mode = nova_core::SubtitleMode::Always;
-        }
-        self.prefs = prefs.clone();
-        self.save_preferences(prefs);
+        let language = language.clone();
+        // 本地快照先改：本次会话立刻按新顺序选轨，不依赖落库成功。
+        remember_language_in(&mut self.prefs, audio, &language);
+        self.save_preferences(|prefs| remember_language_in(prefs, audio, &language));
     }
 
     fn remember_subtitle_off(&mut self) {
-        let mut prefs = self.prefs.clone();
-        prefs.subtitle_mode = nova_core::SubtitleMode::Never;
-        self.prefs = prefs.clone();
-        self.save_preferences(prefs);
+        self.prefs.subtitle_mode = nova_core::SubtitleMode::Never;
+        self.save_preferences(|prefs| prefs.subtitle_mode = nova_core::SubtitleMode::Never);
     }
 
-    /// 写回偏好（失败只记日志：轨道已经切好了，存偏好失败不该影响播放）。
-    fn save_preferences(&self, prefs: UserPreferences) {
-        if let Err(error) = self.local.db.set_preferences(&prefs) {
-            tracing::warn!(%error, "写回用户偏好失败");
+    /// 在库里改一处偏好，并让本地快照取**落库后的整条值**。
+    ///
+    /// 只改一个字段就走 [`Database::update_preferences`](nova_storage::Database::update_preferences)：
+    /// 以前拿 `self.prefs` 整条覆盖写，
+    /// 这个快照可能是几分钟前启动时读的，会把别的线程（设置页的刮削开关）刚写进去的字段
+    /// 一起盖回旧值。落库结果同时替换快照，快照里也不再有陈旧的字段。
+    ///
+    /// 失败只记日志：轨道已经切好了，存偏好失败不该影响播放（本地快照的改动保留）。
+    fn save_preferences(&mut self, mutate: impl FnOnce(&mut UserPreferences)) {
+        match self.local.db.update_preferences(mutate) {
+            Ok(preferences) => self.prefs = preferences,
+            Err(error) => tracing::warn!(%error, "写回用户偏好失败"),
         }
     }
 
@@ -2479,6 +2476,24 @@ fn subtitle_lift_percent(
     }
     let percent = (lift_px * 100.0 / picture_h).round();
     percent.clamp(0.0, 90.0) as i64
+}
+
+/// 把用户刚选的轨道语言提到偏好列表最前面。
+///
+/// 抽成自由函数是为了同一段改动能跑两次：一次在本地快照上（立刻生效），
+/// 一次在 `update_preferences` 的事务里（落库）。两处必须同口径，否则快照与库会分叉。
+fn remember_language_in(prefs: &mut UserPreferences, audio: bool, language: &nova_core::Language) {
+    let list = if audio {
+        &mut prefs.audio_languages
+    } else {
+        &mut prefs.subtitle_languages
+    };
+    list.retain(|existing| !existing.matches(language));
+    list.insert(0, language.clone());
+    // 选中字幕 = 用户想要字幕：把模式从 Never / 其它档位抬到 Always。
+    if !audio {
+        prefs.subtitle_mode = nova_core::SubtitleMode::Always;
+    }
 }
 
 /// 把 provider 的错误翻译成可行动的中文（不含 URL / 令牌）。

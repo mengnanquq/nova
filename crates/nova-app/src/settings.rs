@@ -164,34 +164,31 @@ pub fn tmdb_rows(db: &Database) -> usize {
 }
 
 /// 写 `prefs.scrape_enabled`，返回落库后的完整偏好。
+///
+/// 走 [`Database::update_preferences`]：读-改-写在同一个 `BEGIN IMMEDIATE` 事务里，
+/// 与 [`set_active_server`] 并发（后台线程 ↔ UI 线程）时谁也盖不掉谁。
 pub fn set_scrape_enabled(
     db: &Database,
     enabled: bool,
 ) -> Result<UserPreferences, crate::error::AppError> {
-    let mut preferences = db.preferences()?;
-    if preferences.scrape_enabled != enabled {
-        preferences.scrape_enabled = enabled;
-        db.set_preferences(&preferences)?;
-    }
-    Ok(preferences)
+    Ok(db.update_preferences(|preferences| preferences.scrape_enabled = enabled)?)
 }
 
 /// 写「上次使用的服务器」（`prefs.active_server_id`），返回落库后的完整偏好。
 ///
-/// 与 [`set_scrape_enabled`] 同口径：读-改-写整条 prefs JSON。两次写并发时
-/// （设置页的刮削开关在后台线程、登录在 UI 线程）可能丢掉后到的那次改动；
-/// 丢的若是这条记录，启动路径还有 `last_seen_at` 最新的回退（见
-/// [`crate::local`] 的选服务器规则），不会回到“多台就没法启动”。
+/// 与 [`set_scrape_enabled`] 同口径，走 [`Database::update_preferences`] 的
+/// `BEGIN IMMEDIATE` 事务：只改 `active_server_id` 一个字段，同一条 prefs JSON 里
+/// 别的字段（例如用户刚在设置页拨的刮削开关）不会被这次写覆盖。
+///
+/// 启动路径仍保留 `last_seen_at` 最新的回退（见 [`crate::local`] 的选服务器规则）：
+/// 那条是为了数据库里记的服务器已经被删掉的情况，与并发写无关。
 pub fn set_active_server(
     db: &Database,
     id: Option<&str>,
 ) -> Result<UserPreferences, crate::error::AppError> {
-    let mut preferences = db.preferences()?;
-    if preferences.active_server_id.as_deref() != id {
+    Ok(db.update_preferences(|preferences| {
         preferences.active_server_id = id.map(str::to_owned);
-        db.set_preferences(&preferences)?;
-    }
-    Ok(preferences)
+    })?)
 }
 
 /// key 区的状态行。

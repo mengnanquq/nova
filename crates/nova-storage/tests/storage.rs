@@ -468,6 +468,103 @@ fn preferences_default_then_roundtrip_with_durations() {
     assert_eq!(db.preferences().expect("读取"), UserPreferences::default());
 }
 
+/// 两个线程各持**一个连接**，交替改写同一条 prefs JSON 里的**不同字段**：
+/// 设置页的刮削开关在后台线程、登录 / 切服务器在 UI 线程。
+///
+/// 旧写法（`preferences()` 读、`set_preferences()` 写，两语句各拿一次锁）下两个写者
+/// 会读到同一份旧值，后提交的一方把先提交的字段整条盖掉；被盖掉的若是用户刚拨的开关，
+/// 用户直接看得见。`update_preferences` 把读-改-写放进一个 `BEGIN IMMEDIATE` 事务后，
+/// 两个字段都必须等于各自最后一次写入的值。
+///
+/// 两边的 `Barrier` 只是把每轮的「读 → 写」对到同一时刻，让竞争窗口重叠；没有它，
+/// 事务很短，旧写法也可能连续跑完 200 轮看不出问题。
+#[test]
+fn concurrent_preference_field_writes_do_not_lose_each_other() {
+    use std::sync::{Arc, Barrier};
+
+    const ROUNDS: usize = 200;
+
+    let dir = tempfile::tempdir().expect("临时目录");
+    let path = dir.path().join("nova.db");
+    // 先单独建库跑完迁移：两个线程同时对着一个空文件启动会抡迁移锁。
+    drop(Database::open(&path).expect("建库"));
+
+    let barrier = Arc::new(Barrier::new(2));
+    let scrape_db = Database::open(&path).expect("连接 A");
+    let server_db = Database::open(&path).expect("连接 B");
+
+    let scrape_barrier = Arc::clone(&barrier);
+    let scrape = std::thread::spawn(move || {
+        // 不在线程里 panic：那边还卡在 `Barrier` 上，会在失败时额外挂住另一个线程。
+        // 每轮返回的整条偏好都记下来，等两边 join 完再断言。
+        let mut seen = Vec::with_capacity(ROUNDS);
+        for _ in 0..ROUNDS {
+            scrape_barrier.wait();
+            seen.push(
+                scrape_db
+                    .update_preferences(|prefs| prefs.scrape_enabled = !prefs.scrape_enabled)
+                    .map(|prefs| prefs.scrape_enabled),
+            );
+            scrape_barrier.wait();
+        }
+        seen
+    });
+
+    let server_barrier = Arc::clone(&barrier);
+    let server = std::thread::spawn(move || {
+        let mut written = Vec::with_capacity(ROUNDS);
+        for round in 0..ROUNDS {
+            let id = format!("srv-{round}");
+            server_barrier.wait();
+            written.push(
+                server_db
+                    .update_preferences(|prefs| prefs.active_server_id = Some(id))
+                    .map(|prefs| prefs.active_server_id),
+            );
+            server_barrier.wait();
+        }
+        written
+    });
+
+    let scrape = scrape.join().expect("线程 A 未 panic");
+    let server = server.join().expect("线程 B 未 panic");
+
+    // 翻转必须一轮一轮接上：本轮读到的是上一轮写进去的值（默认 false，第 0 轮变 true）。
+    for (round, seen) in scrape.iter().enumerate() {
+        assert_eq!(
+            *seen.as_ref().expect("写刮削开关"),
+            round % 2 == 0,
+            "第 {round} 轮的翻转没接上上一轮（读到的是被并发写盖旧的偏好）"
+        );
+    }
+    let last_server = format!("srv-{}", ROUNDS - 1);
+    let server_last = server.last().expect("至少跑一轮");
+    assert_eq!(
+        server_last.as_ref().expect("写当前服务器").as_deref(),
+        Some(last_server.as_str())
+    );
+
+    // 两边的最后一次写入都必须在库里：任何一方的改动被另一方盖掉都会在这里露出来。
+    let prefs = Database::open(&path)
+        .expect("读回")
+        .preferences()
+        .expect("读偏好");
+    assert_eq!(
+        prefs.scrape_enabled,
+        *scrape
+            .last()
+            .expect("至少跑一轮")
+            .as_ref()
+            .expect("写刮削开关"),
+        "刮削开关被并发的服务器写入覆盖了"
+    );
+    assert_eq!(
+        prefs.active_server_id.as_deref(),
+        Some(last_server.as_str()),
+        "当前服务器被并发的刮削写入覆盖了"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // 图片缓存
 // ---------------------------------------------------------------------------
