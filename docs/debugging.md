@@ -264,6 +264,9 @@ printf '{"cmd":"metrics"}\n' | socat - UNIX-CONNECT:/tmp/nova.sock
  "frame_drop_count":0,"decoder_frame_drop_count":0,
  "paused_for_cache":false,"demuxer_cache_duration_s":42.1,"engine_buffering":false,
  "rendered_frames":1200,"fps":59.8,
+ "net":{"speed_bps":1542000,"speed_mbps":12.3,"fw_bytes":8598323,"total_bytes":9437184,
+        "file_size":41234567890,"stream_pos":112345678,"raw_input_rate_bps":1542000,
+        "bitrate_bps":15600000,"throughput_ok":false},
  "audio_track":{"index":1,"label":"国语 · EAC3 5.1","detail":"6 声道"},
  "subtitle_track":null,
  "volume":1.0,"muted":false,"rate":1.0,
@@ -296,6 +299,40 @@ printf '{"cmd":"metrics"}\n' | socat - UNIX-CONNECT:/tmp/nova.sock
 - `capture` 判定里 `advance_ms` 是“首帧之后推进了多少”；`keep-open` 停在 EOF 时它是
   最后一个可信信号。
 
+#### `net`：网络与缓存（判断“起播慢是线路问题还是别的问题”）
+
+见下面「1.1.2.1」。
+
+#### 1.1.2.1 `net` 字段与判读
+
+全部来自 mpv 属性（`nova-playback-mpv` 每 250ms 采一次），**读不到的字段是 `null`，
+不是 0**：
+
+| 字段 | 来源（mpv 0.42 手册） | 含义 |
+|---|---|---|
+| `speed_bps` | `cache-speed`（读不到时退回 `demuxer-cache-state/raw-input-rate`） | 下层（网络）的读取速度，**字节/秒**，1 秒窗口 |
+| `speed_mbps` | 上一条 ×8 / 1e6 | 兆比特/秒，与 `bitrate_bps` 同单位，可直接和码率比 |
+| `fw_bytes` | `demuxer-cache-state/fw-bytes` | 当前解码位置往后已缓冲的字节 |
+| `total_bytes` | `demuxer-cache-state/total-bytes` | 整个 demuxer 队列的字节（手册列在 “other fields”） |
+| `stream_pos` | `stream-pos` | 已经读到的源字节位置（**不是总下载量**，seek 后会往回走） |
+| `file_size` | `file-size` | 源总字节数（容器声明的大小） |
+| `raw_input_rate_bps` | `demuxer-cache-state/raw-input-rate` | 同 `speed_bps`，两个都留着（实测偶尔只有一份可读） |
+| `bitrate_bps` | `sources`（服务端给的 `MediaSource.BitRate`） | 该资源声明的总码率，**不是** mpv 读的值 |
+| `throughput_ok` | `speed_bps × 8 >= bitrate_bps` | `null` = 任一侧拿不到（或码率是 0），不做判断 |
+
+判读方法：
+
+- **`throughput_ok:false`** → 线路吞吐低于码率，起播慢 / 卡顿是线路问题（换片源的上限
+  就在那里），不是解码或渲染。
+- **`throughput_ok:true` 但首帧慢** → 看 `stream_pos` / `file_size`：如果读了很多字节
+  才出画，说明是**头部太大**（mkv 里的字体附件等），不是速度不够。实测：6 MB 附件 +
+  8 Mbps 线路，首帧 7.5s；去掉附件 1.7s。
+- **`speed_bps` 为 `null`** → 还没开始读（刚 `play`）、已经读完（本地 / 缓存满且
+  demuxer 空闲），或这个 mpv 构建读不到。别把它当“速度 0”。
+- 起播阶段（`Opening` / `Buffering`）这些值每 2 秒会写一条 `info!` 日志
+  （`起播网络进度`：速度、已读字节、文件大小、码率，**不含 URL / 令牌**），
+  事后翻日志就能看出是线路慢还是头部大。
+
 ### 1.1.3 `capture`：播 N 秒后判定通过 / 不通过
 
 ```bash
@@ -308,7 +345,7 @@ printf '{"cmd":"capture","seconds":5,"path":"/tmp/player.png"}\n'        | socat
  "frame":{"width":1920,"height":1080,"mean_luma":87.4,"variance":2130.6,"looks_like_video":true,
           "regions":[[0,270,480,540],[1440,270,480,540]]},
  "capture":{"passed":true,"failures":[],"first_frame_s":0.412,"advance_s":4.9,
-            "wall_s":5.0,"reached_end":false,"frames":300,"dropped":0,
+            "wall_s":5.0,"reached_end":false,"throughput_ok":true,"frames":300,"dropped":0,
             "hwdec":"vaapi","mean_luma":87.4,"variance":2130.6,"window":[1920,1080]},
  "path":"/tmp/player.png"}
 ```
@@ -325,6 +362,10 @@ printf '{"cmd":"capture","seconds":5,"path":"/tmp/player.png"}\n'        | socat
   （旧工具把“请求 660s、素材 400s”误判成未通过）。回包里 `reached_end:true` 说明走了这条。
 - `frame` / `capture.mean_luma` / `variance` 都是**视频区**的统计（区域见上一节的
   `frame.regions`），不是整窗。
+- 判定失败时，如果 `net.speed_bps` 与 `net.bitrate_bps` 都有值且速度不够，
+  `failures` 里会多一条 **「下载 6.2Mbps < 码率 11.3Mbps（线路吞吐不够，不是解码 /
+  渲染问题）」**；`capture.throughput_ok` 给出同口径的判断。它**本身不是通过条件**
+  （播几秒时缓存够用也能通过），只是失败原因的解释。
 - `path` 可选：给就顺带把窗口像素写成 PNG（与 `screenshot` 同一套回读 / 离屏兜底）。
 - 与旧工具的区别：**不退出、不结束会话、不关窗口**。要用完就再发 `quit`；会话的退出进度
   上报仍由 `player.back` / Esc / `quit` 触发，`capture` 自己不上报任何进度。

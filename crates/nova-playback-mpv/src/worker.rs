@@ -48,6 +48,16 @@ const LOG_TAIL_LIMIT: usize = 60;
 /// 10 秒：够长到能盖住一次解码失败 / 一次网络抖动的爆发（TrueHD 那种每几十毫秒
 /// 一条可能要持续好几秒），又短到用户真的在排查时不会等太久就看到下一条。
 const MPV_LOG_WINDOW: Duration = Duration::from_secs(10);
+/// 网络流“多久没有任何字节进来 / 进度不动”就判死（与 `--network-timeout` 同值）。
+///
+/// `--network-timeout` 在 mpv 0.42 的默认 libcurl 后端上**不生效**：`stream_curl.c`
+/// 只把 `--curl-connect-timeout` 交给 libcurl（`CURLOPT_CONNECTTIMEOUT_MS`），网络读
+/// 没有超时（实测：服务端发完响应头后不回 body，`network-timeout=5` 等 2 分钟也不报错）。
+/// 所以 Nova 在 worker 里自己判“有没有新字节 / 位置有没有动”，到点报
+/// [`PlaybackError::Network`]，让上层的自动重连接手。`network-timeout` 仍然下发，
+/// 给没有 libcurl 的 mpv 构建（FFmpeg http）兜底。
+const NETWORK_STALL_LIMIT: Duration = Duration::from_secs(crate::options::NETWORK_TIMEOUT_SECS);
+
 /// 同一个 prefix 在一个窗口内最多写几条原文（`error` / `warn` 共用这个额度）。
 ///
 /// 5 条：一次真错误基本一条就够看；留几条给“错得不一样”的相邻日志，超出的一律
@@ -117,6 +127,18 @@ pub(crate) struct SharedState {
     pub decoder_dropped_frames: u64,
     /// `demuxer-cache-duration`（秒）：已缓冲的时长，`None` = 读不到。
     pub cache_duration: Option<f64>,
+    /// `cache-speed`（字节/秒）。
+    pub cache_speed_bps: Option<u64>,
+    /// `demuxer-cache-state/fw-bytes`。
+    pub fw_bytes: Option<u64>,
+    /// `demuxer-cache-state/total-bytes`。
+    pub total_bytes: Option<u64>,
+    /// `demuxer-cache-state/raw-input-rate`（字节/秒）。
+    pub raw_input_rate_bps: Option<u64>,
+    /// `stream-pos`：已经读到的源字节位置。
+    pub stream_pos: Option<u64>,
+    /// `file-size`：源总字节数。
+    pub file_size: Option<u64>,
     /// `paused-for-cache`：mpv 为了等缓冲主动暂停。
     pub paused_for_cache: bool,
     pub buffering: bool,
@@ -154,6 +176,12 @@ impl SharedState {
             dropped_frames: 0,
             decoder_dropped_frames: 0,
             cache_duration: None,
+            cache_speed_bps: None,
+            fw_bytes: None,
+            total_bytes: None,
+            raw_input_rate_bps: None,
+            stream_pos: None,
+            file_size: None,
             paused_for_cache: false,
             buffering: false,
             last_render: now,
@@ -207,6 +235,14 @@ impl SharedState {
         self.dropped_frames = 0;
         self.decoder_dropped_frames = 0;
         self.cache_duration = None;
+        // 网络 / 缓存指标跨片绝不清零之外的处理：换片时旧读数必须清掉，否则新片刚开
+        // 始起播、`metrics` 报的还是上一部的速度与已读字节。
+        self.cache_speed_bps = None;
+        self.fw_bytes = None;
+        self.total_bytes = None;
+        self.raw_input_rate_bps = None;
+        self.stream_pos = None;
+        self.file_size = None;
         self.paused_for_cache = false;
         self.buffering = false;
         self.first_frame_at = None;
@@ -514,6 +550,15 @@ pub(crate) struct Worker {
     subtitle_delay: f64,
     /// 字幕上抬量（屏幕高度的百分比，`0` = 原位）。
     subtitle_margin: i64,
+    /// 网络流最近一次有数据 / 有进度的时刻（网络卡死判定，见
+    /// [`NETWORK_STALL_LIMIT`]）。
+    last_network_activity: Instant,
+    /// 最近一次采样的 `stream-pos`（用来判断有没有新字节进来）。
+    last_stream_pos: Option<i64>,
+    /// 这次打开已经报过网络卡死：同一次打开只报一条，不跟 mpv 自己的 end-file 错误叠加。
+    network_stall_reported: bool,
+    /// `open` 之后、`end-file` 之前为真：网络看门狗只在这个窗口里判。
+    file_active: bool,
 }
 
 /// 「这次片尾要不要报 `Ended`」的判定（纯状态机，可直接单测）。
@@ -641,6 +686,10 @@ impl Worker {
             rate: 1.0,
             subtitle_delay: 0.0,
             subtitle_margin: 0,
+            last_network_activity: Instant::now(),
+            last_stream_pos: None,
+            network_stall_reported: false,
+            file_active: false,
         }
     }
 
@@ -661,6 +710,7 @@ impl Worker {
             }
             if self.last_poll.elapsed() >= POLL_INTERVAL {
                 self.poll_properties();
+                self.check_network_stall();
                 self.last_poll = Instant::now();
             }
         }
@@ -685,6 +735,8 @@ impl Worker {
                 // （主循环先处理命令再处理事件，见 [`EndedGuard`]）。
                 // 共享的 `eof` / `eof_position` **不清**（复审 🟡1，见 [`begin_seek`]）。
                 begin_seek(&mut self.ended);
+                // 拖进度会重新发 Range 请求：从现在重新计时，别把 seek 前的静默算进去。
+                self.last_network_activity = Instant::now();
                 let seconds = position.as_secs_f64();
                 self.command(&["seek", &format!("{seconds:.3}"), "absolute"]);
             }
@@ -728,6 +780,10 @@ impl Worker {
         subtitle: SubtitleChoice,
     ) {
         self.is_network_url = url.starts_with("http://") || url.starts_with("https://");
+        self.last_network_activity = Instant::now();
+        self.last_stream_pos = None;
+        self.network_stall_reported = false;
+        self.file_active = true;
         self.log_tail.clear();
         self.loaded = false;
         self.last_time_pos = None;
@@ -774,6 +830,7 @@ impl Worker {
             MpvEvent::StartFile => self.trace_shared("start-file"),
             MpvEvent::FileLoaded => {
                 self.loaded = true;
+                self.last_network_activity = Instant::now();
                 self.trace_shared("file-loaded");
                 self.apply_desired_state();
                 // 极短文件的事件顺序可能颠倒：`eof-reached=true` 排在本事件之前被
@@ -812,6 +869,7 @@ impl Worker {
             }
             MpvEvent::VideoReconfig => self.trace_shared("video-reconfig"),
             MpvEvent::PlaybackRestart => {
+                self.last_network_activity = Instant::now();
                 // 不算“seek 已生效”的证据：`eof-reached` 此刻已经翻成 `false` 才算
                 // （详见 [`EndedGuard::on_playback_restart`]）。
                 self.ended.on_playback_restart(self.read_eof());
@@ -835,6 +893,7 @@ impl Worker {
     }
 
     fn on_end_file(&mut self, reason: EndFileReason, error: i32) {
+        self.file_active = false;
         match reason {
             EndFileReason::Eof => {
                 if self.ended.on_end_file_eof() {
@@ -842,6 +901,16 @@ impl Worker {
                 }
             }
             EndFileReason::Error => {
+                // 网络看门狗已经报过 Network：mpv 随后自己也会因为同一个卡死报一条
+                // `end-file` 错误。再报一条会让上层把自动重连次数加两次。
+                if self.network_stall_reported {
+                    debug!(
+                        target: "nova_playback_mpv",
+                        code = error,
+                        "网络卡死已报过，忽略 mpv 的重复 end-file 错误"
+                    );
+                    return;
+                }
                 let log_tail: Vec<String> = self.log_tail.iter().cloned().collect();
                 let error = crate::error::classify(error, self.is_network_url, &log_tail);
                 warn!(
@@ -908,6 +977,8 @@ impl Worker {
             }
             // 最新位置：`eof-reached` 翻成 `true` 时要用它记下片尾位置。
             self.last_time_pos = Some(*seconds);
+            // 位置在推进 = 网络/解码还在动（播缓存里的数据也算）。
+            self.last_network_activity = Instant::now();
         }
         if let Some(event) = event_for(observed) {
             self.events.emit(event);
@@ -941,6 +1012,22 @@ impl Worker {
             .handle
             .get_string("paused-for-cache")
             .is_some_and(|value| value == "yes");
+        // 网络与缓存指标（调试通道 `metrics.net`）。`cache-speed` 手册写明客户端 API 是
+        // INT64 字节/秒；`demuxer-cache-state` 只能整份读 NODE（见 `get_map_i64`），
+        // 缺哪个字段就报 `None`，不要用 0 冒充“读到了”。
+        let non_negative = |value: Option<i64>| value.filter(|v| *v >= 0).map(|v| v as u64);
+        let cache_speed_bps = non_negative(self.handle.get_i64("cache-speed"));
+        let fw_bytes = non_negative(self.handle.get_map_i64("demuxer-cache-state", "fw-bytes"));
+        let total_bytes = non_negative(
+            self.handle
+                .get_map_i64("demuxer-cache-state", "total-bytes"),
+        );
+        let raw_input_rate_bps = non_negative(
+            self.handle
+                .get_map_i64("demuxer-cache-state", "raw-input-rate"),
+        );
+        let stream_pos = non_negative(self.handle.get_i64("stream-pos"));
+        let file_size = non_negative(self.handle.get_i64("file-size"));
 
         {
             let mut shared = self.lock_shared();
@@ -952,6 +1039,12 @@ impl Worker {
             shared.diagnostics.video_decoder = video_codec;
             shared.audio_codec = audio_codec;
             shared.cache_duration = cache_duration;
+            shared.cache_speed_bps = cache_speed_bps;
+            shared.fw_bytes = fw_bytes;
+            shared.total_bytes = total_bytes;
+            shared.raw_input_rate_bps = raw_input_rate_bps;
+            shared.stream_pos = stream_pos;
+            shared.file_size = file_size;
             shared.paused_for_cache = paused_for_cache;
             // 渲染后端串由 `attach_gl` 填入；没有 GL 时只报"自有 FBO"这一层。
             let renderer = shared.renderer.clone();
@@ -966,6 +1059,7 @@ impl Worker {
             shared.dropped_frames = dropped;
             shared.decoder_dropped_frames = decoder_dropped;
         }
+        self.note_network_activity(stream_pos);
         self.last_dropped = dropped;
         if dropped != self.last_reported_dropped {
             self.last_reported_dropped = dropped;
@@ -1002,6 +1096,72 @@ impl Worker {
         ) {
             self.events.emit(EngineEvent::Ended);
         }
+    }
+
+    /// 记一笔“网络还在动”：`stream-pos` 换了值、或 `time-pos` 推进了都算。
+    ///
+    /// **不**把“读不到 `stream-pos`”当成活动（否则起播期它一直读不到，看门狗永远
+    /// 不会响）；那种情况由 [`Self::check_network_stall`] 的“`open` 之后一直没有
+    /// 任何可观测进展”分支处理。
+    fn note_network_activity(&mut self, stream_pos: Option<u64>) {
+        let current = stream_pos.map(|pos| pos as i64);
+        let moved = current.is_some() && current != self.last_stream_pos;
+        if current.is_some() {
+            self.last_stream_pos = current;
+        }
+        // 本地文件没有“网络”，不在这里记账（由界面侧的卡死判定兜底）。
+        if moved || !self.is_network_url {
+            self.last_network_activity = Instant::now();
+        }
+    }
+
+    /// 网络卡死判定。
+    ///
+    /// 为什么不靠 mpv 自己报：默认 libcurl 后端的读没有超时（见 [`NETWORK_STALL_LIMIT`]），
+    /// 服务端接了连接却不回 body 时 mpv 会一直等下去；界面侧 15 秒卡死判定只会报
+    /// “没有画面、点重试”，不会走自动重连。这里报 [`PlaybackError::Network`]，
+    /// 让 `Player::schedule_reconnect` 接手（与 mpv 自己报网络错误同一条路径）。
+    ///
+    /// 判据是“有没有新字节 / 位置有没有动”，不是“够不够快”：慢线路每秒几百 KB
+    /// 也能推进 `stream-pos`，不会被判超时；只有连续 [`NETWORK_STALL_LIMIT`] 一点
+    /// 进展都没有才算。
+    ///
+    /// 起播期（还没 `file-loaded`）如果连 `stream-pos` 都读不到（服务端接了连接却
+    /// 一个字节也不回），同样按超时处理——这是唯一能把“挂死”和“慢”分开的信号：
+    /// 慢线路一旦开始进字节，`stream-pos` 就会可读。
+    fn check_network_stall(&mut self) {
+        if !self.is_network_url || !self.file_active || self.network_stall_reported {
+            return;
+        }
+        // 用户暂停 / 已经播完时 mpv 本来就不读网络：不判死，从现在重新计时。
+        {
+            let shared = self.lock_shared();
+            let idle_on_purpose = shared.paused || shared.eof;
+            drop(shared);
+            if idle_on_purpose {
+                self.last_network_activity = Instant::now();
+                return;
+            }
+        }
+        if self.last_network_activity.elapsed() < NETWORK_STALL_LIMIT {
+            return;
+        }
+        self.network_stall_reported = true;
+        warn!(
+            target: "nova_playback_mpv",
+            timeout_secs = NETWORK_STALL_LIMIT.as_secs(),
+            stream_pos = self.last_stream_pos,
+            loaded = self.loaded,
+            "网络读超时：持续没有新数据 / 进度，按网络错误处理（交给上层自动重连）"
+        );
+        // 先发 `Buffering(true)`：这样即使上层不重连，会话也停在“缓冲中 + 15 秒卡死
+        // 兜底”这条路上，而不是“播放中但位置不动”。
+        self.events.emit(EngineEvent::Buffering(true));
+        self.events.emit(EngineEvent::Error(PlaybackError::Network));
+        // 别再让 mpv 卡在读上：暂停读流，等上层 `loadfile replace` 重开。
+        // 不主动 `pause` 也能工作；这里保留是为了让卡住的连接尽快断掉，重连时那段
+        // 数据不会被“播放中”的状态误算成位置推进。
+        self.set_flag("pause", true);
     }
 
     fn assert_hwdec(&mut self, active: Option<&str>) {

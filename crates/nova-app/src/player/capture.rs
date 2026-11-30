@@ -76,6 +76,10 @@ pub(crate) struct Sample {
     pub(crate) stats: PixelStats,
     /// 窗口物理尺寸。
     pub(crate) window: (u32, u32),
+    /// 实测下载速度（字节/秒，`metrics.net.speed_bps`）；读不到时 `None`。
+    pub(crate) speed_bps: Option<u64>,
+    /// 所选资源声明的码率（bps）；服务端没给时 `None`。
+    pub(crate) bitrate_bps: Option<u64>,
 }
 
 /// 一次捕获的结论。
@@ -101,6 +105,8 @@ pub(crate) struct Outcome {
     pub(crate) window: (u32, u32),
     /// 是否播到了素材结尾（"推进不足"在这种情况下不算失败）。
     pub(crate) reached_end: bool,
+    /// `throughput_ok`：下载速度 ≥ 码率；两侧任一未知时是 `None`。
+    pub(crate) throughput_ok: Option<bool>,
     /// 未达标的指标（空 = 通过）。
     pub(crate) failures: Vec<String>,
 }
@@ -120,6 +126,7 @@ impl Outcome {
             "advance_s": self.advance_s,
             "wall_s": self.wall_s,
             "reached_end": self.reached_end,
+            "throughput_ok": self.throughput_ok,
             "frames": self.frames,
             "dropped": self.dropped,
             "hwdec": self.hwdec,
@@ -169,6 +176,16 @@ pub(crate) fn judge(policy: &Policy, sample: &Sample) -> Outcome {
     if sample.dropped > 5 {
         failures.push(format!("丢帧 {} 帧（要求 ≤ 5）", sample.dropped));
     }
+    // 已经判定失败时，把“线路吞吐不够”补进失败原因：同一份 `failures` 里写一条
+    // “下载 X Mbps < 码率 Y Mbps”，免得把“线路慢”当成“解码 / 渲染有问题”。
+    //
+    // **它本身不是通过条件**：`capture` 只播几秒，缓存够的时候慢线路也能通过；
+    // 吞吐是否足够单独看 `throughput_ok`。所以只在已有失败项时追加原因。
+    if !failures.is_empty()
+        && let Some(reason) = throughput_failure(sample)
+    {
+        failures.push(reason);
+    }
     Outcome {
         first_frame_s,
         frames: sample.frames,
@@ -180,8 +197,29 @@ pub(crate) fn judge(policy: &Policy, sample: &Sample) -> Outcome {
         variance: sample.stats.variance,
         window: sample.window,
         reached_end,
+        throughput_ok: match (sample.speed_bps, sample.bitrate_bps) {
+            (Some(speed), Some(bitrate)) if bitrate > 0 => Some(speed.saturating_mul(8) >= bitrate),
+            _ => None,
+        },
         failures,
     }
+}
+
+/// 线路吞吐不足的失败文案；拿不到速度 / 码率或吞吐够用时是 `None`。
+///
+/// 判据与 `metrics.net.throughput_ok` 完全一致（`speed * 8 >= bitrate`），两份口径
+/// 不能各算各的：调试通道看到 `throughput_ok: false`，`capture` 就必须说明原因。
+pub(crate) fn throughput_failure(sample: &Sample) -> Option<String> {
+    let speed = sample.speed_bps?;
+    let bitrate = sample.bitrate_bps.filter(|bps| *bps > 0)?;
+    if speed.saturating_mul(8) >= bitrate {
+        return None;
+    }
+    Some(format!(
+        "下载 {:.1}Mbps < 码率 {:.1}Mbps（线路吞吐不够，不是解码 / 渲染问题）",
+        speed as f64 * 8.0 / 1_000_000.0,
+        bitrate as f64 / 1_000_000.0
+    ))
 }
 
 #[cfg(test)]
@@ -207,6 +245,8 @@ mod tests {
             hwdec: "vaapi".to_owned(),
             stats: video_stats(),
             window: (1280, 800),
+            speed_bps: None,
+            bitrate_bps: None,
         }
     }
 
@@ -270,6 +310,57 @@ mod tests {
             "暗画面（片头黑底 logo）不能报全黑：{text}"
         );
         assert!(outcome.passed(), "其余指标都达标，应整体通过：{text}");
+    }
+
+    /// 线路吞吐不够时要说明原因：同一份 `failures` 里写出“下载 X Mbps < 码率 Y Mbps”。
+    ///
+    /// 这条是用户报「6489 起播慢」的调查结论之一：不写出来就只能看到“首帧超预算”，
+    /// 分不清是线路慢还是解码 / 渲染问题。
+    #[test]
+    fn slow_line_is_named_in_the_failure_reason() {
+        let mut sample = sample();
+        // 6.2 Mbps 的实测下载速度 vs 11.3 Mbps 的码率。
+        sample.speed_bps = Some(775_000);
+        sample.bitrate_bps = Some(11_300_000);
+        // 首帧超预算（> 1.5s）已经判失败：这时才把线路吞吐写成原因。
+        sample.first_frame = Some(Duration::from_secs(3));
+        let outcome = judge(&Policy::new(5.0), &sample);
+        assert!(!outcome.passed());
+        assert_eq!(outcome.throughput_ok, Some(false));
+        let text = outcome.failures.join("；");
+        assert!(text.contains("下载 6.2Mbps"), "{text}");
+        assert!(text.contains("码率 11.3Mbps"), "{text}");
+
+        // 其余都达标时，吞吐不足只体现在 `throughput_ok`，不改变通过判定。
+        sample.first_frame = Some(Duration::from_millis(700));
+        let outcome = judge(&Policy::new(5.0), &sample);
+        assert!(outcome.passed(), "{:?}", outcome.failures);
+        assert_eq!(outcome.throughput_ok, Some(false));
+    }
+
+    /// 吞吐够用时不写这条失败；速度 / 码率任一侧未知时也不写（不猜）。
+    #[test]
+    fn throughput_failure_is_silent_when_ok_or_unknown() {
+        let mut sample = sample();
+        sample.speed_bps = Some(2_000_000);
+        sample.bitrate_bps = Some(11_300_000);
+        assert!(throughput_failure(&sample).is_none(), "16 Mbps ≥ 11.3 Mbps");
+        let outcome = judge(&Policy::new(5.0), &sample);
+        assert_eq!(outcome.throughput_ok, Some(true));
+        assert!(outcome.passed(), "{:?}", outcome.failures);
+
+        // 只有一侧：`throughput_ok` 是 null，不写失败原因。
+        sample.speed_bps = None;
+        assert_eq!(throughput_failure(&sample), None);
+        assert_eq!(judge(&Policy::new(5.0), &sample).throughput_ok, None);
+        sample.speed_bps = Some(1);
+        sample.bitrate_bps = None;
+        assert_eq!(throughput_failure(&sample), None);
+        assert_eq!(judge(&Policy::new(5.0), &sample).throughput_ok, None);
+        // 码率 0 是脏数据：不拿它当“线路一定够”。
+        sample.bitrate_bps = Some(0);
+        assert_eq!(throughput_failure(&sample), None);
+        assert_eq!(judge(&Policy::new(5.0), &sample).throughput_ok, None);
     }
 
     #[test]

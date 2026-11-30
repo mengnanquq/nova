@@ -97,6 +97,21 @@ pub struct EngineMetrics {
     pub paused_for_cache: bool,
     /// `demuxer-cache-duration`（秒）。
     pub demuxer_cache_duration: Option<f64>,
+    /// `cache-speed`（字节/秒；mpv 的 1 秒窗口 I/O 速率）。
+    pub cache_speed_bps: Option<u64>,
+    /// `demuxer-cache-state/fw-bytes`（当前解码位置往后的缓冲字节数）。
+    pub fw_bytes: Option<u64>,
+    /// `demuxer-cache-state/total-bytes`（整个 demuxer 队列的字节数）。
+    pub total_bytes: Option<u64>,
+    /// `demuxer-cache-state/raw-input-rate`（字节/秒）。
+    ///
+    /// 手册说它与 `cache-speed` 相同；两个都留着是因为实测里偶尔只有其中一个可读
+    /// （mpv 0.42，网络流起播第一秒）。
+    pub raw_input_rate_bps: Option<u64>,
+    /// `stream-pos`（已读到的源字节位置）。
+    pub stream_pos: Option<u64>,
+    /// `file-size`（源总字节数）。
+    pub file_size: Option<u64>,
     /// 引擎自己判定的缓冲态（`pause` / `core-idle` / 缓存不足的综合结论）。
     pub buffering: bool,
     /// 首帧耗时（`open` 被接受到第一帧渲染进纹理）。
@@ -425,6 +440,12 @@ impl MpvEngine {
             decoder_frame_drop_count: shared.decoder_dropped_frames,
             paused_for_cache: shared.paused_for_cache,
             demuxer_cache_duration: shared.cache_duration,
+            cache_speed_bps: shared.cache_speed_bps,
+            fw_bytes: shared.fw_bytes,
+            total_bytes: shared.total_bytes,
+            raw_input_rate_bps: shared.raw_input_rate_bps,
+            stream_pos: shared.stream_pos,
+            file_size: shared.file_size,
             buffering: shared.buffering,
             first_frame_latency,
             first_frame_age,

@@ -73,4 +73,4 @@ mod worker;
 
 pub use engine::{EngineMetrics, EventStream, MpvEngine, REDRAW_WATCHDOG};
 pub use gl::GlFunctions;
-pub use options::{EngineOptions, default_hwdec, drm_render_node_candidates};
+pub use options::{EngineOptions, NETWORK_TIMEOUT_SECS, default_hwdec, drm_render_node_candidates};

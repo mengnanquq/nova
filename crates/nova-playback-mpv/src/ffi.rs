@@ -263,6 +263,45 @@ impl Handle {
         Some(out)
     }
 
+    /// 读一个 `MPV_FORMAT_NODE_MAP` 属性的整数子项（`demuxer-cache-state/fw-bytes` 这类）。
+    ///
+    /// mpv 0.42 **不支持**用 `属性/子键` 的形式 `get_property` 这些字段（实测：
+    /// `get_property demuxer-cache-state/fw-bytes` 回 `error accessing property`），
+    /// 只能整份读 NODE 再取 map。读不到（属性不可用 / 没有这个键 / 不是整数）返回 `None`。
+    pub(crate) fn get_map_i64(&self, name: &str, key: &str) -> Option<i64> {
+        let name = CString::new(name).ok()?;
+        // mpv_node 是 POD：全零等于 MPV_FORMAT_NONE（=0），是合法的初值。
+        let mut node: raw::mpv_node = raw::mpv_node {
+            u: raw::mpv_node__bindgen_ty_1 { int64: 0 },
+            format: raw::mpv_format_MPV_FORMAT_NONE,
+        };
+        // SAFETY: node 在调用期间有效且可写；MPV_FORMAT_NODE 要求 data 指向 mpv_node。
+        let rc = unsafe {
+            raw::mpv_get_property(
+                self.ctx,
+                name.as_ptr(),
+                raw::mpv_format_MPV_FORMAT_NODE,
+                &mut node as *mut raw::mpv_node as *mut c_void,
+            )
+        };
+        if rc < 0 {
+            return None;
+        }
+        // SAFETY: node 由 mpv 填充，只在 mpv_free_node_contents 之前有效；
+        // 下面的查找只读键值并在返回前把整数拷贝出来。
+        let found = unsafe {
+            node_map(&node).and_then(|(keys, values, count)| {
+                (0..count).find_map(|index| {
+                    let (entry, value) = map_entry(keys, values, count, index)?;
+                    (entry == key).then(|| node_i64(value)).flatten()
+                })
+            })
+        };
+        // SAFETY: node 由 mpv_get_property(MPV_FORMAT_NODE) 填充，必须且只能释放一次。
+        unsafe { raw::mpv_free_node_contents(&mut node) };
+        found
+    }
+
     /// 观察一个属性；`id` 会作为事件的 `reply_userdata` 回来。
     pub(crate) fn observe(
         &self,

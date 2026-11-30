@@ -1588,6 +1588,40 @@ hero 上那种深色圆钮（`rgba(22,22,22,.7)` + 描边）**不用于播放器
 - **深续播点在 WAN 上可能需要几秒预滚，这是正常现象**（mpv 在做 seek 与填缓存），
   不是 Nova 的 bug；这期间画面与位置都不动是预期的，只有转圈必须一直在。
 - 连续 15 秒无进度且引擎无新帧 → 判定卡死，显示错误卡并提供"重试"（重新 open，不清进度）。
+  这一条**不会**自动重连（用户得点"重试"）；网络故障走下面那条自动重连。
+
+### 网络超时与看门狗、自动重连的时序
+
+三层超时，判据各不相同，但都取 15 秒：
+
+| 层 | 位置 | 判据 | 到点之后 |
+|---|---|---|---|
+| 网络读超时 | `EngineOptions` 的 `network-timeout=15` | mpv / FFmpeg 的 http 读**多久没有数据** | mpv 报 end-file 错误 → `Network` → 自动重连 |
+| 网络看门狗 | `nova-playback-mpv` worker（`NETWORK_STALL_LIMIT`） | 网络地址连续 15 秒**没有新字节**（`stream-pos` 不涨）且位置不动 | 引擎发 `EngineEvent::Error(Network)` → 自动重连 |
+| 卡死看门狗 | `Session::tick`（`STALL_TIMEOUT`） | 连续 15 秒**没有任何引擎证据**（位置 / 新帧 / 丢帧 / 缓冲变化） | 会话 `Failed(Stalled)`，显示错误卡 + "重试" |
+
+- `network-timeout` 的语义是**无数据超时**，不是总时长：mpv 把它换算成 FFmpeg http 的
+  `timeout`（微秒），只在 socket I/O 没有数据时失败（`stream/stream_lavf.c`）。实测
+  （mpv 0.42 + FFmpeg n9.0.2）：服务端发完响应头就挂住，15 秒整报
+  `Connection timed out`；限速 200 KB/s 但一直有数据的慢线路连续播 30 秒以上不报超时。
+  所以慢线路读 6 MB 头部（约 7.5 秒）不会被它打断。
+- **mpv 0.42 默认的 libcurl 后端不读 `network-timeout`**（`stream/stream_curl.c` 只给
+  libcurl 设 `CURLOPT_CONNECTTIMEOUT_MS`，网络读没有超时；实测 `network-timeout=5` 挂住
+  2 分钟也不报错）。所以真正兜底的是 worker 里的**网络看门狗**：它按“有没有新字节”
+  判，和 mpv 的后端无关。`network-timeout` 仍然下发，给没有 libcurl 的构建兜底。
+- 网络看门狗只在**网络地址**、`open` 之后、`end-file` 之前判；用户暂停 / 播完 /
+  正在拖进度（会重新发 Range 请求）时不计时。慢线路只要字节在进就不会被判。
+- 到点后引擎发 `PlaybackError::Network`（可重试）并把 mpv 暂停，等上层重新 open。
+  服务端“接了连接却一个字节也不回”时 mpv 记的是 `unrecognized file format`，分类会看
+  流后端日志里的超时字样改判成 `Network`（`error::mentions_network_failure`）——
+  否则会误报“容器 / 编码解不了”，还不会重连。
+- 自动重连：`Player::schedule_reconnect` 的退避是 **0.5s → 1s → 2s → 4s → 8s**
+  （`MAX_AUTO_RETRY=5`，合计约 15.5 秒），重试位置取当前会话已经播到的位置；5 次都失败
+  才落到错误卡（"已重试多次仍失败"）。
+- 时序：线路在 T 时刻断掉 → T+15s 引擎报 `Network`（或 T+15s 界面侧先判 `Stalled`，
+  两者同值、谁先到谁生效）→ 0.5 秒后第一次重连。重连期间界面显示"缓冲中"；若 5 次
+  退避全部失败，约 T+31s 进错误卡。换句话说，**15 秒网络超时 + 约 15.5 秒重连退避**
+  是用户能感知的最坏等待，两者不叠加在同一个故障判定上（网络超时先触发，重连才刚开始）。
 - 网络错误文案要可行动（"服务器不可达，检查网络或服务器状态"），不要只打印 `reqwest` 原始错误。
 - **播放失败按状态码分类**（`nova-playback-mpv/src/error.rs`）：只看流后端那几行日志
   （`curl` / `stream` / `stream_callback` / `file` / `lavf` / `demux` / `cache` / `ffmpeg`，

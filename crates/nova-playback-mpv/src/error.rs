@@ -33,6 +33,15 @@ mod codes {
 /// | 日志里有解码失败字样 | `Decode` |
 /// | 其余（含 VO 初始化失败） | `Engine("…")`，**不含 URL** |
 pub(crate) fn classify(code: i32, is_network_url: bool, log_tail: &[String]) -> PlaybackError {
+    // 网络故障优先于 `Unsupported`：服务器接了连接却不回数据时，ffmpeg 的 http 层在
+    // `--network-timeout` 到点后放弃，mpv 记的是 `unrecognized file format`
+    // （`MPV_END_FILE_REASON_ERROR` + `MPV_ERROR_UNKNOWN_FORMAT`）——那不是“片源解不了”。
+    // 实测（mpv 0.42 + `--curl-enabled=no`）：`--network-timeout=15` 下
+    // `[ffmpeg] http: Will reconnect at 0 in 0 second(s), error=Connection timed out.`
+    // 之后 15 秒整报 end-file，错误码 -17。
+    if code == codes::UNKNOWN_FORMAT && is_network_url && mentions_network_failure(log_tail) {
+        return PlaybackError::Network;
+    }
     if code == codes::NOT_IMPLEMENTED
         || code == codes::UNSUPPORTED
         || code == codes::UNKNOWN_FORMAT
@@ -151,6 +160,38 @@ fn status_after_http_error(text: &str) -> Option<u16> {
     (400..600).contains(&status).then_some(status)
 }
 
+/// mpv 流后端日志里说明“网络超时 / 连接断了”的字样。
+///
+/// 实测样本（mpv 0.42、FFmpeg n9.0.2，本地 HTTP 服务挂起不回数据）：
+///
+/// ```text
+/// [ffmpeg] http: Will reconnect at 0 in 0 second(s), error=Connection timed out.
+/// [ffmpeg] http: Error reading HTTP response: Connection timed out
+/// ```
+const NETWORK_FAILURE_MARKERS: &[&str] = &[
+    "connection timed out",
+    "operation timed out",
+    "connection reset",
+    "connection refused",
+    "error reading http response",
+];
+
+/// 日志尾部是否有流后端报的网络故障（只看 [`STREAM_PREFIXES`] 里的模块）。
+fn mentions_network_failure(log_tail: &[String]) -> bool {
+    log_tail.iter().any(|line| {
+        let Some((prefix, text)) = split_log_line(line) else {
+            return false;
+        };
+        if !is_stream_prefix(prefix) {
+            return false;
+        }
+        let lower = text.to_ascii_lowercase();
+        NETWORK_FAILURE_MARKERS
+            .iter()
+            .any(|marker| lower.contains(marker))
+    })
+}
+
 fn mentions_decode(log_tail: &[String]) -> bool {
     log_tail.iter().any(|line| {
         let lower = line.to_ascii_lowercase();
@@ -266,6 +307,31 @@ mod tests {
             classify(-13, false, &log),
             PlaybackError::Engine(_)
         ));
+    }
+
+    /// 服务端接了连接却不回数据：mpv 记的是 `unrecognized file format`（-17），
+    /// 但流后端日志里是超时——必须分类成可重试的 `Network`，不能是 `Unsupported`
+    /// （"让服务器转码"对网络超时毫无意义，而且不会自动重连）。
+    ///
+    /// 这两行是实测原文（mpv 0.42 + FFmpeg n9.0.2，`--curl-enabled=no`、
+    /// `--network-timeout=15`、本地服务发完响应头就挂住）。
+    #[test]
+    fn stalled_stream_timeout_is_a_network_error_not_unsupported() {
+        let log = lines(&[
+            "[v] ffmpeg: Opening http://127.0.0.1:18095/x.mp4",
+            "[v] ffmpeg: Mime-type: 'video/mp4'",
+            "[warn] ffmpeg: http: Will reconnect at 0 in 0 second(s), error=Connection timed out.",
+            "[warn] ffmpeg: http: Error reading HTTP response: Connection timed out",
+        ]);
+        assert_eq!(classify(-17, true, &log), PlaybackError::Network);
+        assert!(classify(-17, true, &log).is_retryable());
+        // 同一条日志对本地文件没有意义（本地文件不会“网络超时”）。
+        assert_eq!(classify(-17, false, &log), PlaybackError::Unsupported);
+        // 没有任何网络痕迹时仍然是 Unsupported（真的是格式不认）。
+        assert_eq!(
+            classify(-17, true, &lines(&["[info] demux: probing took 12 ms"])),
+            PlaybackError::Unsupported
+        );
     }
 
     #[test]

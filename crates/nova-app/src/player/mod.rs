@@ -835,6 +835,9 @@ enum SessionEnd {
 /// 自动重连次数上限（0.5+1+2+4+8 秒退避，合计约 15 秒）。
 const MAX_AUTO_RETRY: u32 = 5;
 
+/// 起播阶段网络进度日志的最小间隔（`Opening` / `Buffering` 时每 2 秒最多一条）。
+const NET_LOG_INTERVAL: Duration = Duration::from_secs(2);
+
 pub(crate) struct Player {
     app: Rc<App>,
     local: Arc<Local>,
@@ -920,6 +923,8 @@ pub(crate) struct Player {
     first_frame_position: Option<Duration>,
     /// 首帧那一拍的墙钟时刻（帧率的分母）。
     first_frame_at: Option<Instant>,
+    /// 起播阶段网络进度日志的节流时刻（`Opening` / `Buffering` 时每 2 秒最多一条）。
+    last_net_log: Option<Instant>,
     /// 上一次 `session_ticks` 看到的会话状态（用来认“暂停 / 缓冲 → 播放”的边沿）。
     last_session_state: SessionState,
     /// 恢复播放的放行还没用掉（见 [`sink::Progress::release_tick`]）。
@@ -953,6 +958,11 @@ struct Target {
     title: String,
     subtitle: Option<String>,
     duration: Option<Duration>,
+    /// 所选资源的码率（bps，来自 `MediaSource::bitrate`）。
+    ///
+    /// `metrics.net.throughput_ok` 用它和实测下载速度比较；服务端没给码率时是 `None`
+    /// （判定也报 `null`，不拿 0 冒充）。
+    bitrate: Option<u64>,
 }
 
 /// 最后一次起播的参数（重试用）。
@@ -1114,6 +1124,7 @@ impl Player {
             saw_first_frame: false,
             first_frame_position: None,
             first_frame_at: None,
+            last_net_log: None,
             last_session_state: SessionState::Idle,
             tick_release: false,
             post: None,
@@ -1220,6 +1231,7 @@ impl Player {
         self.saw_first_frame = false;
         self.first_frame_position = None;
         self.first_frame_at = None;
+        self.last_net_log = None;
         self.last_session_state = SessionState::Idle;
         self.tick_release = false;
         self.request = None;
@@ -1378,6 +1390,7 @@ impl Player {
             title: title.clone(),
             subtitle,
             duration,
+            bitrate: source.bitrate,
         });
         self.target = None;
 
@@ -1451,6 +1464,7 @@ impl Player {
         }
         self.ensure_open();
         self.pump_events();
+        self.log_net_progress();
         self.reconnect_if_due();
         self.service_session_id_refresh();
 
@@ -1893,6 +1907,50 @@ impl Player {
         }
         self.report(ProgressTrigger::TrackChange);
         self.dirty = true;
+    }
+
+    /// 起播阶段（`Opening` / `Buffering`）把网络进度写一条 `info!`。
+    ///
+    /// 起播慢到底是“线路吞吐不够”还是“解码 / 渲染慢”，看这条日志就够了：
+    /// 速度与已读字节都在里面，**不含 URL / 令牌**。每 [`NET_LOG_INTERVAL`] 最多一条，
+    /// 缓冲来回抖动时不会刷屏。
+    fn log_net_progress(&mut self) {
+        let state = self.session.state();
+        if !matches!(state, SessionState::Opening | SessionState::Buffering) {
+            self.last_net_log = None;
+            return;
+        }
+        if self
+            .last_net_log
+            .is_some_and(|at| at.elapsed() < NET_LOG_INTERVAL)
+        {
+            return;
+        }
+        let Some(metrics) = self.host.borrow().engine_metrics() else {
+            return;
+        };
+        let speed_bps = metrics.cache_speed_bps.or(metrics.raw_input_rate_bps);
+        if speed_bps.is_none() && metrics.stream_pos.is_none() {
+            // 还没开始读（或引擎刚复位）：没有可报的值，别写一条全是 null 的日志。
+            return;
+        }
+        self.last_net_log = Some(Instant::now());
+        let bitrate_bps = self
+            .target
+            .as_ref()
+            .or(self.pending.as_ref())
+            .and_then(|target| target.bitrate);
+        tracing::info!(
+            target: "nova_app",
+            state = ?state,
+            speed_bps = speed_bps,
+            speed_mbps = speed_bps.map(|bps| bps as f64 * 8.0 / 1_000_000.0),
+            stream_pos = metrics.stream_pos,
+            file_size = metrics.file_size,
+            fw_bytes = metrics.fw_bytes,
+            bitrate_bps = bitrate_bps,
+            "起播网络进度"
+        );
     }
 
     /// 安排一次自动重连（指数退避，上限 [`MAX_AUTO_RETRY`] 次）。
@@ -2623,6 +2681,7 @@ impl Player {
             title: "测试".to_owned(),
             subtitle: None,
             duration: Some(duration),
+            bitrate: None,
         });
         self.session.begin(position, Some(duration));
         self.session.handle(EngineEvent::FirstFrame);
@@ -6298,6 +6357,7 @@ mod tests {
             title: "新片 B".to_owned(),
             subtitle: None,
             duration: total,
+            bitrate: None,
         });
         player
             .host

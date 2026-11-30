@@ -54,6 +54,7 @@ impl Player {
             _ => None,
         };
         let (audio_track, subtitle_track) = live_tracks(&view);
+        let net = net_metrics(engine.as_ref(), start.and_then(|target| target.bitrate));
         Some(json!({
             "session": true,
             "item": start.map(|target| target.item_id.as_str().to_owned()),
@@ -90,6 +91,7 @@ impl Player {
             "engine_buffering": engine.as_ref().map(|metrics| metrics.buffering),
             "rendered_frames": frames,
             "fps": fps,
+            "net": net,
             "audio_track": audio_track,
             "subtitle_track": subtitle_track,
             "volume": view.volume,
@@ -97,6 +99,44 @@ impl Player {
             "rate": view.rate,
         }))
     }
+}
+
+/// 网络与缓存指标（`metrics.net`）。
+///
+/// 来源都是 mpv 属性（见 `docs/debugging.md`「net：网络与缓存」）：
+///
+/// - `speed_bps`：`cache-speed`（**字节/秒**，mpv 的 1 秒窗口 I/O 速率）；
+/// - `speed_mbps`：换算成**兆比特/秒**（×8 / 1e6），与 `bitrate_bps` 同一单位，
+///   方便直接和码率比；
+/// - `fw_bytes` / `total_bytes`：`demuxer-cache-state` 的两个字节数（后者是 mpv
+///   文档里的 “other field”，读不到就是 `null`）；
+/// - `stream_pos` / `file_size`：已读字节位置与源总大小；
+/// - `bitrate_bps`：所选资源声明的码率（bps，来自 `sources` 缓存，不是 mpv 读的）；
+/// - `throughput_ok`：`speed >= bitrate`；任一侧拿不到就是 `null`（不猜）。
+fn net_metrics(
+    engine: Option<&nova_playback_mpv::EngineMetrics>,
+    bitrate_bps: Option<u64>,
+) -> Value {
+    let speed_bps = engine.and_then(|metrics| {
+        // `cache-speed` 与 `raw-input-rate` 手册说相同，但实测偶尔只有一份可读。
+        metrics.cache_speed_bps.or(metrics.raw_input_rate_bps)
+    });
+    let speed_mbps = speed_bps.map(|bps| bps as f64 * 8.0 / 1_000_000.0);
+    let throughput_ok = match (speed_bps, bitrate_bps) {
+        (Some(speed), Some(bitrate)) if bitrate > 0 => Some(speed.saturating_mul(8) >= bitrate),
+        _ => None,
+    };
+    json!({
+        "speed_bps": speed_bps,
+        "speed_mbps": speed_mbps,
+        "fw_bytes": engine.and_then(|metrics| metrics.fw_bytes),
+        "total_bytes": engine.and_then(|metrics| metrics.total_bytes),
+        "file_size": engine.and_then(|metrics| metrics.file_size),
+        "stream_pos": engine.and_then(|metrics| metrics.stream_pos),
+        "raw_input_rate_bps": engine.and_then(|metrics| metrics.raw_input_rate_bps),
+        "bitrate_bps": bitrate_bps,
+        "throughput_ok": throughput_ok,
+    })
 }
 
 /// 取当前选中的音轨 / 字幕轨（与 `view.player` 同一口径）。
@@ -125,4 +165,56 @@ pub(crate) fn empty_metrics() -> Value {
         "session": false,
         "note": "没有播放会话：先用 {\"cmd\":\"play\",\"item\":\"<id>\"} 起播",
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::net_metrics;
+
+    fn engine(speed: Option<u64>, raw: Option<u64>) -> nova_playback_mpv::EngineMetrics {
+        nova_playback_mpv::EngineMetrics {
+            cache_speed_bps: speed,
+            raw_input_rate_bps: raw,
+            fw_bytes: Some(1_048_576),
+            total_bytes: Some(2_097_152),
+            stream_pos: Some(3_145_728),
+            file_size: Some(12_000_000),
+            ..Default::default()
+        }
+    }
+
+    /// 速度与码率都拿得到时给出判定；`speed_bps` 是字节/秒，`speed_mbps` 换算成兆比特。
+    #[test]
+    fn throughput_is_judged_from_speed_and_bitrate() {
+        let net = net_metrics(Some(&engine(Some(775_000), None)), Some(11_300_000));
+        assert_eq!(net["speed_bps"], serde_json::json!(775_000));
+        let mbps = net["speed_mbps"].as_f64().expect("speed_mbps 是数字");
+        assert!((mbps - 6.2).abs() < 0.01, "{mbps}");
+        assert_eq!(net["throughput_ok"], serde_json::json!(false));
+        assert_eq!(net["bitrate_bps"], serde_json::json!(11_300_000));
+        assert_eq!(net["fw_bytes"], serde_json::json!(1_048_576));
+        assert_eq!(net["stream_pos"], serde_json::json!(3_145_728));
+        assert_eq!(net["file_size"], serde_json::json!(12_000_000));
+
+        let fast = net_metrics(Some(&engine(Some(2_000_000), None)), Some(11_300_000));
+        assert_eq!(fast["throughput_ok"], serde_json::json!(true));
+    }
+
+    /// 拿不到值一律 `null`：没有引擎指标、没有码率、或者码率是 0（脏数据）。
+    #[test]
+    fn unknown_values_are_null_not_zero() {
+        let net = net_metrics(None, None);
+        assert!(net["speed_bps"].is_null(), "{net}");
+        assert!(net["speed_mbps"].is_null(), "{net}");
+        assert!(net["stream_pos"].is_null(), "{net}");
+        assert!(net["throughput_ok"].is_null(), "{net}");
+
+        let net = net_metrics(Some(&engine(None, Some(500_000))), None);
+        // `cache-speed` 读不到时退回 `raw-input-rate`（手册说两者相同）。
+        assert_eq!(net["speed_bps"], serde_json::json!(500_000));
+        assert!(net["throughput_ok"].is_null(), "没有码率就不能判");
+
+        let net = net_metrics(Some(&engine(Some(500_000), None)), Some(0));
+        assert!(net["throughput_ok"].is_null(), "码率 0 不能判成够");
+    }
 }

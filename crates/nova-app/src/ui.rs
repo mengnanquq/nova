@@ -4914,6 +4914,9 @@ fn finish_capture(
         // 只看视频区：整窗统计会把控制层文字当成画面（见 `PixelStats::looks_like_video`）。
         stats: frame.video_stats(video_size_of(metrics)),
         window: (frame.width, frame.height),
+        // 线路吞吐：与 `metrics.net` 同一份数据（速度读不到就是 `None`，判定报 null）。
+        speed_bps: net_field(metrics, "speed_bps").and_then(|value| value.as_u64()),
+        bitrate_bps: net_field(metrics, "bitrate_bps").and_then(|value| value.as_u64()),
     };
     let outcome = player::capture::judge(policy, &sample);
     let mut saved = None;
@@ -4939,6 +4942,14 @@ fn finish_capture(
         );
     }
     value
+}
+
+/// 取 `metrics.net` 里的一个字段（没有 `net` / 没有这个键时 `None`）。
+fn net_field<'a>(metrics: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+    metrics
+        .get("net")?
+        .get(key)
+        .filter(|value| !value.is_null())
 }
 
 /// 刷新结果摘要（调试通道 `refresh` 的回包；不包含任何地址 / 令牌）。
@@ -6434,6 +6445,48 @@ mod tests {
             outcome["capture"]["passed"],
             serde_json::json!(true),
             "2.9s 首帧在 5s 预算内，应该通过：{outcome}"
+        );
+    }
+
+    /// `capture` 的判定里要带上吞吐判断：速度够不够一眼可见，失败原因里写清 Mbps。
+    #[test]
+    fn capture_reports_throughput_and_names_a_slow_line() {
+        let frame = crate::player::gl::Frame {
+            width: 2,
+            height: 2,
+            rgba: vec![128; 16],
+            stats: crate::player::gl::PixelStats {
+                mean_luma: 120.0,
+                variance: 800.0,
+            },
+        };
+        let metrics = serde_json::json!({
+            "position_ms": 4_000,
+            "duration_ms": 600_000,
+            // 首帧 3s 已经超过 1.5s 预算：这条用例要看的是“失败原因里有没有线路判断”。
+            "first_frame_ms": 3_000.0,
+            "advance_ms": 1_000,
+            "first_frame_at_ms": 4_000,
+            "rendered_frames": 120,
+            "frame_drop_count": 0,
+            "decoder_frame_drop_count": 0,
+            "hwdec_active": "vaapi",
+            "net": {
+                "speed_bps": 775_000,
+                "bitrate_bps": 11_300_000,
+                "throughput_ok": false,
+            },
+        });
+        let policy = crate::player::capture::Policy::new(4.0);
+        let outcome = super::finish_capture(&policy, &metrics, &frame, None);
+        assert_eq!(
+            outcome["capture"]["throughput_ok"],
+            serde_json::json!(false)
+        );
+        let failures = outcome["capture"]["failures"].to_string();
+        assert!(
+            failures.contains("下载 6.2Mbps") && failures.contains("码率 11.3Mbps"),
+            "{outcome}"
         );
     }
 
@@ -11683,6 +11736,53 @@ mod tests {
                 "metrics 回包泄漏了 `{marker}`：{clean}"
             );
         }
+    }
+
+    /// `metrics` 回包必须带 `net` 对象（修复前没有，这条在修复前是红的）。
+    ///
+    /// 拿不到值时每个字段都是 `null`，`throughput_ok` 也是 `null`——不拿 0 冒充，
+    /// 脚本才能区分“没读到”和“真的是 0 字节”。
+    #[test]
+    fn metrics_reply_carries_a_net_object_even_without_values() {
+        init_test_backend();
+        let dir = tempfile::tempdir().expect("临时目录");
+        let (shell, _local) = debug_shell(&dir);
+        super::SHELL.with(|slot| *slot.borrow_mut() = Some(Rc::clone(&shell)));
+        shell.install_player_for_test();
+
+        let reply = shell.debug_execute(crate::debug::Command::Metrics);
+        let net = reply.get("net").expect("回包里必须有 net");
+        for key in [
+            "speed_bps",
+            "speed_mbps",
+            "fw_bytes",
+            "file_size",
+            "stream_pos",
+            "bitrate_bps",
+            "throughput_ok",
+        ] {
+            assert!(net.get(key).is_some(), "net 缺少 {key}：{reply}");
+            assert!(
+                net[key].is_null(),
+                "没有引擎指标时 {key} 必须是 null：{reply}"
+            );
+        }
+
+        shell
+            .host
+            .borrow_mut()
+            .set_engine_metrics_for_test(nova_playback_mpv::EngineMetrics {
+                cache_speed_bps: Some(775_000),
+                stream_pos: Some(3_145_728),
+                file_size: Some(12_000_000),
+                ..Default::default()
+            });
+        let reply = shell.debug_execute(crate::debug::Command::Metrics);
+        assert_eq!(reply["net"]["speed_bps"], serde_json::json!(775_000));
+        assert_eq!(reply["net"]["stream_pos"], serde_json::json!(3_145_728));
+        assert_eq!(reply["net"]["file_size"], serde_json::json!(12_000_000));
+        // 会话里没有资源码率 → 不做判定。
+        assert!(reply["net"]["throughput_ok"].is_null(), "{reply}");
     }
 
     /// 回归（必红于修复前）：等帧超时改走离屏渲染时，窗口已隐藏就给一句明确的错误。

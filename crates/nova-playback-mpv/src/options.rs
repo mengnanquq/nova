@@ -8,6 +8,20 @@
 
 use std::path::PathBuf;
 
+/// 网络读超时（秒）：多久没有新数据就判定“网络卡死”。
+///
+/// 语义是**无数据超时**，不是总时长：mpv 把它按 FFmpeg 的 `timeout`（微秒）交给
+/// http 协议，即“socket I/O 多久没有数据就失败”（`stream/stream_lavf.c`：
+/// `av_dict_set(dict, "timeout", opts->timeout * 1e6)`）。实测（mpv 0.42 +
+/// FFmpeg n9.0.2，`--curl-enabled=no`）：服务端发完响应头就不回 body，15 秒整报
+/// `Connection timed out`；限速 200 KB/s 但一直有数据的慢线路连续播 30 秒以上不会被判超时。
+///
+/// **0.42 默认的 libcurl 后端不读这个值**（`stream/stream_curl.c` 只设
+/// `CURLOPT_CONNECTTIMEOUT_MS`），所以它只能给“没有 libcurl、退回 FFmpeg http”的
+/// 构建兜底；真正生效的是 worker 里同样取这个值的网络看门狗（见
+/// `worker::NETWORK_STALL_LIMIT`）。
+pub const NETWORK_TIMEOUT_SECS: u64 = 15;
+
 /// 平台默认的硬解模式。
 ///
 /// 注意 `*-copy` 一律不用：ADR-0001 实测 4K HEVC 10bit 下 `vaapi-copy` 比软解还慢 67%，
@@ -214,6 +228,11 @@ impl EngineOptions {
             // idle + keep-open：EOF 之后保持最后一帧并等待下一条命令，不销毁 VO。
             ("idle".into(), "yes".into()),
             ("keep-open".into(), "yes".into()),
+            // 网络读超时 15 秒：与界面侧 15 秒卡死判定同值。取值的时序说明见
+            // `docs/ui-architecture.md`「网络超时与看门狗」。默认 60 秒时，线路断了
+            // 要等一分钟才走自动重连；15 秒既够覆盖 WAN 起播读头部（实测 6 MB 附件
+            // + 8 Mbps 约 7.5 秒），又不会让用户对着卡住的画面干等。
+            ("network-timeout".into(), NETWORK_TIMEOUT_SECS.to_string()),
         ];
         if let Some(ao) = &self.audio_output {
             options.push(("ao".into(), ao.clone()));
@@ -272,6 +291,8 @@ mod tests {
             ("audio", "auto"),
             ("idle", "yes"),
             ("keep-open", "yes"),
+            // 网络超时是无数据超时（不是总时长），与 worker 的网络看门狗同值。
+            ("network-timeout", "15"),
         ];
         for (name, value) in expected {
             assert_eq!(value_of(&options, name), Some(value), "选项 {name} 不对");
@@ -319,6 +340,17 @@ mod tests {
             .position(|(k, _)| k == "msg-level")
             .unwrap_or(0);
         assert!(ao < extra);
+    }
+
+    /// 网络读超时必须下发，值就是 [`NETWORK_TIMEOUT_SECS`]（15 秒，无数据超时）。
+    ///
+    /// 默认 60 秒时线路断了要干等一分钟才走自动重连；15 秒既覆盖 WAN 起播读头部
+    /// （实测 6 MB 附件 + 8 Mbps 约 7.5 秒），又与界面侧 15 秒卡死判定同值。
+    #[test]
+    fn network_timeout_is_pinned_to_fifteen_seconds() {
+        let options = EngineOptions::new().mpv_options();
+        assert_eq!(value_of(&options, "network-timeout"), Some("15"));
+        assert_eq!(NETWORK_TIMEOUT_SECS, 15);
     }
 
     #[test]

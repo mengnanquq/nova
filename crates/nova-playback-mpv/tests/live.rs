@@ -950,6 +950,22 @@ fn live_metrics_report_codecs_size_drops_and_first_frame() {
         metrics.active_hwdec.is_some(),
         "hwdec-current 必须能读到（值可以是 no / vaapi）：{metrics:?}"
     );
+    // 网络指标对**本地**文件同样可读（实测 mpv 0.42：cache-speed 是刚读进来的
+    // 那几 MB 除以 1 秒窗口，几十万字节/秒；stream-pos / file-size 正常给出）。
+    // 所以这里断言“读得到”，不断言具体数值（缓存填满后它会掉到 0）。
+    assert!(
+        metrics.cache_speed_bps.is_some(),
+        "cache-speed 必须能读到（本地文件也不该是 None）：{metrics:?}"
+    );
+    assert_eq!(
+        metrics.file_size,
+        std::fs::metadata(&media).ok().map(|meta| meta.len()),
+        "file-size 必须等于素材的真实大小：{metrics:?}"
+    );
+    assert!(
+        metrics.stream_pos.is_some_and(|pos| pos > 0),
+        "stream-pos 必须能读到且已经读过字节：{metrics:?}"
+    );
 
     let _ = block_on(engine.close());
 }
@@ -1192,6 +1208,227 @@ fn live_polled_eof_guard_ignores_stale_true_and_still_reports_the_end() {
         "拖回中段后真的播到片尾必须再报一次 Ended：{second:?}"
     );
 
+    let _ = block_on(engine.close());
+}
+
+/// 测试用的极简 HTTP 文件服务（支持 Range，按模式限速 / 挂住）。
+///
+/// - [`ServeMode::Slow`]：每 80ms 发 16 KiB（约 200 KB/s），**一直有数据**；
+/// - [`ServeMode::HeadStall`]：发完前 512 KiB 就不回了（连接保持打开）。
+///
+/// 只在 live 用例里用：监听 `127.0.0.1:0`，素材与日志都在 `/tmp/nm-*`（`tempfile`
+/// 的 `nm-` 前缀，用例结束自动删除）。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ServeMode {
+    Slow,
+    HeadStall,
+}
+
+fn serve_file(listener: std::net::TcpListener, path: std::path::PathBuf, mode: ServeMode) {
+    for stream in listener.incoming() {
+        let Ok(mut stream) = stream else { continue };
+        let path = path.clone();
+        std::thread::spawn(move || {
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 8192];
+            loop {
+                match stream.read(&mut chunk) {
+                    Ok(0) => return,
+                    Ok(n) => {
+                        request.extend_from_slice(&chunk[..n]);
+                        if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    Err(_) => return,
+                }
+            }
+            let request = String::from_utf8_lossy(&request);
+            let start = request
+                .lines()
+                .find_map(|line| {
+                    let lower = line.to_ascii_lowercase();
+                    let rest = lower.strip_prefix("range:")?;
+                    rest.split('=')
+                        .nth(1)?
+                        .split('-')
+                        .next()?
+                        .trim()
+                        .parse::<u64>()
+                        .ok()
+                })
+                .unwrap_or(0);
+            let size = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
+            let header = format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Type: video/mp4\r\n\
+                 Accept-Ranges: bytes\r\nContent-Length: {}\r\n\
+                 Content-Range: bytes {}-{}/{}\r\n\r\n",
+                size.saturating_sub(start),
+                start,
+                size.saturating_sub(1),
+                size
+            );
+            if stream.write_all(header.as_bytes()).is_err() {
+                return;
+            }
+            let Ok(mut file) = std::fs::File::open(&path) else {
+                return;
+            };
+            use std::io::Seek;
+            if file.seek(std::io::SeekFrom::Start(start)).is_err() {
+                return;
+            }
+            let mut buffer = vec![0u8; 16 * 1024];
+            let mut sent = 0u64;
+            loop {
+                let Ok(n) = file.read(&mut buffer) else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                if mode == ServeMode::HeadStall && sent >= 512 * 1024 {
+                    // 回完前 512 KiB 就“挂住”：连接不关、也不再发一个字节。
+                    std::thread::sleep(Duration::from_secs(180));
+                    return;
+                }
+                if stream.write_all(&buffer[..n]).is_err() {
+                    return;
+                }
+                sent += n as u64;
+                if mode == ServeMode::Slow {
+                    std::thread::sleep(Duration::from_millis(80));
+                }
+            }
+        });
+    }
+}
+
+/// 生成一段带 faststart 的 MP4（moov 在文件头，服务端“挂住”时画面已经能起播）。
+fn faststart_clip(dir: &std::path::Path, name: &str, seconds: &str) -> Option<std::path::PathBuf> {
+    let path = dir.join(name);
+    let generated = std::process::Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            &format!("testsrc=duration={seconds}:size=320x240:rate=25"),
+            "-f",
+            "lavfi",
+            "-i",
+            &format!("sine=frequency=440:duration={seconds}"),
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-b:v",
+            "1200k",
+            "-c:a",
+            "aac",
+            "-pix_fmt",
+            "yuv420p",
+            "-movflags",
+            "+faststart",
+            "-y",
+        ])
+        .arg(&path)
+        .status();
+    matches!(generated, Ok(status) if status.success()).then_some(path)
+}
+
+/// 服务端接了连接、发完 512 KiB 后不再回数据：mpv 默认 libcurl 后端的读没有超时，
+/// 由 worker 的网络看门狗在 15 秒没有新字节后报 [`nova_playback::PlaybackError::Network`]。
+///
+/// 判据是“无数据超时”，不是总时长超时：同一份配置下 [`live_slow_but_steady_stream_is_not_a_network_timeout`]
+/// 连续播 20 秒也不会被判超时。
+#[test]
+#[ignore = "需要真实 libmpv + GPU 与 ffmpeg；本地挂住的 HTTP 服务，约 15 秒内必须报 Network"]
+fn live_stalled_http_stream_reports_network_error_within_the_timeout() {
+    let dir = tempfile::Builder::new()
+        .prefix("nm-net-stall-")
+        .tempdir()
+        .expect("建临时目录失败");
+    let Some(media) = faststart_clip(dir.path(), "stall.mp4", "120") else {
+        eprintln!("跳过：没有可用的 ffmpeg / libx264 / aac");
+        return;
+    };
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("监听失败");
+    let address = listener.local_addr().expect("取端口失败");
+    let path = media.clone();
+    std::thread::spawn(move || serve_file(listener, path, ServeMode::HeadStall));
+
+    let (functions, _gl) = gl_functions();
+    let mut engine = MpvEngine::new(EngineOptions::new().audio_output("null")).expect("建引擎失败");
+    engine.attach_gl(functions).expect("attach_gl 失败");
+    let started = Instant::now();
+    block_on(engine.open(OpenRequest::new(format!("http://{address}/stall.mp4"))))
+        .expect("open 失败");
+
+    let mut state = Pumped::default();
+    pump(&mut engine, &mut state, Duration::from_secs(35), |state| {
+        !state.errors.is_empty()
+    });
+    let elapsed = started.elapsed();
+    eprintln!("挂住的 HTTP 服务：{:?} 后收到 {:?}", elapsed, state.errors);
+    assert!(
+        state.errors.iter().any(|error| error == "Network"),
+        "服务端挂住时必须报 Network（可自动重连），实际：{:?}",
+        state.errors
+    );
+    assert!(
+        elapsed >= Duration::from_secs(10),
+        "报错太早（{elapsed:?}）：数据还在进的时候不能判超时"
+    );
+    assert!(
+        elapsed <= Duration::from_secs(30),
+        "报错太晚（{elapsed:?}）：网络超时窗口是 15 秒"
+    );
+    let _ = block_on(engine.close());
+}
+
+/// 限速但**持续有数据**的慢线路不能被判网络超时：判据是“没有新字节”，不是“够不够快”。
+#[test]
+#[ignore = "需要真实 libmpv + GPU 与 ffmpeg；限速 200 KB/s 连续播 20 秒不能报错"]
+fn live_slow_but_steady_stream_is_not_a_network_timeout() {
+    let dir = tempfile::Builder::new()
+        .prefix("nm-net-slow-")
+        .tempdir()
+        .expect("建临时目录失败");
+    let Some(media) = faststart_clip(dir.path(), "slow.mp4", "120") else {
+        eprintln!("跳过：没有可用的 ffmpeg / libx264 / aac");
+        return;
+    };
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("监听失败");
+    let address = listener.local_addr().expect("取端口失败");
+    let path = media.clone();
+    std::thread::spawn(move || serve_file(listener, path, ServeMode::Slow));
+
+    let (functions, _gl) = gl_functions();
+    let mut engine = MpvEngine::new(EngineOptions::new().audio_output("null")).expect("建引擎失败");
+    engine.attach_gl(functions).expect("attach_gl 失败");
+    block_on(engine.open(OpenRequest::new(format!("http://{address}/slow.mp4"))))
+        .expect("open 失败");
+
+    let mut state = Pumped::default();
+    // 跑满 20 秒（> 15 秒超时窗口），期间数据一直在进。
+    pump(&mut engine, &mut state, Duration::from_secs(20), |_| false);
+    let metrics = engine.metrics();
+    eprintln!(
+        "慢线路 20 秒：位置={:?} 错误={:?} 速度={:?}",
+        state.max_position, state.errors, metrics.cache_speed_bps
+    );
+    assert!(
+        state.errors.is_empty(),
+        "一直有数据的慢线路不能被判超时：{:?}",
+        state.errors
+    );
+    assert!(
+        state.max_position >= Duration::from_secs(5),
+        "慢线路仍在播放（位置要推进）：{:?}",
+        state.max_position
+    );
     let _ = block_on(engine.close());
 }
 
