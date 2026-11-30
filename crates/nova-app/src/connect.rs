@@ -13,10 +13,10 @@
 //! 4. `authenticate(user, &SecretString)`：令牌由 provider 写进凭证存储，
 //!    密码只在这一次调用里存在，**不**进日志、错误串或 SQLite。
 //!
-//! 失败映射到 `nova_ui::AddServerErrorKind` 的四类文案；已知缺口：
-//! `ProviderError::Network` 不区分 TLS 证书错误与普通连接失败
-//! （provider 层把两者都折成“无法连接服务器”），所以 TLS 归入 Connect 类，
-//! 专门的“证书校验失败”文案等 provider 提供区分手段后再接线。
+//! 失败映射到 `nova_ui::AddServerErrorKind` 的几类文案。其中证书校验失败单独成
+//! [`AddServerErrorKind::Tls`](nova_ui::AddServerErrorKind::Tls) 一类：provider 层沿
+//! `reqwest::Error` 的 source 链按**类型**认出 `rustls::Error::InvalidCertificate`
+//! （[`ProviderError::Tls`]），所以自签名服务器不会再被笼统地说成“连不上”。
 
 use std::sync::Arc;
 
@@ -132,6 +132,10 @@ fn classify_probe(error: &ProviderError) -> AddServerError {
         ProviderError::Network(_) | ProviderError::Credentials { .. } => {
             AddServerError::with_detail(AddServerErrorKind::Connect, error.to_string())
         }
+        // 证书校验失败：重试、换网络、查端口都没用，得把服务器证书导入系统信任。
+        ProviderError::Tls(_) => {
+            AddServerError::with_detail(AddServerErrorKind::Tls, error.to_string())
+        }
         // 地址不合规（本地校验已拦，这里是兜底）。
         ProviderError::Unsupported(_) => {
             AddServerError::with_detail(AddServerErrorKind::Connect, error.to_string())
@@ -155,6 +159,10 @@ fn classify_auth(error: &ProviderError) -> AddServerError {
         }
         ProviderError::Network(_) | ProviderError::Unsupported(_) => {
             AddServerError::with_detail(AddServerErrorKind::Connect, error.to_string())
+        }
+        // 认证请求同样可能撞上证书问题（探测阶段被服务端重定向、或只挡认证端点）。
+        ProviderError::Tls(_) => {
+            AddServerError::with_detail(AddServerErrorKind::Tls, error.to_string())
         }
         ProviderError::Credentials { .. } => {
             AddServerError::with_detail(AddServerErrorKind::Connect, error.to_string())
@@ -233,6 +241,24 @@ mod tests {
         let network = ProviderError::Network("请求超时".to_owned());
         assert_eq!(classify_auth(&network).kind, AddServerErrorKind::Connect);
         assert_eq!(classify_probe(&network).kind, AddServerErrorKind::Connect);
+    }
+
+    /// 证书校验失败必须走到自己的文案，不能混进“连不上服务器”（可行动作相反）。
+    #[test]
+    fn certificate_failures_map_to_tls() {
+        let tls = ProviderError::Tls("证书不受信任（自签名或证书链不完整）");
+        assert_eq!(classify_probe(&tls).kind, AddServerErrorKind::Tls);
+        assert_eq!(classify_auth(&tls).kind, AddServerErrorKind::Tls);
+        let probe = classify_probe(&tls);
+        assert_eq!(
+            probe.message(),
+            AddServerErrorKind::Tls.message(),
+            "主文案要是“证书校验失败”那一句"
+        );
+        assert!(
+            probe.detail.unwrap_or_default().contains("证书"),
+            "补充说明要能看出是证书问题"
+        );
     }
 
     #[test]

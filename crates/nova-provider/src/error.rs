@@ -26,6 +26,7 @@ pub const MAX_SERVER_MESSAGE: usize = 200;
 /// | [`NotFound`](Self::NotFound) | 该条目已从服务端消失，可从本地缓存剔除 |
 /// | [`Http`](Self::Http) | 服务端拒绝；4xx 不要重试，5xx 可延后重试 |
 /// | [`Network`](Self::Network) | 网络/超时；幂等 GET 已在本层重试过 |
+/// | [`Tls`](Self::Tls) | 证书校验失败；重试无用，需导入信任或换地址 |
 /// | [`Decode`](Self::Decode) | 响应不合规，多半是版本不兼容 |
 /// | [`InvalidResponse`](Self::InvalidResponse) | 同上，用静态字符串以免带出响应内容 |
 /// | [`Server`](Self::Server) | 服务端给出的可读原因 |
@@ -71,6 +72,14 @@ pub enum ProviderError {
     #[error("网络错误：{0}")]
     Network(String),
 
+    /// TLS 证书校验失败：自签名、证书链不完整、主机名不匹配、已过期等。
+    ///
+    /// 与 [`Network`](Self::Network) 分开是因为可行动作相反：重试、换网络、
+    /// 查端口都不会变好，只能把服务器证书导入系统信任，或者换一个受信任的
+    /// 地址。载荷是固定文案（由 rustls 的错误**类型**推得，不含服务端输入）。
+    #[error("TLS 证书校验失败：{0}")]
+    Tls(&'static str),
+
     /// 响应无法解析成预期的 JSON 结构。
     #[error("无法解析服务端响应：{0}")]
     Decode(String),
@@ -111,6 +120,8 @@ impl ProviderError {
             // 403 是权限问题：重试同一个令牌不会变好。
             Self::Forbidden => false,
             Self::Network(_) => true,
+            // 证书错误换多少次重试都是同一张证书。
+            Self::Tls(_) => false,
             Self::Http { status } => *status >= 500 || *status == 429,
             _ => false,
         }
@@ -187,6 +198,12 @@ mod tests {
         assert!(ProviderError::from_status(503).is_transient());
         assert!(ProviderError::Network("timeout".into()).is_transient());
         assert!(!ProviderError::Decode("bad".into()).is_transient());
+    }
+
+    #[test]
+    fn certificate_failures_are_not_retried() {
+        // 证书错重试多少次都是同一张证书：不属于可重试错误。
+        assert!(!ProviderError::Tls("证书不受信任（自签名或证书链不完整）").is_transient());
     }
 
     #[test]

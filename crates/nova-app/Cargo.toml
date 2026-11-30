@@ -65,3 +65,7 @@ i-slint-backend-testing = { version = "1.19", features = ["renderer-software"] }
 tempfile = { workspace = true }
 # 刷新分页 / 清理的回归测试：跑在 wiremock 上，断言客户端实际发出的分页请求。
 wiremock = { workspace = true }
+# 自签名证书的 HTTPS 测试服务端（证书校验失败分类的回归测试）。与 reqwest 用的是
+# 同一份 rustls（版本已在 Cargo.lock 里），断言才能靠类型判断而不是错误文本。
+rustls = { version = "0.23", default-features = false }
+tokio-rustls = { version = "0.26", default-features = false }

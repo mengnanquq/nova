@@ -110,10 +110,10 @@ TLS：`reqwest` 使用 `rustls-tls-native-roots`，默认校验证书与主机�
 | 层 | 类型 | 取值 | 是否落库 |
 |---|---|---|---|
 | 持久化认证状态 | `nova_core::AuthState`（`ServerInfo::auth`，`crates/nova-core/src/server.rs`） | `Unauthorized` / `Authorized { user_name, credential_key }` / `Expired { user_name }` | 是（SQLite `servers`） |
-| 请求错误 | `nova_provider::ProviderError`（`crates/nova-provider/src/error.rs`） | `NoToken` / `Unauthorized` / `Forbidden` / `NotFound` / `Http { status }` / `Network` / `Decode` / … | 否 |
+| 请求错误 | `nova_provider::ProviderError`（`crates/nova-provider/src/error.rs`） | `NoToken` / `Unauthorized` / `Forbidden` / `NotFound` / `Http { status }` / `Network` / `Tls` / `Decode` / … | 否 |
 | 界面状态 | `nova_app::status::Status`（`crates/nova-app/src/status.rs`） | `Connected { server, base_url }` / `NoServer` / `MissingToken { url, note }` / `Expired { url }` / `RefreshFailed { message }` | 否（内存） |
 
-三个容易混的 `ProviderError` 变体（`Unauthorized` 只是 401，不等于"所有认证失败"）：
+四个容易混的 `ProviderError` 变体（`Unauthorized` 只是 401，不等于"所有认证失败"）：
 
 - `NoToken`：本机凭证存储里没有令牌，请求**根本没发出去**。上层保持原状态，既不 `mark_expired`
   也不改写成 `RefreshFailed`——否则会把"本地还没登录"误记成"服务器判定会话过期"并写进本地库。
@@ -123,6 +123,15 @@ TLS：`reqwest` 使用 `rustls-tls-native-roots`，默认校验证书与主机�
   **只有这一种错误会让会话变成过期。**
 - `Forbidden`：HTTP 403，权限不足，**不是**会话过期——重新登录也不会变好。不动 `AuthState`、
   不 `mark_expired`，按普通失败处理（横幅仍可重试）。
+- `Tls`：TLS 证书校验失败（自签名 / 证书链不完整 / 主机名不匹配 / 已过期）。虽然它也发生在
+  `reqwest::Error::is_connect()` 为真的路径上，但**不能**归成 `Network`：重试、换网络、查
+  端口都不会变好。判定靠类型而不是错误文本：`network_error` 沿 `reqwest::Error` 的 source 链
+  找 `rustls::Error::InvalidCertificate`（错误链是 `hyper-util Error → io::Error{Other} →
+  io::Error{InvalidData} → rustls::Error`；`io::Error::source()` 会跳过被包裹的错误本身，
+  所以还要走 `io::Error::get_ref()`）。`is_transient()` 为假。
+
+> 证书错误只分类文案，**不做任何降级**：没有 `danger_accept_invalid_certs` 这类开关，也不
+> 自动信任自签名证书（见 `client.rs` 的 `build_http_client`）。
 
 ### 启动时选哪台服务器
 

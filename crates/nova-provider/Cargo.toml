@@ -13,6 +13,10 @@ nova-secrets = { workspace = true }
 
 async-trait = { workspace = true }
 reqwest = { workspace = true }
+# 只为了把证书校验失败从普通网络错误里分出来：错误链上的 `rustls::Error`
+# 要靠类型识别（不靠文本）。与 reqwest 用的是同一份 rustls（同一版本、
+# 同一份 feature 集合，见 Cargo.lock），`downcast_ref` 才匹配得上。
+rustls = { version = "0.23", default-features = false }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

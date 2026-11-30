@@ -1397,15 +1397,31 @@ fn connect_timeout_for(timeout: Duration) -> Duration {
     }
 }
 
+/// 证书错误链的搜索深度上限。真实链长 3 层（reqwest → hyper-util → io ×2），
+/// 上限只是防止异常包裹把查找变成无界递归。
+const MAX_TLS_CHAIN_DEPTH: usize = 8;
+
 /// 网络错误的统一翻译。
 ///
 /// `reqwest::Error` 的 `Display` 里带着完整请求地址（含查询串），
 /// 所以先用 `without_url` 把它摘掉再取文本；分类信息单独给一份固定文案。
+///
+/// 证书失败单独成 [`ProviderError::Tls`]：它虽然也是“连不上”，但可行动作相反
+/// （重试、换网络都没用，只能把服务器证书导入系统信任）。判定走类型而不是文本，
+/// 见 [`tls_certificate_problem`]。
 fn network_error(source: reqwest::Error) -> ProviderError {
     let timed_out = source.is_timeout();
     let connect = source.is_connect();
     let decode = source.is_decode();
+    let certificate = if timed_out {
+        None
+    } else {
+        tls_certificate_problem(&source, 0)
+    };
     tracing::debug!(error = %source.without_url(), "HTTP 请求失败");
+    if let Some(reason) = certificate {
+        return ProviderError::Tls(reason);
+    }
     let message = if timed_out {
         "请求超时"
     } else if connect {
@@ -1416,6 +1432,54 @@ fn network_error(source: reqwest::Error) -> ProviderError {
         "请求失败"
     };
     ProviderError::Network(message.to_owned())
+}
+
+/// 沿错误链找 TLS 证书校验失败，返回给用户看的固定原因。
+///
+/// 错误链的实际形状（reqwest 0.13 + hyper-rustls 0.27 + rustls 0.23）：
+///
+/// ```text
+/// reqwest::Error(Kind::Request)
+///   └─ hyper_util::client::legacy::Error(Connect)
+///        └─ io::Error{Other, 内层继续包一层}
+///             └─ io::Error{InvalidData, rustls::Error::InvalidCertificate(..)}
+/// ```
+///
+/// 关键点：`io::Error` 的 `source()` 返回的是**被包裹错误的** source（`io::error.rs`
+/// 里 `Custom(c) => c.error.source()`），而 `rustls::Error` 自己没有 source，
+/// 所以 `rustls::Error` 不会作为链上的一环出现，只能靠 [`std::io::Error::get_ref`]
+/// 取出来。两边的包裹都由上游完成，不能假设层数，所以两种走法都试、并设深度上限。
+fn tls_certificate_problem(
+    error: &(dyn std::error::Error + 'static),
+    depth: usize,
+) -> Option<&'static str> {
+    if depth > MAX_TLS_CHAIN_DEPTH {
+        return None;
+    }
+    if let Some(tls) = error.downcast_ref::<rustls::Error>() {
+        let rustls::Error::InvalidCertificate(reason) = tls else {
+            return None;
+        };
+        let reason = match reason {
+            rustls::CertificateError::Expired | rustls::CertificateError::ExpiredContext { .. } => {
+                "证书已过期"
+            }
+            rustls::CertificateError::NotValidForName
+            | rustls::CertificateError::NotValidForNameContext { .. } => "证书与服务器地址不匹配",
+            _ => "证书不受信任（自签名或证书链不完整）",
+        };
+        return Some(reason);
+    }
+    if let Some(io) = error.downcast_ref::<std::io::Error>() {
+        if let Some(inner) = io.get_ref() {
+            if let Some(reason) = tls_certificate_problem(inner, depth + 1) {
+                return Some(reason);
+            }
+        }
+    }
+    error
+        .source()
+        .and_then(|next| tls_certificate_problem(next, depth + 1))
 }
 
 /// JSON 解码错误的统一翻译。
@@ -1812,5 +1876,58 @@ mod tests {
             ("B".to_owned(), "2".to_owned()),
         ];
         assert_eq!(Provider::pairs(&params), vec![("A", "1"), ("B", "2")]);
+    }
+
+    /// 证书失败的识别只看类型：构造与真实错误链同形的两层 `io::Error` 包裹。
+    ///
+    /// 真实链（`reqwest::Error::source()` 逐层取）是
+    /// `hyper-util Error → io::Error{Other} → io::Error{InvalidData} → rustls::Error`，
+    /// 而 `io::Error::source()` 会跳过被包裹的错误本身（返回内层错误的 source），
+    /// 所以 `rustls::Error` 只能从 `get_ref()` 拿到——这两层包裹都要能穿过。
+    fn wrap_like_upstream(tls: rustls::Error) -> std::io::Error {
+        // 内层：tokio-rustls 给握手错误包的一层；外层：hyper-rustls 再包一层。
+        let inner = std::io::Error::new(std::io::ErrorKind::InvalidData, tls);
+        std::io::Error::other(inner)
+    }
+
+    #[test]
+    fn self_signed_certificate_is_recognized_by_type() {
+        use rustls::CertificateError;
+
+        let unknown_issuer = wrap_like_upstream(rustls::Error::InvalidCertificate(
+            CertificateError::UnknownIssuer,
+        ));
+        assert_eq!(
+            tls_certificate_problem(&unknown_issuer, 0),
+            Some("证书不受信任（自签名或证书链不完整）"),
+            "自签名证书必须归成 证书不受信任"
+        );
+
+        let hostname = wrap_like_upstream(rustls::Error::InvalidCertificate(
+            CertificateError::NotValidForName,
+        ));
+        assert_eq!(
+            tls_certificate_problem(&hostname, 0),
+            Some("证书与服务器地址不匹配")
+        );
+
+        let expired =
+            wrap_like_upstream(rustls::Error::InvalidCertificate(CertificateError::Expired));
+        assert_eq!(tls_certificate_problem(&expired, 0), Some("证书已过期"));
+    }
+
+    #[test]
+    fn other_failures_are_not_reported_as_certificate_problems() {
+        // 端口没开：`io::Error` 里没有 rustls，不能被误判成证书错。
+        let refused = std::io::Error::from(std::io::ErrorKind::ConnectionRefused);
+        assert_eq!(tls_certificate_problem(&refused, 0), None);
+        assert_eq!(
+            tls_certificate_problem(&std::io::Error::other(refused), 0),
+            None
+        );
+
+        // 走 TLS 但错的不是证书（协议/解密）：也不是“证书校验失败”。
+        let protocol = wrap_like_upstream(rustls::Error::DecryptError);
+        assert_eq!(tls_certificate_problem(&protocol, 0), None);
     }
 }

@@ -219,6 +219,12 @@ item id 记下）。只有**真的离开搜索**（Esc 回首页 / 切换标签�
   的是上一次连接的结果）。
 - **密码可以为空**：Emby / Jellyfin 允许空密码账号，`can_submit()` 不看密码，
   空密码照常提交（回归测试 `empty_password_still_submits`）。
+- **连接失败的分类**（`AddServerErrorKind`，`viewmodel/add_server.rs`）：401 →「用户名或密码
+  不对」（`Auth`）、**TLS 证书校验失败 →「证书校验失败：自签名证书需要导入系统信任，不能跳过
+  校验」**（`Tls`）、其余网络 / 超时 / 端口没开 →「连不上服务器」（`Connect`）、有响应但不像
+  Emby / Jellyfin →`UnknownServer`、用户名为空 →`MissingUser`。证书一类由 `nova-provider` 从
+  `reqwest::Error` 的 source 链上按**类型**认出（`ProviderError::Tls`，见 `architecture.md`），
+  不再混进 `Connect`：两者的可行动作相反（重试 / 换网络 vs. 导入证书信任）。
 - 地址非法时另有一条内联红字（`address-hint`，在地址框下方），与错误区是两种展示：
   "输入还没填好"走内联提示，"连接失败 / 本地校验"走错误区。
 

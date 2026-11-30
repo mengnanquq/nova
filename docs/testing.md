@@ -15,6 +15,20 @@
 `--snapshot` / `--play` / `--window-size` 等移除掉的参数逐个列在用例里）。界面能力（尺寸 / 搜索 /
 自截 / 起播）不靠启动参数，由调试通道覆盖。
 
+## 添加服务器的连接失败分类（证书 vs. 连不上）
+
+| 用例 | 钉住什么 |
+|---|---|
+| `nova-app` `tests/add_server_tls.rs::self_signed_certificate_is_reported_as_tls` | 真实自签名 HTTPS 服务端（`tests/data/self-signed.{crt,key}` + rustls 服务端，真握手）→ `AddServerErrorKind::Tls`，不是 `Connect`（修复前这里是 `Connect`：笼统的“连不上”）；补充说明不含密码，失败不写服务器记录 |
+| `nova-app` `tests/add_server_tls.rs::refused_connection_stays_connect` | 端口没开（绑定后立即释放）→ 仍然是 `Connect`，证书分类不会误吃普通连接失败 |
+| `nova-provider` `client::tests::self_signed_certificate_is_recognized_by_type` / `other_failures_are_not_reported_as_certificate_problems` | 类型判定本身：两层 `io::Error` 包着 `rustls::Error::InvalidCertificate` 能穿过（真实链形），`DecryptError` / `ConnectionRefused` 不算证书问题 |
+| `nova-app` `connect::tests::certificate_failures_map_to_tls` | `ProviderError::Tls` → 「证书校验失败」那一句文案（探测与认证两条分类路径都是） |
+
+不引入 `rcgen`：证书用 openssl 生成一次并当作 fixture 签入（`CA:FALSE` + SAN 含
+`127.0.0.1`，所以失败原因正好是 `UnknownIssuer`），测试只需 `rustls` + `tokio-rustls`
+（本来就在 `Cargo.lock` 里，不新增下载）；比在测试里现生成更接近“用户手上那张自签名证书”，
+也不需要系统 `openssl` 二进制。
+
 ## libmpv 真机用例（`nova-playback-mpv/tests/live.rs`）
 
 全部 `#[ignore]`，默认不跑（CI 没有 libmpv / GPU）：
