@@ -40,6 +40,7 @@ jobs:
     # 捆绑进包的 libmpv / glibc 下限）：捆绑的 libmpv 0.41 最接近本地实测的 0.42，
     # 更老的基线 mpv 版本差得更多，播放行为没测过。由此决定的 glibc 下限见 docs。
     runs-on: ubuntu-26.04
+    timeout-minutes: 90
     # key 从 environment 拿；environment 没有保护规则/分支策略时任何能推仓库的人都能用，
     # 建议给它配部署分支策略（只允许 master 与 v* tag），见 docs/packaging.md。
     environment: TMDB key
@@ -180,6 +181,7 @@ jobs:
   build-pkg:
     name: "build pkg: ${{ matrix.name }}"
     runs-on: ubuntu-26.04
+    timeout-minutes: 90
     container: ${{ matrix.image }}
     # 与上面的 build job 同一个 environment；key 只在下面 Build package 一步传入。
     environment: TMDB key
@@ -333,6 +335,7 @@ jobs:
     name: "verify pkg: ${{ matrix.name }}"
     needs: build-pkg
     runs-on: ubuntu-26.04
+    timeout-minutes: 30
     container: ${{ matrix.image }}
     strategy:
       fail-fast: false
@@ -413,6 +416,7 @@ jobs:
     needs: [build, build-pkg, verify-pkg]
     if: github.ref_type == 'tag'
     runs-on: ubuntu-26.04
+    timeout-minutes: 15
     permissions:
       contents: write
     steps:
