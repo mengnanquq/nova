@@ -29,7 +29,7 @@ export component SearchPage inherits Rectangle {
     in-out property <int> focus-index: 0;
     // 用户是否已开始导航；未激活时网格不放大任何卡（见 `poster_grid.slint`）。
     in property <bool> nav-active: false;
-    // 键盘焦点层（体检 R2-2b）：`nav-focus` 是顶栏焦点下标（-1 = 不在顶栏）；
+    // 键盘焦点层：`nav-focus` 是顶栏焦点下标（-1 = 不在顶栏）；
     // `content-focused` = 结果网格是否持有键盘焦点（焦点跑到顶栏时不再放大卡片）。
     in property <int> nav-focus: -1;
     in property <bool> content-focused: true;
@@ -60,7 +60,7 @@ export component SearchPage inherits Rectangle {
     callback search-escape();
     // Esc 或 Enter 之后把焦点还给全局键盘（方向键导航结果网格）。
     callback search-blur();
-    // 页内输入框 ↓：焦点交给结果网格的第一张卡（R7-D1）。
+    // 页内输入框 ↓：焦点交给结果网格的第一张卡。
     // 输入框会把 ↑ / ↓ 当编辑键吃掉，事件也冒泡不到兄弟节点 `keyboard`，
     // 所以必须在这里主动上报（与 `global-shortcut` 同一类绕道）。
     callback search-grid-focus();
@@ -285,8 +285,7 @@ export component SearchPage inherits Rectangle {
                 //
                 // 清空之后必须**主动交还焦点**：与同文件的 `accepted` 分支同一
                 // 处理。否则输入框仍然握着键盘，方向键 / Enter 全部无响应
-                // （体检 R2-1 的页内 Esc 路径；顶栏输入框有 `search-escape`，
-                // 这里以前漏了）。
+                // （顶栏输入框有 `search-escape`，页内输入框必须自己交还）。
                 if (event.text == Key.Escape) {
                     root.search-clear();
                     // 失焦 / 离开搜索页：不再依赖 `preedit-text`（同上，它可能
@@ -308,9 +307,9 @@ export component SearchPage inherits Rectangle {
                     && root.ime-rely-on-preedit && query.preedit-text != "") {
                     return reject;
                 }
-                // ↓：有结果时进结果网格（R7-D1）。以前它被 TextInput 当编辑键
-                // 吃掉，用户必须 Tab / Esc 手动释放焦点才能用方向键——
-                // 而进入搜索页时输入框本来就拿着焦点，网格等于完全不可达。
+                // ↓：有结果时进结果网格。输入框会把 ↓ 当编辑键吃掉，用户必须
+                // Tab / Esc 手动释放焦点才能用方向键——而进入搜索页时输入框本来
+                // 就拿着焦点，网格等于完全不可达。
                 // 结果为空时焦点留在输入框（Netflix 同款：不需要额外反馈）。
                 if (event.text == Key.DownArrow) {
                     if (root.data.cards.length > 0) {
@@ -492,7 +491,7 @@ export component SearchPage inherits Rectangle {
     // ---- 探针（测试用：键盘焦点卡是否真的在可视区内）----
     out property <length> probe-scroll-y: results.content-y;
     out property <length> probe-viewport-h: results.height;
-    // 探针：键盘焦点卡在**视口坐标**里的上下沿（内容坐标 + 结果区滚动偏移，体检 R3-2）：
+    // 探针：键盘焦点卡在**视口坐标**里的上下沿（内容坐标 + 结果区滚动偏移）：
     // `0 ≤ top` 且 `bottom ≤ viewport_h` 就是“焦点卡在视口内”。
     out property <length> probe-focus-top: grid.probe-focus-top + results.content-y;
     out property <length> probe-focus-bottom: grid.probe-focus-bottom + results.content-y;

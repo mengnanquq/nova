@@ -42,7 +42,7 @@ export global Theme {
     in property <color> badge-bg: #000000B3;
     in property <color> wash: #FFFFFF1F;
     // 按压态叠色：Slint 1.19 的 `Transform`（transform-scale）是 internal 元素，
-    // 用户代码拿不到，所以按钮按下的 scale 0.98 用一层压暗叠色近似（见第 9 节）。
+    // 用户代码拿不到，所以按钮按下的 scale 0.98 用一层压暗叠色近似（见 docs/ui-netflix-1to1.md §9.3）。
     in property <color> press-wash: #00000033;
     // 主按钮（播放）：白底黑字。
     in property <color> btn-primary-bg: #FFFFFF;
@@ -74,7 +74,7 @@ export global Theme {
     in property <length> player-title-scrim-rise: root.player-unit * 2;
     // 官方顶部渐变（loading 层）：`background:linear-gradient(180deg,rgba(0,0,0,.651),transparent)`；
     // 全屏层是 `linear-gradient(180deg,rgba(0,0,0,.7) 0,transparent)` + `height:20%` + `opacity:.75`。
-    // 我们按 loading 层这条（任务书口径），全屏层那条记在 docs §11。
+    // 我们按 loading 层这条，全屏层那条记在 docs/ui-netflix-1to1.md §11.6（偏差与自定）。
     in property <brush> player-top-gradient: @linear-gradient(180deg, #000000A6 0%, #00000000 100%);
     // 官方 `.PlayerControlsNeo__layout--dimmed{background-color:rgba(0,0,0,.5)}`：
     // 我们**不用**这一条（同组的 `--dimmed .PlayerControlsNeo__core-controls{opacity:0}`
@@ -94,8 +94,9 @@ export global Theme {
     in property <color> card-progress-track: #FFFFFF33;
     // 播放器控制行的按钮**没有底色**：官方 `.nfp-button-control{background:transparent}` +
     // `border:3px solid transparent`（底栏里播放/音量/字幕/音轨/全屏全是这一套）。
-    // 旧版把 hero 视频圆钮的实测样式（`rgba(22,22,22,.7)` 底 + `1px solid rgba(128,128,128,.7)` 描边）
-    // 套到了控制行上，那一层**已删除**——两处来源不同，不要混用（见 §7 / §11.6）。
+    // hero 视频圆钮是另一套来源（实测 `rgba(22,22,22,.7)` 底 + `1px solid rgba(128,128,128,.7)`
+    // 描边），**不能**套到控制行上：两处来源不同，不要混用（见 docs/ui-netflix-1to1.md
+    // §7 / §11.6）。
     // hover 反馈：官方底栏 hover 只换 `fill`、没有底色；我们用一层极淡白
     //（取官方弹层 `li:hover{background:hsla(0,0%,100%,.1)}` 的同一个值）。
     in property <color> player-control-hover: #FFFFFF1A;
@@ -135,7 +136,7 @@ export global Theme {
     /// 外层 `main` 另有 48px，所以内容起点 = 104+48 = **152px（1280–1919）**、
     /// 152+48 = **200px（≥1920）**；1920 下正文列宽 1520px。
     /// 1280 以下沿用 4vw 连续缩放（我们最小窗口就是 1280；官方 960–1279 是 48px 的
-    /// padding，见 docs/ui-netflix-1to1.md §10 的偏差记录）。
+    /// padding，见 docs/ui-netflix-1to1.md §10.4（正文留白）与 §10.8（已知偏差））。
     in property <length> content-gutter: root.viewport-width >= 1920px ? 200px
         : root.viewport-width >= 1280px ? 152px
         : root.viewport-width * 0.04;
@@ -217,7 +218,8 @@ export global Theme {
     //   `.…-dx6epf:hover{transform:scale(1.05);z-index:2}`
     // 官方**没有**悬停信息面板（`li` 里只有海报 + 一行标题），所以也没有"上移"。
     in property <float> zoom-factor: 1.05;
-    // 延迟复用动效 token：400ms 是公开资料里的"悬停后展开延迟"，见第 9 节。
+    // 延迟复用动效 token：400ms 是公开资料里的"悬停后展开延迟"，见
+    // docs/ui-netflix-1to1.md §9.3（逐项对照）。
     in property <duration> zoom-delay: root.motion-delay;
     // 放大余量：1.05 倍在官方 240 宽海报上多 12px、336 高上多 16.8px。
     // 官方兜住这点溢出的正是 `li` 的 padding（`/tmp/genre_inline.css`）：
@@ -309,7 +311,7 @@ export global Theme {
     in property <int> text-caption-weight: root.weight-regular; // 400
     /// 官方 `Text-TextLineHeight: 125%`。Slint 没有 CSS 那种全局行高：
     /// 逐元素用 `line-height-factor`。目前只落在行标题上（详情 / 正文的框高是实测值，
-    /// 盲改会把已经定好的裁切边界撞坏，见 docs/ui-netflix-1to1.md §10）。
+    /// 盲改会把已经定好的裁切边界撞坏，见 docs/ui-netflix-1to1.md §10.8（已知偏差））。
     in property <float> text-line-height: 1.25;
 
     // ---- 行标题三级断点（官方 Hawkins Text 断点）----
@@ -387,13 +389,14 @@ export global Theme {
     //   `:hover{border-radius 不变;background-color:rgba(128,128,128,0.2)}`
     // 即 24 宽 × 80 高、胶囊圆角（16rem = 256px，大于半高 → 等价 pill）。
     // （会员端 `akiraClient.css` 的旧实现是 `.slider .handle{width:4%}`、宽屏 `width:60px`、
-    //  `background:hsla(0,0%,8%,.5)`；两套来源都在 §10 列了，我们取新的 24×80。）
+    //  `background:hsla(0,0%,8%,.5)`；两套来源都在 docs/ui-netflix-1to1.md §10.6
+    //  （行内翻页箭头）里列了，我们取新的 24×80。）
     in property <length> arrow-width: 24px;
     in property <length> arrow-height: 80px;
     in property <color> arrow-bg: #80808066; // rgba(128,128,128,0.4)
-    // 官方 `:hover{background-color:rgba(128,128,128,0.2)}`。我们没改悬停的动画层
-    // （上一轮定稿的是 `opacity → 0.85`，见 docs/ui-netflix-1to1.md §9），
-    // 官方 hover 底色记在这里备查：`#80808033`。
+    // 官方 `:hover{background-color:rgba(128,128,128,0.2)}`。我们的悬停只把透明度过渡到
+    // 0.85（`home.slint` 里箭头的 `opacity`，`Theme.motion-fast` 过渡，见
+    // docs/ui-netflix-1to1.md §9.3），官方 hover 底色记在这里备查：`#80808033`。
     // 行左右箭头字形（‹ / ›）字号。
     // 官方是 SVG chevron；我们是字体字形，26px 字形塞进 24px 宽会横向裁切，取 20px。
     in property <length> arrow-glyph-size: 20px;
@@ -409,7 +412,8 @@ export global Theme {
     // 徽标 / 角标的方角。
     in property <length> radius-badge: 4px;
     // 按钮方角：官方 Hawkins 令牌 `Button-BorderRadius: 0.25rem` = 4px
-    // （会员端按钮；营销页 CTA 是 `border-radius:100px` 的胶囊，见 §10 的两种来源）。
+    // （会员端按钮；营销页 CTA 是 `border-radius:100px` 的胶囊，两种来源见
+    // docs/ui-netflix-1to1.md §10.7（按钮 / 输入框））。
     in property <length> radius-button: 4px;
     // 输入框方角 / 描边：官方 Hawkins 令牌
     //   `Input-BorderRadius: 0.25rem`（4px）、`Input-BorderWidth: 0.0625rem`（1px）、
@@ -425,8 +429,9 @@ export global Theme {
     // 全部时长 / 缓动集中在这里：组件里只许引用 token，不写裸时长
     // （`grep -n "duration: [0-9]" crates/nova-ui/ui/*.slint` 应为空）。
     //
-    // 取值口径见 `docs/ui-netflix-1to1.md` 第 9 节：标「官方 CSS」的来自 Netflix
-    // 一手样式表（`akiraClient.css` / 详情页内联 Hawkins CSS），其余是工程取值。
+    // 取值口径见 `docs/ui-netflix-1to1.md` §9.1（取值来源）/ §9.2（token 表）：标
+    // 「官方 CSS」的来自 Netflix 一手样式表（`akiraClient.css` / 详情页内联 Hawkins CSS），
+    // 其余是工程取值。
     in property <duration> motion-fast: 120ms; // 微交互（箭头悬停、字色）：我们自定
     in property <duration> motion: 180ms; // 默认过渡（透明度、顶栏变色、控件显隐）：我们自定
     in property <duration> motion-slow: 300ms; // 内容 / 页面入场：我们自定
@@ -480,8 +485,8 @@ export global Theme {
     // 其它断点按同一增量推导（20px 字号 → 34px，与改动前一致）。
     in property <length> section-title-height: root.row-title-size + 14px;
     // 行标题下沿到卡片上沿的间距：官方 12px（1920 实测 h2 下距 12px）。
-    // 同时必须 ≥ 放大卡向上的溢出（`zoom-allowance-y` / 2 = 10px），否则 1.05 放大
-    // 会压到行标题——这正是旧 1.35 版的问题（见 docs/ui-netflix-1to1.md §10.8）。
+    // 同时必须 ≥ 放大卡向上的溢出（`zoom-allowance-y` / 2 = 10px），否则 1.05 放大会把
+    // 行标题压住（见 docs/ui-netflix-1to1.md §10.8（已知偏差））。
     in property <length> row-title-gap: max(root.space-3, root.zoom-allowance-y / 2);
     in property <length> section-title-reveal: 96px;
     // 主按钮统一尺寸（billboard / 详情）：44 高。
@@ -503,11 +508,12 @@ export global Theme {
     //   - **比例全部照抄官方 em**；
     //   - **基数由我们选定 16px**（`player-unit`，桌面窗口折中，介于官方 18 与 24 之间）；
     //   - 所有播放器尺寸 = `player-unit × 官方 em 值`，组件里不再写零散 px。
-    // 详见 docs/ui-netflix-1to1.md §11。
+    // 详见 docs/ui-netflix-1to1.md §11（播放器）。
     in property <length> player-unit: 16px;
     // 控制层边距：官方 `.watch-video .player-loading .top-left-controls{margin:4.5em}`
     // （全屏层 `PlayerControlsNeo__core-controls .top-left-controls{margin:4em}`，
-    //  进度行 `padding-left/right:3em`、按钮行 `padding:0 4em`——差异记在 §11）。
+    //  进度行 `padding-left/right:3em`、按钮行 `padding:0 4em`——差异记在
+    //  docs/ui-netflix-1to1.md §11.6（偏差与自定））。
     in property <length> player-gutter: root.player-unit * 4.5;
     // 焦点环：官方 `.nf-kb-nav-wrapper.kb-nav … :focus{outline:3px solid #fff}` 与
     // 按钮常驻的 `border:3px solid transparent`。
@@ -540,7 +546,8 @@ export global Theme {
     in property <length> player-control-size: root.player-unit * 3.22222222;
     in property <length> player-play-size: root.player-unit * 3.6;
     in property <length> player-control-padding: root.player-unit * 0.83333333;
-    // 中央大播放钮（我们自己的覆盖层，官方无对应规则，见 §11 的“自定”清单）。
+    // 中央大播放钮（我们自己的覆盖层，官方无对应规则，见
+    // docs/ui-netflix-1to1.md §11.6 的“自定”清单）。
     in property <length> player-icon-size: root.player-unit * 5.5;
     // 时间码：官方 `.time-remaining__time{font-size:1.8em}`。
     in property <length> player-time-size: root.player-unit * 1.8;

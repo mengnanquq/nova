@@ -131,7 +131,7 @@ export component PosterGrid inherits Rectangle {
     property <float> zoom-factor: 1.0;
     // 放大谁：与首页 `CardRow` 同一规则——**悬停优先**，其次键盘焦点。
     //
-    // 以前只看 `nav-active`（只有按过方向键才为真），于是用鼠标悬停媒体库 / 搜索
+    // 只看 `nav-active`（只有按过方向键才为真）不够：用鼠标悬停媒体库 / 搜索
     // 结果卡片只移动焦点、不放大——同一个应用里首页行悬停会放大、网格不会。
     // `hot` 记悬停的卡；指针移到放大覆盖层上时基础卡失去悬停，用 `latch` 锁住。
     property <int> hot: -1;
@@ -222,7 +222,7 @@ export component PosterGrid inherits Rectangle {
                 root.overlay-hovered = self.hovered;
             }
             // 覆盖层上的悬停（含指针本来就停在这张卡上的重复悬停）也要对齐键盘焦点：
-            // 底卡被覆盖层盖住后 `has-hover` 不再跳变，只靠底卡会让焦点留在旧位置（R2-3）。
+            // 底卡被覆盖层盖住后 `has-hover` 不再跳变，只靠底卡会让焦点留在旧位置。
             index: root.zoom-index;
             hover(index, has) => {
                 if (has && index >= 0 && index < root.cards.length) {

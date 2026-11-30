@@ -31,8 +31,8 @@ component CardRow inherits Rectangle {
     // 这一行对应的媒体库 id（「查看全部 ›」跳到这里；空串表示没有对应库）。
     //
     // 「继续观看」「最近添加」是**跨库聚合行**，没有对应的库页：这类行不显示
-    // 「查看全部 ›」，也不登记 `*.more` 目标（以前它会退回打开第一张卡的详情，
-    // 用户点"查看全部"却进了某一部作品——假行为）。
+    // 「查看全部 ›」，也不登记 `*.more` 目标：没有库页可跳的入口点了只能退回行内
+    // 第一张卡的详情，是假行为。
     in property <string> library-id;
     in property <[CardData]> cards;
     // 5:7 竖版海报行（最近添加）；默认 16:9 横版行。
@@ -62,7 +62,7 @@ component CardRow inherits Rectangle {
     // 页面纵向视口在内容坐标里的上沿 / 高度（外层 `Flickable`）。
     in property <length> page-scroll-top: 0px;
     in property <length> page-viewport-h: 0px;
-    // 悬停到某张卡：把键盘焦点也移过来（之后方向键从这里继续，R2-3）。
+    // 悬停到某张卡：把键盘焦点也移过来（之后方向键从这里继续）。
     //
     // 焦点数学在 Rust（`move_focus_by`），但悬停只发生在这里；本组件改不了
     // 页面级的 `focus-index`，所以上报给 `HomePage` 去写（与 `PosterGrid` 悬停
@@ -72,7 +72,7 @@ component CardRow inherits Rectangle {
     //
     // 库行是 `for` 重复元素，页面拿不到它们的 `flick`，没法直接调 `scroll-to-card`；
     // 所以页面只下发「键盘滚到第 N 张」，由行自己执行。`-1` = 本行不是键盘焦点行。
-    // 悬停只同步 `focus-index`（放大 / 方向键起点），绝不触发滚动（R7-1）。
+    // 悬停只同步 `focus-index`（放大 / 方向键起点），绝不触发滚动。
     in property <int> keyboard-scroll: -1;
     // 键盘滚动**请求序号**（单调递增）：每次页面下发滚动请求都 +1。
     //
@@ -155,15 +155,15 @@ component CardRow inherits Rectangle {
     //
     // `has-hover` 是**边沿事件**：`hot` 被清掉之后，指针仍停在同一张卡上也不会
     // 自己重报。所以复算不能由行去读卡片的 `has-hover`（`for` 重复元素拿不到实例
-    // 属性），改成把序号推下去、由**每张卡自己**按当前的 `has-hover` 决定要不要
+    // 属性），所以把序号推下去、由**每张卡自己**按当前的 `has-hover` 决定要不要
     // 重新点亮自己。
     property <int> hover-gen: 0;
     // 页面要求重算悬停（**内容变化**时，Rust 推一档）：不复用旧下标。
     //
     // 只按长度判断太窄了——数据条数没变、但卡片被替换或整体前移时，同一个下标
     // 指向的已经不是指针下面那张卡。所以这里**全部清掉**，再让仍有 `has-hover`
-    // 的卡自己把 `hot` / `latch` 点亮回来（以前无条件清零也留不住“指针没动”的
-    // 悬停，`has-hover` 的边沿事件不会重发；而卡片实例现在是复用的，不再重建）。
+    // 的卡自己把 `hot` / `latch` 点亮回来（无条件清零留不住“指针没动”的悬停：
+    // `has-hover` 的边沿事件不会重发，而卡片实例是复用的，不会重建）。
     changed hover-reset => {
         // 指针停在放大覆盖层或左右箭头上时不动：那两种情况放大层本来就是指针下的
         // 对象（`zoom-index` 回退到 `latch`），清掉只会让指针底下的放大层自己消失。
@@ -188,10 +188,10 @@ component CardRow inherits Rectangle {
         : ((zoom-ov.hovered || arrow-left-area.has-hover || arrow-right-area.has-hover)
             ? root.latch : (root.nav-active ? root.focused-index : -1));
 
-    // ---- 左右箭头的可见性（体检 R8-C3）----
+    // ---- 左右箭头的可见性 ----
     //
     // 箭头只在**本行还能往那个方向滚**时出现（Netflix 同款：行在起点不显示左箭头，
-    // 到头不显示右箭头）。以前只看 `zoom-index >= 0`：行在起点 / 到头 / 内容根本
+    // 到头不显示右箭头）。只看 `zoom-index >= 0` 不够：行在起点 / 到头 / 内容根本
     // 装得下时点箭头是空操作，`sweep` 会把它记成 dead。可见性同时也是登记门控
     // （见下面的登记回调），所以不可见时它不会进 `targets` 清单。
     //
@@ -253,9 +253,9 @@ component CardRow inherits Rectangle {
     // 不需要额外的放大预留：1.05 最多向上溢出 10px（1.05×368 的一半），标题下距 12px 兜住；
     // 向下溢出落在 40px 的 `section-gap` 里。
     //
-    // **空行不占一整块，也不占间距**（R7-C2 / R7-空白）：`visible: false` 的元素在
-    // `VerticalLayout` 里照样占位，以前继续观看 / 最近添加为空时会在页面上留下一整块
-    // 纯黑（真机半屏）。这里把空行的高度直接算成 0，而块间距 `gap-above` 也算在
+    // **空行不占一整块，也不占间距**：`visible: false` 的元素在
+    // `VerticalLayout` 里照样占位，直接留空会让继续观看 / 最近添加为空时在页面上
+    // 留下一整块纯黑（真机半屏）。这里把空行的高度直接算成 0，而块间距 `gap-above` 也算在
     // `height` 里——空行高 0 就连它自己的间距一起消失。`HomePage` 的 `content-total`
     // 与 `library-card-top` 都读这些 `height` / `cards-top`，保持一致。
     height: root.cards.length > 0 ? root.cards-top + root.card-height : 0px;
@@ -306,8 +306,8 @@ component CardRow inherits Rectangle {
 
             // 「查看全部 ›」= 打开该行对应的**媒体库列表页**。
             //
-            // 以前这里打开的是行内第一张卡——用户点"查看全部"却进了某一部作品，
-            // 语义完全不对（审计里把它记为"看着有反应其实是空转"）。
+            // 打开的是行内第一张卡会让用户点"查看全部"却进了某一部作品，语义完全
+            // 不对（看着有反应其实是空转）。
             // 聚合行（没有 `library-id`）干脆不显示这个入口，也不做任何退让式跳转。
             more-area := TouchArea {
                 clicked => {
@@ -339,7 +339,7 @@ component CardRow inherits Rectangle {
     }
 
     // 只有键盘移动会改 `keyboard-scroll` / `keyboard-scroll-seq`（页面在 `scroll-to-index`
-    // 里下发），悬停改的是 `focused-index`，不会走到这里——所以悬停不会把页面拽走（R7-1）。
+    // 里下发），悬停改的是 `focused-index`，不会走到这里——所以悬停不会把页面拽走。
     //
     // 触发条件是**请求序号**而不是下标值：滚轮把行滚走后再回到同一格，值不变、
     // 序号变了，仍然要重新滚（A1）。
@@ -482,7 +482,7 @@ component CardRow inherits Rectangle {
     out property <length> probe-viewport-w: flick.width;
     // 测试探针：卡下标题的下沿（放大卡上沿必须不低于它 = 不遮挡行标题）。
     out property <length> row-title-bottom: root.gap-above + root.rise + Theme.section-title-height;
-    // 把本轮 `targets` 与左右箭头登记到总线（箭头只在悬停/有焦点时可见，
+    // 把 `targets` 与左右箭头登记到总线（箭头只在悬停 / 有焦点时可见，
     // 隐藏时点击没有意义，所以按可见性登记）。
     for target in root.targets : Rectangle {
         width: 0px;
@@ -530,9 +530,9 @@ component CardRow inherits Rectangle {
 
     // ---- 可见图片窗口 ----
     //
-    // 首页以前把 hero + 继续观看 + 最近添加 + 各库行的键串成一个 Vec 交给 Rust，
-    // Rust 只能 `take(120)`：第 108 张之后与后续库行永远没图（体检 R6-5）。
-    // 现在每行自己算「纵向是否在页面视口内 + 行内横向可见区间」，把区间报给 Rust，
+    // 不能把 hero + 继续观看 + 最近添加 + 各库行的键串成一个 Vec 交给 Rust：
+    // 那样只能 `take(120)`，第 108 张之后与后续库行永远没图。
+    // 所以每行自己算「纵向是否在页面视口内 + 行内横向可见区间」，把区间报给 Rust，
     // 由 Rust 按可见窗口请求；区间只在真的变化时上报（滚动事件很密）。
     property <bool> row-in-viewport: root.page-active
         && root.image-row >= 0
@@ -656,7 +656,7 @@ export component HomePage inherits Rectangle {
     in-out property <int> focus-index: 0;
     // 键盘滚动请求（只由 `scroll-to-index` 写）：可视行号 + 行内局部下标。
     // 行组件把「自己是不是这一行」折成 `keyboard-scroll`（-1 = 不是），
-    // 悬停路径永远不碰这两个属性（R7-1）。
+    // 悬停路径永远不碰这两个属性。
     in-out property <int> keyboard-scroll-row: -1;
     in-out property <int> keyboard-scroll-local: -1;
     // 滚动请求序号（单调递增，每次请求 +1）：行只认它，因为「同一个 row/local」
@@ -673,7 +673,7 @@ export component HomePage inherits Rectangle {
     // 搜索框文本（与 AppWindow 双向同步）。
     in-out property <string> search-text;
 
-    // ---- 键盘焦点层（体检 R2-2b）----
+    // ---- 键盘焦点层 ----
     // `hero-focus` 是 hero 按钮行的焦点（0 = 播放、1 = 更多信息，-1 = 不在 hero 层）；
     // 主推条目不能播时播放按钮不实例化，只剩「更多信息」，此时 0 就是它。
     // `nav-focus` 是顶栏的焦点下标（-1 = 不在顶栏）。两者都由 `AppWindow` 按当前
@@ -704,7 +704,7 @@ export component HomePage inherits Rectangle {
 
     // ---- 调试扫描（`sweep`）：各行行内横向滚动的读出 / 写回 ----
     // 行是 `for` 重复元素，页面拿不到它们的 `flick`：上行仍然让各行把当前
-    // `content-x` 报上来（`row-scroll`）；下行改成**整份数组 + 代次**：Rust 一次
+    // `content-x` 报上来（`row-scroll`）；下行是**整份数组 + 代次**：Rust 一次
     // 写好 `row-scroll-targets` 再推一档 `row-scroll-gen`，每行按 `row-key` 取
     // 自己那一格，不需要逐行写、逐行 flush。
     // 用在 `sweep` 里：点过 `*.right` / `*.left` 之后把行滚回原位，
@@ -753,7 +753,7 @@ export component HomePage inherits Rectangle {
         flick.content-y = y;
     }
 
-    /// 键盘焦点移出可视区时，把焦点行 / 焦点卡滚进视口（体检 R2-2）。
+    /// 键盘焦点移出可视区时，把焦点行 / 焦点卡滚进视口。
     ///
     /// `index` 是扁平焦点索引，`row` 是**可视行号**（`0` = 继续观看、`1` = 最近添加、
     /// `2 + n` = 第 n 个库行；由 Rust 的 `HomeView::focus_row_at` 给出）。
@@ -764,7 +764,7 @@ export component HomePage inherits Rectangle {
     /// 横向：页面只下发「本行第 N 张」，由行自己的 `changed keyboard-scroll` 执行
     /// （库行的 `flick` 页面调不到）。
     ///
-    /// 这个函数**只由键盘路径调用**：悬停只同步焦点，不滚动（R7-1）。
+    /// 这个函数**只由键盘路径调用**：悬停只同步焦点，不滚动。
     public function scroll-to-index(index: int, row: int) {
         if (index < 0 || row < 0) {
             return;
@@ -794,8 +794,8 @@ export component HomePage inherits Rectangle {
     /// 没有 hero 时第一个块从 0 开始（hero 是 `if` 子树，不会留空槽）。
     ///
     /// 块高一律读 `CardRow` 自己报的值（`height` / `cards-top` / `cards-height`），
-    /// 页面里不再抄一份“标题 + 卡片高”的公式（A4：以前 `library-card-top` 与
-    /// `continue/recent/library-row-h` 是同一公式的三份拷贝）。
+    /// 页面里不再抄一份“标题 + 卡片高”的公式（那会让 `library-card-top` 与
+    /// `continue/recent/library-row-h` 变成同一公式的三份拷贝）。
     function library-card-top(ri: int) -> length {
         // 块间距已经挪进各块自己的上边距（空行不占间距），所以这里按“块高含间距”
         // 一路累加：`row0` / `row1` 的 `height` 与 `library-block-h` 都含 `gap-above`。
@@ -855,7 +855,7 @@ export component HomePage inherits Rectangle {
     // 全部落在标题下距 12px 与行间距 40px 里（见 `Theme.zoom-allowance-*`）。
     //
     // 这些值不再在页面里重写：真正的高度读 `row0.height` / `row1.height`（空行是 0，
-    // 见 `CardRow.height`，R7-C2）；库行与继续观看同一种横版行，用 `row0` 报的
+    // 见 `CardRow.height`）；库行与继续观看同一种横版行，用 `row0` 报的
     // `cards-offset + cards-height`（空行时它仍然是完整块的几何）。
     property <length> library-row-h: row0.cards-offset + row0.cards-height;
     // 库行块高 = 库行间距 + 行高（与 `CardRow.height` 同源）。
@@ -872,7 +872,7 @@ export component HomePage inherits Rectangle {
     //
     // 每一块的高度都含自己的上边距（`gap-above`），所以这里不再单独加
     // `(块数 - 1) × section-gap`：空行高 0 = 连间距一起消失，hero 底到首个
-    // 可见行标题顶恒是一个 `section-gap`（以前空行高 0 但布局照样给它算间距）。
+    // 可见行标题顶恒是一个 `section-gap`（空行高 0 时不能还留一份布局间距）。
     property <length> content-total: root.billboard-slot
         + row0.height + row1.height
         + root.data.library-rows.length * root.library-block-h
@@ -913,7 +913,7 @@ export component HomePage inherits Rectangle {
     // 焦点矩形一律报**视口相对**坐标（与媒体库 / 搜索页同一口径）：纵向加外层
     // `flick.content-y`，横向加焦点行自己的 `content-x`。
     //
-    // 为什么必须加内层偏移（体检 R3-2）：首页行是**横向 Flickable**，「最近添加」
+    // 为什么必须加内层偏移：首页行是**横向 Flickable**，「最近添加」
     // 是一整条很长的横向行（不是嵌套网格），它的滚动完全不进 `scroll_y`。只报内容
     // 坐标时，行内滚动一大截后 `focus_left/right` 仍是内容坐标，看起来“在视口内”，
     // 实际早就滚出去了。现在“焦点卡在视口内”可以直接判断：
@@ -954,7 +954,7 @@ export component HomePage inherits Rectangle {
     // 最近添加（row1）的放大层是否打开。回归用：焦点之前的行缩量时指针已离开，
     // 第 1 行不能还亮着放大（见 `App::set_home` 的悬停硬清）。
     out property <bool> row1-zoom-on: row1.zoom-on;
-    // 体检 R8-C3：箭头是否真的画在屏幕上（行起点不显示左箭头、行尾不显示右箭头）。
+    // 箭头是否真的画在屏幕上（行起点不显示左箭头、行尾不显示右箭头）。
     out property <bool> row0-arrow-left-on: row0.arrow-left-on;
     out property <bool> row0-arrow-right-on: row0.arrow-right-on;
     out property <bool> row1-arrow-left-on: row1.arrow-left-on;
@@ -975,7 +975,7 @@ export component HomePage inherits Rectangle {
     out property <length> hero-bottom: root.billboard-slot;
     out property <length> row1-title-bottom: row1.row-title-bottom + row1.y - flick.content-y;
 
-    // 注意：这里**不用** `visible` 门控，改成 opacity 驱动（`reveal`）。
+    // 注意：这里**不用** `visible` 门控，用 opacity 驱动（`reveal`）。
     // 原因：Slint 对"属性第一次求值"不播动画，若用 `visible: false` 藏起来，
     // 数据到达的那一刻才是它第一次被绘制 → 入场淡入会被跳过。
     // 空数据时 flick 里没有任何可见内容（billboard / 行都不实例化），
@@ -995,7 +995,7 @@ export component HomePage inherits Rectangle {
             height: root.content-total;
             // 块间距**不**交给布局：`VerticalLayout` 对 0 高的子项照样算 `spacing`，
             // 空的继续观看 / 最近添加行会白占一个 `section-gap`（两行都空时 hero
-            // 到首行叠出 3 个）。间距改成每行自己的 `gap-above`（含在行高里）。
+            // 到首行叠出 3 个）。间距放在每行自己的 `gap-above` 里（含在行高里）。
             spacing: 0px;
             padding-bottom: Theme.space-8;
 
@@ -1190,7 +1190,7 @@ export component HomePage inherits Rectangle {
                                     }
                                 }
 
-                                // 键盘焦点环（体检 R2-2b）：只有方向键进入 hero 层时
+                                // 键盘焦点环：只有方向键进入 hero 层时
                                 // `hero-focus` 才为 0（鼠标悬停/点击不会点亮它）。
                                 FocusRing {
                                     x: -Theme.focus-offset;
@@ -1322,7 +1322,7 @@ export component HomePage inherits Rectangle {
             // ---- 继续观看（16:9 横版缩略图，带进度）----
             // 常驻实例 + `visible` 门控：`visible: false` 只影响绘制，**不**让本行从
             // 纵向布局里消失（行高照算）。所以 `content-total` 必须把这两行**无条件**
-            // 算进去（体检 R7-1：当时按“非空行数”算，空行一出现内容总高就少一整行，
+            // 算进去（按“非空行数”算会让空行一出现内容总高就少一整行，
             // 最后一个库行永远滚不进视口）。
             // 块间距走 `gap-above`（布局 `spacing` 已归 0），空行高 0 ⇒ 连间距一起消失。
             // 好处是测试 / 探针能稳定读到行几何（行总是实例化的）。
@@ -1415,9 +1415,8 @@ export component HomePage inherits Rectangle {
             // ---- 各库前 20 条（16:9，标题 = 库名）----
             for row-data[ri] in root.data.library-rows :
                 CardRow {
-                    // 库里也有键盘焦点：局部下标 = 扁平焦点 - 本行起点（体检 R7-2：
-                    // 以前库行根本没接 `focused-index` / `focus-hover`，于是鼠标悬停
-                    // 不对齐、键盘更是整行进不去）。
+                    // 库里也有键盘焦点：局部下标 = 扁平焦点 - 本行起点（库行接不上
+                    // `focused-index` / `focus-hover` 时鼠标悬停不对齐、键盘整行进不去）。
                     property <int> local-focus: root.focus-index
                         - root.data.library-row-starts[ri];
                     width: parent.width;

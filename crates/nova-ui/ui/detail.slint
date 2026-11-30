@@ -74,7 +74,8 @@ export component DetailPage inherits Rectangle {
 
     // "我的列表"是纯视觉态：点击切换，不落数据。
     // 是否已在「我的列表」：由 Rust 侧根据本地数据库决定（`DetailView.in_my_list`），
-    // 界面只负责显示与发回调。以前这里是纯局部 bool，重开详情就归零。
+    // 界面只负责显示与发回调（局部 bool 会在重开详情时归零，与「我的列表」的真实
+    // 状态脱节）。
     in property <bool> in-my-list: false;
     // 页面是否在前台（`app.slint` 传 `page == 2`）：离屏时集区间置空，Rust 侧
     // （`pages::app` 的 `on_detail_episode_images`）据此把**整份**键集报成空集，把
@@ -292,7 +293,7 @@ export component DetailPage inherits Rectangle {
                 visible: root.data.backdrop.width > 0;
             }
 
-            // 文字可读性保护（R6-7）：与首页 hero 同款的**左侧横向压暗**
+            // 文字可读性保护：与首页 hero 同款的**左侧横向压暗**
             // （`Theme.scrim` → 透明，不引入新颜色）。
             //
             // 现有底部渐变从 backdrop 的 40% 才开始，而小窗口（800×600）下
@@ -483,7 +484,7 @@ export component DetailPage inherits Rectangle {
 
                     // ▶ 播放：白底黑字。
                     // 只在有播放入口的条目上实例化：剧集（从选集面板播）没有
-                    // 可播版本，点「播放」只会落到错误卡（真机 R9-A2 实测），所以
+                    // 可播版本，点「播放」只会落到错误卡（真机上就是这么错的），所以
                     // 整个按钮不实例化——不能只写 `visible:false`：不可见的元素
                     // 仍有宽高，仍会被命中测试判为可点。电影离线时片源可能为空，
                     // 但联网后能播，播放按钮照常保留。
@@ -619,7 +620,7 @@ export component DetailPage inherits Rectangle {
 
                         // 不能播（剧集）时「我的列表」是按钮行里唯一可用控件，
                         // 顶到焦点 `0` 上（`focus_rows` 的单行模型）：没有播放
-                        // 按钮，焦点不能落在不存在的按钮上（R9-A2）。
+                        // 按钮，焦点不能落在不存在的按钮上。
                         FocusRing {
                             x: -Theme.focus-offset;
                             y: -Theme.focus-offset;
@@ -791,7 +792,7 @@ export component DetailPage inherits Rectangle {
                 // 版本下拉：一行 NETFLIX 风格入口 + 展开面板。
                 // 只在有片源时实例化：剧集一律没有片源（挂在单集上），电影离线时
                 // 也可能还没有直链——空的下拉既没法用也会被点，标签只剩
-                // 「播放版本：  ▼」（R9-A2）。同样不能只写 `visible:false`：
+                // 「播放版本：  ▼」。同样不能只写 `visible:false`：
                 // 不可见的元素仍有宽高，仍会被判为可点。
                 if (root.data.sources.length > 0) :
                 VerticalLayout {
@@ -1098,9 +1099,9 @@ export component DetailPage inherits Rectangle {
 
                                 season-row := TouchArea {
                                     clicked => {
-                                        // 切季后焦点**停在季选择器上**（真机事故：以前
-                                        // 焦点跟着数据跳回第一集，用户以为还在原处，
-                                        // 一按 Enter 就误播第一集）。`↓` 才进第一集。
+                                        // 切季后焦点**停在季选择器上**（焦点若跟着数据跳回第一
+                                        // 集，用户以为还在原处，一按 Enter 就误播第一集）。
+                                        // `↓` 才进第一集。
                                         root.focus-index = root.data.season-index;
                                         root.season-open = false;
                                         root.scroll-to-season();

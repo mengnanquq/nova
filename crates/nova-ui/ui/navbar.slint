@@ -10,7 +10,7 @@
 //! 右侧入口收在同一个容器里并锚定顶栏右边，不参与标签区的布局：两个都藏起来时
 //! 容器宽度与它前面的间距都是 0（设置页的标签区一直延伸到右缘留白）。搜索页藏起
 //! 搜索框但保留「设置」；藏起来的控件也不能成为焦点槽（见 `docs/ui-architecture.md`
-//! 的 R7-C1 与 `tests/navbar_anchoring.rs`）。
+//! 的「顶栏」一节与 `tests/navbar_anchoring.rs`）。
 
 import { Theme } from "theme.slint";
 import { TabData, Target, TargetBus } from "models.slint";
@@ -19,7 +19,7 @@ import { FocusRing } from "focus_ring.slint";
 export component Navbar inherits Rectangle {
     in property <[TabData]> tabs;
     in property <int> current-index: 0;
-    // 键盘焦点下标（体检 R2-2b）：`0..标签数-1` = 库标签，`标签数` = 搜索按钮，
+    // 键盘焦点下标：`0..标签数-1` = 库标签，`标签数` = 搜索按钮，
     // `-1` = 顶栏不持有键盘焦点（鼠标操作 / 焦点在内容层）。
     //
     // 这是**焦点**，与 `current-index`（当前已选中的标签，白色 semibold）区分：
@@ -116,7 +116,7 @@ export component Navbar inherits Rectangle {
         height: clear-area.height,
     };
 
-    // 把本轮 `targets` 登记到总线（调试通道取清单前会推进 `gen`）。
+    // 把 `targets` 登记到总线（调试通道取清单前会推进 `gen`）。
     for target in root.targets : Rectangle {
         width: 0px;
         height: 0px;
@@ -147,11 +147,11 @@ export component Navbar inherits Rectangle {
     //  probe-focus-tab-right + Theme.focus-offset <= probe-tabs-viewport-w`；
     // 只看标签本体（`0 <= left && right <= viewport`）会漏掉被裁掉的环。
     //
-    // 以前这里记的是 `absolute-position`（**已经含滚动偏移**），探针又加了一遍
-    // `content-x`：同一个标签报出的左右沿会随"按下方向键那一刻已经滚到哪儿"漂移
-    // （体检 R8-A1：搜索页 800×600 报 `focus_tab_right=643.2 > tabs_viewport_w=623`，
-    // 首页同尺寸却"正常"；其实两页标签行宽度与最大滚动量完全一致，差异全部来自这个
-    // 双算）。内容坐标 + 当前 `content-x` 才是标签此刻真正的视口位置（向右滚时为负）。
+    // 不能记 `absolute-position`（**已经含滚动偏移**）再叠一遍 `content-x`：同一个
+    // 标签报出的左右沿会随"按下方向键那一刻已经滚到哪儿"漂移（搜索页 800×600 会报
+    // `focus_tab_right` > `tabs_viewport_w`，而两页标签行宽度与最大滚动量完全一致，
+    // 差异全部来自这个双算）。内容坐标 + 当前 `content-x` 才是标签此刻真正的视口
+    // 位置（向右滚时为负）。
     in-out property <length> focus-tab-left: 0px;
     in-out property <length> focus-tab-width: 0px;
     // 视口相对坐标：内容坐标 + 滚动偏移（`content-x` 向右滚时为负）。
@@ -182,8 +182,7 @@ export component Navbar inherits Rectangle {
         search-input.focus();
         // 顶栏输入框的文本是**常驻**的（`search-text` 与 AppWindow 双向同步，回首页
         // 也保留旧查询词），展开时 TextInput 的光标停在旧位置（通常是 0）：点开就
-        // 打字会把首字符插到旧词前面（体检 R3-1：旧词 `沙丘` + 立即输入 `1234`
-        // → `1沙丘234`）。交接时把光标与锚点一起推到末尾，与搜索页大输入框
+        // 打字会把首字符插到旧词前面（旧词 `沙丘` + 立即输入 `1234` → `1沙丘234`）。交接时把光标与锚点一起推到末尾，与搜索页大输入框
         // `SearchPage.focus-input` 同一口径。
         search-input.set-selection-offsets(root.text-end, root.text-end);
     }
@@ -317,7 +316,7 @@ export component Navbar inherits Rectangle {
                         }
                     }
 
-                    // 键盘焦点是否在这个标签上（体检 R2-2b）。
+                    // 键盘焦点是否在这个标签上。
                     property <bool> keyboard-focused: i == root.focus-index;
                     changed keyboard-focused => {
                         if (self.keyboard-focused) {
@@ -409,7 +408,7 @@ export component Navbar inherits Rectangle {
 
         // 搜索：图标按钮，聚焦时展开为 240px 输入框。
         //
-        // 宽度**必须**跟 `show-search` 门控（R7-C1）：搜索页（`show-search: false`）
+        // 宽度**必须**跟 `show-search` 门控：搜索页（`show-search: false`）
         // 把胶囊框藏起来时宽度为 0，不占标签区宽度（否则展开态 240px 会凭空
         // 吃掉标签区，真机 800×600 曾从 587 掉到 383）。
         search-control := Rectangle {
@@ -431,7 +430,7 @@ export component Navbar inherits Rectangle {
 
             // 放大镜：矢量 Path 画（圆环 + 45° 手柄），2px 描边、圆头。
             //
-            // 以前是"圆角矩形当圆环 + 叠两个 `╲` 字形当手柄"：字形笔画按字体度量走，
+            // 不能用"圆角矩形当圆环 + 叠两个 `╲` 字形当手柄"：字形笔画按字体度量走，
             // 与圆环的描边对不齐、换字体就散架（看着就是不协调）。Path 用与播放器
             // 图标同一套画法，粗细与颜色都能精确控制。
             search-icon := Rectangle {
@@ -582,7 +581,7 @@ export component Navbar inherits Rectangle {
 
         // 设置：纯文字按钮，与库标签同款（font-14 / text-muted，悬停变白）。
         //
-        // 宽度**必须**跟 `show-settings` 门控（同 R7-C1 的搜索框）：藏起来时宽度
+        // 宽度**必须**跟 `show-settings` 门控（同搜索框）：藏起来时宽度
         // 为 0，设置页的标签区不会凭空少一段。
         settings-control := Rectangle {
             visible: root.show-settings;

@@ -209,9 +209,9 @@ component VolumeControl inherits Rectangle {
 
     // ---- 调试通道：一个控件、两种动作 → 两个目标 ----
     //
-    // 以前只登记一个 `player.volume`、矩形是整个控件：鼠标一移上来控件就展开，
+    // 只登记一个 `player.volume`、矩形是整个控件是错的：鼠标一移上来控件就展开，
     // 目标矩形跟着变宽、中心点落进滑杆区，坐标点击于是点到“设音量”而不是“静音”
-    // （体检报的“点喇叭音量 0.20→0.15→0.10”就是这类误点）。
+    // （真机报过的“点喇叭音量 0.20→0.15→0.10”就是这类误点）。
     // 现在拆成：`player.mute`（喇叭图标，矩形固定）+ `player.volume`（展开后的滑杆，
     // 收起时宽度 0，清单按“正面积”过滤掉——收起时那块区域本来不可点）。
     //
@@ -950,7 +950,7 @@ export component PlayerOverlay inherits Rectangle {
 
     // 错误态下 seek 没有意义（会话已经是 `Failed`，引擎不会再接受 seek）：
     // 进度条 / ±15s / 时间切换不再登记为可交互目标，否则它们就是“点得中、
-    // 点了没反应”的死控件（体检 R3-3）。正常态照旧全部登记。
+    // 点了没反应”的死控件。正常态照旧全部登记。
     pure function is-seek-target(id: string) -> bool {
         return id == "player.progress" || id == "player.seek-back"
             || id == "player.seek-forward" || id == "player.time";
@@ -972,7 +972,7 @@ export component PlayerOverlay inherits Rectangle {
     property <bool> controls-visible: root.data.controls-visible;
     // ---- 控制层显隐：opacity 过渡 ----
     //
-    // 直接用 `visible` 切控制层会把淡出掐断，所以改成"保持结构、opacity 过渡"：
+    // 直接用 `visible` 切控制层会把淡出掐断，所以用"保持结构、opacity 过渡"：
     // 淡出期间 `visible: controls-fade > 0.01` 仍为真（能看到渐变），
     // 归零后元素不再参与命中测试，透明层不会吃掉点击。
     property <float> controls-fade: root.controls-visible ? 1 : 0;
@@ -1173,7 +1173,7 @@ export component PlayerOverlay inherits Rectangle {
     // ---- 错误卡 ----
     if root.data.has-error : Rectangle {
         // 调试通道：重试按钮只在错误卡里存在，自己登记。错误消失时整棵子树销毁，
-        // 下一次 `refresh_targets` 整张替换清单，`player.retry` 随之消失（体检 R2-7）。
+        // 下一次 `refresh_targets` 整张替换清单，`player.retry` 随之消失。
         property <int> target-gen: TargetBus.gen;
         changed target-gen => {
             if (root.visible) {
@@ -1411,7 +1411,7 @@ export component PlayerOverlay inherits Rectangle {
             // 第三行：传输控件（官方底栏的分组）。
             //
             // 左组：播放/暂停、音量、-15s、+15s；右组：字幕、音轨、倍速、全屏；
-            // **剩余时间**在最右（官方 `.time-remaining`；数据层默认已改成剩余）。
+            // **剩余时间**在最右（官方 `.time-remaining`；数据层默认给的就是剩余）。
             // 组间只放**一个** `horizontal-stretch: 1`——弹性间距在组与组之间，不在组内
             // （旧实现把时间文本和弹性间距混在组内，才出现"中间一个大空档"）。
             HorizontalLayout {
