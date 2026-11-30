@@ -305,6 +305,8 @@ printf '{"cmd":"capture","seconds":5,"path":"/tmp/player.png"}\n'        | socat
   上报仍由 `player.back` / Esc / `quit` 触发，`capture` 自己不上报任何进度。
 - `metrics` / `capture` / `screenshot` 共用同一个回读槽：**同一时刻只允许一条取帧请求**，
   撞上时回 `{"ok":false,"error":"…正在取帧…"}`。
+- 等帧期间发 `quit`（或直接关窗口）：正在等的这条请求立刻回
+  `{"ok":false,"error":"界面已关闭"}`，不用等命令超时。
 - 用 `socat` 一发一收时记得加 `-t`：`socat` 默认在标准输入 EOF 后只等 0.5s 就退出，
   `capture` 的回包要等好几秒，否则连接先断了：
   `printf '{"cmd":"capture","seconds":5}\n' | socat -t 60 - UNIX-CONNECT:/tmp/nova.sock`。
@@ -397,7 +399,10 @@ printf '{"cmd":"refresh","scope":"home"}\n' | socat - UNIX-CONNECT:/tmp/nova.soc
 - `scope:"home"`：只刷媒体库列表 + 服务端「继续观看」顺序（改首页 / 排续播时用，不翻库）。
   `scope:"full"`（缺省）：整库分页同步 + 清理 + 续播顺序，与界面后台刷新同一条路径
   （大库可能几十秒到几分钟，回包超时是 600s）。
-- 同一时刻只允许一次；重复请求回 `{"ok":false,"error":"已经有一次刷新在进行…"}`。
+- 同一时刻只允许一次；重复请求（**包括自动刷新正在跑**的时候）回
+  `{"ok":false,"error":"已经有一次刷新在进行（自动刷新或另一条 refresh）…"}`。
+  这个“在飞”标志只能被刷新自己的完成回包清掉：`metrics` / `info remote` 之类
+  别的异步回包不会把它清零，否则两条刷新会互相覆盖缓存。
 - 离线 / 未连接时不会偷偷联网：`report.connected:false`、`synced:[]`。要像横幅上的
   「重试」一样在 `RefreshFailed` 状态下**强制**发一次请求，加 `"force":true`
   （`{"cmd":"refresh","scope":"full","force":true}`）。
@@ -474,7 +479,7 @@ socket 文件本身也会 `chmod 0600`（`serve` 在 `bind` 之后立刻收紧�
 | `view` / `targets` / `sweep` / `dead` / `metrics` / `servers` / `libraries` / `items` / `info` / `timings` | 开放（只读） |
 | `play` / `capture` / `refresh` / `server` | 开放（与界面上的播放 / 刷新 / 选择服务器同类；`capture` 只多一次回读） |
 | `screenshot` / `resize` / `route` / `open` / `tab` / `search` / `click` / `hover` / `scroll` / `key` / `type` / `wait` | 开放（驱动界面，与以前一致） |
-| `offline` / `scrape` | **关闭**：`{"ok":false,"error":"release 不支持"}`（会伪造连接 / 刮削状态） |
+| `offline` / `scrape` | **关闭**：在**解析阶段**就回 `{"ok":false,"error":"offline 只在调试构建里开放（发布构建里的命令表不含它）"}`（会伪造连接 / 刮削状态；不拖到执行时才报） |
 | `log` | 开放（只改本进程日志过滤） |
 
 ### 1.1.9 `--print-view` / `--snapshot` 的替代

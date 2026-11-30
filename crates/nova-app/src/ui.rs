@@ -89,6 +89,14 @@ thread_local! {
 enum UiMessage {
     /// 一次刷新完成，带上重建后的视图。
     Refreshed(Box<Refreshed>),
+    /// 一次刷新流程真正结束了（成功 / 失败 / 构建视图失败都发）。
+    ///
+    /// 只用来清"刷新在飞"的两个标志：`Refreshed` 只在成功路径上发，失败路径也要
+    /// 有完成信号，否则调试通道的 `refresh` 会永远报「已有刷新在进行」。
+    RefreshFinished {
+        /// 这次刷新是调试通道发起的（要一并清掉 `debug_refresh_pending`）。
+        debug: bool,
+    },
     /// 详情页数据（按需从服务端取回后重建）。
     Detail {
         /// 发起这次详情请求时的代次（见 [`accept_detail`]）。
@@ -379,7 +387,16 @@ pub(crate) struct Shell {
     search_started: RefCell<Option<std::time::Instant>>,
     detail_started: RefCell<Option<std::time::Instant>>,
     /// 调试通道 `refresh` 是否在飞（同一时刻只允许一条，回包是异步的）。
+    ///
+    /// **只能由这次刷新自己的完成回包清掉**（`UiMessage::RefreshFinished`）：以前
+    /// 任何一条异步调试回包（`metrics` / `capture` / `info remote`）都会把它清零，
+    /// 于是刷新还在写库时又能再发一条，两条刷新互相覆盖缓存。
     debug_refresh_pending: RefCell<bool>,
+    /// 是否已有一次刷新（自动或调试通道发起的）在飞。
+    ///
+    /// 自动刷新在跑时调试通道的 `refresh` 直接回「已有刷新在进行」而不是排队：
+    /// 排队会让命令线程干等一次整库同步（几十秒），而用户看到的结果也没区别。
+    refresh_in_flight: Cell<bool>,
     /// 本轮 `App::play` 有没有真的回调到 [`Shell::play`]。
     ///
     /// `debug_play` 用它判断"是不是测试装配（没注册回调）"，避免失败路径被起播两次：
@@ -552,6 +569,7 @@ pub fn run_window(
         search_started: RefCell::new(None),
         detail_started: RefCell::new(None),
         debug_refresh_pending: RefCell::new(false),
+        refresh_in_flight: Cell::new(false),
         play_requested: Cell::new(false),
         search_generation: Arc::new(AtomicU64::new(0)),
         search_debounce: RefCell::new(None),
@@ -677,6 +695,8 @@ pub fn run_window(
     drop(debug_timer);
     // 窗口关掉之前先把会话收尾（进度落盘），再摘掉 thread-local 的 Shell。
     if let Some(shell) = SHELL.with(|slot| slot.borrow().clone()) {
+        // 窗口被直接关掉（不是 `quit` 命令）时同样要回掉还在等帧的请求。
+        shell.fail_pending_frame_requests();
         shell.stop_playback();
         // 退出时取消仍在防抖窗口里的搜索，别把任务留给 runtime 收尾。
         shell.abort_search_debounce();
@@ -807,6 +827,20 @@ impl Shell {
             began: std::time::Instant::now(),
         });
         Ok(())
+    }
+
+    /// 退出前把还在等帧的请求立刻回掉。
+    ///
+    /// `capture` / `metrics` 的回包是异步的（命令线程在等），窗口一关就再也等不到
+    /// 帧了：与其让它等到超时，不如立刻给一条明确的「界面已关闭」。
+    fn fail_pending_frame_requests(&self) {
+        let Some(request) = self.pending_frame.borrow_mut().take() else {
+            return;
+        };
+        let _ = request.reply.send(serde_json::json!({
+            "ok": false,
+            "error": "界面已关闭",
+        }));
     }
 
     /// 事件循环每一拍推进一次取帧请求（回包是异步的，命令线程在等）。
@@ -2071,6 +2105,9 @@ impl Shell {
             Cmd::Sweep => shell.sweep(false),
             Cmd::Dead => shell.sweep(true),
             Cmd::Quit => {
+                // 还在等帧的 `capture` / `metrics` 立刻回包：命令线程在等，进程
+                // 退出之后它只能等到超时（脚本会以为“命令失败”而不是“界面关了”）。
+                shell.fail_pending_frame_requests();
                 let _ = shell.app.ui().hide();
                 let _ = slint::quit_event_loop();
                 serde_json::json!({ "ok": true, "quit": true })
@@ -2257,6 +2294,7 @@ impl Shell {
             search_started: RefCell::new(None),
             detail_started: RefCell::new(None),
             debug_refresh_pending: RefCell::new(false),
+            refresh_in_flight: Cell::new(false),
             play_requested: Cell::new(false),
             search_generation: Arc::new(AtomicU64::new(0)),
             search_debounce: RefCell::new(None),
@@ -2450,10 +2488,10 @@ impl Shell {
         force: bool,
         reply: std::sync::mpsc::Sender<serde_json::Value>,
     ) {
-        if *self.debug_refresh_pending.borrow() {
+        if *self.debug_refresh_pending.borrow() || self.refresh_in_flight.get() {
             let _ = reply.send(serde_json::json!({
                 "ok": false,
-                "error": "已经有一次刷新在进行：等它回包，或先用 timings / view 看结果",
+                "error": "已经有一次刷新在进行（自动刷新或另一条 refresh）：等它完成，                          或先用 timings / view 看结果",
             }));
             return;
         }
@@ -2495,6 +2533,9 @@ impl Shell {
         let started = std::time::Instant::now();
         // 这次刷新的服务器代次：落地时（`apply_refresh`）比对，切换过就整份丢弃。
         let server_snapshot = self.local.server_snapshot();
+        // 刷新在飞：调试通道的 `refresh` 据此直接拒绝（不排队干等整库同步）。
+        self.refresh_in_flight.set(true);
+        let was_debug = debug_reply.is_some();
         self.runtime.spawn(async move {
             let report = if force {
                 refresh::refresh_forced(Arc::clone(&local), status).await
@@ -2579,6 +2620,9 @@ impl Shell {
                     }
                 }
             }
+            // 刷新这一次结束了：清掉 in-flight（以及调试通道的 pending）。放在最后、
+            // 所有成功 / 失败分支都经过，`debug_refresh_pending` 就不会卡死。
+            channel.post(UiMessage::RefreshFinished { debug: was_debug });
         });
     }
 
@@ -5052,6 +5096,12 @@ fn apply_message(message: UiMessage) {
     };
     match message {
         UiMessage::Refreshed(payload) => shell.apply_refresh(*payload),
+        UiMessage::RefreshFinished { debug } => {
+            shell.refresh_in_flight.set(false);
+            if debug {
+                *shell.debug_refresh_pending.borrow_mut() = false;
+            }
+        }
         UiMessage::Detail {
             generation,
             view,
@@ -5070,8 +5120,9 @@ fn apply_message(message: UiMessage) {
         UiMessage::AddServer(outcome) => shell.apply_add_server(*outcome),
         UiMessage::Status(status) => shell.apply_status(status),
         UiMessage::PlaybackSettled => shell.apply_playback_settled(),
+        // 只回包，**不动** `debug_refresh_pending`：以前任何一条异步回包都会把它
+        // 清零，于是一条 `metrics` 回包就能让第二条 `refresh` 在第一次还没写完时开跑。
         UiMessage::DebugReply(value, reply) => {
-            *shell.debug_refresh_pending.borrow_mut() = false;
             let _ = reply.send(*value);
         }
         UiMessage::Scrape {
@@ -11036,6 +11087,107 @@ mod tests {
                 "metrics 回包泄漏了 `{marker}`：{clean}"
             );
         }
+    }
+
+    /// 复审 🟡（刷新并发）：`debug_refresh_pending` 只能被刷新**自己的**完成回包清掉。
+    ///
+    /// 修复前 `UiMessage::DebugReply` 的处理把标志无条件清零：一条 `metrics` /
+    /// `info remote` 的回包就能让第二条 `refresh` 在第一次还没写完时开跑。
+    #[test]
+    fn an_unrelated_debug_reply_does_not_clear_the_refresh_pending_flag() {
+        init_test_backend();
+        let dir = tempfile::tempdir().expect("临时目录");
+        let (shell, _local) = debug_shell(&dir);
+        super::SHELL.with(|slot| *slot.borrow_mut() = Some(Rc::clone(&shell)));
+        *shell.debug_refresh_pending.borrow_mut() = true;
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        super::enqueue(
+            &shell.channel.queue,
+            super::UiMessage::DebugReply(
+                Box::new(serde_json::json!({ "ok": true, "cmd": "metrics" })),
+                tx,
+            ),
+        );
+        super::channel_drain(&shell.channel);
+        assert_eq!(
+            rx.try_recv().expect("回包要送到"),
+            serde_json::json!({ "ok": true, "cmd": "metrics" })
+        );
+        assert!(
+            *shell.debug_refresh_pending.borrow(),
+            "别的命令的回包不能清掉刷新的 pending 标志"
+        );
+
+        // 刷新自己的完成信号才清（并且两个标志一起清）。
+        shell.refresh_in_flight.set(true);
+        super::enqueue(
+            &shell.channel.queue,
+            super::UiMessage::RefreshFinished { debug: true },
+        );
+        super::channel_drain(&shell.channel);
+        assert!(
+            !*shell.debug_refresh_pending.borrow(),
+            "刷新结束要清 pending"
+        );
+        assert!(!shell.refresh_in_flight.get(), "刷新结束要清 in-flight");
+    }
+
+    /// 复审 🟡（刷新并发）：自动刷新在跑时，调试通道的 `refresh` 直接拒绝（不排队）。
+    #[test]
+    fn debug_refresh_is_refused_while_another_refresh_is_running() {
+        init_test_backend();
+        let dir = tempfile::tempdir().expect("临时目录");
+        let (shell, _local) = debug_shell(&dir);
+        shell.refresh_in_flight.set(true);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let immediate = shell.debug_execute_replying(
+            crate::debug::Command::Refresh {
+                scope: crate::debug::RefreshScope::Home,
+                force: false,
+            },
+            Some(tx),
+        );
+        assert!(immediate.is_none(), "异步命令：{immediate:?}");
+        let reply = rx
+            .recv_timeout(std::time::Duration::from_millis(500))
+            .expect("必须立刻回包（不能排到一次整库同步之后）");
+        assert_eq!(reply["ok"], serde_json::json!(false), "{reply}");
+        assert!(
+            reply["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("刷新")),
+            "{reply}"
+        );
+    }
+
+    /// 复审 🟡：等帧期间 quit，对正在等的请求立刻回「界面已关闭」。
+    #[test]
+    fn quit_answers_a_pending_capture_immediately() {
+        init_test_backend();
+        let dir = tempfile::tempdir().expect("临时目录");
+        let (shell, _local) = debug_shell(&dir);
+        shell.install_player_for_test();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let immediate = shell.debug_execute_replying(
+            crate::debug::Command::Capture {
+                seconds: 3.0,
+                path: None,
+                max_first_frame: None,
+            },
+            Some(tx),
+        );
+        assert!(immediate.is_none(), "capture 要等帧：{immediate:?}");
+        assert!(shell.pending_frame.borrow().is_some(), "请求已挂起");
+
+        let quit = shell.debug_execute(crate::debug::Command::Quit);
+        assert_eq!(quit["quit"], serde_json::json!(true), "{quit}");
+        let reply = rx
+            .recv_timeout(std::time::Duration::from_millis(500))
+            .expect("quit 必须立刻回掉等帧的请求，不能等到命令超时");
+        assert_eq!(reply["ok"], serde_json::json!(false), "{reply}");
+        assert_eq!(reply["error"], serde_json::json!("界面已关闭"), "{reply}");
+        assert!(shell.pending_frame.borrow().is_none(), "请求要出队");
     }
 
     /// `offline` 只在内存里换状态，关掉后恢复原状态；`log` 在没有 reload 订阅器时

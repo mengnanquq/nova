@@ -385,6 +385,21 @@ impl Command {
     }
 }
 
+/// 发布构建里不开放的命令（`offline` / `scrape`）在**解析阶段**就拒绝。
+///
+/// 这些命令会伪造产品状态（强制离线、强制开刮削），只能在调试构建里用。放在这里
+/// 拒绝而不是等到 UI 线程执行：`Command::parse` 是 socket 线程唯一的入口，脚本拿到
+/// 的是"这条命令不存在"，而不是"发了但没生效"。
+fn debug_only(command: &str) -> Result<(), String> {
+    if cfg!(debug_assertions) {
+        Ok(())
+    } else {
+        Err(format!(
+            "{command} 只在调试构建里开放（发布构建里的命令表不含它）"
+        ))
+    }
+}
+
 impl Command {
     fn parse(line: &str) -> Result<Self, String> {
         let value: serde_json::Value =
@@ -437,12 +452,17 @@ impl Command {
                     height: height.max(240.0) as u32,
                 })
             }
-            "scrape" => Ok(Self::Scrape {
-                enable: value
-                    .get("enable")
-                    .and_then(|enable| enable.as_bool())
-                    .ok_or_else(|| "scrape 需要 enable（true / false）".to_owned())?,
-            }),
+            "scrape" => {
+                // 发布构建里命令表不含它：在**解析阶段**就拒绝，别等执行到 UI 线程
+                // 才回一句"release 不支持"（脚本那时已经以为自己发了合法命令）。
+                debug_only("scrape")?;
+                Ok(Self::Scrape {
+                    enable: value
+                        .get("enable")
+                        .and_then(|enable| enable.as_bool())
+                        .ok_or_else(|| "scrape 需要 enable（true / false）".to_owned())?,
+                })
+            }
             "screenshot" => Ok(Self::Screenshot {
                 path: PathBuf::from(text("path").ok_or_else(|| "screenshot 需要 path".to_owned())?),
             }),
@@ -581,12 +601,15 @@ impl Command {
                     .unwrap_or(false);
                 Ok(Self::Refresh { scope, force })
             }
-            "offline" => Ok(Self::Offline {
-                enable: value
-                    .get("enable")
-                    .and_then(|enable| enable.as_bool())
-                    .ok_or_else(|| "offline 需要 enable（true / false）".to_owned())?,
-            }),
+            "offline" => {
+                debug_only("offline")?;
+                Ok(Self::Offline {
+                    enable: value
+                        .get("enable")
+                        .and_then(|enable| enable.as_bool())
+                        .ok_or_else(|| "offline 需要 enable（true / false）".to_owned())?,
+                })
+            }
             "log" => {
                 let level = text("level").ok_or_else(|| "log 需要 level".to_owned())?;
                 if !matches!(
@@ -1337,6 +1360,36 @@ mod tests {
                 "https://h/library/parts/9f86d081884c7d659a2feaa0c55ad015/f.mkv?static=true"
             ),
             "https://h/library/parts/<已脱敏>/f.mkv?<已脱敏>"
+        );
+    }
+
+    /// 复审 🟡：发布构建里 `offline` / `scrape` 在**解析阶段**就被拒（命令表里没有）
+    /// ——不是等执行到 UI 线程才回「release 不支持」。
+    ///
+    /// 只在 release 下跑：`cargo test --release -p nova-app debug::`
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn release_build_rejects_debug_only_commands_at_parse_time() {
+        for line in [
+            r#"{"cmd":"offline","enable":true}"#,
+            r#"{"cmd":"scrape","enable":true}"#,
+        ] {
+            let error = Command::parse(line).expect_err("{line} 在发布构建里必须被拒绝");
+            assert!(error.contains("只在调试构建里开放"), "{error}");
+        }
+    }
+
+    /// 调试构建里这两条命令照常能解析（否则上面那条 release 用例会"空过"）。
+    #[cfg(debug_assertions)]
+    #[test]
+    fn debug_build_accepts_debug_only_commands() {
+        assert_eq!(
+            Command::parse(r#"{"cmd":"offline","enable":true}"#),
+            Ok(Command::Offline { enable: true })
+        );
+        assert_eq!(
+            Command::parse(r#"{"cmd":"scrape","enable":true}"#),
+            Ok(Command::Scrape { enable: true })
         );
     }
 
