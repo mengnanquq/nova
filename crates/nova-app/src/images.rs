@@ -43,6 +43,10 @@
 //!   （[`ImageScope`]），滚动时补发新进入视口的键；还没开始下载就滚出视口的
 //!   请求会被丢弃（[`RequestState::cancel_if_unwanted`]），所以快速滚动不会在
 //!   队列里堆几千张图；已装载的图不会重复请求；
+//! - **兜底图会复核图源**：`begin_window` 去重时除了 `ImageKey`，还比对 spec 的
+//!   缓存键（合成 URL + tag）与海报层级——刷新后条目有了 `Primary`、或 `Thumb`
+//!   换了 tag，已经在屏上的兜底图会重新请求（`RequestState::marks`）；非兜底图
+//!   不查库，滚动时不会有额外开销；
 //! - **离开页面就释放可见窗口**（[`ImageService::release_scope`]）：`visible` 里的
 //!   集合与"已请求"标记一起解除，这些键不再被 `ImageStore::trim` 当成保护对象，
 //!   重新进入页面时按磁盘缓存重新装载（命中成本很低）；
@@ -562,6 +566,41 @@ struct RequestState {
     ///
     /// 只存内存：重启与 [`ImageService::clear_failures`]（会话恢复在线）时清掉。
     retries: HashMap<ImageKey, Retry>,
+    /// 每个键**上一次请求**用的图源指纹（合成 URL + tag 的缓存键，加海报层级）。
+    ///
+    /// 刷新后条目的图源可能变了（之前没有 `Primary`、现在有了；或 `Thumb` 换了
+    /// tag），而兜底图已经在屏幕上：`begin_window` 拿这份记录和“现在的 spec”比。
+    /// 不变就不重发，变了才重新请求（见 `RequestState::source_changed`）。
+    marks: HashMap<ImageKey, SpecMark>,
+}
+
+/// 一个图片请求的图源指纹。
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SpecMark {
+    /// 合成 URL + 版本 tag 算出的缓存键（换图 / 换层级都会变）。
+    cache_key: String,
+    /// `Poster` 槽位的图源层级；非海报键为 `None`。
+    poster: Option<PosterSource>,
+}
+
+impl SpecMark {
+    fn of(spec: &ImageSpec) -> Self {
+        Self {
+            cache_key: cache_key(&spec.url, spec.tag.as_deref()),
+            poster: spec.poster,
+        }
+    }
+
+    /// 是不是兜底图（从别处借来的图，刷新后容易变）。
+    ///
+    /// 真海报 / 背景图 / 集缩略图的图源不会因为“兜底”而变化，逐帧去查库只会
+    /// 白花一次 SQLite 读，所以只复核兜底图。
+    fn is_fallback(&self) -> bool {
+        matches!(
+            self.poster,
+            Some(PosterSource::Thumb | PosterSource::Backdrop)
+        )
+    }
 }
 
 /// 一个键的可重试失败记录。
@@ -577,6 +616,19 @@ struct Retry {
 fn retry_delay(failures: u32) -> Duration {
     let index = usize::try_from(failures.saturating_sub(1)).unwrap_or(usize::MAX);
     RETRY_BACKOFF[index.min(RETRY_BACKOFF.len() - 1)]
+}
+
+/// 测试用：不复核图源的 `begin_window`（大部分用例只关心去重 / 取消本身）。
+///
+/// 复核（刷新后兜底图换真海报）由
+/// `a_refreshed_primary_replaces_the_fallback_poster` 走真实请求链路验证。
+#[cfg(test)]
+fn begin_window_plain(
+    state: &mut RequestState,
+    scope: ImageScope,
+    keys: &[ImageKey],
+) -> Vec<ImageKey> {
+    state.begin_window(scope, keys, &mut |_| None)
 }
 
 impl RequestState {
@@ -611,8 +663,7 @@ impl RequestState {
             .filter(|key| !self.is_wanted(key))
             .collect();
         for key in &released {
-            self.started.remove(key);
-            self.prefetched.remove(key);
+            self.forget(key);
         }
         released
     }
@@ -635,11 +686,19 @@ impl RequestState {
 impl RequestState {
     /// 记录某个来源的可见窗口，返回其中**需要新发请求**的键（去重，保持顺序）。
     ///
-    /// 已经在途 / 已装载 / 已失败的键不会重复请求；同一次上报里的重复键只算
-    /// 一次（首页 hero 的背景图与海报是两张不同的图，这里的去重只是防御）。
+    /// 已经在途 / 已装载 / 已失败 / 在退避窗口里的键不会重复请求；同一次上报里的
+    /// 重复键只算一次（首页 hero 的背景图与海报是两张不同的图，这里的去重只是防御）。
     /// **只被预取排队的键会升级为可见窗口请求**：预取名额只有 1 个，可见键不能
     /// 排在预取队列后面（返回的 `fresh` 会交给可见窗口的 `load_window`）。
-    fn begin_window(&mut self, scope: ImageScope, keys: &[ImageKey]) -> Vec<ImageKey> {
+    ///
+    /// 已经装载过的兜底图会拿 `current` 复核一次图源（刷新后条目可能有了真海报），
+    /// 变了就清掉降级记忆并重新请求；其它键不会去查库（`current` 根本不被调用）。
+    fn begin_window(
+        &mut self,
+        scope: ImageScope,
+        keys: &[ImageKey],
+        current: &mut dyn FnMut(&ImageKey) -> Option<SpecMark>,
+    ) -> Vec<ImageKey> {
         let now = Instant::now();
         let mut wanted = HashSet::with_capacity(keys.len());
         let mut fresh = Vec::new();
@@ -653,6 +712,11 @@ impl RequestState {
             }
             if self.started.insert(key.clone()) {
                 fresh.push(key.clone());
+            } else if self.source_changed(key, current) {
+                // 兜底图已经在屏上，但条目图源变了（有了 `Primary` / 换了图）：
+                // 清掉“已降到哪一级”的记忆，重新从最优图源请求一张。
+                self.levels.remove(key);
+                fresh.push(key.clone());
             } else if self.prefetched.remove(key) {
                 // 之前只是预取排队（`started` 已置位）：升级为可见窗口请求，
                 // `started` 不用再插一次，但必须真的 spawn 一个可见任务。
@@ -661,6 +725,25 @@ impl RequestState {
         }
         self.visible.insert(scope, wanted);
         fresh
+    }
+
+    /// 已经装载过的兜底图，图源是不是变了（对比上次请求时的指纹）。
+    fn source_changed(
+        &self,
+        key: &ImageKey,
+        current: &mut dyn FnMut(&ImageKey) -> Option<SpecMark>,
+    ) -> bool {
+        let Some(mark) = self.marks.get(key) else {
+            return false;
+        };
+        if !mark.is_fallback() {
+            return false;
+        }
+        match current(key) {
+            Some(now) => now != *mark,
+            // 条目现在没有可用的图（或读不到）：不重发，等下次上报 / 刮削落地。
+            None => false,
+        }
     }
 
     /// 这个键是否还在某个来源的可见窗口里。
@@ -676,8 +759,7 @@ impl RequestState {
         if self.is_wanted(key) {
             return false;
         }
-        self.started.remove(key);
-        self.prefetched.remove(key);
+        self.forget(key);
         true
     }
 
@@ -685,6 +767,14 @@ impl RequestState {
     fn forget(&mut self, key: &ImageKey) {
         self.started.remove(key);
         self.prefetched.remove(key);
+        // 指纹跟着“已请求”走：重新请求时会重新记一份，留着旧的只会在下次去重时
+        // 拿过期图源做比较。
+        self.marks.remove(key);
+    }
+
+    /// 记下这次请求用的图源指纹（去重时拿它和“现在的 spec”比）。
+    fn remember_spec(&mut self, key: &ImageKey, spec: &ImageSpec) {
+        self.marks.insert(key.clone(), SpecMark::of(spec));
     }
 
     /// 这个键是否还在可重试失败的退避窗口里。
@@ -940,7 +1030,14 @@ impl ImageService {
     ) where
         F: Fn(ImageKey, DecodedImage) + Send + Sync + 'static,
     {
-        let fresh = self.state().begin_window(scope, keys);
+        let fresh = {
+            let mut state = self.state();
+            // 担负“这个兜底图还是不是现在的图源”的复核：只在有兜底图需要复核时才
+            // 真去查库（`source_changed` 先看指纹层级），普通海报不走这条路。
+            let mut current =
+                |key: &ImageKey| local.image_spec(key).map(|spec| SpecMark::of(&spec));
+            state.begin_window(scope, keys, &mut current)
+        };
         self.spawn(fresh, local, runtime, deliver, SpawnMode::Window);
     }
 
@@ -1042,6 +1139,8 @@ impl ImageService {
                             service.state().forget(&key);
                             return;
                         };
+                        // 记下这次的图源，供之后的去重复核（见 `begin_window`）。
+                        service.state().remember_spec(&key, &spec);
                         if let Some((key, decoded)) = service.load_window(&spec).await {
                             deliver(key, decoded);
                         }
@@ -1051,6 +1150,7 @@ impl ImageService {
                             service.state().forget(&key);
                             return;
                         };
+                        service.state().remember_spec(&key, &spec);
                         if let Some((key, decoded)) = service.load_prefetch(&spec, epoch).await {
                             deliver(key, decoded);
                         }
@@ -1121,7 +1221,7 @@ impl ImageService {
         scope: ImageScope,
         keys: &[ImageKey],
     ) -> Vec<ImageKey> {
-        self.state().begin_window(scope, keys)
+        begin_window_plain(&mut self.state(), scope, keys)
     }
 }
 
@@ -2399,16 +2499,16 @@ mod tests {
             ImageKey::poster("a"),
         ];
         assert_eq!(
-            state.begin_window(ImageScope::Library, &window),
+            begin_window_plain(&mut state, ImageScope::Library, &window),
             vec![ImageKey::poster("a"), ImageKey::poster("b")],
             "重复键只请求一次"
         );
         // 同一个窗口再报一次（滚动但窗口未变）：不再发请求。
-        assert!(state.begin_window(ImageScope::Library, &window).is_empty());
+        assert!(begin_window_plain(&mut state, ImageScope::Library, &window).is_empty());
         // 滚到新窗口：只发新进入视口的键。
         let next = [ImageKey::poster("b"), ImageKey::poster("c")];
         assert_eq!(
-            state.begin_window(ImageScope::Library, &next),
+            begin_window_plain(&mut state, ImageScope::Library, &next),
             vec![ImageKey::poster("c")]
         );
         assert!(state.started.contains(&ImageKey::poster("a")), "a 已请求过");
@@ -2420,12 +2520,12 @@ mod tests {
     fn scrolling_out_cancels_unstarted_requests() {
         let mut state = RequestState::default();
         let first = keys("p", 10);
-        let requested = state.begin_window(ImageScope::Library, &first);
+        let requested = begin_window_plain(&mut state, ImageScope::Library, &first);
         assert_eq!(requested.len(), 10);
 
         // 快速滚动：新窗口只剩 p07..p09。
         let second = keys("p", 10)[7..].to_vec();
-        assert!(state.begin_window(ImageScope::Library, &second).is_empty());
+        assert!(begin_window_plain(&mut state, ImageScope::Library, &second).is_empty());
 
         let mut cancelled = Vec::new();
         for (index, key) in first.iter().enumerate() {
@@ -2439,7 +2539,7 @@ mod tests {
             "只取消滚出视口的前 7 张"
         );
         // 取消后标记已解除：再滚回来会重新请求。
-        let again = state.begin_window(ImageScope::Library, &first);
+        let again = begin_window_plain(&mut state, ImageScope::Library, &first);
         assert_eq!(again.len(), 7, "取消过的前 7 张重新进入视口时要重新请求");
     }
 
@@ -2448,12 +2548,20 @@ mod tests {
     fn a_key_wanted_by_any_scope_is_not_cancelled() {
         let mut state = RequestState::default();
         let poster = ImageKey::poster("hero");
-        state.begin_window(ImageScope::HomeHero, std::slice::from_ref(&poster));
-        state.begin_window(ImageScope::Detail, std::slice::from_ref(&poster));
+        begin_window_plain(
+            &mut state,
+            ImageScope::HomeHero,
+            std::slice::from_ref(&poster),
+        );
+        begin_window_plain(
+            &mut state,
+            ImageScope::Detail,
+            std::slice::from_ref(&poster),
+        );
         // 详情页离开：首页 hero 仍然需要它。
-        state.begin_window(ImageScope::Detail, &[]);
+        begin_window_plain(&mut state, ImageScope::Detail, &[]);
         assert!(!state.cancel_if_unwanted(&poster), "还有来源需要它");
-        state.begin_window(ImageScope::HomeHero, &[]);
+        begin_window_plain(&mut state, ImageScope::HomeHero, &[]);
         assert!(state.cancel_if_unwanted(&poster), "最后一个来源也不要了");
     }
 
@@ -2463,7 +2571,7 @@ mod tests {
         let mut state = RequestState::default();
         let key = ImageKey::poster("bad");
         state.failed.insert(key.clone());
-        assert!(state.begin_window(ImageScope::Library, &[key]).is_empty());
+        assert!(begin_window_plain(&mut state, ImageScope::Library, &[key]).is_empty());
     }
 
     /// 失败记录按 `ImageKey`（条目 + kind）分开：同一集的海报失败了，缩略图照样请求，
@@ -2474,7 +2582,11 @@ mod tests {
         state.failed.insert(ImageKey::poster("ep"));
         let thumb = ImageKey::thumb("ep");
         assert_eq!(
-            state.begin_window(ImageScope::Library, std::slice::from_ref(&thumb)),
+            begin_window_plain(
+                &mut state,
+                ImageScope::Library,
+                std::slice::from_ref(&thumb)
+            ),
             vec![thumb]
         );
     }
@@ -2484,7 +2596,7 @@ mod tests {
     fn a_visible_window_is_never_truncated_to_the_old_120_cap() {
         let mut state = RequestState::default();
         let window = keys("w", 300);
-        let requested = state.begin_window(ImageScope::Library, &window);
+        let requested = begin_window_plain(&mut state, ImageScope::Library, &window);
         assert_eq!(requested.len(), 300, "可见窗口里的 300 张都要请求");
         assert_eq!(requested.last(), window.last());
     }
@@ -2501,10 +2613,14 @@ mod tests {
         let hero = ImageKey::backdrop("hero");
         let row = keys("p", 4);
         let library = keys("lib", 2);
-        state.begin_window(ImageScope::HomeHero, std::slice::from_ref(&hero));
-        state.begin_window(ImageScope::HomeRow(0), &row);
-        state.begin_window(ImageScope::HomeRow(1), &keys("q", 2));
-        state.begin_window(ImageScope::Library, &library);
+        begin_window_plain(
+            &mut state,
+            ImageScope::HomeHero,
+            std::slice::from_ref(&hero),
+        );
+        begin_window_plain(&mut state, ImageScope::HomeRow(0), &row);
+        begin_window_plain(&mut state, ImageScope::HomeRow(1), &keys("q", 2));
+        begin_window_plain(&mut state, ImageScope::Library, &library);
         assert!(state.is_wanted(&row[0]));
 
         state.release_home_rows();
@@ -2524,7 +2640,7 @@ mod tests {
         assert!(state.cancel_if_unwanted(&library[0]));
 
         // 重新进入页面：释放过的键会重新排进请求（磁盘缓存命中，不重复下载）。
-        let again = state.begin_window(ImageScope::HomeRow(0), &row);
+        let again = begin_window_plain(&mut state, ImageScope::HomeRow(0), &row);
         assert_eq!(again.len(), row.len(), "释放后重新进入页面要重新上报");
     }
 
@@ -2533,8 +2649,16 @@ mod tests {
     fn releasing_one_scope_keeps_keys_wanted_by_another() {
         let mut state = RequestState::default();
         let poster = ImageKey::poster("shared");
-        state.begin_window(ImageScope::Detail, std::slice::from_ref(&poster));
-        state.begin_window(ImageScope::HomeHero, std::slice::from_ref(&poster));
+        begin_window_plain(
+            &mut state,
+            ImageScope::Detail,
+            std::slice::from_ref(&poster),
+        );
+        begin_window_plain(
+            &mut state,
+            ImageScope::HomeHero,
+            std::slice::from_ref(&poster),
+        );
         state.release(ImageScope::Detail);
         assert!(state.is_wanted(&poster), "首页 hero 还要这张图");
         assert!(!state.cancel_if_unwanted(&poster));
@@ -2555,7 +2679,7 @@ mod tests {
         state.started.insert(key.clone());
         state.prefetched.insert(key.clone());
 
-        let fresh = state.begin_window(ImageScope::Library, std::slice::from_ref(&key));
+        let fresh = begin_window_plain(&mut state, ImageScope::Library, std::slice::from_ref(&key));
         assert_eq!(
             fresh,
             vec![key.clone()],
@@ -2566,8 +2690,7 @@ mod tests {
 
         // 已由可见窗口请求过的键再上报，不重复 spawn。
         assert!(
-            state
-                .begin_window(ImageScope::Library, std::slice::from_ref(&key))
+            begin_window_plain(&mut state, ImageScope::Library, std::slice::from_ref(&key))
                 .is_empty()
         );
     }
@@ -2608,6 +2731,94 @@ mod tests {
             credentials: crate::env::CredentialMode::Memory,
         };
         Arc::new(Local::open_with(&env, None).expect("打开状态目录"))
+    }
+
+    /// 测试库里的唯一服务器。
+    fn test_server_info() -> ServerInfo {
+        ServerInfo {
+            id: ServerId::new("srv-img"),
+            kind: ServerKind::Jellyfin,
+            name: "图片测试".to_owned(),
+            base_url: "http://127.0.0.1:8096".to_owned(),
+            version: None,
+            user_id: None,
+            auth: AuthState::Unauthorized,
+            metadata_language: Language::undetermined(),
+        }
+    }
+
+    /// 电影 `m1`：带 `poster` 时是真海报，否则只有父条目的背景图。
+    fn movie_item(poster: Option<&str>) -> MediaItem {
+        let mut item = item_with_images(
+            poster,
+            Some("http://host/Items/parent/Images/Backdrop?tag=btag"),
+        );
+        item.id = ItemId::new("m1");
+        item.kind = MediaKind::Movie;
+        item
+    }
+
+    /// 一个真实 `Local`，条目 `m1` 起初**只有背景图**（没有 `Primary` / `Thumb`）。
+    fn local_with_backdrop_only(dir: &std::path::Path) -> Arc<Local> {
+        {
+            let db = Database::open(dir.join("nova.db")).expect("建库");
+            db.upsert_server(&test_server_info(), 1).expect("写服务器");
+            db.upsert_items(&ServerId::new("srv-img"), &[movie_item(None)], 1)
+                .expect("写条目");
+        }
+        let env = crate::env::Env {
+            data_dir: dir.to_path_buf(),
+            credentials: crate::env::CredentialMode::Memory,
+        };
+        Arc::new(Local::open_with(&env, None).expect("打开状态目录"))
+    }
+
+    /// 刷新后条目有了 `Primary`：已经显示在屏上的兜底海报要换成真海报。
+    ///
+    /// 修复前 `begin_window` 只比 `ImageKey`：兜底图占着这个键，刷新落地后也不会
+    /// 重新请求，卡片会一直显示那张裁出来的 16:9 兜底图。
+    #[test]
+    fn a_refreshed_primary_replaces_the_fallback_poster() {
+        let runtime = runtime();
+        runtime.block_on(async {
+            let dir = tempfile::tempdir().expect("临时目录");
+            let local = local_with_backdrop_only(dir.path());
+            let fetcher = Arc::new(SegmentFetcher::new(&[]));
+            let service = Arc::new(ImageService::new(
+                Arc::clone(&local.image_cache),
+                fetcher.clone() as Arc<dyn Fetcher>,
+            ));
+            let handle = runtime.handle().clone();
+            let key = ImageKey::poster("m1");
+            let window = std::slice::from_ref(&key);
+
+            service.request_window(&local, ImageScope::Library, window, &handle, |_, _| {});
+            wait_for_calls(&fetcher, 1).await;
+            assert_eq!(
+                fetcher.calls(),
+                vec!["poster-backdrop".to_owned()],
+                "没有 Primary 时先显示兜底图"
+            );
+
+            // 刷新落地：同一个键，条目的图源变成了真的 `Primary`。
+            local
+                .db
+                .upsert_items(
+                    &ServerId::new("srv-img"),
+                    &[movie_item(Some("http://host/Items/m1/Images/Primary"))],
+                    2,
+                )
+                .expect("写条目");
+
+            // 再进入视口（滚动回来 / 重贴视图）：要请求 Primary，而不是继续用兜底图。
+            service.request_window(&local, ImageScope::Library, window, &handle, |_, _| {});
+            wait_for_calls(&fetcher, 2).await;
+            assert_eq!(
+                fetcher.calls(),
+                vec!["poster-backdrop".to_owned(), "poster".to_owned()],
+                "刷新后要重新请求 Primary"
+            );
+        });
     }
 
     /// 阻塞式假下载器：`p` 开头的条目（预取键）会一直等 `gate` 放行，可见键立即返回。
