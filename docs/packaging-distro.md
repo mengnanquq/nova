@@ -63,7 +63,7 @@ Nova 在 `crates/nova-playback-mpv/src/options.rs` 里默认设置 `tone-mapping
 同一脚本里 `--totally-bogus-option` 与 `--dither-depth=banana` 都会立刻报错退出
 （说明 mpv 的选项解析确实是严格校验的）。也就是说 0.37 这条下限来自既定支持矩阵
 （只在 0.37+ 上验证过播放行为），**不是**被实测证伪的选项兼容性问题。Debian 12 不在
-支持矩阵里：发布前没有在 mpv 0.35 上跑过播放验收，它的用户请用 AppImage。
+支持矩阵里：发布前没有在 mpv 0.35 上跑过播放验收，目前也没有可用的替代（AppImage 需要 glibc ≥ 2.43，Debian 12 是 2.36）。
 
 ## 选型理由
 
