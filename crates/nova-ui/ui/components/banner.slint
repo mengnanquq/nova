@@ -8,6 +8,7 @@
 
 import { Theme } from "../theme.slint";
 import { TargetBus } from "../models.slint";
+import { FocusRing } from "../focus_ring.slint";
 
 export component Banner inherits Rectangle {
     // 语义级别：0 info / 1 warning / 2 danger。
@@ -15,7 +16,15 @@ export component Banner inherits Rectangle {
     in property <string> text: "";
     // 空字符串表示没有动作按钮。
     in property <string> action-label: "";
+    // 键盘焦点是否落在动作按钮上（横幅层的唯一槽位，见 `pages/app.rs` 的
+    // `FocusLayer::Banner`）。
+    in property <bool> action-focused: false;
     callback action();
+
+    // 几何探针（`tests/banner_layout.rs`）：文案实际分到的宽度与**不省略**所需宽度。
+    // 两者相等（preferred ≤ width）表示整句话画得下，没有被 elide。
+    out property <length> probe-text-width: banner-message.width;
+    out property <length> probe-text-preferred-width: banner-message.preferred-width;
 
     height: Theme.banner-height;
     background: root.level == 2 ? Theme.danger
@@ -38,7 +47,7 @@ export component Banner inherits Rectangle {
         spacing: Theme.space-3;
         cross-axis-alignment: center;
 
-        Text {
+        banner-message := Text {
             text: root.text;
             // warning / danger 用深色文字保证对比度（橙 / 红底）；info 是面板底，正常文字色。
             color: root.level == 0 ? Theme.text : Theme.btn-primary-fg;
@@ -75,6 +84,17 @@ export component Banner inherits Rectangle {
                 clicked => {
                     root.action();
                 }
+            }
+
+            // 键盘焦点环：只有方向键走到这一层才亮（与顶栏 / hero 同一个
+            // `nav-active` 门控，见 `app.slint` 的 `banner-focus`）。
+            FocusRing {
+                x: -Theme.focus-offset;
+                y: -Theme.focus-offset;
+                width: parent.width + Theme.focus-offset * 2;
+                height: parent.height + Theme.focus-offset * 2;
+                ring-radius: Theme.radius-badge + Theme.focus-offset;
+                active: root.action-focused;
             }
 
             // 调试通道：横幅动作按钮只在 `action-label` 非空时实例化，

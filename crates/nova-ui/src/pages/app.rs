@@ -63,9 +63,11 @@ impl Page {
 
 /// 键盘焦点层（体检 R2-2b）。
 ///
-/// 内容层的扁平焦点（`FocusState`）不变，上面叠两层“chrome”：
+/// 内容层的扁平焦点（`FocusState`）不变，上面叠三层“chrome”：
 ///
 /// ```text
+///   横幅（Banner）   `banner.action`（「重试」/「换地址」/「重新登录」），
+///      ↑↓          Enter 触发——与鼠标点击同一条回调
 ///   顶栏（Navbar）  ← / → 在 标签 0..N → 搜索按钮 之间移动，Enter 激活，↓ 回下一层
 ///      ↑↓
 ///   hero（Hero）    首页 billboard 的「▶ 播放」/「更多信息」，← / → 切换，Enter 激活
@@ -73,10 +75,13 @@ impl Page {
 ///   内容（Content） 卡片 / 网格（原来的扁平焦点）
 /// ```
 ///
-/// 两层之间的上下穿行只在**当前层的边界**发生：内容层只有第一行按 `↑` 才进上一
+/// 层间的上下穿行只在**当前层的边界**发生：内容层只有第一行按 `↑` 才进上一
 /// 层，其余情况仍然是原来的行间移动。`Esc` 在任何 chrome 层只回内容层，不返回
-/// 上一页（返回要再按一次）。鼠标点击**不会**进入这两层，所以焦点环不会因为
-/// 点一下就留在顶栏上。
+/// 上一页（返回要再按一次）。鼠标点击**不会**进入这几层，所以焦点环不会因为
+/// 点一下就留在顶栏 / 横幅上。
+///
+/// 详情页与播放页没有 chrome 层（页内已有 hero / 按钮行与自己的键位表，这两页
+/// 也不画顶栏），横幅在那两页仍只能鼠标点。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum FocusLayer {
     /// 内容层（卡片 / 网格）。
@@ -86,6 +91,15 @@ pub enum FocusLayer {
     Hero = 1,
     /// 顶栏（库标签 + 搜索按钮）。
     Navbar = 2,
+    /// 顶部横幅的动作按钮（`banner.action`）。
+    ///
+    /// 横幅画在导航栏**上方**（`app.slint` 里 y = 0，内容整体下移 48px），所以它是
+    /// chrome 链的最上层：顶栏再按 `↑` 才到它。顶栏是“选完就走”的高频层，横幅是
+    /// 低频的故障提示，插在内容与顶栏之间会让每次上移都多跨一层。
+    ///
+    /// 横幅没有动作按钮时（「正在重新连接…」）这一层没有槽位，进不去；停在里面的
+    /// 焦点由 [`App::set_banner`] 退回顶栏。
+    Banner = 3,
 }
 
 impl FocusLayer {
@@ -99,6 +113,7 @@ impl FocusLayer {
         match index {
             1 => Self::Hero,
             2 => Self::Navbar,
+            3 => Self::Banner,
             _ => Self::Content,
         }
     }
@@ -109,6 +124,7 @@ impl FocusLayer {
             Self::Content => "content",
             Self::Hero => "hero",
             Self::Navbar => "navbar",
+            Self::Banner => "banner",
         }
     }
 }
@@ -335,12 +351,15 @@ struct State {
     focus: FocusState,
     // 键盘焦点层与 chrome 层内的焦点下标（体检 R2-2b）。
     //
-    // `layer` 是**权限来源**：只有它为 `Hero` / `Navbar` 时，那两层的焦点环才画得出来
-    // （`.slint` 侧还会再 AND 一次 `nav-active`）。`nav_focus` 与 `hero_focus` 在
-    // 离开层时保留，下次回来还能落在上次的位置（顶栏则固定从当前标签开始）。
+    // `layer` 是**权限来源**：只有它为 `Hero` / `Navbar` / `Banner` 时，那几层的焦点环
+    // 才画得出来（`.slint` 侧还会再 AND 一次 `nav-active`）。`nav_focus` 与 `hero_focus`
+    // 在离开层时保留，下次回来还能落在上次的位置（顶栏则固定从当前标签开始；
+    // 横幅永远只有槽位 0）。
     layer: FocusLayer,
     nav_focus: usize,
     hero_focus: usize,
+    /// 横幅动作按钮的焦点槽（`FocusLayer::Banner` 时才有意义）。
+    banner_focus: usize,
     // 离开搜索网格时的焦点位置：`(查询词, 条目 id)`。
     //
     // 网格首行 ↑ 回页内输入框后再按 ↓，应该回到原来那张卡（与首页「保持列」一致），
@@ -393,6 +412,7 @@ impl Default for State {
             layer: FocusLayer::Content,
             nav_focus: 0,
             hero_focus: 0,
+            banner_focus: 0,
             search_return: None,
             home: HomeView::new(),
             library: LibraryView::default(),
@@ -1471,6 +1491,11 @@ impl App {
         self.state.borrow().nav_focus
     }
 
+    /// 横幅动作按钮的焦点槽（只在 [`FocusLayer::Banner`] 时有意义）。
+    pub fn banner_focus(&self) -> usize {
+        self.state.borrow().banner_focus
+    }
+
     /// 导航栈快照。
     pub fn navigator(&self) -> Navigator {
         self.state.borrow().nav.clone()
@@ -1950,9 +1975,19 @@ impl App {
     }
 
     /// 设置顶部横幅；`None` 隐藏。
+    ///
+    /// 横幅消失或换成没有动作按钮的文案（「正在重新连接…」）时，停在横幅层的
+    /// 焦点不能悬空：退回顶栏（有槽位时）或内容层。
     pub fn set_banner(&self, banner: Option<BannerData>) {
         self.state.borrow_mut().banner = banner.clone();
         banner::apply(&self.ui, banner.as_ref());
+        let stranded = {
+            let state = self.state.borrow();
+            state.layer == FocusLayer::Banner && banner_slots(&state) == 0
+        };
+        if stranded && !enter_navbar(&self.ui, &self.state, self.page()) {
+            leave_chrome_layer(&self.ui, &self.state);
+        }
     }
 
     /// 当前横幅快照。
@@ -3406,6 +3441,11 @@ fn set_hero_focus_index(ui: &AppWindow, state: &Rc<RefCell<State>>, index: usize
     ui.set_hero_focus(index as i32);
 }
 
+fn set_banner_focus_index(ui: &AppWindow, state: &Rc<RefCell<State>>, index: usize) {
+    state.borrow_mut().banner_focus = index;
+    ui.set_banner_focus(index as i32);
+}
+
 /// 回到内容层：焦点环娥灭，内容网格重新接管键盘放大指示。
 fn leave_chrome_layer(ui: &AppWindow, state: &Rc<RefCell<State>>) -> bool {
     if state.borrow().layer == FocusLayer::Content {
@@ -3418,6 +3458,41 @@ fn leave_chrome_layer(ui: &AppWindow, state: &Rc<RefCell<State>>) -> bool {
 fn enter_hero(ui: &AppWindow, state: &Rc<RefCell<State>>) -> bool {
     set_hero_focus_index(ui, state, 0);
     set_focus_layer(ui, state, FocusLayer::Hero);
+    true
+}
+
+/// 横幅动作按钮真实存在的槽位数：0 = 没有按钮（无横幅，或「正在重新连接…」，
+/// 或只剩一句提示）。
+fn banner_slots(state: &State) -> usize {
+    let has_action = state
+        .banner
+        .as_ref()
+        .and_then(|banner| banner.action_label.as_deref())
+        .is_some_and(|label| !label.is_empty());
+    usize::from(has_action)
+}
+
+/// 进入横幅层：槽位只有 0（横幅最多一个动作按钮）。
+fn enter_banner(ui: &AppWindow, state: &Rc<RefCell<State>>) -> bool {
+    if banner_slots(&state.borrow()) == 0 {
+        return false;
+    }
+    set_banner_focus_index(ui, state, 0);
+    set_focus_layer(ui, state, FocusLayer::Banner);
+    true
+}
+
+/// 横幅层 Enter：与鼠标点那块按钮同一条回调（`banner-action`）。
+///
+/// **先退层再回调**：动作会把横幅换掉（「重试」→ 「正在重新连接…」没有按钮），
+/// 焦点留在横幅层上就没有槽位可画了。
+fn activate_banner(ui: &AppWindow, state: &Rc<RefCell<State>>) -> bool {
+    if banner_slots(&state.borrow()) == 0 {
+        return false;
+    }
+    leave_chrome_layer(ui, state);
+    ui.invoke_focus_global();
+    ui.invoke_banner_action();
     true
 }
 
@@ -3584,6 +3659,11 @@ fn move_chrome_focus(
             }
             true
         }
+        FocusLayer::Banner => {
+            // 横幅最多一个动作按钮：← / → 没有可去的地方，但键已经被这一层吃掉
+            // （不能回落到内容层去移动背后的卡片）。
+            banner_slots(&state.borrow()) > 0
+        }
         FocusLayer::Content => false,
     }
 }
@@ -3667,14 +3747,22 @@ fn handle_chrome_key(
         KeyCommand::Left => move_chrome_focus(ui, state, page, layer, -1),
         KeyCommand::Right => move_chrome_focus(ui, state, page, layer, 1),
         KeyCommand::Up => match layer {
-            // 顶栏是最上一层；hero 再往上就是顶栏。
-            FocusLayer::Navbar => false,
+            // 横幅在顶栏之上（视觉上也在最上方）：横幅再往上没有东西。
+            FocusLayer::Banner => false,
+            // 顶栏再往上是横幅（横幅没有动作按钮时它确实是最高层）。
+            FocusLayer::Navbar => enter_banner(ui, state),
             FocusLayer::Hero => enter_navbar(ui, state, page),
             FocusLayer::Content => false,
         },
         KeyCommand::Down => {
-            // 首页从顶栏往下先回 hero（若 hero 真的可聚焦），其余直接回内容层。
-            if layer == FocusLayer::Navbar && page == Page::Home && hero_available(&state.borrow())
+            // 横幅往下先回顶栏（有槽位时）；顶栏再往下按页决定。
+            if layer == FocusLayer::Banner {
+                if enter_navbar(ui, state, page) {
+                    return true;
+                }
+            } else if layer == FocusLayer::Navbar
+                && page == Page::Home
+                && hero_available(&state.borrow())
             {
                 return enter_hero(ui, state);
             }
@@ -3686,6 +3774,7 @@ fn handle_chrome_key(
             left
         }
         KeyCommand::Accept => match layer {
+            FocusLayer::Banner => activate_banner(ui, state),
             FocusLayer::Hero => activate_hero(ui, state),
             FocusLayer::Navbar => activate_navbar(ui, state, page),
             FocusLayer::Content => false,

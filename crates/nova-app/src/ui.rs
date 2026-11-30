@@ -5001,8 +5001,8 @@ fn debug_view_json(shell: &Shell) -> serde_json::Value {
         "nav_active".to_owned(),
         serde_json::json!(ui.get_nav_active()),
     );
-    // 键盘焦点层（体检 R2-2b）：`content` / `hero` / `navbar`。纯键盘 / 遥控器能不能
-    // 到顶栏与 hero 按钮，就靠它 + `nav_focus` 在真机上验证；`nav_focus`：
+    // 键盘焦点层（体检 R2-2b）：`content` / `hero` / `navbar` / `banner`。纯键盘 / 遥控器能不能
+    // 到顶栏、hero 按钮与横幅动作，就靠它 + `nav_focus` / `banner_focus` 在真机上验证；`nav_focus`：
     // 0..标签数-1 = 库标签，标签数 = 搜索按钮，-1 = 不在顶栏。
     view.insert(
         "focus_layer".to_owned(),
@@ -5011,6 +5011,12 @@ fn debug_view_json(shell: &Shell) -> serde_json::Value {
     view.insert(
         "nav_focus".to_owned(),
         serde_json::json!(ui.get_nav_focus()),
+    );
+    // 横幅动作按钮的焦点槽（0 = 那个按钮，-1 = 不在横幅层）；只在
+    // `focus_layer == "banner"` 时非负。目标本身看 `targets` 里的 `banner.action`。
+    view.insert(
+        "banner_focus".to_owned(),
+        serde_json::json!(ui.get_banner_focus()),
     );
     // hero 按钮行的焦点（0 = 播放、1 = 更多信息）；只在 `focus_layer == "hero"` 时
     // 有意义。
@@ -11095,6 +11101,7 @@ mod tests {
             "nav_active",
             "focus_layer",
             "nav_focus",
+            "banner_focus",
             "hero_focus",
             "nav_tabs",
             "search_focused",

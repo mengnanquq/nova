@@ -62,7 +62,7 @@ export component AppWindow inherits Window {
     out property <length> zoom-rect-h: home-page.zoom-rect-h;
     out property <bool> row0-zoom-on: home-page.row0-zoom-on;
     out property <bool> row1-zoom-on: home-page.row1-zoom-on;
-    // 行箭头的真实可见性（体检 R8-C3：起点无左箭头 / 终点无右箭头）。
+    // 行箭头的真实可见性（起点无左箭头 / 终点无右箭头）。
     out property <bool> row0-arrow-left-on: home-page.row0-arrow-left-on;
     out property <bool> row0-arrow-right-on: home-page.row0-arrow-right-on;
     out property <bool> row1-arrow-left-on: home-page.row1-arrow-left-on;
@@ -162,12 +162,15 @@ export component AppWindow inherits Window {
     // 它只在指针悬停或真的按了方向键之后才放大。所以这里加一道"导航已激活"的门。
     // 换页时复位，回到"没有放大"的干净状态。
     in-out property <bool> nav-active: false;
-    // ---- 键盘焦点层（体检 R2-2b）----
+    // ---- 键盘焦点层 ----
     //
-    // 纯键盘 / 遥控器要能到达顶栏（库标签 / 搜索）与首页 hero 的两个按钮。
-    // 内容层的扁平焦点不变，上面叠两层"chrome"：
+    // 纯键盘 / 遥控器要能到达顶栏（库标签 / 搜索）、首页 hero 的两个按钮，以及
+    // 顶部横幅的动作按钮（「重试」/「换地址」/「重新登录」）。内容层的扁平焦点
+    // 不变，上面叠三层"chrome"：
     //
     // ```
+    //   横幅（3）  `banner.action`，Enter = 点那个按钮（同一条回调），↑ 无去处
+    //     ↑↓
     //   顶栏（2）  ← / → 在 标签 0..N → 搜索按钮 之间移动，Enter 激活，↓ 回下一层
     //     ↑↓
     //   hero（1）  首页 billboard 的「▶ 播放」/「更多信息」，← / → 切换，Enter 激活
@@ -175,11 +178,22 @@ export component AppWindow inherits Window {
     //   内容（0）  卡片 / 网格（原来的扁平焦点）
     // ```
     //
-    // 只有键盘导航能进入这两层（鼠标点击不会让 `focus-layer` 非 0），所以焦点环
+    // 横幅在顶栏**之上**：它画在导航栏上方（本节末尾的 `banner-bar`，y = 0，
+    // 内容整体下移 48px），所以 `↑` 的终点就是它。横幅没有动作按钮时（「正在
+    // 重新连接…」）这一层没有槽位，进不去；停在里面的焦点由 Rust 的
+    // `App::set_banner` 退回顶栏。
+    //
+    // 只有键盘导航能进入这几层（鼠标点击不会让 `focus-layer` 非 0），所以焦点环
     // 不会因为鼠标点击而留下来；Esc 在任何 chrome 层只回内容层，不返回上一页。
     in-out property <int> focus-layer: 0;
     // 顶栏焦点下标：`0..标签数-1` = 库标签，`标签数` = 搜索按钮，`-1` = 不在顶栏。
     in-out property <int> nav-focus: -1;
+    // 横幅动作按钮的焦点槽（`0` = 唯一那个按钮，`-1` = 不在横幅层）。
+    // 横幅的槽位数由 Rust 算（没有动作按钮时是 0，见 `banner_slots`）。
+    in-out property <int> banner-focus: -1;
+    // 横幅文案的几何探针（调试 / 测试）：实际宽与不省略所需宽。
+    out property <length> banner-probe-text-width: banner-bar.probe-text-width;
+    out property <length> banner-probe-text-preferred-width: banner-bar.probe-text-preferred-width;
     // 首页 hero 按钮行的焦点（0 = 播放、1 = 更多信息，-1 = 不在 hero 层）。
     in-out property <int> hero-focus: -1;
     changed page => {
@@ -187,7 +201,7 @@ export component AppWindow inherits Window {
         // 那一层（顶栏槽位），不能把键盘导航态清零。
         root.nav-active = root.restore-chrome-focus;
         root.restore-chrome-focus = false;
-        // 换页还要把键盘焦点还给全局 `keyboard` FocusScope（R2-1：`keyboard` 是页面
+        // 换页还要把键盘焦点还给全局 `keyboard` FocusScope（`keyboard` 是页面
         // 树的兄弟节点，`TextInput` 拿到焦点后按键不会再冒泡到它；输入框随换页隐藏
         // 时 Slint 直接把焦点丢掉，此后方向键 / Enter / Esc 都没有接收者）。
         //
@@ -209,7 +223,7 @@ export component AppWindow inherits Window {
     // 0 = 空闲，1 = 连接中（禁用重复提交）。
     in-out property <bool> add-server-open: false;
     // 关框（Esc / 取消 / 点上遮罩 / 上层直接关）之后，键盘焦点必须回到全局
-    // `keyboard`：地址输入框抢过焦点，不还回去同样会变成"按键没人收"（R2-1）。
+    // `keyboard`：地址输入框抢过焦点，不还回去同样会变成"按键没人收"。
     changed add-server-open => {
         if (!root.add-server-open) {
             root.focus-global();
@@ -280,7 +294,7 @@ export component AppWindow inherits Window {
     callback search-clear-input();
     // 搜索页错误态的“重试”。
     callback search-retry();
-    // 搜索页输入框 ↓ / ↑：焦点交给结果网格 / 顶栏（R7-D1，见 `search.slint`）。
+    // 搜索页输入框 ↓ / ↑：焦点交给结果网格 / 顶栏（见 `search.slint`）。
     callback search-grid-focus();
     callback search-navbar-focus();
     // 顶栏「设置」入口 / 设置页的刮削开关（业务判断在 Rust）。
@@ -369,8 +383,8 @@ export component AppWindow inherits Window {
             if (root.page == 3) {
                 // 控制层隐藏时的 ↑ / ↓：这一下**只**算“唤醒”，不改音量。
                 //
-                // 两个键同时是唤醒键和音量键，之前对所有键都先 `player-input()`，
-                // 结果每次想把控制层叫出来音量就被无声降 5%（体检 R2-5：0.95 → 0.35）。
+                // 两个键同时是唤醒键和音量键：如果所有键都先 `player-input()`，
+                // 每次想把控制层叫出来音量都会被无声降 5%（0.95 → 0.35）。
                 // `docs/debugging.md` 一直拿 `key Down` 当唤醒键用，唤醒不该附带音量副作用。
                 // ←/→ 的快进快退、Space 的暂停在隐藏时仍**直接生效**（常见播放器行为，不改）。
                 if ((event.text == Key.UpArrow || event.text == Key.DownArrow)
@@ -381,7 +395,7 @@ export component AppWindow inherits Window {
                 // 任何键都算一次输入：立刻显示控制层并重置 3 秒计时。
                 root.player-input();
                 // 字母键一律要求**没有按住 Ctrl**：Ctrl+F / Ctrl+N 是全局快捷键，
-                // 不能被播放页的 f / k / m / a / s 吞掉（体检 R5-3）。
+                // 不能被播放页的 f / k / m / a / s 吞掉。
                 if (!event.modifiers.control
                     && (event.text == Key.Space || event.text == "k" || event.text == "K")) {
                     root.player-key(1);
@@ -494,7 +508,9 @@ export component AppWindow inherits Window {
 
     // 横幅在最上方：出现时把页面整体下移 48px，不遮挡导航栏；隐藏时完全不占位。
     // 不用布局器，直接显式偏移，避免布局对隐藏元素的预留空间。
-    Banner {
+    // 键盘可达：横幅层（`focus-layer == 3`）时动作按钮画焦点环，Enter 走与
+    // 点击同一条 `banner-action`（见 `pages/app.rs` 的 `FocusLayer::Banner`）。
+    banner-bar := Banner {
         y: 0;
         width: root.width;
         height: root.banner-visible ? Theme.banner-height : 0px;
@@ -503,6 +519,7 @@ export component AppWindow inherits Window {
         level: root.banner-level;
         text: root.banner-text;
         action-label: root.banner-action-label;
+        action-focused: root.nav-active && root.focus-layer == 3 && root.banner-focus == 0;
         action => {
             root.focus-global();
             root.banner-action();
@@ -677,7 +694,7 @@ export component AppWindow inherits Window {
                     // 纠正 target，会把目标覆盖成剧集本体，落到错误卡）；走
                     // `play-episode`，归属校验与选集面板同一条路径。
                     // 电影 / 单集的 `play-target` 就是自身 id，仍走 `play-item`，
-                    // 保留 R7-D3 的路由纠正。
+                    // 由它做路由纠正（目标 id 与当前路由不一致时以目标为准）。
                     if (root.detail.play-target != "" && root.detail.play-target != root.detail.item-id) {
                         root.play-episode(root.detail.play-target);
                     } else {
@@ -910,8 +927,8 @@ export component AppWindow inherits Window {
     ///
     /// 全局按键只由 `keyboard`（`init` 里 `focus()`）处理，而它是页面树的兄弟
     /// 节点；`TextInput` 抢到焦点之后，同页点击别的控件 / 换页 / 关框都没有归还
-    /// 路径，焦点随隐藏的输入框被丢掉后方向键 / Enter / Esc 就永久无响应
-    /// （体检 R2-1）。所有"用户明确离开了输入"的入口都走这里，而不是逐条补
+    /// 路径，焦点随隐藏的输入框被丢掉后方向键 / Enter / Esc 就永久无响应。
+    /// 所有"用户明确离开了输入"的入口都走这里，而不是逐条补
     /// `clear-focus()`：换页（`changed page`）、关框（`changed add-server-open`）、
     /// 页面上的非输入动作（各回调）、输入框自己的 Esc / Enter。
     public function focus-global() {
@@ -955,7 +972,7 @@ export component AppWindow inherits Window {
         home-page.scroll-to-offset(y);
     }
 
-    /// 把首页滚到键盘焦点行 / 焦点卡（方向键移动后由 Rust 调用，R2-2）。
+    /// 把首页滚到键盘焦点行 / 焦点卡（方向键移动后由 Rust 调用）。
     ///
     /// `row` 是可视行号（0 = 继续观看、1 = 最近添加、2 + n = 库行），由 Rust 的
     /// `HomeView::focus_row_at` 给出——`.slint` 不做焦点数学，只按行号算几何。
@@ -968,7 +985,7 @@ export component AppWindow inherits Window {
         lib-page.scroll-to-index(index);
     }
 
-    /// 换库时把媒体库网格滚回顶部（R6-2）。同名库的刷新 / 详情返回不走这里。
+    /// 换库时把媒体库网格滚回顶部。同名库的刷新 / 详情返回不走这里。
     public function reset-library-scroll() {
         lib-page.reset-scroll();
     }
