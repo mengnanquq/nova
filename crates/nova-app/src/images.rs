@@ -31,8 +31,9 @@
 //! - 同时最多 [`MAX_CONCURRENT_DOWNLOADS`] 张图在下载（`tokio::sync::Semaphore`）；
 //! - 每个 `ImageKey` 只发起一次；**永久**失败（404、解码错、空体）记进 `failed`
 //!   集合，之后不再重试，避免“坏图 → 重试 → 依然坏”的死循环，界面保留首字母占位；
-//!   海报兜底例外：`poster-thumb` 永久失败会降到 `poster-backdrop`（同一界面键，
-//!   见 [`ImageSpec::fallback`]），两级都坏才算真失败；降级过的键记在
+//!   海报兜底例外：刮削海报（`nova-scrape://`）永久失败先降到服务端 `Thumb`、
+//!   再降到 `Backdrop`，`poster-thumb` 永久失败降到 `poster-backdrop`（同一界面键，
+//!   见 [`ImageSpec::fallback`]），全都坏才算真失败；降级过的键记在
 //!   [`RequestState::levels`] 里，之后不再回头重试已经坏掉的上级；
 //!   临时失败（没有会话 / 网络 / 超时 / 5xx / 429）不是坏图，但也不立刻重发：
 //!   同一个键按 [`RETRY_BACKOFF`]（30s → 2min → 10min 封顶）退避，窗口内进出视口
@@ -44,9 +45,9 @@
 //!   请求会被丢弃（[`RequestState::cancel_if_unwanted`]），所以快速滚动不会在
 //!   队列里堆几千张图；已装载的图不会重复请求；
 //! - **兜底图会复核图源**：`begin_window` 去重时除了 `ImageKey`，还比对 spec 的
-//!   缓存键（合成 URL + tag）与海报层级——刷新后条目有了 `Primary`、或 `Thumb`
-//!   换了 tag，已经在屏上的兜底图会重新请求（`RequestState::marks`）；非兜底图
-//!   不查库，滚动时不会有额外开销；
+//!   缓存键（合成 URL + tag）与海报层级——刷新后条目有了 `Primary`、`Thumb`
+//!   换了 tag、重新刮削换了海报地址，已经在屏上的兜底图 / 刮削海报会重新请求
+//!   （`RequestState::marks`）；服务端真海报不查库，滚动时不会有额外开销；
 //! - **离开页面就释放可见窗口**（[`ImageService::release_scope`]）：`visible` 里的
 //!   集合与"已请求"标记一起解除，这些键不再被 `ImageStore::trim` 当成保护对象，
 //!   重新进入页面时按磁盘缓存重新装载（命中成本很低）；
@@ -152,17 +153,47 @@ pub enum ImageOrigin {
 
 /// 海报槽位（`ImageKind::Poster`）的取图层级，从优到劣。
 ///
-/// 界面键始终是 `ImageKey::Poster`：层级只决定「去哪要这张图」。启动时按条目
-/// 现有的图**静态选定**一级（见 [`ImageSpec::poster`]），装载时只有 `Thumb` 一级
-/// 永久失败才会降到下一级 `Backdrop`（见 [`ImageSpec::fallback`]）。
+/// 界面键始终是同一个海报键（`Poster` 或 `ScrapedPoster`）：层级只决定「去哪要
+/// 这张图」。启动时按条目现有的图**静态选定**一级（见 [`ImageSpec::poster`] /
+/// `scrape::image_spec`），装载时**永久失败**才降到下一级
+/// （见 [`ImageSpec::fallback`] 与 [`ImageService::fill`]）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum PosterSource {
     /// 条目自己的 `Primary`（真竖版海报）。
     Primary,
+    /// 第三方刮削海报（`nova-scrape://`）：只有**服务端没有 `Primary`** 的条目
+    /// 才会走到这一级（见 `scrape::Overlay::poster_kind`）。
+    Scraped,
     /// 服务端 `Thumb` 端点（该条目的 16:9 图）。
     Thumb,
     /// 服务端 `Backdrop`（可能是父条目的）。
     Backdrop,
+}
+
+/// 海报槽位**实际会显示**哪一级图源：`primary` / `scraped` / `thumb` /
+/// `backdrop` / `none`（调试通道 `items` / `info` 的 `poster_source`）。
+///
+/// 与真正的取图顺序同口径（[`ImageSpec::poster`] 与 `scrape::image_spec`）：
+/// 服务端 `Primary` → 刮削海报（`scraped`，只有没 `Primary` 的条目才会用到）→
+/// 服务端 `Thumb` → 服务端 `Backdrop` → 首字母（`none`）。报的是**第一次请求**的
+/// 那一级；之后的降级只在下载永久失败时才发生（见 [`PosterSource`]）。
+///
+/// `scraped` = 刮削缓存里有没有这张海报（`scrape::Overlay::poster_url` 有值）。
+/// 刻意不在这里查库：调用方（调试通道）已经批量读过一遍 `Overlay`。
+pub fn visible_poster_source(item: &MediaItem, scraped: bool) -> &'static str {
+    let images = &item.images;
+    let present = |url: &Option<String>| url.as_deref().is_some_and(|url| !url.trim().is_empty());
+    if present(&images.poster) {
+        "primary"
+    } else if scraped {
+        "scraped"
+    } else if present(&images.thumb) {
+        "thumb"
+    } else if present(&images.backdrop) {
+        "backdrop"
+    } else {
+        "none"
+    }
 }
 
 /// 一张待装载的图片。
@@ -182,10 +213,14 @@ pub struct ImageSpec {
     pub tag: Option<String>,
     /// 海报槽位用的是哪一级图源；非海报键为 `None`。
     pub poster: Option<PosterSource>,
-    /// 同一界面键的下一级兜底图源（只有 `poster-thumb` 有）。
+    /// 同一界面键的下一级兜底图源。
+    ///
+    /// 链是静态的、有限的，所以不会来回循环：`poster-thumb` 后面是
+    /// `poster-backdrop`；刮削海报（`nova-scrape://`）后面接整条服务端链
+    /// （`Thumb` → `Backdrop`，见 [`ImageSpec::with_server_poster_fallbacks`]）。
     ///
     /// 放在 spec 里而不是回头再查库：降级发生在下载任务里（`fill`），那里没有
-    /// `Local`；顺带也让“最多降一级”这件事在类型上就是有限的，不会来回循环。
+    /// `Local`。
     fallback: Option<Box<ImageSpec>>,
 }
 
@@ -272,6 +307,9 @@ impl ImageSpec {
     ///
     /// 合成 URL **不含条目 id**：键只由「真实地址 + 图片种类 + 宽度」决定，清理时
     /// 不必回溯条目 / 集 id 就能用同一个函数算出全部键（见 `scrape::purge`）。
+    ///
+    /// 刮削海报这一级本身没有兜底：调用方要用 [`Self::with_server_poster_fallbacks`]
+    /// 接上服务端链（第三方图挂了不能停在首字母）。
     pub fn from_scrape(key: &ImageKey, real_url: &str, width: u32) -> Option<Self> {
         let kind = key.kind;
         if !matches!(
@@ -288,9 +326,29 @@ impl ImageSpec {
             origin: ImageOrigin::Remote,
             width,
             tag: None,
-            poster: None,
+            poster: (kind == ImageKind::ScrapedPoster).then_some(PosterSource::Scraped),
             fallback: None,
         })
+    }
+
+    /// 给刮削海报接上**服务端**兜底层级：`Thumb` → `Backdrop`。
+    ///
+    /// 第三方图永久失败（404 / 解码错 / 空体）时不能停在首字母：同一界面键换请求
+    /// 服务端 `Thumb`，还坏再换 `Backdrop`。降级后的请求是 `nova-image://` 合成
+    /// 地址（[`ImageOrigin::Server`]），由 [`ProviderFetcher`] 带会话令牌发出——
+    /// **不**复用刮削图片那个无令牌的独立客户端。
+    pub fn with_server_poster_fallbacks(mut self, item: &MediaItem) -> Self {
+        self.fallback = Self::server_poster_fallback(&self.key, item).map(Box::new);
+        self
+    }
+
+    /// 刮削海报之后的服务端兜底链（`Thumb` → `Backdrop`；两级都没有时 `None`）。
+    ///
+    /// 两处用到：接在刮削请求后面（[`Self::with_server_poster_fallbacks`]），
+    /// 以及刮削地址已经不在了时直接当第一级（`scrape::image_spec`）。
+    pub fn server_poster_fallback(key: &ImageKey, item: &MediaItem) -> Option<Self> {
+        Self::poster_thumb_chain(key, item)
+            .or_else(|| Self::poster_source(key, item, PosterSource::Backdrop))
     }
 
     /// 从条目与界面图片键构造；条目没有这张图时返回 `None`（不发注定 404 的请求）。
@@ -335,30 +393,23 @@ impl ImageSpec {
     /// 两种兜底图都是 16:9，界面照样按 `image-fit: cover` 居中裁进竖版槽（见
     /// `poster_card.slint`），所以不缩小黑边。
     ///
-    /// **从哪一级开始是启动时静态选定的**；只有 `Thumb` 一级在装载时永久失败才
-    /// 降到 `Backdrop`（见 [`ImageSpec::fallback`] 与 [`ImageService::fill`]），
-    /// `Primary` / 刮削海报失败不降级。
+    /// **从哪一级开始是启动时静态选定的**；装载时永久失败才降到下一级（见
+    /// [`ImageSpec::fallback`] 与 [`ImageService::fill`]）：`Thumb` 后面还有
+    /// `Backdrop`；`Primary` 失败不降级（有 `Primary` 时兜底层根本不参与取图）。
     fn poster(key: &ImageKey, item: &MediaItem) -> Option<Self> {
-        for source in [
-            PosterSource::Primary,
-            PosterSource::Thumb,
-            PosterSource::Backdrop,
-        ] {
-            let Some(spec) = Self::poster_source(key, item, source) else {
-                continue;
-            };
-            // 兜底图源是 16:9 的“借来”的图，服务端上这类条目经常有海报却没有
-            // `Thumb` 端点（或反过来），所以 Thumb 一级要留着降到 Backdrop 的后路。
-            let fallback = match source {
-                PosterSource::Thumb => Self::poster_source(key, item, PosterSource::Backdrop),
-                PosterSource::Primary | PosterSource::Backdrop => None,
-            };
-            return Some(Self {
-                fallback: fallback.map(Box::new),
-                ..spec
-            });
-        }
-        None
+        Self::poster_source(key, item, PosterSource::Primary)
+            .or_else(|| Self::poster_thumb_chain(key, item))
+            .or_else(|| Self::poster_source(key, item, PosterSource::Backdrop))
+    }
+
+    /// `Thumb` 一级 + 它之后的 `Backdrop`（两级都没有图时返回 `None`）。
+    ///
+    /// 兜底图源是 16:9 的“借来”的图，服务端上这类条目经常有海报却没有 `Thumb`
+    /// 端点（或反过来），所以 `Thumb` 一级要留着降到 `Backdrop` 的后路。
+    fn poster_thumb_chain(key: &ImageKey, item: &MediaItem) -> Option<Self> {
+        let mut spec = Self::poster_source(key, item, PosterSource::Thumb)?;
+        spec.fallback = Self::poster_source(key, item, PosterSource::Backdrop).map(Box::new);
+        Some(spec)
     }
 
     /// 海报槽位第 `source` 级的图源；该级没有图时返回 `None`。
@@ -405,6 +456,9 @@ impl ImageSpec {
                     images.backdrop_tag.clone(),
                 )?
             }
+            // 刮削海报是第三方图源，不从 `MediaItem` 构造（见
+            // [`ImageSpec::from_scrape`]），也不属于服务端兜底层级。
+            PosterSource::Scraped => return None,
         };
         Some(Self {
             poster: Some(source),
@@ -556,7 +610,8 @@ struct RequestState {
     /// 如果可见键排在 100 个预取后面就会被队头阻塞（预取与可见窗口共用 `started`
     /// 标记，光看"已请求"无法区分优先级）。
     prefetched: HashSet<ImageKey>,
-    /// 海报键已经降到哪一级图源（`poster-thumb` 永久失败后记 `Backdrop`）。
+    /// 海报键已经降到哪一级图源（刮削海报永久失败后记 `Thumb` / `Backdrop`，
+    /// `poster-thumb` 永久失败后记 `Backdrop`）。
     ///
     /// 这就是“这个键已经试过哪一级”的记录：之后的装载从这一级开始（[`ImageSpec::start_at`]），
     /// 不再回头重试已经永久失败的上级，也就不会上下来回循环。条目图源变了（刷新后
@@ -598,7 +653,9 @@ impl SpecMark {
     fn is_fallback(&self) -> bool {
         matches!(
             self.poster,
-            Some(PosterSource::Thumb | PosterSource::Backdrop)
+            // 刮削海报也算：重新刮削后地址会变（第三方换了图 / 换了来源），
+            // 已经在屏上的图要据此复核一次，否则会一直停在降级后的服务端图上。
+            Some(PosterSource::Scraped | PosterSource::Thumb | PosterSource::Backdrop)
         )
     }
 }
@@ -1653,6 +1710,8 @@ mod tests {
         failing: Vec<&'static str>,
         status: u16,
         calls: Mutex<Vec<String>>,
+        /// 每次请求的完整合成 URL（断言“刮削图 / 服务端图走的是哪条客户端路径”用）。
+        urls: Mutex<Vec<String>>,
     }
 
     impl SegmentFetcher {
@@ -1666,11 +1725,16 @@ mod tests {
                 failing: failing.to_vec(),
                 status,
                 calls: Mutex::new(Vec::new()),
+                urls: Mutex::new(Vec::new()),
             }
         }
 
         fn calls(&self) -> Vec<String> {
             lock(&self.calls).clone()
+        }
+
+        fn urls(&self) -> Vec<String> {
+            lock(&self.urls).clone()
         }
     }
 
@@ -1685,6 +1749,7 @@ mod tests {
                     })
                     .unwrap_or_default();
                 lock(&self.calls).push(segment.clone());
+                lock(&self.urls).push(url.to_owned());
                 if self.failing.contains(&segment.as_str()) {
                     return Err(FetchError::Http {
                         status: self.status,
@@ -1776,6 +1841,167 @@ mod tests {
                 "两级都失败后不再重试（每一级只请求一次）"
             );
         });
+    }
+
+    /// 只有这种条目才会走刮削海报：服务端没有 `Primary`，但有 `Thumb` 与 `Backdrop`。
+    fn scraped_fallback_item() -> MediaItem {
+        let mut item = item_with_images(
+            None,
+            Some("http://host/Items/parent/Images/Backdrop?tag=btag"),
+        );
+        item.images.thumb = Some("http://host/Items/item-1/Images/Thumb?tag=ttag".to_owned());
+        item
+    }
+
+    /// 刮削海报的待装载请求（第三方地址）。
+    fn scraped_poster_spec(item: &MediaItem) -> ImageSpec {
+        ImageSpec::from_scrape(
+            &ImageKey::scraped_poster("item-1"),
+            "https://img.invalid/poster.jpg",
+            POSTER_WIDTH,
+        )
+        .expect("刮削海报请求")
+        .with_server_poster_fallbacks(item)
+    }
+
+    /// 刮削海报 404：同一界面键降到服务端 `Thumb`，不能停在首字母。
+    #[test]
+    fn a_broken_scraped_poster_falls_back_to_the_server_thumb() {
+        runtime().block_on(async {
+            let dir = tempfile::tempdir().expect("临时目录");
+            // 刮削图的合成 URL 没有第三段（末段是 `scraped-poster`），所以""就是
+            // 刮削请求的段名，`poster-thumb` / `poster-backdrop` 是服务端兜图层。
+            let fetcher = Arc::new(SegmentFetcher::new(&[""]));
+            let service = service_with(dir.path(), fetcher.clone());
+            let spec = scraped_poster_spec(&scraped_fallback_item());
+
+            let loaded = service
+                .load(&spec)
+                .await
+                .expect("刮削图永久失败后应当降到服务端 Thumb");
+            assert_eq!(loaded.0, ImageKey::scraped_poster("item-1"), "界面键不换");
+            assert_eq!(
+                fetcher.calls(),
+                vec!["".to_owned(), "poster-thumb".to_owned()],
+                "刮削 404 后降到 Thumb：每一级只请求一次"
+            );
+            // 降级后的请求必须走服务端的合成地址（`RoutingFetcher` 据此交给带令牌的
+            // `ProviderFetcher`），不能拿刮削那个无令牌的客户端去请求服务端图。
+            let urls = fetcher.urls();
+            assert!(
+                urls[0].starts_with("nova-scrape://") && urls[1].starts_with("nova-image://"),
+                "刮削图走独立客户端，降级后的服务端图必须换 provider：{urls:?}"
+            );
+
+            // 降级成功后不再重发（服务端 Thumb 的磁盘缓存直接命中）。
+            assert!(service.load(&spec).await.is_some());
+            assert_eq!(fetcher.calls().len(), 2, "成功之后不应再请求任何一级");
+        });
+    }
+
+    /// 刮削海报与 `Thumb` 都 404：降到服务端 `Backdrop`。
+    #[test]
+    fn a_broken_scraped_poster_and_thumb_fall_back_to_the_backdrop() {
+        runtime().block_on(async {
+            let dir = tempfile::tempdir().expect("临时目录");
+            let fetcher = Arc::new(SegmentFetcher::new(&["", "poster-thumb"]));
+            let service = service_with(dir.path(), fetcher.clone());
+            let spec = scraped_poster_spec(&scraped_fallback_item());
+
+            let loaded = service
+                .load(&spec)
+                .await
+                .expect("三级链里 Backdrop 还在：应当出图");
+            assert_eq!(loaded.0, ImageKey::scraped_poster("item-1"));
+            assert_eq!(
+                fetcher.calls(),
+                vec![
+                    "".to_owned(),
+                    "poster-thumb".to_owned(),
+                    "poster-backdrop".to_owned()
+                ],
+                "刮削 → Thumb → Backdrop，每级各一次"
+            );
+        });
+    }
+
+    /// 三级全坏：卡片回到首字母，且每一级只请求一次。
+    #[test]
+    fn a_dead_scraped_poster_leaves_only_the_initials() {
+        runtime().block_on(async {
+            let dir = tempfile::tempdir().expect("临时目录");
+            let fetcher = Arc::new(SegmentFetcher::new(&[
+                "",
+                "poster-thumb",
+                "poster-backdrop",
+            ]));
+            let service = service_with(dir.path(), fetcher.clone());
+            let spec = scraped_poster_spec(&scraped_fallback_item());
+
+            assert!(service.load(&spec).await.is_none(), "三级都坏：显示首字母");
+            assert_eq!(fetcher.calls().len(), 3, "三级各试一次");
+            assert!(service.load(&spec).await.is_none());
+            assert_eq!(
+                fetcher.calls().len(),
+                3,
+                "三级都失败后不再重试（每一级只请求一次）"
+            );
+        });
+    }
+
+    /// 调试通道的 `poster_source` 与真正的取图顺序同口径（兜底层级也算“有图”）。
+    #[test]
+    fn the_visible_poster_source_follows_the_fallback_chain() {
+        let mut item = item_with_images(Some("http://host/Items/item-1/Images/Primary"), None);
+        assert_eq!(visible_poster_source(&item, true), "primary");
+        assert_eq!(visible_poster_source(&item, false), "primary");
+
+        item.images.poster = None;
+        assert_eq!(visible_poster_source(&item, true), "scraped");
+        item.images.thumb = Some("http://host/Items/item-1/Images/Thumb".to_owned());
+        assert_eq!(visible_poster_source(&item, false), "thumb");
+
+        item.images.thumb = None;
+        item.images.backdrop = Some("http://host/Items/parent/Images/Backdrop".to_owned());
+        assert_eq!(visible_poster_source(&item, false), "backdrop");
+
+        item.images.backdrop = None;
+        assert_eq!(visible_poster_source(&item, false), "none");
+        // 空串 / 空白按“没有”算（服务端偶尔给空串）。
+        item.images.poster = Some("   ".to_owned());
+        assert_eq!(visible_poster_source(&item, true), "scraped");
+    }
+
+    /// 刮削海报之后的每一级都必须是 `nova-image://` + `ImageOrigin::Server`：
+    /// `RoutingFetcher` 只有这一点才能把它交给 `ProviderFetcher`（带会话令牌），
+    /// 刮削那个独立客户端（只有 UA）绝不能被用来请求服务端图。
+    #[test]
+    fn the_scraped_fallback_chain_stays_on_the_provider_route() {
+        let spec = scraped_poster_spec(&scraped_fallback_item());
+        assert_eq!(spec.origin, ImageOrigin::Remote);
+        assert!(is_scrape_url(&spec.url));
+        assert_eq!(spec.poster, Some(PosterSource::Scraped));
+
+        let thumb = spec.fallback().expect("刮削图挂了要降到服务端 Thumb");
+        assert_eq!(thumb.key, spec.key, "界面键不换（同一张海报槽位）");
+        assert_eq!(thumb.origin, ImageOrigin::Server(ProviderImageKind::Thumb));
+        assert_eq!(thumb.poster, Some(PosterSource::Thumb));
+        assert_eq!(thumb.width, THUMB_WIDTH);
+        assert!(!is_scrape_url(&thumb.url), "服务端图不能走刮削地址");
+        assert!(
+            parse_synthetic_url(&thumb.url).is_some(),
+            "只有服务端分支能解析（= 只有它会带令牌）：{thumb:?}"
+        );
+
+        let backdrop = thumb.fallback().expect("Thumb 也挂了要降到 Backdrop");
+        assert_eq!(backdrop.key, spec.key);
+        assert_eq!(
+            backdrop.origin,
+            ImageOrigin::Server(ProviderImageKind::Backdrop)
+        );
+        assert_eq!(backdrop.poster, Some(PosterSource::Backdrop));
+        assert!(!is_scrape_url(&backdrop.url));
+        assert!(backdrop.fallback().is_none(), "链到 Backdrop 为止");
     }
 
     /// 退避阶梯：30s → 2min → 10min 封顶（不是无限等待，也不会一次失败就封顶）。
@@ -3208,6 +3434,28 @@ mod tests {
                 Err(FetchError::Unavailable)
             ),
             "第三方请求不能经过 provider（否则会带上服务器令牌）"
+        );
+
+        // 反过来：刮削海报降级到服务端 `Thumb` 之后，请求必须改走
+        // `ProviderFetcher`（带会话令牌），不能拿刚那个无令牌的刮削客户端去请
+        // 服务端图。没会话时 `ProviderFetcher` 连请求都不发（`Unavailable`）。
+        let mut item = item_with_images(None, None);
+        item.images.thumb = Some("http://host/Items/42/Images/Thumb?tag=ttag".to_owned());
+        let chain = ImageSpec::from_scrape(
+            &ImageKey::scraped_poster("42"),
+            "https://127.0.0.1:1/never.jpg",
+            POSTER_WIDTH,
+        )
+        .expect("刮削海报")
+        .with_server_poster_fallbacks(&item);
+        let thumb = chain.fallback().expect("服务端 Thumb 兜底");
+        assert!(
+            matches!(
+                routing.fetch(&thumb.url).await,
+                Err(FetchError::Unavailable)
+            ),
+            "降级后的服务端图必须走 `ProviderFetcher`：{}",
+            thumb.url
         );
     }
 }

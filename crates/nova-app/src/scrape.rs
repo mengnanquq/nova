@@ -1240,6 +1240,10 @@ fn row_image_keys(row: &ScrapeRow) -> Vec<String> {
 ///
 /// 服务端图片键走 [`ImageSpec::from_key`]，刮削键走 [`ImageSpec::from_scrape`]：
 /// 第三方地址不经过 `ProviderFetcher`，也就不可能带上服务器令牌。
+///
+/// 刮削海报接上服务端兜底链（`Thumb` → `Backdrop`，见
+/// [`ImageSpec::with_server_poster_fallbacks`]）：第三方图挂了不能停在首字母。
+/// 刮削行已经不在了（地址取不到）时直接从服务端 `Thumb` 开始。
 pub fn image_spec(
     db: &Database,
     server: &ServerId,
@@ -1247,20 +1251,24 @@ pub fn image_spec(
     settings: &ScrapeSettings,
 ) -> Option<ImageSpec> {
     match key.kind {
-        nova_ui::ImageKind::ScrapedPoster | nova_ui::ImageKind::ScrapedBackdrop => {
+        nova_ui::ImageKind::ScrapedPoster => {
             let id = ItemId::new(key.item_id.clone());
             let item = db.item(server, &id).ok().flatten()?;
             let overlay = Overlay::load(db, server, std::slice::from_ref(&id), settings);
-            let url = match key.kind {
-                nova_ui::ImageKind::ScrapedPoster => overlay.poster_url(&id, item.kind),
-                _ => overlay.backdrop_url(&id, item.kind),
-            }?;
-            let width = if key.kind == nova_ui::ImageKind::ScrapedPoster {
-                POSTER_WIDTH
-            } else {
-                BACKDROP_WIDTH
-            };
-            ImageSpec::from_scrape(key, url, width)
+            match overlay.poster_url(&id, item.kind) {
+                Some(url) => ImageSpec::from_scrape(key, url, POSTER_WIDTH)
+                    .map(|spec| spec.with_server_poster_fallbacks(&item)),
+                // 刮削行已经不在了（解除匹配 / 重新刮削中）：直接从服务端
+                // `Thumb` 开始，别让卡片停在首字母。
+                None => ImageSpec::server_poster_fallback(key, &item),
+            }
+        }
+        nova_ui::ImageKind::ScrapedBackdrop => {
+            let id = ItemId::new(key.item_id.clone());
+            let item = db.item(server, &id).ok().flatten()?;
+            let overlay = Overlay::load(db, server, std::slice::from_ref(&id), settings);
+            let url = overlay.backdrop_url(&id, item.kind)?;
+            ImageSpec::from_scrape(key, url, BACKDROP_WIDTH)
         }
         nova_ui::ImageKind::ScrapedThumb => {
             let episode_id = ItemId::new(key.item_id.clone());

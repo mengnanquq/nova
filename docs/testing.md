@@ -163,8 +163,8 @@ CI 的 `tmdb-live` job 只在 master 的 push 上运行，从 GitHub environment
 
 图片管线的两条不变量在 `crates/nova-app/src/images.rs` 的单测里：
 `scraped_and_server_images_have_distinct_keys`（合成 URL / 缓存键 / 磁盘分桶都不同）与
-`scrape_urls_never_reach_the_provider_fetcher`（`nova-scrape://` 不走 `ProviderFetcher`，
-所以不可能带服务器令牌）。
+`scrape_urls_never_reach_the_provider_fetcher`（两个方向都钉：`nova-scrape://` 不走
+`ProviderFetcher`，所以不可能带服务器令牌；刮削海报降级后的服务端图反过来必须走它）。
 
 **没有 `Primary` 时的海报兜底**（起始层级静态选定；`Thumb` 永久失败才降到 `Backdrop`，最后是首字母）：
 
@@ -179,6 +179,20 @@ CI 的 `tmdb-live` job 只在 master 的 push 上运行，从 GitHub environment
 | `nova-app` `images::tests::a_broken_thumb_and_backdrop_leave_only_the_initials` | `Thumb` 与 `Backdrop` 都 404 → 每级只请求一次，最后留首字母 |
 | `nova-app` `images::tests::a_526_is_requested_once_per_backoff_window` | 可重试失败（5xx）按键退避：窗口内反复进视口只发一次，窗口过后再发一次 |
 | `nova-app` `images::tests::a_refreshed_primary_replaces_the_fallback_poster` | 已显示兜底图的条目刷新后有了 `Primary` → 再进视口时改请求 `Primary` |
+
+**刮削海报的服务端兜底层级**（`ScrapedPoster` 键：第三方 → 服务端 `Thumb` → `Backdrop` → 首字母）：
+
+| 用例 | 钉住什么 |
+|---|---|
+| `nova-app` `scrape::tests::a_scraped_poster_spec_carries_the_server_fallbacks` | `image_spec` 给刮削海报接上 `poster-thumb` → `poster-backdrop`，界面键不换（修复前没有下一级） |
+| `nova-app` `scrape::tests::a_scraped_poster_key_without_a_row_starts_at_the_server_thumb` | 刮削行已不在（解除匹配 / 重新刮削中）时同一个键直接从服务端 `Thumb` 开始，不给出“没有请求” |
+| `nova-app` `images::tests::a_broken_scraped_poster_falls_back_to_the_server_thumb` | 第三方 404 → 同一界面键改请求服务端 `Thumb`；断言降级后的 URL 换成 `nova-image://`（走带令牌的 `ProviderFetcher`） |
+| `nova-app` `images::tests::a_broken_scraped_poster_and_thumb_fall_back_to_the_backdrop` | 第三方与 `Thumb` 都 404 → 降到服务端 `Backdrop`，出了图 |
+| `nova-app` `images::tests::a_dead_scraped_poster_leaves_only_the_initials` | 三级都坏 → 显示首字母，且三级各只请求一次（降级记录生效） |
+| `nova-app` `images::tests::the_scraped_fallback_chain_stays_on_the_provider_route` | 链上每一级都是 `nova-image://` + `ImageOrigin::Server` 且宽度 640；刮削那一级是 `Remote` |
+| `nova-app` `images::tests::scrape_urls_never_reach_the_provider_fetcher` | 分流两边都钉：刮削地址不经过 provider；降级后的服务端地址反过来必须经过 provider（无会话时是 `Unavailable`） |
+| `nova-app` `images::tests::the_visible_poster_source_follows_the_fallback_chain` | 调试通道的 `poster_source` 与取图顺序同口径（`primary` / `scraped` / `thumb` / `backdrop` / `none`） |
+| `nova-app` `debug_data::tests::poster_source_reports_the_fallback_level` | `items` / `info` 把刮削 / `Thumb` / `Backdrop` 兜底报成对应来源（修复前一律 `none`），`has_poster` 与之一致 |
 
 **可见窗口**（首页行 / 媒体库网格 / 详情页选集）的用例：
 

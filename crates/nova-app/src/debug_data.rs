@@ -127,6 +127,11 @@ pub(crate) fn items(
         .db
         .item_count(&server.info.id)
         .map_err(|error| error.to_string())?;
+    // 海报槽位实际会显示哪一级图源：没 `Primary` 的条目走的是刮削海报 / 服务端
+    // `Thumb` / `Backdrop` 兜底，光看 `images.poster` 会误报“没有海报”。
+    // 刮削缓存一次性批量读（与服务端 `items` 一样零请求）。
+    let ids: Vec<nova_core::ItemId> = entries.iter().map(|entry| entry.id.clone()).collect();
+    let overlay = Overlay::load(&local.db, &server.info.id, &ids, &local.scrape_settings());
     Ok(json!({
         "ok": true,
         "server": server.info.id.as_str(),
@@ -136,7 +141,10 @@ pub(crate) fn items(
         "returned": entries.len(),
         "cached_total": total_cached,
         "note": note,
-        "items": entries.iter().map(item_brief).collect::<Vec<_>>(),
+        "items": entries
+            .iter()
+            .map(|entry| item_brief(entry, poster_source_of(entry, &overlay)))
+            .collect::<Vec<_>>(),
     }))
 }
 
@@ -170,6 +178,7 @@ pub(crate) fn info(local: &Local, item: &str, origin: &'static str) -> Result<Va
         &settings,
     );
     let scraped = overlay.fields_from_scrape(&media);
+    let poster_source = poster_source_of(&media, &overlay);
     let resume_at = crate::views::preferences_or_default(&local.db);
     let resume = nova_playback::resume_position_for_item(&media, &resume_at);
     Ok(info_json(
@@ -182,6 +191,7 @@ pub(crate) fn info(local: &Local, item: &str, origin: &'static str) -> Result<Va
             resume_rank,
             scrape_enabled: settings.enabled,
             scraped,
+            poster_source,
         },
     ))
 }
@@ -220,6 +230,7 @@ pub(crate) fn info_remote(
         &settings,
     );
     let scraped = overlay.fields_from_scrape(media);
+    let poster_source = poster_source_of(media, &overlay);
     let resume_rank = local
         .db
         .resume_rank(&server.info.id, &media.id)
@@ -234,6 +245,7 @@ pub(crate) fn info_remote(
             resume_rank,
             scrape_enabled: settings.enabled,
             scraped,
+            poster_source,
         },
     ))
 }
@@ -284,6 +296,8 @@ struct InfoExtras {
     scrape_enabled: bool,
     /// 实际来自刮削的字段。
     scraped: Vec<&'static str>,
+    /// 海报槽位实际会显示的图源（见 [`poster_source_of`]）。
+    poster_source: &'static str,
 }
 
 fn info_json(
@@ -298,12 +312,13 @@ fn info_json(
         resume_rank,
         scrape_enabled,
         scraped,
+        poster_source,
     } = extras;
     json!({
         "ok": true,
         "server": server.as_str(),
         "data_source": origin,
-        "item": item_brief(media),
+        "item": item_brief(media, poster_source),
         "played": media.user_data.played,
         "play_count": media.user_data.play_count,
         "favorite": media.user_data.favorite,
@@ -319,7 +334,12 @@ fn info_json(
     })
 }
 
-fn item_brief(item: &MediaItem) -> Value {
+/// 条目简要：`poster_source` 是实际会显示的海报图源。
+///
+/// `has_poster` 保留字段名，语义是“**最终有图可显示**”（`poster_source != "none"`），
+/// 不再是“服务端 `images.poster` 非空”：没有 `Primary` 的条目靠刮削海报 / `Thumb` /
+/// `Backdrop` 兜底层级照样能在卡片上出图，以前那种口径对它们一路误报 `false`。
+fn item_brief(item: &MediaItem, poster_source: &'static str) -> Value {
     json!({
         "id": item.id.as_str(),
         "title": item.title,
@@ -332,10 +352,18 @@ fn item_brief(item: &MediaItem) -> Value {
         "parent_index_number": item.parent_index_number,
         "child_count": item.child_count,
         "genres": item.genres,
-        "has_poster": item.images.poster.is_some(),
+        // 实际会显示的海报图源：`primary` / `scraped` / `thumb` / `backdrop` / `none`。
+        // 取图顺序与图片服务同口径（见 `images::visible_poster_source`）。
+        "poster_source": poster_source,
+        "has_poster": poster_source != "none",
         "poster_tag": item.images.poster_tag,
         "has_backdrop": item.images.backdrop.is_some(),
     })
+}
+
+/// 条目海报槽位实际会显示哪一级图源（先问刮削缓存再看服务端兜底）。
+fn poster_source_of(item: &MediaItem, overlay: &Overlay) -> &'static str {
+    crate::images::visible_poster_source(item, overlay.poster_url(&item.id, item.kind).is_some())
 }
 
 fn provider_ids(ids: &ProviderIds) -> Value {
@@ -425,6 +453,8 @@ fn require_server(local: &Local) -> Result<nova_storage::StoredServer, String> {
 
 #[cfg(test)]
 mod tests {
+    use nova_core::{ImageSet, MediaKind};
+
     use super::*;
 
     #[test]
@@ -463,5 +493,143 @@ mod tests {
         assert!(value.contains("\"has_url\":true"), "{value}");
         assert!(!value.contains("SECRET"), "{value}");
         assert!(!value.contains("api_key"), "{value}");
+    }
+
+    const SERVER: &str = "srv-debug";
+
+    fn server_id() -> nova_core::ServerId {
+        nova_core::ServerId::new(SERVER)
+    }
+
+    fn database(dir: &std::path::Path, items: &[MediaItem]) -> nova_storage::Database {
+        let db = nova_storage::Database::open(dir.join("nova.db")).expect("建库");
+        db.upsert_server(
+            &nova_core::ServerInfo {
+                id: server_id(),
+                kind: nova_core::ServerKind::Jellyfin,
+                name: "调试探针".to_owned(),
+                base_url: "http://127.0.0.1:8096".to_owned(),
+                version: None,
+                user_id: None,
+                auth: nova_core::AuthState::Unauthorized,
+                metadata_language: nova_core::Language::undetermined(),
+            },
+            1,
+        )
+        .expect("写服务器");
+        db.upsert_items(&server_id(), items, 1).expect("写条目");
+        db
+    }
+
+    /// 一条没有任何图片的电影。
+    fn bare_item(id: &str) -> MediaItem {
+        MediaItem {
+            id: nova_core::ItemId::new(id),
+            kind: MediaKind::Movie,
+            title: format!("条目 {id}"),
+            sort_title: String::new(),
+            original_title: None,
+            year: Some(2021),
+            overview: None,
+            genres: Vec::new(),
+            runtime: None,
+            parent_id: None,
+            parent_index_number: None,
+            index_number: None,
+            index_number_end: None,
+            child_count: None,
+            images: ImageSet::default(),
+            user_data: nova_core::UserData::default(),
+            provider_ids: Default::default(),
+            date_created: None,
+        }
+    }
+
+    /// 写一条只带海报地址的刮削行。
+    fn write_poster_row(db: &nova_storage::Database, item: &str) {
+        let row = nova_storage::ScrapeRow {
+            source: nova_storage::ScrapeSource::Tmdb,
+            external_id: Some("42".to_owned()),
+            status: nova_storage::ScrapeStatus::Ok,
+            overview: None,
+            overview_lang: None,
+            poster_url: Some("https://img.invalid/poster.jpg".to_owned()),
+            poster_credit: None,
+            backdrop_url: None,
+            backdrop_credit: None,
+            page_url: None,
+            episodes: None,
+            fetched_at: 10,
+            fail_count: 0,
+            next_retry_at: None,
+        };
+        assert!(
+            db.upsert_scrape_row(&server_id(), &nova_core::ItemId::new(item), &row)
+                .expect("写刮削行")
+        );
+    }
+
+    fn poster_source_for(
+        db: &nova_storage::Database,
+        item: &MediaItem,
+        scrape_enabled: bool,
+    ) -> &'static str {
+        let settings = crate::scrape::ScrapeSettings {
+            enabled: scrape_enabled,
+            // TMDB 行没有 key 就完全不参与（方案 §12.2）：这里给一个假 key，
+            // 只关心“有刮削海报时 `poster_source` 会不会报出来”。
+            tmdb_key: Some("0123456789abcdef0123456789abcdef".to_owned()),
+            ..crate::scrape::ScrapeSettings::default()
+        };
+        let overlay = Overlay::load(db, &server_id(), std::slice::from_ref(&item.id), &settings);
+        poster_source_of(item, &overlay)
+    }
+
+    /// `poster_source` 报**实际会显示**的那一级，而不是“有没有服务端 `Primary`”：
+    /// 以前 `has_poster` 只看 `images.poster`，`Thumb` / `Backdrop` / 刮削海报兜底
+    /// 生效时一路误报 `false`。
+    #[test]
+    fn poster_source_reports_the_fallback_level() {
+        let dir = tempfile::tempdir().expect("临时目录");
+        let mut primary = bare_item("primary");
+        primary.images.poster = Some("http://127.0.0.1:8096/Items/primary/Images/Primary".into());
+        let mut thumb = bare_item("thumb");
+        thumb.images.thumb = Some("http://127.0.0.1:8096/Items/thumb/Images/Thumb".into());
+        let mut backdrop = bare_item("backdrop");
+        backdrop.images.backdrop =
+            Some("http://127.0.0.1:8096/Items/parent/Images/Backdrop".into());
+        let scraped = bare_item("scraped");
+        let bare = bare_item("bare");
+        let db = database(
+            dir.path(),
+            &[
+                primary.clone(),
+                thumb.clone(),
+                backdrop.clone(),
+                scraped.clone(),
+                bare.clone(),
+            ],
+        );
+        write_poster_row(&db, "scraped");
+
+        for (item, enabled, want) in [
+            (&primary, true, "primary"),
+            // 没有 `Primary` 时刮削海报排在服务端兜底前面。
+            (&scraped, true, "scraped"),
+            // 关掉刮削这一级就不存在。
+            (&scraped, false, "none"),
+            (&thumb, true, "thumb"),
+            (&backdrop, true, "backdrop"),
+            (&bare, true, "none"),
+        ] {
+            let reported = poster_source_for(&db, item, enabled);
+            assert_eq!(reported, want, "条目 {}", item.id);
+            // `has_poster` 的语义是“**最终有图可显示**”：靠 `Thumb` / `Backdrop` /
+            // 刮削海报兜底的条目也有图，以前那种“服务端 `images.poster` 非空”的
+            // 口径对它们一路误报 `false`。
+            let brief = item_brief(item, reported);
+            assert_eq!(brief["poster_source"], want, "条目 {}", item.id);
+            assert_eq!(brief["has_poster"], want != "none", "条目 {}", item.id);
+        }
     }
 }

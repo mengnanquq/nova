@@ -343,7 +343,7 @@ export struct Target {
 
 | kind | 宽度 | 服务端图源 | 没有图时 |
 |---|---|---|---|
-| `Poster` | 300（`POSTER_WIDTH`）；兜底图 640（`THUMB_WIDTH`） | 条目的 `Primary`；没有 Primary 时**启动时选定**服务端的 `Thumb` 端点或 `Backdrop`（可能是父条目的）；选中的是 `Thumb` 时它永久失败才降到 `Backdrop` | 不请求，显示首字母占位 |
+| `Poster` | 300（`POSTER_WIDTH`）；兜底图 640（`THUMB_WIDTH`） | 条目的 `Primary`；没有 Primary 时**启动时选定**服务端的 `Thumb` 端点或 `Backdrop`（可能是父条目的）；选中的是 `Thumb` 时它永久失败才降到 `Backdrop`（没 `Primary` 但缓存里有刮削海报的条目走 `ScrapedPoster` 键，见下） | 不请求，显示首字母占位 |
 | `Backdrop` | 1280（`BACKDROP_WIDTH`） | 背景图，可能是父条目的 | 不请求，显示占位 |
 | `Thumb` | 640（`THUMB_WIDTH`，集卡缩略图逻辑宽 307px 的约 2×） | **条目自己的 `Primary`**（集的 Primary 就是 16:9 剧照），只缩到更小的宽度 | 不请求，**不显示缩略图** |
 | `Logo` | — | 阶段 3 不装载 | — |
@@ -351,7 +351,7 @@ export struct Target {
 **没有 Primary 的卡片（`Poster` 的兜底）**：缓存里有条目没有 `Primary`（有 `Thumb` 或有
 父条目的 `Backdrop`）。**取哪一级是启动时静态选定的**：`ImageSpec::poster` 扫一遍条目现有的
 图，`Primary` → `Thumb` 端点 → `Backdrop`，三种都没有才返回 `None`（卡片上留首字母）。
-装载时唯一会变的降级是：选中的 `poster-thumb` **永久失败**（4xx / 解码错 / 空体）时，
+装载时这条链上唯一会变的降级是：选中的 `poster-thumb` **永久失败**（4xx / 解码错 / 空体）时，
 同一个界面键改请求 `poster-backdrop`（条目或父条目有背景图时），两级都坏才留首字母；
 降过的键记在 `RequestState::levels` 里，之后的装载直接从那一级开始，不回头重试已经
 失败掉的上级。临时失败（5xx / 网络 / 超时）不降级：那是“这次没联网”，按同一个键的
@@ -366,15 +366,27 @@ export struct Target {
 
 刮削海报的优先级在生成 `CardView` / `DetailView` 时就定了（`scrape::Overlay::poster_kind`：
 服务端有海报用服务端的，否则用刮削键），所以完整顺序是
-**服务端 `Primary` → 刮削海报 → 服务端 `Thumb` / `Backdrop` 兜底 → 首字母占位**：
+**服务端 `Primary` → 刮削海报 → 服务端 `Thumb` → 服务端 `Backdrop` → 首字母占位**：
 刮削来的是真竖版海报（第三方给 2:3 图），比裁切出来的 16:9 更合适；刮削也没有时才轮到兜底。
 缓存清理不受影响：`scrape::purge` 只删除由 `nova-scrape://` 地址算出的刮削缓存键。
 
-**现行限制**：降级只发生在 `poster-thumb` 这一级。刮削海报（`nova-scrape://`）失败不会
-降级——它没有“下一级”，`failed` 之后卡片就停在首字母，不会退回服务端的 `Thumb` /
-`Backdrop`；服务端 `Primary` 失败同样不降级（有 `Primary` 时兜底层根本不参与取图）。
-另：兜底图的图源在每次进入视口时复核（刷新后条目有了 `Primary`、或 `Thumb` 换了 tag
-会重新请求），但 `Primary` 自己的版本 tag 变了不会触发重取。
+**刮削海报失败也降级**：刮削海报用的是同一个界面键 `ImageKey::ScrapedPoster`，层级链写在
+`ImageSpec::with_server_poster_fallbacks` 里：`nova-scrape://`（第三方，`ImageOrigin::Remote`）
+→ 服务端 `poster-thumb` → 服务端 `poster-backdrop`。第三方图**永久失败**（4xx / 解码错 /
+空体）时同一界面键改请求服务端 `Thumb`，还坏再换 `Backdrop`，三级都坏才留首字母；降过的键
+同样记在 `RequestState::levels`（`PosterSource::Scraped` / `Thumb` / `Backdrop`）里，之后的
+装载直接从那一级开始，**每一级只请求一次**。临时失败（5xx / 网络 / 超时）照旧不降级，走
+同一个键的 30s → 2min → 10min 退避。刮削行已经不在了（解除匹配 / 重新刮削中）时，同一个
+刮削海报键直接从服务端 `Thumb` 开始。
+
+**降级到服务端图时换下载器**：`RoutingFetcher` 按合成地址的 scheme 分流——`nova-scrape://`
+走独立的 `RemoteImageFetcher`（**只有 UA，绝不带服务器令牌**），`nova-image://` 走
+`ProviderFetcher`（带会话令牌）。所以兜底层级的 spec 必须是 `nova-image://`
+（`ImageOrigin::Server`），**不能**拿刮削那个无令牌客户端去请求服务端图。
+
+**仍然不降级的**：服务端 `Primary` 失败不降级（有 `Primary` 时兜底层根本不参与取图）。
+另：兜底图与刮削海报的图源在每次进入视口时复核（刷新后条目有了 `Primary`、`Thumb` 换了
+tag、重新刮削换了地址都会重新请求），但 `Primary` 自己的版本 tag 变了不会触发重取。
 
 **集缩略图（`Thumb`）**：选集面板里每一集的那张 16:9 小图，`ImageKey::thumb(item_id)`
 即集的 `item_id`。它与同一条目的 `Poster` 是**两张分开缓存的图**：合成 URL 的末段是

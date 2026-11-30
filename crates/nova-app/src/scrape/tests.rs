@@ -969,6 +969,75 @@ async fn episode_stills_come_from_the_series_row() {
     );
 }
 
+/// 刮削海报的请求要接上**服务端**兜底链（`Thumb` → `Backdrop`）。
+///
+/// 修复前 `image_spec` 只给第三方请求、没有下一级：第三方图 404 之后卡片就停在
+/// 首字母，服务端的 `Thumb` / `Backdrop` 明明有图也不会去要。
+#[test]
+fn a_scraped_poster_spec_carries_the_server_fallbacks() {
+    let dir = tempfile::tempdir().expect("临时目录");
+    let mut series = series_with_imdb();
+    series.images.thumb =
+        Some("http://127.0.0.1:8096/Items/67044/Images/Thumb?tag=ttag".to_owned());
+    series.images.backdrop =
+        Some("http://127.0.0.1:8096/Items/parent/Images/Backdrop?tag=btag".to_owned());
+    let db = database(dir.path(), std::slice::from_ref(&series));
+    write_row(
+        &db,
+        "67044",
+        ScrapeSource::Tmdb,
+        None,
+        Some("https://img/poster.jpg"),
+        None,
+        None,
+        10,
+    );
+
+    let spec = image_spec(
+        &db,
+        &server_id(),
+        &nova_ui::ImageKey::scraped_poster("67044"),
+        &settings_with_key(),
+    )
+    .expect("刮削海报请求");
+    assert!(
+        spec.url.starts_with("nova-scrape://"),
+        "第一级是第三方图：{spec:?}"
+    );
+
+    let thumb = spec.fallback().expect("刮削图挂了要降到服务端 Thumb");
+    assert_eq!(thumb.key, spec.key, "界面键不换（还是同一张海报槽位）");
+    assert!(
+        thumb.url.starts_with("nova-image://") && thumb.url.contains("/poster-thumb?"),
+        "降级后换成服务端合成地址（走带令牌的 ProviderFetcher）：{thumb:?}"
+    );
+
+    let backdrop = thumb.fallback().expect("Thumb 也挂了要降到 Backdrop");
+    assert!(backdrop.url.contains("/poster-backdrop?"), "{backdrop:?}");
+    assert!(backdrop.fallback().is_none(), "链到 Backdrop 为止");
+}
+
+/// 刮削行已经不在了（解除匹配 / 重新刮削中）：同一个刮削海报键直接从服务端
+/// `Thumb` 开始，不给出“没有请求”（卡片停在首字母）。
+#[test]
+fn a_scraped_poster_key_without_a_row_starts_at_the_server_thumb() {
+    let dir = tempfile::tempdir().expect("临时目录");
+    let mut series = series_with_imdb();
+    series.images.thumb =
+        Some("http://127.0.0.1:8096/Items/67044/Images/Thumb?tag=ttag".to_owned());
+    let db = database(dir.path(), std::slice::from_ref(&series));
+
+    let spec = image_spec(
+        &db,
+        &server_id(),
+        &nova_ui::ImageKey::scraped_poster("67044"),
+        &settings_with_key(),
+    )
+    .expect("应当退回服务端兜底");
+    assert!(spec.url.contains("/poster-thumb?"), "{spec:?}");
+    assert!(spec.fallback().is_none(), "没有 Backdrop 就没有下一级");
+}
+
 /// Overlay 的 `episodes` JSON 每个来源只解析一次，不随集数增长成 O(n²)。
 ///
 /// 回归背景：`still` / `episode_overview` 每次调用都 `serde_json::from_value`，

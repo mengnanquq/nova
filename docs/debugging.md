@@ -373,12 +373,22 @@ printf '{"cmd":"info","item":"6489","remote":true}\n'             | socat - UNIX
  "items":[{"id":"6489","title":"沙丘","sort_title":"沙丘","kind":"movie","year":2021,
            "runtime_secs":9123,"parent_id":"lib-movies","index_number":null,
            "parent_index_number":null,"child_count":null,"genres":["科幻"],
-           "has_poster":true,"poster_tag":"abc","has_backdrop":true}]}
+           "poster_source":"primary","has_poster":true,"poster_tag":"abc",
+           "has_backdrop":true}]}
 ```
 
 - 这两条**只读本地缓存**，一个请求都不发（离线可用）。缓存里的条目可能没有 `ParentId`
   （服务端列表响应不提供），`items` 会退回顶层并在 `note` 里说明。
-- `info` 的字段：`item`（基础字段）、`played` / `play_count` / `favorite`、
+- `poster_source`：海报槽位**实际会显示**哪一级图源，取值 `primary` / `scraped` /
+  `thumb` / `backdrop` / `none`，与图片服务的取图顺序同口径
+  （`Primary` → 刮削海报 → 服务端 `Thumb` → 服务端 `Backdrop` → 首字母，见
+  `docs/ui-architecture.md` 的「没有 Primary 时的海报兜底」）。报的是**第一次请求**的
+  那一级：那一级之后如果永久失败还会在装载时降到下一级，`poster_source` 不跟踪这种
+  运行期降级。
+- `has_poster`：保留字段名，语义是“**最终有图可显示**”（`poster_source != "none"`），
+  不再是“服务端 `images.poster` 非空”。只有 `Thumb` / `Backdrop` / 刮削海报兜底的条目
+  现在报 `true`——以前它们一路误报 `false`，而卡片上其实有图。
+- `info` 的字段：`item`（基础字段，含上面两个海报字段）、`played` / `play_count` / `favorite`、
   `resume_secs`（与起播同一套偏好判定）、`resume_rank`（服务端 Resume 顺序的落库值，越大
   越靠前）、`provider_ids`（tmdb / imdb / tvdb）、`date_created`、`last_played_date`、
   `overview_len`、`scrape`（`enabled` + 实际来自刮削的字段）、`sources`（每个版本的容器 /
