@@ -471,10 +471,16 @@ const KNOWN_DEAD: &[(&str, &str, &str)] = &[
 | 同上：`focus_falls_back_to_the_navbar_when_the_banner_disappears` | 横幅整个消失时停在横幅层的焦点回顶栏，`Esc` 仍然只退一层 |
 | 同上：`a_banner_without_an_action_is_not_a_focus_layer` | 没有动作按钮的横幅不占焦点层（`↑` 停在顶栏） |
 | 同上：`the_banner_target_is_still_registered_for_the_debug_channel` | `targets` 里仍有 `banner.action`，点击与 `Enter` 走同一条回调 |
-| `crates/nova-app/tests/banner_copy_fit.rs`：`certificate_banner_copy_fits_at_960` | 证书失败（不受信任 / 不匹配 / 过期）与其它刷新失败的横幅文案在 **800 与 960** 宽下整句画得下：用 `.slint` 的几何探针 `banner-probe-text-width`（实际分配宽）与 `banner-probe-text-preferred-width`（不换行所需宽），后者 ≤ 前者才算没被 elide |
+| 同上：`detail_page_reaches_the_banner_from_the_first_row` | 详情页没有顶栏：hero 按钮行按 `↑` 直接到横幅（`focus_layer == "banner"`），`Enter` 触发恰好一次回调并回内容层，`↓` 也直接回内容层 |
+| 同上：`detail_page_has_no_banner_layer_without_an_action` | 详情页里横幅换成「正在重新连接…」（没有按钮）时焦点退回内容层（不冒出一个画不出来的顶栏），再 `↑` 进不了横幅层 |
+| 同上：`the_banner_is_hidden_while_playing_and_comes_back_afterwards` | 播放页 `banner.visible == false`（文案 / 动作清空），`App::banner()` 仍非空；播放期间设新横幅也不显示；退出播放回详情页后按最新文案重新出现 |
+| 同上：`hiding_the_banner_clears_the_probe_text_and_action` | `set_banner(None)` 后 `banner.text` / `banner.action` 都是空串（调试通道不会读到上一句） |
+| `crates/nova-app/tests/banner_copy_fit.rs`：`every_banner_copy_fits_at_800_and_960` | **所有**会出横幅的状态（`NoServer` / `MissingToken`（含长地址、带凭证说明）/ `Expired`（短 / 长地址）/ `RefreshFailed` 的 `Retryable` 与三种证书原因）在 **800 与 960** 宽下整句画得下：用 `.slint` 的几何探针 `banner-probe-text-width`（实际分配宽）与 `banner-probe-text-preferred-width`（不换行所需宽），后者 ≤ 前者才算没被 elide |
+| `crates/nova-app/src/ui.rs`：`the_view_probe_reports_the_detail_season_menu_state` | `view.detail.season_open` / `season_cursor` 读的是即时 `.slint` 属性（展开 / 移光标立刻可见），且与顶层 `detail_drop_open`（「播放版本」下拉）分开 |
 
-这两组都**在修复前必红**：焦点用例里 `↑` 到顶栏后再按一次没有反应（横幅动作不在焦点链里，
-`banner.action` 只有鼠标能点）；宽度用例里证书失败的文案需要 1123px、800 宽只有 664px。
+这几组都**在修复前必红**：焦点用例里详情页 `↑` 不动（横幅动作不在焦点链里）、播放页仍画着横幅；
+`set_banner(None)` 后 `banner.text` 仍是上一句；宽度用例里「登录已过期 / 未登录」的文案要
+704px，800 宽只剩 652px；季菜单探针缺失时 `view.detail` 里根本没有 `season_open` / `season_cursor`。
 `view.focus_layer == "banner"` / `view.banner_focus` 是真机上的对应探针（见 `docs/debugging.md`）。
 
 ## 真机测试用真实数据

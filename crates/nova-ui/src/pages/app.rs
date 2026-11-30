@@ -80,8 +80,9 @@ impl Page {
 /// 上一页（返回要再按一次）。鼠标点击**不会**进入这几层，所以焦点环不会因为
 /// 点一下就留在顶栏 / 横幅上。
 ///
-/// 详情页与播放页没有 chrome 层（页内已有 hero / 按钮行与自己的键位表，这两页
-/// 也不画顶栏），横幅在那两页仍只能鼠标点。
+/// 详情页与播放页不画顶栏（页内已有按钮行与自己的键位表）。详情页的横幅是它
+/// 上面唯一的一层 chrome：hero 按钮行再按 `↑` 就到横幅，`↓` / `Esc` 直接回内容层。
+/// 播放页不显示横幅（播放时不打扰，退出播放后再出现）。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum FocusLayer {
     /// 内容层（卡片 / 网格）。
@@ -1977,16 +1978,25 @@ impl App {
     /// 设置顶部横幅；`None` 隐藏。
     ///
     /// 横幅消失或换成没有动作按钮的文案（「正在重新连接…」）时，停在横幅层的
-    /// 焦点不能悬空：退回顶栏（有槽位时）或内容层。
+    /// 焦点不能悬空：退回顶栏（顶栏没有槽位的页回内容层）。
+    ///
+    /// 播放页不画横幅（见 [`banner_shown_on`]）：数据照样存进 `State`，退出播放后
+    /// 由 `set_page` 重新画出来。
     pub fn set_banner(&self, banner: Option<BannerData>) {
-        self.state.borrow_mut().banner = banner.clone();
-        banner::apply(&self.ui, banner.as_ref());
+        self.state.borrow_mut().banner = banner;
+        let page = self.page();
+        apply_banner(&self.ui, &self.state, page);
         let stranded = {
             let state = self.state.borrow();
             state.layer == FocusLayer::Banner && banner_slots(&state) == 0
         };
-        if stranded && !enter_navbar(&self.ui, &self.state, self.page()) {
-            leave_chrome_layer(&self.ui, &self.state);
+        if stranded {
+            let has_navbar = nav_slots(&self.state.borrow(), page) > 0;
+            if has_navbar {
+                enter_navbar(&self.ui, &self.state, page);
+            } else {
+                leave_chrome_layer(&self.ui, &self.state);
+            }
         }
     }
 
@@ -3369,6 +3379,14 @@ fn nav_tabs(state: &State, page: Page) -> &[crate::viewmodel::LibraryTab] {
 /// 设置页把搜索框与「设置」入口都藏起来（`show-search` / `show-settings` 都为假），
 /// 这两页只有标签可聚焦——否则会多出一个“按 Enter 没反应”的空槽。
 fn nav_slots(state: &State, page: Page) -> usize {
+    // 详情页与播放页不画顶栏：没有可进 / 可点的槽位（否则 chrome 层会在一个
+    // 看不见的顶栏上亮焦点环）。横幅在这两页的位置见 [`banner_shown_on`] / 「顶部横幅」。
+    if !matches!(
+        page,
+        Page::Home | Page::Library | Page::Search | Page::Settings
+    ) {
+        return 0;
+    }
     let tabs = nav_tabs(state, page).len();
     tabs + usize::from(nav_has_search(page)) + usize::from(nav_has_settings(page))
 }
@@ -3472,6 +3490,26 @@ fn banner_slots(state: &State) -> usize {
     usize::from(has_action)
 }
 
+/// 横幅在哪些页画出来。
+///
+/// 播放页不显示：全屏画面 + 自己的控制层，故障提示在那里只会挡画面（Netflix
+/// 的播放页也没有这条横幅）；退出播放后回到详情 / 首页时横幅照常出现。数据本身
+/// 留在 `State::banner` 里，所以不用上层重新推一遍。
+fn banner_shown_on(page: Page) -> bool {
+    page != Page::Player
+}
+
+/// 按当前页把横幅写进 Slint：播放页当“没有横幅”，其余页照 `State::banner`。
+///
+/// 先在独立作用域里把要画的那份拷出来，再写 slint 属性（`State` 借用约定）。
+fn apply_banner(ui: &AppWindow, state: &Rc<RefCell<State>>, page: Page) {
+    let banner = {
+        let banner = state.borrow().banner.clone();
+        if banner_shown_on(page) { banner } else { None }
+    };
+    banner::apply(ui, banner.as_ref());
+}
+
 /// 进入横幅层：槽位只有 0（横幅最多一个动作按钮）。
 fn enter_banner(ui: &AppWindow, state: &Rc<RefCell<State>>) -> bool {
     if banner_slots(&state.borrow()) == 0 {
@@ -3524,9 +3562,19 @@ fn enter_navbar(ui: &AppWindow, state: &Rc<RefCell<State>>, page: Page) -> bool 
 
 /// 内容层按 `↑`：只在**第一行**再往上时进 chrome 层（首页先 hero，其余直接顶栏）。
 fn move_up(ui: &AppWindow, state: &Rc<RefCell<State>>, page: Page) -> bool {
-    if matches!(page, Page::Player | Page::Detail) {
-        // 详情页没有顶栏（页内是 hero + 按钮，焦点已能到播放 / 版本行），播放页
-        // 有自己的快捷键表：这两页没有 chrome 层，保持原来的行间移动。
+    if page == Page::Player {
+        // 播放页有自己的快捷键表，没有 chrome 层。
+        return move_focus_by(ui, state, page, 0, -1);
+    }
+    if page == Page::Detail {
+        // 详情页不画顶栏，横幅是它上面**唯一**的一层：hero 按钮行再往上就是
+        // 横幅（有动作按钮时）。集 / 版本行照旧逐行上移。
+        let rows = focus_rows(ui, state, page);
+        let index = current_focus(ui, state, page);
+        let first_row = rows.first().copied().unwrap_or(0);
+        if rows.is_empty() || index < first_row {
+            return enter_banner(ui, state);
+        }
         return move_focus_by(ui, state, page, 0, -1);
     }
     let rows = focus_rows(ui, state, page);
@@ -3755,9 +3803,10 @@ fn handle_chrome_key(
             FocusLayer::Content => false,
         },
         KeyCommand::Down => {
-            // 横幅往下先回顶栏（有槽位时）；顶栏再往下按页决定。
+            // 横幅往下先回顶栏（有槽位时）；顶栏再往下按页决定。详情页不画顶栏，
+            // 横幅下面直接是页内内容。
             if layer == FocusLayer::Banner {
-                if enter_navbar(ui, state, page) {
+                if page != Page::Detail && enter_navbar(ui, state, page) {
                     return true;
                 }
             } else if layer == FocusLayer::Navbar
@@ -4341,6 +4390,9 @@ fn set_page(ui: &AppWindow, state: &Rc<RefCell<State>>, page: Page) {
         // `drain`）：离屏期间到达的图因此不会进入别的页面的模型。切回这一页时
         // 在这里统一补一次，两边的语义才对得上。
         reapply_page(ui, state, page);
+        // 横幅的显示与否跟页走（播放页不显示）：换页时重写一次，不依赖上层重新推
+        // 状态。进入播放页把文案 / 动作一起清空，退出播放时原样画回来。
+        apply_banner(ui, state, page);
         // 媒体库 / 搜索页的网格可见窗口在离屏时被上层释放了：换回来时清掉
         // "上次上报"并重新上报（`begin_window` 会去重，不会重复下载）。
         match page {

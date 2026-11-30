@@ -11213,6 +11213,71 @@ mod tests {
         }
     }
 
+    /// `view.detail` 里的季菜单探针（`season_open` / `season_cursor`）与顶层的
+    /// `detail_drop_open`（「播放版本」下拉）是两个不同的菜单，不能混：
+    ///
+    /// - `detail.season_open` / `detail.season_cursor` 读 `app.slint` 的
+    ///   `detail-season-open` / `detail-season-cursor`（纯 `.slint` 局部状态），
+    ///   真机核对“切季后焦点停在季选择器上”“Enter 重新打开菜单”用它；
+    /// - `detail_drop_open` 是详情页 hero 里「播放版本：…」下拉的展开态（片源
+    ///   多到需要选版本时才有这个入口）。两个下拉可同时存在，互不影响。
+    #[test]
+    fn the_view_probe_reports_the_detail_season_menu_state() {
+        init_test_backend();
+        let dir = tempfile::tempdir().expect("临时目录");
+        let local = local_with_cached_series(&dir, "http://127.0.0.1:1");
+        let app = Rc::new(App::new_with(AppWindow::new().expect("窗口")));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let shell = Rc::new(super::Shell::for_test(
+            Rc::clone(&app),
+            Arc::clone(&local),
+            runtime.handle().clone(),
+        ));
+        app.open_detail("s1");
+        let detail = local.detail("s1").expect("读详情").expect("有详情");
+        let series = local
+            .series_episodes("s1")
+            .expect("读选集")
+            .expect("是剧集");
+        shell.apply_detail(0, detail, Some(series));
+
+        let view = shell.debug_execute(crate::debug::Command::View);
+        assert_eq!(
+            view["detail"]["season_open"],
+            serde_json::json!(false),
+            "进详情页时季菜单是收起的：{view}"
+        );
+        assert_eq!(
+            view["detail"]["season_cursor"],
+            serde_json::json!(0),
+            "季菜单光标默认在第一季：{view}"
+        );
+
+        // 纯 `.slint` 状态：调试通道要读到即时值（不是緩存）。
+        app.ui().set_detail_season_open(true);
+        app.ui().set_detail_season_cursor(2);
+        let view = shell.debug_execute(crate::debug::Command::View);
+        assert_eq!(
+            view["detail"]["season_open"],
+            serde_json::json!(true),
+            "展开季菜单要立刻可见：{view}"
+        );
+        assert_eq!(
+            view["detail"]["season_cursor"],
+            serde_json::json!(2),
+            "季菜单光标位置要立刻可见：{view}"
+        );
+        // 「播放版本」下拉是另一个菜单：顶层 `detail_drop_open` 仍是它自己的态。
+        assert_eq!(
+            view["detail_drop_open"],
+            serde_json::json!(false),
+            "两层菜单不能混用同一个探针：{view}"
+        );
+    }
+
     #[test]
     fn debug_data_queries_read_only_the_cache_and_redact_addresses() {
         init_test_backend();
@@ -12091,8 +12156,15 @@ mod tests {
         assert!(
             after["banner"]["text"]
                 .as_str()
-                .is_some_and(|text| text.contains("无法刷新服务器数据")),
-            "失败文案要回来：{after}"
+                .is_some_and(|text| text.contains("服务端返回 HTTP 500")),
+            "失败原因要回来（横幅以原因开头，不叠重复标题）：{after}"
+        );
+        assert!(
+            !after["banner"]["text"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("无法刷新服务器数据"),
+            "横幅不再重复「无法刷新服务器数据」这一层标题：{after}"
         );
     }
 
@@ -12184,6 +12256,18 @@ mod tests {
             view["banner"]["visible"],
             serde_json::json!(false),
             "已连接时横幅要收起：{view}"
+        );
+        // 收起后探针里不能还留着上一句（「正在重新连接…」）：否则“横幅已消失”与
+        // “横幅显示着上一句”在调试通道里分不清。
+        assert_eq!(
+            view["banner"]["text"],
+            serde_json::json!(""),
+            "横幅隐藏时文案清空：{view}"
+        );
+        assert_eq!(
+            view["banner"]["action"],
+            serde_json::json!(""),
+            "横幅隐藏时动作标签同样清空：{view}"
         );
     }
 

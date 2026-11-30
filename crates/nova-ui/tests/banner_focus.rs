@@ -249,3 +249,135 @@ fn the_banner_target_is_still_registered_for_the_debug_channel() {
     );
     assert_eq!(*fired.borrow(), 1, "点击触发同一条回调");
 }
+
+/// 详情页：不画顶栏，横幅是它上面唯一的一层 chrome —— hero 按钮行按 `↑` 直接到
+/// 横幅（修复前这两页没有 chrome 层，横幅动作只有鼠标能点）。
+fn setup_detail() -> App {
+    let app = setup(960.0, 600.0);
+    app.set_home(&home_filled());
+    app.show_home();
+    app.set_detail(&common::detail_view());
+    assert!(app.open_detail("dune"), "前提：进详情页");
+    assert_eq!(app.page(), Page::Detail);
+    app
+}
+
+#[test]
+fn detail_page_reaches_the_banner_from_the_first_row() {
+    let app = setup_detail();
+    app.set_banner(Some(retry_banner()));
+    assert!(app.ui().get_banner_visible(), "详情页照常显示横幅");
+    assert_eq!(app.focus_layer(), FocusLayer::Content, "前提：焦点在内容层");
+
+    press(&app, Key::UpArrow);
+    assert_eq!(
+        app.focus_layer(),
+        FocusLayer::Banner,
+        "详情页首行 ↑ = 横幅（没有顶栏这一层）"
+    );
+    assert_eq!(app.banner_focus(), 0);
+
+    let fired = Rc::new(RefCell::new(0));
+    {
+        let fired = fired.clone();
+        app.on_banner_action(move || *fired.borrow_mut() += 1);
+    }
+    press(&app, Key::Return);
+    assert_eq!(*fired.borrow(), 1, "Enter = 点那个按钮");
+    assert_eq!(app.page(), Page::Detail, "触发横幅动作没有换页");
+    assert_eq!(
+        app.focus_layer(),
+        FocusLayer::Content,
+        "触发后焦点回详情页内容层"
+    );
+
+    // `↓` 也直接回内容层：详情页没有顶栏，不能停在一个看不见的层上。
+    press(&app, Key::UpArrow);
+    assert_eq!(app.focus_layer(), FocusLayer::Banner);
+    press(&app, Key::DownArrow);
+    assert_eq!(app.focus_layer(), FocusLayer::Content, "↓ 回内容层");
+}
+
+/// 详情页里横幅没有动作按钮时不占层：`↑` 停在原地（不会进空层，也不会冒出一个
+/// 详情页画不出来的顶栏）。
+#[test]
+fn detail_page_has_no_banner_layer_without_an_action() {
+    let app = setup_detail();
+    app.set_banner(Some(retry_banner()));
+    press(&app, Key::UpArrow);
+    assert_eq!(app.focus_layer(), FocusLayer::Banner, "前提：停在横幅层");
+
+    // 横幅换成「正在重新连接…」（没有按钮）：焦点退回详情页内容层。
+    app.set_banner(Some(retrying_banner()));
+    assert_eq!(
+        app.focus_layer(),
+        FocusLayer::Content,
+        "按钮没了：详情页没有顶栏可退，直接回内容层"
+    );
+    press(&app, Key::UpArrow);
+    assert_eq!(
+        app.focus_layer(),
+        FocusLayer::Content,
+        "没有槽位进不去横幅层"
+    );
+}
+
+/// 播放页不显示横幅（播放时不打扰）；数据留在 `App::banner()` 里，退出播放后
+/// 原样出现。
+#[test]
+fn the_banner_is_hidden_while_playing_and_comes_back_afterwards() {
+    let app = setup_detail();
+    app.set_banner(Some(retry_banner()));
+    assert!(app.ui().get_banner_visible(), "前提：详情页显示横幅");
+
+    assert!(app.play("dune"), "前提：起播");
+    assert_eq!(app.page(), Page::Player);
+    assert!(
+        !app.ui().get_banner_visible(),
+        "播放页不显示横幅（画面与自己的控制层不该被故障提示挡）"
+    );
+    assert!(
+        app.banner().is_some(),
+        "横幅数据仍保留在 State 里，退出播放后不用上层重推"
+    );
+
+    // 播放中状态又变了（后台刷新失败）：照样不画，但数据是最新的。
+    let failed =
+        BannerData::new("无法刷新服务器数据：网络不可达", BannerLevel::Warning).with_action("重试");
+    app.set_banner(Some(failed.clone()));
+    assert!(!app.ui().get_banner_visible(), "播放中仍然不画");
+
+    assert!(app.go_back(), "退出播放回详情页");
+    assert_eq!(app.page(), Page::Detail);
+    assert!(app.ui().get_banner_visible(), "退出播放后横幅回来");
+    assert_eq!(
+        app.ui().get_banner_text().as_str(),
+        failed.text,
+        "回来的是播放期间的最新文案"
+    );
+    assert_eq!(app.ui().get_banner_action_label().as_str(), "重试");
+}
+
+/// 横幅隐藏后，调试通道读到的是**空文案**：`view.banner.text` / `action` 不能
+/// 还留着上一句（否则“横幅已收起”与“横幅显示着上一句”分不清）。
+#[test]
+fn hiding_the_banner_clears_the_probe_text_and_action() {
+    let app = setup_library();
+    app.set_banner(Some(retry_banner()));
+    assert_eq!(app.ui().get_banner_text().as_str(), retry_banner().text);
+    assert_eq!(app.ui().get_banner_action_label().as_str(), "重试");
+
+    app.set_banner(None);
+    assert!(!app.ui().get_banner_visible(), "前提：横幅已收起");
+    assert_eq!(
+        app.ui().get_banner_text().as_str(),
+        "",
+        "隐藏时文案清空，不留上一句"
+    );
+    assert_eq!(
+        app.ui().get_banner_action_label().as_str(),
+        "",
+        "隐藏时动作标签同样清空"
+    );
+    assert!(app.banner().is_none());
+}
