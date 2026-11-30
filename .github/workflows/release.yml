@@ -1,17 +1,18 @@
 name: Release
 
-# 用仓库 secret 里的真 TMDB key 打 AppImage。
+# 用仓库 secret 里的真 TMDB key 打 AppImage + 各发行版原生包
+# （.deb / .rpm / .pkg.tar.zst，见 docs/packaging-distro.md）。
 #
 # 触发：
 #   - workflow_dispatch：手动跑，只上传 artifact；
 #   - push `v*` tag：上传 artifact，并用 runner 自带的 `gh` 建**草稿** Release
-#     （附 AppImage 与 .sha256，不自动发布）。刻意不用第三方 release action。
+#     （附 AppImage、发行版包与各自的 .sha256，不自动发布）。刻意不用第三方 release action。
 #
 # 防泄漏三条硬约束（改动这个文件前先读 docs/packaging.md 的「GitHub 构建」一节）：
 #   1. **不缓存 target/**：`Swatinem/rust-cache`、`actions/cache` 一律不用。`target/` 里的
 #      fingerprint/dep-info 记着 `env-dep:NOVA_TMDB_KEY=<明文>`，而公开仓库的 PR（含 fork
 #      PR）工作流能恢复基线分支的缓存——等于把 key 交给任何人。慢一点换 key 不外泄。
-#   2. artifact 只传 `dist/*.AppImage` 与 `dist/*.sha256`，绝不传 `target/` 或 `.dev/`。
+#   2. artifact 只传 `dist/` 下的包与 `.sha256`，绝不传 `target/` 或 `.dev/`。
 #   3. key 只在需要它的那几步用 `env:` 逐级传入（不放 job / workflow 级别），不 echo、
 #      不 `set -x`、不打印长度或前缀；缺失时先一步 `::error::` 失败。
 
@@ -170,11 +171,246 @@ jobs:
             dist/*.sha256
           if-no-files-found: error
 
+  # ---------------------------------------------------------------------------
+  # 发行版原生包：每个目标在**对应发行版的容器**里从源码编译，让二进制的 glibc 与
+  # libmpv ABI 对齐该发行版（细节与选型见 docs/packaging-distro.md）。
+  # 防泄漏三条约束原样适用：不缓存 target/（这里没有任何 cache action，每次全量编译）、
+  # artifact 只传 dist/ 下的包与 .sha256、key 只在「构建包」那一步经 env 传入。
+  # ---------------------------------------------------------------------------
+  build-pkg:
+    name: "build pkg: ${{ matrix.name }}"
+    runs-on: ubuntu-26.04
+    container: ${{ matrix.image }}
+    # 与上面的 build job 同一个 environment；key 只在下面 Build package 一步传入。
+    environment: TMDB key
+    strategy:
+      # 一个目标挂了不影响其它目标出包。
+      fail-fast: false
+      matrix:
+        include:
+          # ---- .deb ------------------------------------------------------------
+          - name: debian-13
+            id: debian13
+            image: debian:13
+            fmt: deb
+            glob: dist/*.deb
+            deps: "export DEBIAN_FRONTEND=noninteractive; apt-get update -qq && apt-get install -y -qq --no-install-recommends git curl ca-certificates build-essential pkg-config dpkg-dev libmpv-dev libdbus-1-dev libfontconfig1-dev libxkbcommon-dev libwayland-dev"
+          - name: ubuntu-24.04
+            id: ubuntu2404
+            image: ubuntu:24.04
+            fmt: deb
+            glob: dist/*.deb
+            deps: "export DEBIAN_FRONTEND=noninteractive; apt-get update -qq && apt-get install -y -qq --no-install-recommends git curl ca-certificates build-essential pkg-config dpkg-dev libmpv-dev libdbus-1-dev libfontconfig1-dev libxkbcommon-dev libwayland-dev"
+          - name: ubuntu-26.04
+            id: ubuntu2604
+            image: ubuntu:26.04
+            fmt: deb
+            glob: dist/*.deb
+            deps: "export DEBIAN_FRONTEND=noninteractive; apt-get update -qq && apt-get install -y -qq --no-install-recommends git curl ca-certificates build-essential pkg-config dpkg-dev libmpv-dev libdbus-1-dev libfontconfig1-dev libxkbcommon-dev libwayland-dev"
+          # ---- .rpm ------------------------------------------------------------
+          - name: fedora-43
+            id: fedora43
+            image: fedora:43
+            fmt: rpm
+            glob: dist/*.rpm
+            deps: "dnf install -y git curl ca-certificates gcc make pkgconf-pkg-config rpm-build mpv-devel dbus-devel fontconfig-devel libxkbcommon-devel wayland-devel"
+          # fedora:latest 是浮动标签（打 tag 那次是谁就是谁）：紧跟最新 Fedora，
+          # 代价是 mpv/glibc 会随时间漂移；每次运行以 job summary 里的数字为准。
+          - name: fedora-latest
+            id: fedoralt
+            image: fedora:latest
+            fmt: rpm
+            glob: dist/*.rpm
+            deps: "dnf install -y git curl ca-certificates gcc make pkgconf-pkg-config rpm-build mpv-devel dbus-devel fontconfig-devel libxkbcommon-devel wayland-devel"
+          - name: opensuse-tumbleweed
+            id: tumbleweed
+            image: opensuse/tumbleweed
+            fmt: rpm
+            glob: dist/*.rpm
+            deps: "zypper --non-interactive refresh && zypper --non-interactive install git curl ca-certificates gcc make pkg-config rpm-build 'pkgconfig(mpv)' 'pkgconfig(dbus-1)' 'pkgconfig(fontconfig)' 'pkgconfig(xkbcommon)' 'pkgconfig(wayland-client)'"
+          - name: opensuse-leap-16
+            id: leap16
+            image: opensuse/leap:16.0
+            fmt: rpm
+            glob: dist/*.rpm
+            deps: "zypper --non-interactive refresh && zypper --non-interactive install git curl ca-certificates gcc make pkg-config rpm-build 'pkgconfig(mpv)' 'pkgconfig(dbus-1)' 'pkgconfig(fontconfig)' 'pkgconfig(xkbcommon)' 'pkgconfig(wayland-client)'"
+          # ---- .pkg.tar.zst ----------------------------------------------------
+          - name: archlinux
+            id: archlinux
+            image: archlinux:latest
+            fmt: arch
+            glob: dist/*.pkg.tar.zst
+            deps: "pacman -Sy --noconfirm --needed git curl ca-certificates base-devel pkgconf mpv namcap"
+    steps:
+      # 装依赖要在 checkout 之前：容器镜像里没有 git（checkout 会退回 API 下载），
+      # 且这一步不依赖仓库内容。
+      - name: Install system packages
+        shell: bash
+        run: ${{ matrix.deps }}
+
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Check TMDB key
+        env:
+          NOVA_TMDB_KEY: ${{ secrets.TMDB_KEY }}
+        shell: bash
+        run: |
+          key="${NOVA_TMDB_KEY:-}"
+          key="${key#"${key%%[![:space:]]*}"}"
+          key="${key%"${key##*[![:space:]]}"}"
+          if [ -z "$key" ]; then
+            echo "::error::environment TMDB key 缺少 TMDB_KEY"
+            exit 1
+          fi
+          unset key
+
+      # key 只在这一步经 env 传给 build.sh（它自己也会再检查一次，不回显）。
+      # 编译固定 `cargo build --release --locked -p nova-app`，Rust 由 build.sh 用
+      # rustup 装 stable（与 ci.yml 同口径），不用发行版自带的 rustc。
+      - name: Build package
+        env:
+          NOVA_TMDB_KEY: ${{ secrets.TMDB_KEY }}
+        shell: bash
+        run: packaging/${{ matrix.fmt }}/build.sh
+
+      # 文件名 / 字节数 / sha256 / libmpv 依赖版本写进 job summary（只写这些，不写 key）。
+      - name: Report package info
+        shell: bash
+        run: |
+          case "${{ matrix.fmt }}" in
+            deb)  files=(dist/*.deb) ;;
+            rpm)  files=(dist/*.rpm) ;;
+            arch) files=(dist/*.pkg.tar.zst) ;;
+            *)    echo "::error::未知 fmt ${{ matrix.fmt }}"; exit 1 ;;
+          esac
+          if [ ! -e "${files[0]}" ]; then
+            echo "::error::dist/ 下没有产出包（${{ matrix.glob }}）"
+            exit 1
+          fi
+          {
+            echo "### ${{ matrix.name }}（${{ matrix.image }}）原生包"
+            echo ""
+            echo "| 文件 | 字节 | sha256 | libmpv 依赖 |"
+            echo "|---|---:|---|---|"
+          } >> "$GITHUB_STEP_SUMMARY"
+          for f in "${files[@]}"; do
+            case "${{ matrix.fmt }}" in
+              deb)
+                mpvdep="$(dpkg-deb -f "$f" Depends | tr ',' '\n' | sed 's/^ *//' | grep -i mpv || true)"
+                ;;
+              rpm)
+                mpvdep="$(rpm -qp --requires "$f" | grep -i mpv | tr '\n' ' ' || true)"
+                ;;
+              arch)
+                mpvdep="$(pacman -Qpi "$f" | sed -n 's/^Depends On *: *//p' | tr ' ' '\n' | grep -i mpv | tr '\n' ' ' || true)"
+                ;;
+            esac
+            hash="$(sha256sum "$f" | awk '{print $1}')"
+            size="$(stat -c %s "$f")"
+            printf '| %s | %s | %s | %s |\n' "$(basename "$f")" "$size" "$hash" "${mpvdep:-未知}" >> "$GITHUB_STEP_SUMMARY"
+          done
+          {
+            echo ""
+            echo "- libmpv 最低支持版本：0.37（本包的依赖下限，见 docs/packaging-distro.md）"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # 只传包与 .sha256：target/（含明文 key）与 .dev/ 绝不进 artifact。
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pkg-${{ matrix.id }}
+          path: |
+            ${{ matrix.glob }}
+            dist/*.sha256
+          if-no-files-found: error
+
+  # 打包只是第一步：在**干净的同发行版容器**里装包并跑 `nova-desktop --version`
+  # （退出码必须 0）。拆成单独 job 而不是同 job 的第二个容器步骤：container job 里
+  # 没法再起一个新容器，而「装包」必须发生在没被构建污染过的新容器里。
+  # 这个 job 不拿 environment、不接触 key。
+  verify-pkg:
+    name: "verify pkg: ${{ matrix.name }}"
+    needs: build-pkg
+    runs-on: ubuntu-26.04
+    container: ${{ matrix.image }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: debian-13
+            id: debian13
+            image: debian:13
+            install: "export DEBIAN_FRONTEND=noninteractive; apt-get update -qq && apt-get install -y -qq ./dist/*.deb"
+          - name: ubuntu-24.04
+            id: ubuntu2404
+            image: ubuntu:24.04
+            install: "export DEBIAN_FRONTEND=noninteractive; apt-get update -qq && apt-get install -y -qq ./dist/*.deb"
+          - name: ubuntu-26.04
+            id: ubuntu2604
+            image: ubuntu:26.04
+            install: "export DEBIAN_FRONTEND=noninteractive; apt-get update -qq && apt-get install -y -qq ./dist/*.deb"
+          - name: fedora-43
+            id: fedora43
+            image: fedora:43
+            install: "dnf install -y ./dist/*.rpm"
+          - name: fedora-latest
+            id: fedoralt
+            image: fedora:latest
+            install: "dnf install -y ./dist/*.rpm"
+          - name: opensuse-tumbleweed
+            id: tumbleweed
+            image: opensuse/tumbleweed
+            install: "zypper --no-gpg-checks --non-interactive refresh && zypper --no-gpg-checks --non-interactive install ./dist/*.rpm"
+          - name: opensuse-leap-16
+            id: leap16
+            image: opensuse/leap:16.0
+            install: "zypper --no-gpg-checks --non-interactive refresh && zypper --no-gpg-checks --non-interactive install ./dist/*.rpm"
+          - name: archlinux
+            id: archlinux
+            image: archlinux:latest
+            install: "pacman -Sy --noconfirm && pacman -U --noconfirm ./dist/*.pkg.tar.zst"
+    steps:
+      - name: Download package
+        uses: actions/download-artifact@v4
+        with:
+          name: pkg-${{ matrix.id }}
+          path: dist
+
+      - name: Install package
+        shell: bash
+        run: ${{ matrix.install }}
+
+      # 包内自检只用 --version：它在参数解析阶段就短路，不需要显示/GL，退出码必须 0。
+      - name: Run nova-desktop --version
+        shell: bash
+        run: |
+          data_dir="$(mktemp -d)"
+          if ! out="$(NOVA_DATA_DIR="$data_dir" nova-desktop --version)"; then
+            echo "::error::nova-desktop --version 退出码非 0（${{ matrix.name }}）"
+            exit 1
+          fi
+          printf '%s\n' "$out"
+          case "$out" in
+            "nova-desktop "*) ;;
+            *)
+              echo "::error::--version 输出不是 'nova-desktop <version>'：$out"
+              exit 1
+              ;;
+          esac
+          rm -rf "$data_dir"
+          {
+            echo "### 安装验证：${{ matrix.name }}（${{ matrix.image }}）"
+            echo ""
+            echo "- 安装命令：\`${{ matrix.install }}\`"
+            echo "- \`nova-desktop --version\` 退出码 0：\`$(printf '%s' "$out" | head -n1)\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
   # 只在 push `v*` tag 时跑：下载上面的 artifact，用 runner 自带的 gh 建草稿 Release。
   # 不拿 environment、不接触 key；单独给 write 权限。
   release:
     name: draft GitHub Release
-    needs: build
+    needs: [build, build-pkg, verify-pkg]
     if: github.ref_type == 'tag'
     runs-on: ubuntu-26.04
     permissions:
@@ -186,14 +422,32 @@ jobs:
           name: Nova-x86_64
           path: dist
 
+      - name: Download distribution packages
+        uses: actions/download-artifact@v4
+        with:
+          pattern: pkg-*
+          path: dist
+          merge-multiple: true
+
       - name: Create draft release
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          shopt -s nullglob
+          # 包 + 各自的 .sha256；AppImage 也在这里。target/ 与 .dev/ 永远进不来。
+          assets=(
+            dist/*.AppImage
+            dist/*.deb dist/*.rpm dist/*.pkg.tar.zst
+            dist/*.sha256
+          )
+          if [ "${#assets[@]}" -eq 0 ]; then
+            echo "::error::没有可附到 Release 的产物"
+            exit 1
+          fi
+          printf 'asset: %s\n' "${assets[@]}"
           gh release create "$GITHUB_REF_NAME" \
-            dist/Nova-x86_64.AppImage \
-            dist/Nova-x86_64.AppImage.sha256 \
+            "${assets[@]}" \
             --repo "$GITHUB_REPOSITORY" \
             --draft \
             --verify-tag \

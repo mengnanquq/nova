@@ -1,0 +1,30 @@
+# PKGBUILD 模板：packaging/arch/build.sh 用 sed 替换 @占位符@ 后交给 makepkg。
+#
+# 预编译二进制包：没有 source / build，package() 只把同发行版容器里编好并 stage 好的
+# 树拷进 pkgdir。depends **手写**（见 docs/packaging-distro.md 的选型理由），
+# 并由 build.sh 用 namcap + ldd 核对。
+#
+# 包名 `nova`：`pacman -Ss '^nova$'` 为空，与 Arch 仓库不冲突。
+# `mpv>=0.37` 是 libmpv 的下限来源：Arch 的 mpv 包 `Provides: libmpv.so=2-64`，
+# 而 mpv 选项的最低要求是 0.37（tone-mapping=auto / dither-depth=auto）。
+pkgname=nova
+pkgver=@VERSION@
+pkgrel=@RELEASE@
+pkgdesc='Nova desktop media center'
+arch=('x86_64')
+url='https://github.com/qqmr/nova'
+license=('GPL-3.0-or-later')
+depends=(
+  'glibc'          # libc.so.6 / ld-linux
+  'gcc-libs'       # libgcc_s.so.1（Rust 运行时）
+  'mpv>=0.37'      # libmpv.so.2 —— 最低支持版本
+  'dbus'           # libdbus-1.so.3（系统钥匙环）
+  'fontconfig'     # libfontconfig.so.1（字体栈，读宿主 /etc/fonts）
+  'libxkbcommon'   # libxkbcommon.so.0（winit / Wayland 键盘）
+  'wayland'        # libwayland-client.so.0
+)
+source=()
+
+package() {
+  cp -a "@STAGE@/." "${pkgdir}/"
+}

@@ -1,7 +1,10 @@
 # 打包（AppImage）
 
-目前只做 AppImage。理由：一份文件、无需安装、不需要 root，是自建媒体中心用户最省事的形态；
-deb/rpm/Flatpak 等发行版渠道等发布流程稳定后再补。
+> 发行版原生包（.deb / .rpm / .pkg.tar.zst，只作为 GitHub Release 附件）见
+> [`docs/packaging-distro.md`](packaging-distro.md)；本文只讲 AppImage。
+
+AppImage 的定位：一份文件、无需安装、不需要 root，是自建媒体中心用户最省事的形态；
+deb/rpm 见上面链接的文档，Flatpak 不做。
 
 产物：`dist/Nova-x86_64.AppImage`（**94 988 792 字节 ≈ 90.6 MiB**，本机实测）。
 

@@ -40,6 +40,28 @@ jobs:
       # （不设 NOVA_TMDB_KEY、不编译、不碰 target/release 与 dist/）。
       - run: packaging/appimage/tests/skip_build_rejects_a_binary_without_the_key.sh
 
+  # 发行版包的 build.sh 必须在**任何文件操作 / 编译之前**拒绝缺失的 NOVA_TMDB_KEY
+  # （与 packaging/appimage/tests/ 那条同源）。这里只走失败路径：不设 key、不编译、
+  # 不碰 target/ 与 dist/，也就不需要任何发行版工具链（key 检查是脚本第一步）。
+  pkg-key-check:
+    name: pkg build.sh 拒绝缺失的 key
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: 缺 NOVA_TMDB_KEY 时必须在编译前就失败
+        run: |
+          for s in packaging/deb/build.sh packaging/rpm/build.sh packaging/arch/build.sh; do
+            out="$(bash "$s" 2>&1 || true)"
+            case "$out" in
+              *"NOVA_TMDB_KEY 未设置"*) echo "$s OK" ;;
+              *)
+                echo "::error::$s 没有因为缺 key 而在编译前失败（输出见下）"
+                printf '%s\n' "$out"
+                exit 1
+                ;;
+            esac
+          done
+
   # TMDB 真机连通性（≤3 次请求）：只在 master 的 push 上跑，PR 拿不到 secret 也不跑。
   # key 只经环境变量传给 `#[ignore]` 测试，测试自身会脱敏输出；secret 缺失时测试直接
   # 返回（算通过），不让 CI 因为没配 key 而红。

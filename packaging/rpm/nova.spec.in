@@ -1,0 +1,45 @@
+# rpm spec 模板：packaging/rpm/build.sh 用 sed 替换 @占位符@ 后交给 rpmbuild。
+#
+# 刻意只做「预编译二进制」包（没有 %build 编译步骤）：编译已经在同一个发行版的容器里
+# 用 cargo 完成，rpmbuild 只负责落文件 + 自动生成 ELF 依赖（AutoReq 默认开）。
+#
+# 两个全局定义：
+#   debug_package nil —— 不出 -debuginfo（我们没有 strip 符号的诉求，也别让 brp 打开
+#                         额外的包）；
+#   __os_install_post nil —— 关掉 brp 脚本（strip / shebang 重写等），保持二进制与
+#                         本地 cargo 产物逐字节一致，也避免 rpmbuild 版本差异。
+# 依赖：AutoReq 生成 `libmpv.so.2()(64bit)` 这类精确到 soname 的项，版本下限由下面
+# 显式的 Requires 写死（mpv 选项的最低要求 0.37，见 docs/packaging-distro.md）。
+
+%global debug_package %{nil}
+%global __os_install_post %{nil}
+
+Name:           @PKGNAME@
+Version:        @VERSION@
+Release:        @RELEASE@
+Summary:        Nova desktop media center
+License:        GPL-3.0-or-later
+URL:            https://github.com/qqmr/nova
+BuildArch:      x86_64
+AutoReq:        yes
+Requires:       @MPVDEP@
+
+%description
+Open-source cross-platform desktop media center with SQLite cache, scrapers
+and an mpv-based playback engine.
+
+%install
+rm -rf %{buildroot}
+mkdir -p %{buildroot}
+cp -a "@STAGE@/." %{buildroot}/
+
+%files
+%defattr(-,root,root,-)
+/usr/bin/nova-desktop
+/usr/share/applications/nova.desktop
+/usr/share/icons/hicolor/scalable/apps/nova.svg
+/usr/share/icons/hicolor/256x256/apps/nova.png
+%dir %attr(0755,root,root) /usr/share/licenses/@PKGNAME@
+/usr/share/licenses/@PKGNAME@/*
+
+%changelog
