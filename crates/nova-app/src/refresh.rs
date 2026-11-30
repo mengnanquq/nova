@@ -24,7 +24,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use nova_core::{ItemId, MediaItem, MediaKind};
+use nova_core::{ItemId, MediaItem, MediaKind, ServerId};
 use nova_provider::{ItemQuery, Library, MediaProvider, ProviderError};
 use nova_storage::Database;
 use nova_storage::library_items;
@@ -138,6 +138,9 @@ async fn run(local: Arc<Local>, status: Status, force: bool, scope: Scope) -> Re
         };
     };
     let provider = provider.as_ref() as &dyn MediaProvider;
+    // 本次刷新的服务器取样：切服务器之后，这次刷新写库 / 写界面 / 清理的每一步
+    // 都会比对代次（[`Local::still_current`]），不一致就整份丢弃（复审 🔴1）。
+    let snapshot = local.server_snapshot();
 
     let libraries = match provider.libraries().await {
         Ok(libraries) => libraries,
@@ -150,6 +153,16 @@ async fn run(local: Arc<Local>, status: Status, force: bool, scope: Scope) -> Re
             };
         }
     };
+    // 切了服务器就别把旧服务器的库列表 / 状态写进新会话。
+    if !local.still_current(&snapshot) {
+        tracing::info!("刷新期间切了服务器，丢弃旧服务器的库列表");
+        return RefreshReport {
+            status: local.status(),
+            libraries: local.libraries(),
+            item_count: local_item_count(&local).await,
+            synced: Vec::new(),
+        };
+    }
     local.set_libraries(libraries.clone());
     if let Err(error) = local.persist_info(provider) {
         tracing::warn!(%error, "写回服务器信息失败");
@@ -160,12 +173,12 @@ async fn run(local: Arc<Local>, status: Status, force: bool, scope: Scope) -> Re
         if scope == Scope::Home {
             break;
         }
-        match sync_library(&local, provider, library).await {
+        match sync_library(&local, provider, library, &snapshot).await {
             Ok(result) => synced.push(result),
             Err(error) => {
                 // `sync_library` 只把 401 往上抛（其余错误在库内消化，保留已拉到的页）。
                 // 令牌失效后后面的库只会继续 401，直接停下；已写入的缓存不清。
-                if matches!(error, ProviderError::Unauthorized) {
+                if matches!(error, ProviderError::Unauthorized) && local.still_current(&snapshot) {
                     local.mark_expired();
                 }
                 tracing::warn!(library = library.name, %error, "拉取媒体库条目中断");
@@ -184,7 +197,7 @@ async fn run(local: Arc<Local>, status: Status, force: bool, scope: Scope) -> Re
     // 还在用的。`home` 范围不翻库，自然也不清理。
     if scope == Scope::Full && !libraries.is_empty() && synced.iter().all(|result| result.complete)
     {
-        prune_unreachable(&local, &libraries).await;
+        prune_unreachable(&local, &libraries, &snapshot).await;
     }
 
     // 「继续观看」的顺序只由服务端给：列表响应不带 `LastPlayedDate`，但 Resume
@@ -192,9 +205,11 @@ async fn run(local: Arc<Local>, status: Status, force: bool, scope: Scope) -> Re
     //
     // 这一步也会失败（401）：整库同步通过之后令牌仍可能被吊销，那时不能宣布
     // 「已连接」——否则搜索 / 详情 / 图片会照旧发一堆注定 401 的请求。
-    if let Err(error) = sync_resume_order(&local, provider).await {
+    if let Err(error) = sync_resume_order(&local, provider, &snapshot).await {
         tracing::warn!(%error, "拉取继续观看顺序时令牌失效");
-        local.mark_expired();
+        if local.still_current(&snapshot) {
+            local.mark_expired();
+        }
         return RefreshReport {
             status: local.status(),
             libraries,
@@ -227,6 +242,7 @@ async fn sync_library(
     local: &Arc<Local>,
     provider: &dyn MediaProvider,
     library: &Library,
+    snapshot: &crate::local::ServerSnapshot,
 ) -> Result<LibrarySync, ProviderError> {
     let started = std::time::Instant::now();
     let mut start: u32 = 0;
@@ -273,7 +289,7 @@ async fn sync_library(
             }
         }
         cached = cached.saturating_add(u64::from(count));
-        if let Err(error) = cache_items(local, items).await {
+        if let Err(error) = cache_items(local, snapshot, items).await {
             // 写库失败同样按"没拉全"处理：这一页的 id 虽然进了 `kept`，但缓存里可能
             // 缺行，继续清理的风险大于收益。
             tracing::warn!(library = library.name, start, %error, "条目写入本地缓存失败");
@@ -301,7 +317,7 @@ async fn sync_library(
     }
 
     let removed = if complete {
-        prune_library(local, library, &kept).await
+        prune_library(local, library, &kept, snapshot).await
     } else {
         0
     };
@@ -334,12 +350,18 @@ async fn sync_library(
 ///
 /// 只在完整拉取后调用：`stale` 是"本地有这个库的归属、服务端这次没给"的差集，
 /// 拿一个只拉了半截的列表去算，会把整屏片子当成"已删除"。
-async fn prune_library(local: &Arc<Local>, library: &Library, kept: &HashSet<ItemId>) -> u64 {
-    let Some(server) = local.server() else {
+async fn prune_library(
+    local: &Arc<Local>,
+    library: &Library,
+    kept: &HashSet<ItemId>,
+    snapshot: &crate::local::ServerSnapshot,
+) -> u64 {
+    // 用**取样时**的服务器，不是“现在”的：切服务器之后这里拿到的库归属属于旧服务器，
+    // 拿新服务器的缓存去比对会把新服务器的行整批删掉（复审 🔴1）。
+    let Some(server_id) = server_of(local, snapshot) else {
         return 0;
     };
     let db = Arc::clone(&local.db);
-    let server_id = server.info.id;
     let parent = library.id.clone();
     let kept = kept.clone();
     let task =
@@ -369,7 +391,7 @@ async fn prune_library(local: &Arc<Local>, library: &Library, kept: &HashSet<Ite
         count = stale.len(),
         "清理服务端已删除的缓存条目"
     );
-    delete_in_batches(local, &stale, "清理服务端已删除的缓存条目").await
+    delete_in_batches(local, snapshot, &stale, "清理服务端已删除的缓存条目").await
 }
 
 /// 完整刷新所有库之后，清理"父项不可用"的历史坏数据。
@@ -392,12 +414,15 @@ async fn prune_library(local: &Arc<Local>, library: &Library, kept: &HashSet<Ite
 ///
 /// `items` 本来就是可重建缓存：条目重新出现在列表里就会重新入库。只在**所有**库都
 /// 完整拉完时调用（调用点保证）：少一个库就分不清"已删除"和"在没拉到的那库里"。
-async fn prune_unreachable(local: &Arc<Local>, libraries: &[Library]) -> u64 {
-    let Some(server) = local.server() else {
+async fn prune_unreachable(
+    local: &Arc<Local>,
+    libraries: &[Library],
+    snapshot: &crate::local::ServerSnapshot,
+) -> u64 {
+    let Some(server_id) = server_of(local, snapshot) else {
         return 0;
     };
     let db = Arc::clone(&local.db);
-    let server_id = server.info.id;
     // 库不在 `items` 表里，必须作为"合法父项"传下去，否则会把整个库的条目当成悬空。
     let known: Vec<ItemId> = libraries.iter().map(|library| library.id.clone()).collect();
     let task =
@@ -419,7 +444,7 @@ async fn prune_unreachable(local: &Arc<Local>, libraries: &[Library]) -> u64 {
         return 0;
     }
     tracing::info!(count = unreachable.len(), "清理父项不可用的缓存条目");
-    delete_in_batches(local, &unreachable, "清理父项不可用的缓存条目").await
+    delete_in_batches(local, snapshot, &unreachable, "清理父项不可用的缓存条目").await
 }
 
 /// 分批删除一批条目及其全部后代，**每批一个短事务**。
@@ -430,12 +455,16 @@ async fn prune_unreachable(local: &Arc<Local>, libraries: &[Library]) -> u64 {
 ///
 /// 返回实际删除的行数；某一批失败就停下并返回已删的数量（缓存可重建，
 /// 下一次刷新会接着清理）。
-async fn delete_in_batches(local: &Arc<Local>, ids: &[ItemId], what: &'static str) -> u64 {
-    let Some(server) = local.server() else {
+async fn delete_in_batches(
+    local: &Arc<Local>,
+    snapshot: &crate::local::ServerSnapshot,
+    ids: &[ItemId],
+    what: &'static str,
+) -> u64 {
+    let Some(server_id) = server_of(local, snapshot) else {
         return 0;
     };
     let db = Arc::clone(&local.db);
-    let server_id = server.info.id;
     let tree = {
         let db = Arc::clone(&db);
         let server_id = server_id.clone();
@@ -457,6 +486,11 @@ async fn delete_in_batches(local: &Arc<Local>, ids: &[ItemId], what: &'static st
     let mut removed: u64 = 0;
     let mut batches = 0_u64;
     for chunk in tree.chunks(DELETE_BATCH) {
+        // 每一批之前重新比对代次：切服务器之后不能再删（删的是新服务器的行）。
+        if !local.still_current(snapshot) {
+            tracing::info!(what, removed, "切了服务器，停止清理旧服务器的缓存");
+            break;
+        }
         let db = Arc::clone(&db);
         let server_id = server_id.clone();
         let batch = chunk.to_vec();
@@ -522,6 +556,7 @@ fn failure_status(local: &Local, error: &ProviderError) -> Status {
 async fn sync_resume_order(
     local: &Arc<Local>,
     provider: &dyn MediaProvider,
+    snapshot: &crate::local::ServerSnapshot,
 ) -> Result<(), ProviderError> {
     let items = match provider.resume_items().await {
         Ok(items) => items,
@@ -538,7 +573,8 @@ async fn sync_resume_order(
     };
     let ordered: Vec<ItemId> = items.into_iter().map(|item| item.id).collect();
     let local = Arc::clone(local);
-    match tokio::task::spawn_blocking(move || local.set_resume_order(&ordered)).await {
+    let snapshot = snapshot.clone();
+    match tokio::task::spawn_blocking(move || local.set_resume_order(snapshot, &ordered)).await {
         Ok(Ok(written)) => tracing::debug!(written, "继续观看顺序已写入缓存"),
         Ok(Err(error)) => tracing::warn!(%error, "写继续观看顺序失败，保留已有顺序"),
         Err(error) => tracing::warn!(%error, "继续观看顺序任务失败，保留已有顺序"),
@@ -547,14 +583,29 @@ async fn sync_resume_order(
 }
 
 /// 写一页条目（调用方已用 [`nova_storage::library_items`] 纠正过库归属）。
-async fn cache_items(local: &Arc<Local>, items: Vec<MediaItem>) -> Result<(), AppError> {
+async fn cache_items(
+    local: &Arc<Local>,
+    snapshot: &crate::local::ServerSnapshot,
+    items: Vec<MediaItem>,
+) -> Result<(), AppError> {
     if items.is_empty() {
         return Ok(());
     }
     let local = Arc::clone(local);
-    tokio::task::spawn_blocking(move || local.cache_items(&items))
+    let snapshot = snapshot.clone();
+    tokio::task::spawn_blocking(move || local.cache_items(snapshot, &items))
         .await
         .map_err(|error| AppError::Config(format!("条目缓存任务失败：{error}")))?
+}
+
+/// 这次刷新该写/删哪台服务器：代次已经变了（刷新期间切了服务器）就返回 `None`，
+/// 调用方按“整份丢弃”处理。
+fn server_of(local: &Local, snapshot: &crate::local::ServerSnapshot) -> Option<ServerId> {
+    if !local.still_current(snapshot) {
+        tracing::info!("刷新期间切了服务器，丢弃旧服务器的清理结果");
+        return None;
+    }
+    snapshot.server().cloned()
 }
 
 /// 本地缓存条目数（放到阻塞池里查，失败按 0 处理）。
@@ -907,6 +958,93 @@ mod paging_tests {
             .expect(1)
             .mount(server)
             .await;
+    }
+
+    /// 刷新进行中切服务器：旧服务器的结果一条都不许写进新服务器，`prune` 也不许
+    /// 拿旧服务器的列表去删新服务器的缓存（复审 🔴1）。
+    ///
+    /// 修复前的现象：`Local::cache_items` / `prune_library` 都读“写这一刻”的
+    /// `local.server()`——切服务器之后它们把 A 的条目写进 B，还拿 A 的库列表算出
+    /// 一批“服务端已删除”，把 B 的行整批删掉。
+    #[tokio::test]
+    async fn switching_servers_mid_refresh_discards_the_old_result() {
+        let harness = Harness::new().await;
+        // 第二台服务器（没有令牌 → provider 在但没有会话，等于离线切片），
+        // 缓存里预先放一条归属同一个库的条目：旧代码的 `prune` 会把它删掉。
+        let other = ServerId::new("srv-b");
+        let mut info = server_info();
+        info.id = other.clone();
+        info.name = "第二台".to_owned();
+        info.base_url = "http://127.0.0.1:2".to_owned();
+        harness
+            .local
+            .db
+            .upsert_server(&info, 2)
+            .expect("写第二台服务器");
+        let keep = media_item("b-keep", MediaKind::Movie, Some(LIBRARY_ID));
+        harness
+            .local
+            .db
+            .upsert_items(&other, std::slice::from_ref(&keep), 2)
+            .expect("写第二台的条目");
+
+        mount_views(&harness.server).await;
+        // 页面请求慢一点：留出“刷新进行中”的窗口。
+        Mock::given(method("GET"))
+            .and(path(format!("/Users/{USER_ID}/Items")))
+            .and(query_param("ParentId", LIBRARY_ID))
+            .and(query_param("IncludeItemTypes", "Movie"))
+            .and(query_param("StartIndex", "0"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(std::time::Duration::from_millis(400))
+                    .set_body_json(json!({
+                        "Items": plain_page(0, 2),
+                        "TotalRecordCount": 2,
+                        "StartIndex": 0,
+                    })),
+            )
+            .mount(&harness.server)
+            .await;
+
+        let refreshing = tokio::spawn(refresh(Arc::clone(&harness.local), harness.local.status()));
+        // 等刷新真的发出请求，再切服务器。
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        harness
+            .local
+            .switch_server(&other)
+            .expect("切到第二台服务器");
+        let _report = refreshing.await.expect("刷新任务");
+
+        // 1) 旧服务器这一页的条目没有写进新服务器。
+        assert!(
+            harness
+                .local
+                .db
+                .item(&other, &ItemId::new("m000"))
+                .expect("读缓存")
+                .is_none(),
+            "旧服务器的条目被写进了新服务器"
+        );
+        // 2) 新服务器的缓存一条都没被删。
+        assert!(
+            harness
+                .local
+                .db
+                .item(&other, &ItemId::new("b-keep"))
+                .expect("读缓存")
+                .is_some(),
+            "旧服务器的清理把新服务器的缓存删了"
+        );
+        // 3) 旧服务器的媒体库列表也没有贴到新会话上。
+        assert!(
+            !harness
+                .local
+                .libraries()
+                .iter()
+                .any(|library| library.id.as_str() == LIBRARY_ID),
+            "新会话拿到了旧服务器的媒体库列表"
+        );
     }
 
     /// 三个完整分页的 mock（0 / 200 / 400）。

@@ -44,6 +44,35 @@ use crate::scrape::{self, MAX_CACHE_AGE_SECONDS, Overlay, ScrapePlan, ScrapeSett
 use crate::status::Status;
 use crate::views;
 
+/// 「当前是哪台服务器」的取样（代次 + 服务器 id）。
+///
+/// 异步任务（刷新、刮削、详情 / 搜索结果回写）在**开始时**取一份，写之前用
+/// [`Local::still_current`] 比对；不一致就整份丢弃。写库用的是取样里的服务器 id，
+/// 所以就算检查和写之间恰好切了服务器，旧数据也不会落到新服务器名下。
+///
+/// 为什么需要它：切服务器换的是 `Local` 的会话（provider / 状态 / 媒体库），而
+/// 切之前发出去的请求还在飞。没有这道守卫时，旧服务器的刷新结果会写进新服务器的
+/// 缓存，`prune` 还会拿旧服务器的列表去删新服务器的行（复审 🔴1）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServerSnapshot {
+    /// 取样的代次（`Local::server_generation`）。
+    generation: u64,
+    /// 取样时的那台服务器（没有服务器时为 `None`）。
+    server: Option<ServerId>,
+}
+
+impl ServerSnapshot {
+    /// 取样时的服务器 id。
+    pub fn server(&self) -> Option<&ServerId> {
+        self.server.as_ref()
+    }
+
+    /// 取样时的代次（与 [`Local::server_generation`] 比对用；界面消息里带的是它）。
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+}
+
 /// 本地状态：一次启动内共享（`Arc<Local>`）。
 pub struct Local {
     /// 状态目录。
@@ -72,6 +101,14 @@ pub struct Local {
     /// **只写内存**（同 `scrape` 的调试覆盖）：关掉时把原状态放回去，进程退出即恢复。
     /// 发布构建里命令直接报错，这个槽永远是空的。
     offline_saved: Mutex<Option<Status>>,
+    /// 「当前是哪台服务器」的代次：换服务器（`switch_server` / `adopt_server`）时 +1。
+    ///
+    /// 异步任务（刷新、刮削、详情 / 搜索结果回写）在开始时取一份
+    /// [`ServerSnapshot`]，写库 / 写界面之前用 [`Local::still_current`] 比对：
+    /// 不一致就是“旧服务器的结果晚到了”，整份丢弃。没有这道守卫时，切服务器
+    /// 前发出去的刷新会把旧服务器的条目写进新服务器的缓存，`prune` 还会拿旧
+    /// 服务器的列表去删新服务器的行（复审 🔴1）。
+    server_generation: AtomicU64,
     status: Mutex<Status>,
     /// 状态变化回调（窗口模式用它把新状态投给界面）。
     status_listener: Mutex<Option<StatusListener>>,
@@ -238,6 +275,7 @@ impl Local {
             server: Mutex::new(server),
             provider: Mutex::new(provider),
             offline_saved: Mutex::new(None),
+            server_generation: AtomicU64::new(0),
             status: Mutex::new(status),
             status_listener: Mutex::new(None),
             libraries: Mutex::new(libraries),
@@ -1069,12 +1107,19 @@ impl Local {
     }
 
     /// 写条目缓存（幂等批量）。
-    pub fn cache_items(&self, items: &[MediaItem]) -> Result<(), AppError> {
-        let Some(server) = self.server() else {
+    ///
+    /// `snapshot` 是这次刷新开始时取的服务器取样（[`Local::server_snapshot`]）：
+    /// 代次已经变了（刷新期间切了服务器）就整份丢弃，一条都不写。
+    pub fn cache_items(
+        &self,
+        snapshot: ServerSnapshot,
+        items: &[MediaItem],
+    ) -> Result<(), AppError> {
+        let Some(server) = self.snapshot_server(&snapshot, "cache_items") else {
             return Ok(());
         };
         self.db
-            .upsert_items(&server.info.id, items, nova_storage::unix_now())?;
+            .upsert_items(&server, items, nova_storage::unix_now())?;
         Ok(())
     }
 
@@ -1084,11 +1129,15 @@ impl Local {
     /// 返回写入顺序的行数；没有服务器时是空操作。只在 Resume **成功**后调用：
     /// 服务端这次没返回的条目会被清掉顺序（掉到这一行末尾）。顺序只影响
     /// 「继续观看」一行，不碰 `updated_at` / `date_created`，也不改变任何条目的库归属。
-    pub fn set_resume_order(&self, ordered: &[nova_core::ItemId]) -> Result<usize, AppError> {
-        let Some(server) = self.server() else {
+    pub fn set_resume_order(
+        &self,
+        snapshot: ServerSnapshot,
+        ordered: &[nova_core::ItemId],
+    ) -> Result<usize, AppError> {
+        let Some(server) = self.snapshot_server(&snapshot, "set_resume_order") else {
             return Ok(0);
         };
-        Ok(self.db.set_resume_order(&server.info.id, ordered)?)
+        Ok(self.db.set_resume_order(&server, ordered)?)
     }
 
     /// 写搜索结果条目（幂等批量）。
@@ -1096,16 +1145,20 @@ impl Local {
     /// 与 [`Local::cache_items`]（列表刷新，媒体库归属的权威来源）的区别：搜索结果里
     /// 的 `ParentId` 是服务端的**物理父项**（Emby 可能是子文件夹 / 合集，搜索响应
     /// 甚至不带 `ParentId`），拿它覆盖缓存会让条目从当前媒体库消失（体检 R4-3）。
-    pub fn cache_search_items(&self, items: &[MediaItem]) -> Result<(), AppError> {
-        let Some(server) = self.server() else {
+    pub fn cache_search_items(
+        &self,
+        snapshot: ServerSnapshot,
+        items: &[MediaItem],
+    ) -> Result<(), AppError> {
+        let Some(server) = self.snapshot_server(&snapshot, "cache_search_items") else {
             return Ok(());
         };
         let items: Vec<MediaItem> = items
             .iter()
-            .map(|item| keep_library_membership(&self.db, &server.info.id, item))
+            .map(|item| keep_library_membership(&self.db, &server, item))
             .collect();
         self.db
-            .upsert_items(&server.info.id, &items, nova_storage::unix_now())?;
+            .upsert_items(&server, &items, nova_storage::unix_now())?;
         Ok(())
     }
 
@@ -1115,19 +1168,20 @@ impl Local {
     /// 从当前媒体库消失，返回时同一下标换成另一部片（体检 R4-3）。
     pub fn cache_item_and_sources(
         &self,
+        snapshot: ServerSnapshot,
         item: &MediaItem,
         sources: &[MediaSource],
     ) -> Result<(), AppError> {
-        let Some(server) = self.server() else {
+        let Some(server) = self.snapshot_server(&snapshot, "cache_item_and_sources") else {
             return Ok(());
         };
-        let item = keep_library_membership(&self.db, &server.info.id, item);
+        let item = keep_library_membership(&self.db, &server, item);
         self.db.upsert_items(
-            &server.info.id,
+            &server,
             std::slice::from_ref(&item),
             nova_storage::unix_now(),
         )?;
-        self.db.upsert_sources(&server.info.id, sources)?;
+        self.db.upsert_sources(&server, sources)?;
         Ok(())
     }
 
@@ -1138,11 +1192,15 @@ impl Local {
     /// （`date_created`）与 `updated_at` 都不动，所以「最近添加」不会被一次播放打乱；
     /// 回拉会**置顶**（写 `resume_rank`，刚播完的排到「继续观看」第一），下一次
     /// 刷新成功后仍以服务端 Resume 顺序为准。条目不在缓存里时是空操作。
-    pub fn refresh_item_watch_state(&self, item: &MediaItem) -> Result<(), AppError> {
-        let Some(server) = self.server() else {
+    pub fn refresh_item_watch_state(
+        &self,
+        snapshot: ServerSnapshot,
+        item: &MediaItem,
+    ) -> Result<(), AppError> {
+        let Some(server) = self.snapshot_server(&snapshot, "refresh_item_watch_state") else {
             return Ok(());
         };
-        self.db.update_item_watch_state(&server.info.id, item)?;
+        self.db.update_item_watch_state(&server, item)?;
         Ok(())
     }
 
@@ -1161,11 +1219,12 @@ impl Local {
     /// 统一写成 `parent`，保证“能按父项查出来”与“能按父项清理”是同一个集合。
     pub fn cache_children(
         &self,
+        snapshot: ServerSnapshot,
         parent: &nova_core::ItemId,
         items: &[MediaItem],
         complete: bool,
     ) -> Result<(), AppError> {
-        let Some(server) = self.server() else {
+        let Some(server) = self.snapshot_server(&snapshot, "cache_children") else {
             return Ok(());
         };
         let items: Vec<MediaItem> = items
@@ -1179,7 +1238,7 @@ impl Local {
             })
             .collect();
         self.db
-            .upsert_items(&server.info.id, &items, nova_storage::unix_now())?;
+            .upsert_items(&server, &items, nova_storage::unix_now())?;
         if !complete {
             return Ok(());
         }
@@ -1187,14 +1246,14 @@ impl Local {
             items.iter().map(|item| item.id.as_str()).collect();
         let stale: Vec<nova_core::ItemId> = self
             .db
-            .child_ids(&server.info.id, parent, &[])?
+            .child_ids(&server, parent, &[])?
             .into_iter()
             .filter(|id| !kept.contains(id.as_str()))
             .collect();
         if stale.is_empty() {
             return Ok(());
         }
-        let removed = self.db.delete_item_trees(&server.info.id, &stale)?;
+        let removed = self.db.delete_item_trees(&server, &stale)?;
         tracing::debug!(
             parent = parent.as_str(),
             count = stale.len(),
@@ -1299,6 +1358,9 @@ impl Local {
             .map(|stored| stored.created_at)
             .unwrap_or(now);
         self.db.upsert_server(info, now)?;
+        // 接管新会话也是一次“换服务器”：让还在飞的旧结果（刷新 / 刮削 / 详情）
+        // 全部作废，不能写进这台新服务器。
+        self.server_generation.fetch_add(1, Ordering::SeqCst);
         *lock(&self.server) = Some(nova_storage::StoredServer {
             info: info.clone(),
             created_at,
@@ -1354,6 +1416,9 @@ impl Local {
             .ok_or_else(|| AppError::Config(format!("本机没有保存服务器 {}", id.as_str())))?;
         let (provider, status) =
             build_session(&stored, &self.credentials, self.credential_note.as_deref());
+        // 校验通过、真要换会话了才推进代次：还在飞的刷新 / 刮削 / 详情回写据此作废
+        // （见 [`ServerSnapshot`]）。id 不存在时上面已经返回，不动代次。
+        self.server_generation.fetch_add(1, Ordering::SeqCst);
         *lock(&self.libraries) = libraries_for(&self.db, Some(&stored));
         *lock(&self.server) = Some(stored);
         *lock(&self.provider) = provider.map(Arc::new);
@@ -1363,6 +1428,41 @@ impl Local {
         self.set_status(status);
         tracing::info!(server = id.as_str(), "切换了当前服务器");
         Ok(())
+    }
+
+    /// 取一份「当前是哪台服务器」的取样（代次 + 服务器 id）。
+    ///
+    /// 异步任务开始时取一次，每次写库 / 写界面之前用 [`Local::still_current`] 比对；
+    /// 写库时用取样里的服务器 id（而不是写这一刻的 `self.server()`），旧服务器的数据
+    /// 永远不会落到新服务器名下。
+    pub fn server_snapshot(&self) -> ServerSnapshot {
+        ServerSnapshot {
+            generation: self.server_generation.load(Ordering::SeqCst),
+            server: self.server_id(),
+        }
+    }
+
+    /// 服务器代次（切服务器 / 接管新会话时 +1）。
+    ///
+    /// 异步结果落地时用它跟消息里带的代次比对；要写库时用 [`Local::server_snapshot`]
+    /// 拿取样（同时带服务器 id）。
+    pub fn server_generation(&self) -> u64 {
+        self.server_generation.load(Ordering::SeqCst)
+    }
+
+    /// 取样之后没换过服务器吗？
+    pub fn still_current(&self, snapshot: &ServerSnapshot) -> bool {
+        self.server_generation.load(Ordering::SeqCst) == snapshot.generation
+    }
+
+    /// 写回前的唯一入口：代次不一致就返回 `None`（调用方按“整份丢弃”处理），
+    /// 否则给出**取样时那台**服务器的 id。
+    fn snapshot_server(&self, snapshot: &ServerSnapshot, what: &str) -> Option<ServerId> {
+        if !self.still_current(snapshot) {
+            tracing::debug!(what, "刷新期间切了服务器，丢弃旧服务器的写回");
+            return None;
+        }
+        snapshot.server.clone()
     }
 
     /// 丢掉与「当前这台服务器」绑定的内存缓存：hero 下一集、服务端 `NextUp` 结论、
@@ -2093,7 +2193,7 @@ mod tests {
         detail.parent_id = Some(nova_core::ItemId::new("zzz-physical-parent"));
         detail.overview = Some("详情页刚拉到的简介".to_owned());
         local
-            .cache_item_and_sources(&detail, &[])
+            .cache_item_and_sources(local.server_snapshot(), &detail, &[])
             .expect("写详情缓存");
 
         assert_eq!(titles(&local), vec!["AAA", "ZZZ"], "打开详情后顺序不变");
@@ -2113,7 +2213,7 @@ mod tests {
         let mut with_date = movie("zzz", "ZZZ");
         with_date.date_created = Some(1_700_000_000);
         local
-            .cache_item_and_sources(&with_date, &[])
+            .cache_item_and_sources(local.server_snapshot(), &with_date, &[])
             .expect("写详情缓存");
         assert_eq!(titles(&local), vec!["AAA", "ZZZ"], "带时间也不改顺序");
     }
@@ -2133,7 +2233,7 @@ mod tests {
         let mut fresh = movie("m1", "五等分的新娘＊");
         fresh.parent_id = Some(nova_core::ItemId::new("boxset-12675"));
         local
-            .cache_item_and_sources(&fresh, &[])
+            .cache_item_and_sources(local.server_snapshot(), &fresh, &[])
             .expect("写详情缓存");
 
         let after = local
@@ -2166,7 +2266,9 @@ mod tests {
 
         // Emby 的搜索响应不带 `ParentId`：映射后 `parent_id` 是 `None`。
         let hit = movie("m1", "五等分的新娘＊");
-        local.cache_search_items(&[hit]).expect("写搜索缓存");
+        local
+            .cache_search_items(local.server_snapshot(), &[hit])
+            .expect("写搜索缓存");
 
         // 直接看缓存：写成 NULL 时库查询会因为“库为空”退化为顶层列表，
         // 卡片数仍然可能是 1——那会掩盖真正的归属丢失。
@@ -2305,7 +2407,7 @@ mod tests {
         fresh.kind = MediaKind::Episode;
         fresh.parent_id = Some(nova_core::ItemId::new("season-2"));
         local
-            .cache_item_and_sources(&fresh, &[])
+            .cache_item_and_sources(local.server_snapshot(), &fresh, &[])
             .expect("写详情缓存");
 
         let stored = local
@@ -2386,6 +2488,7 @@ mod tests {
 
         local
             .cache_children(
+                local.server_snapshot(),
                 &nova_core::ItemId::new("s1"),
                 &[child("s1-1", MediaKind::Season, Some("s1"), Some(1))],
                 false,
@@ -2411,6 +2514,7 @@ mod tests {
         // 传进来的条目故意不带父项：`cache_children` 要按参数补上。
         local
             .cache_children(
+                local.server_snapshot(),
                 &nova_core::ItemId::new("s1"),
                 &[child("s1-1", MediaKind::Season, None, Some(1))],
                 true,
@@ -2436,6 +2540,7 @@ mod tests {
         // 删集：同一个季的集按本次返回求差集，季自己不能动。
         local
             .cache_children(
+                local.server_snapshot(),
                 &nova_core::ItemId::new("s1-1"),
                 &[child("s1-1-e2", MediaKind::Episode, Some("s1-1"), Some(2))],
                 true,
@@ -2577,7 +2682,9 @@ mod tests {
         let mut first = child("s1-1-e1", MediaKind::Episode, Some("s1-1"), Some(1));
         first.runtime = Some(std::time::Duration::from_secs(2700));
         first.user_data.resume_position = std::time::Duration::from_secs(600);
-        local.cache_items(&[first]).expect("写条目");
+        local
+            .cache_items(local.server_snapshot(), &[first])
+            .expect("写条目");
 
         assert!(apply_next_up_now(&local, "s1", views::NextUpOutcome::Empty));
         let hero = local.series_hero_play("s1").expect("hero");
@@ -2594,7 +2701,9 @@ mod tests {
         let mut third = child("s1-1-e3", MediaKind::Episode, Some("s1-1"), Some(3));
         third.runtime = Some(std::time::Duration::from_secs(2700));
         third.user_data.resume_position = std::time::Duration::from_secs(600);
-        local.cache_items(&[third]).expect("写条目");
+        local
+            .cache_items(local.server_snapshot(), &[third])
+            .expect("写条目");
 
         assert!(apply_next_up_now(&local, "s1", views::NextUpOutcome::Empty));
         let hero = local.series_hero_play("s1").expect("hero");
@@ -2680,6 +2789,7 @@ mod tests {
         // 服务端的第 2 季只剩别的集：`s1-2-e1` 作为过期子项被删掉。
         local
             .cache_children(
+                local.server_snapshot(),
                 &nova_core::ItemId::new("s1-2"),
                 &[child("s1-2-e2", MediaKind::Episode, Some("s1-2"), Some(2))],
                 true,

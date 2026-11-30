@@ -153,6 +153,16 @@ TLS：`reqwest` 使用 `rustls-tls-native-roots`，默认校验证书与主机�
 就用它；`Local::saved_servers()` 列本机全部服务器，`Local::active_server_id()`
 是当前真的在用的那台。
 
+**换服务器时的代次守卫**（`Local::server_generation` / `ServerSnapshot`）：换会话
+（`switch_server` / `adopt_server`）把代次 +1。整库刷新、刮削、详情 / 搜索结果回写
+在**开始时**取一份 `ServerSnapshot`（代次 + 服务器 id），写库 / 写界面之前用
+`Local::still_current` 比对：代次变了就整份丢弃；写库用的是取样里的服务器 id，
+所以旧服务器的数据也不会落到新服务器名下。界面侧的刷新结果（`UiMessage::Refreshed`）
+带着发起时的代次，`apply_refresh` 比对后决定丢弃；`prune_library` /
+`prune_unreachable` / `delete_in_batches` 用取样里的服务器统计与删除，并在每一批
+之前重新比对（切过服务器就不再删）。刷新在切服务器之后返回时，`report.status` /
+`libraries` 也只反映**当前**这台（不把旧服务器的库列表贴到新会话上）。
+
 转换关系：
 
 - **启动**：`Local::open` 只要凭证存储里能取到非空令牌就**乐观**置为 `Status::Connected`

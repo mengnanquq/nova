@@ -2298,7 +2298,10 @@ impl Player {
     /// 离线重播不了；
     /// 错误卡「重试」也靠这里把播放源补上。
     fn cache_refreshed(&self, item: &nova_core::MediaItem, sources: &[nova_core::MediaSource]) {
-        if let Err(error) = self.local.cache_item_and_sources(item, sources) {
+        // 取样在写的一刻：这一步是起播链路里同步的收尾，没有跨 await 的在飞窗口，
+        // 代次守卫只防“写之前恰好切了服务器”。
+        let snapshot = self.local.server_snapshot();
+        if let Err(error) = self.local.cache_item_and_sources(snapshot, item, sources) {
             tracing::warn!(
                 %error,
                 item = item.id.as_str(),

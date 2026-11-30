@@ -234,6 +234,11 @@ struct Refreshed {
     status: Status,
     home: HomeView,
     library: Option<LibraryView>,
+    /// 发起这次刷新时取的服务器代次（[`Local::server_generation`]）。
+    ///
+    /// 落地时和当前代次不一致就整份丢弃：刷新期间切了服务器，旧服务器的首页 /
+    /// 状态 / 库视图不能贴到新服务器上（复审 🔴1）。
+    server_generation: u64,
     /// 这次刷新是调试通道发起的：耗时（后台任务里量到"刷新 + 重建视图"结束）。
     debug_elapsed_ms: Option<u64>,
 }
@@ -1569,6 +1574,9 @@ impl Shell {
             Ok(()) => {
                 // 缓存与「哪台服务器」绑定：换了会话就先丢掉，再重建首页。
                 self.local.forget_home_caches();
+                // 还在飞的详情 / 选集结果属于旧服务器：推进详情代次让它们作废
+                // （`apply_detail` / `apply_series` 落地时比对）。
+                let _ = self.next_detail_generation();
                 let status = self.local.status();
                 match self.local.home(None) {
                     Ok(home) => {
@@ -2485,6 +2493,8 @@ impl Shell {
         };
         let sort = *self.library_sort.borrow();
         let started = std::time::Instant::now();
+        // 这次刷新的服务器代次：落地时（`apply_refresh`）比对，切换过就整份丢弃。
+        let server_snapshot = self.local.server_snapshot();
         self.runtime.spawn(async move {
             let report = if force {
                 refresh::refresh_forced(Arc::clone(&local), status).await
@@ -2521,6 +2531,7 @@ impl Shell {
                         status: report.status,
                         home,
                         library,
+                        server_generation: server_snapshot.generation(),
                         debug_elapsed_ms: debug_reply.as_ref().map(|_| elapsed_ms),
                     })));
                     prefetch_images(&images, &local, keys, &runtime, &channel);
@@ -2649,6 +2660,8 @@ impl Shell {
         let local = Arc::clone(&self.local);
         let channel = Arc::clone(&self.channel);
         let counter = Arc::clone(&self.search_generation);
+        // 服务器取样：晚到的搜索结果不能写进切换之后的服务器。
+        let snapshot = self.local.server_snapshot();
         let handle = self.runtime.spawn(async move {
             if debounce {
                 tokio::time::sleep(SEARCH_DEBOUNCE).await;
@@ -2671,7 +2684,8 @@ impl Shell {
                     let view_term = term.clone();
                     // 写缓存后再建视图：海报下载要按 `ImageKey` 回查条目。
                     let built = tokio::task::spawn_blocking(move || {
-                        if let Err(error) = build_local.cache_search_items(&items) {
+                        if let Err(error) = build_local.cache_search_items(snapshot.clone(), &items)
+                        {
                             tracing::warn!(%error, "搜索结果写缓存失败");
                         }
                         // 服务端给的 `total` 只在**疑似被截断**时用本地计数兜底：
@@ -2898,10 +2912,21 @@ impl Shell {
             status,
             home,
             library,
+            server_generation,
             debug_elapsed_ms,
         } = payload;
         if let Some(elapsed) = debug_elapsed_ms {
             self.timings.borrow_mut().refresh_ms = Some(elapsed);
+        }
+        // 代次守卫：刷新期间切了服务器（或登录接管了新会话），旧服务器的首页 / 状态 /
+        // 库视图整份丢弃（复审 🔴1）。
+        if server_generation != self.local.server_generation() {
+            tracing::info!(
+                server_generation,
+                current = self.local.server_generation(),
+                "刷新落地时服务器已经换了，丢弃这次结果"
+            );
+            return;
         }
         self.app.set_home(&home);
         // 刷新后的连接状态同步到顶部横幅（过期 / 断开时出现，恢复后消失）。
@@ -3740,6 +3765,8 @@ impl Shell {
         let season_id = season_id.to_owned();
         let season = ItemId::new(season_id.clone());
         self.runtime.spawn(async move {
+            // 服务器取样：切季拉取期间切了服务器，写回要整份丢弃。
+            let snapshot = local.server_snapshot();
             let Some(episodes) = fetch_children(&provider, &season, &local, &warn).await else {
                 return;
             };
@@ -3747,6 +3774,7 @@ impl Shell {
                 move || -> Result<Option<views::SeriesEpisodes>, AppError> {
                     // 失败 / 有缺失集时都不删缓存（同 `spawn_detail`）。
                     local.cache_children(
+                        snapshot,
                         &season,
                         &episodes.items,
                         children_complete(&season, &episodes),
@@ -5447,8 +5475,11 @@ fn spawn_resume_followup(runtime: tokio::runtime::Handle, followup: ResumeFollow
         }
         let played_id = id.clone();
         let build_local = Arc::clone(&local);
-        let fetch =
-            tokio::task::spawn_blocking(move || build_local.refresh_item_watch_state(&item)).await;
+        let snapshot = local.server_snapshot();
+        let fetch = tokio::task::spawn_blocking(move || {
+            build_local.refresh_item_watch_state(snapshot, &item)
+        })
+        .await;
         match fetch {
             Ok(Ok(())) => tracing::debug!(
                 item = played.as_str(),
@@ -5672,14 +5703,15 @@ fn children_complete(parent: &ItemId, report: &ChildrenReport) -> bool {
 /// 时只写不删。
 fn cache_fetched_series(
     local: &Local,
+    snapshot: &crate::local::ServerSnapshot,
     series: &ItemId,
     fetched: &FetchedSeries,
 ) -> Result<(), AppError> {
     let complete = children_complete(series, &fetched.seasons);
-    local.cache_children(series, &fetched.seasons.items, complete)?;
+    local.cache_children(snapshot.clone(), series, &fetched.seasons.items, complete)?;
     if let (Some(season), Some(episodes)) = (&fetched.season, &fetched.episodes) {
         let complete = children_complete(season, episodes);
-        local.cache_children(season, &episodes.items, complete)?;
+        local.cache_children(snapshot.clone(), season, &episodes.items, complete)?;
     }
     Ok(())
 }
@@ -5771,6 +5803,9 @@ async fn fetch_detail_data(
     local: &Arc<Local>,
     warn: &WarnThrottle,
 ) -> Option<(DetailView, Option<views::SeriesEpisodes>)> {
+    // 服务器取样：这条链路从发请求到写库 / 写界面可能跨一次切服务器，
+    // 落地前用 [`Local::still_current`] 比对，旧服务器的详情不写进新服务器。
+    let snapshot = local.server_snapshot();
     let id = ItemId::new(item_id.to_owned());
     let item = match provider.item(&id).await {
         Ok(item) => item,
@@ -5779,7 +5814,9 @@ async fn fetch_detail_data(
             return None;
         }
         Err(nova_provider::ProviderError::Unauthorized) => {
-            local.mark_expired();
+            if local.still_current(&snapshot) {
+                local.mark_expired();
+            }
             return None;
         }
         Err(error) => {
@@ -5795,7 +5832,9 @@ async fn fetch_detail_data(
                 return None;
             }
             Err(nova_provider::ProviderError::Unauthorized) => {
-                local.mark_expired();
+                if local.still_current(&snapshot) {
+                    local.mark_expired();
+                }
                 return None;
             }
             Err(error) => {
@@ -5818,13 +5857,17 @@ async fn fetch_detail_data(
     } else {
         (None, None)
     };
+    if !local.still_current(&snapshot) {
+        tracing::debug!(item = item_id, "拉详情期间切了服务器，丢弃这次结果");
+        return None;
+    }
     let build_local = Arc::clone(local);
     let view_id = item_id.to_owned();
     let build = tokio::task::spawn_blocking(
         move || -> Result<Option<(DetailView, Option<views::SeriesEpisodes>)>, AppError> {
-            build_local.cache_item_and_sources(&item, &sources)?;
+            build_local.cache_item_and_sources(snapshot.clone(), &item, &sources)?;
             if let Some(fetched) = &fetched {
-                cache_fetched_series(&build_local, &id, fetched)?;
+                cache_fetched_series(&build_local, &snapshot, &id, fetched)?;
             }
             // 归属校验要读刚写进来的季，所以放在 `cache_fetched_series` 之后。
             if let Some((seq, outcome)) = next_up {
@@ -9873,7 +9916,13 @@ mod tests {
             season: Some(ItemId::new("s1-1")),
             episodes: None,
         };
-        super::cache_fetched_series(&local, &ItemId::new("s1"), &fetched).expect("写缓存");
+        super::cache_fetched_series(
+            &local,
+            &local.server_snapshot(),
+            &ItemId::new("s1"),
+            &fetched,
+        )
+        .expect("写缓存");
 
         assert!(
             cached("s1-1-1") && cached("s1-1-2"),
@@ -9887,7 +9936,7 @@ mod tests {
         // 对照：修复前的行为等价于“把失败折成空列表再按完整列表写缓存”——那会删掉
         // 整季的集，说明这条断言确实能抓住那个 bug。
         local
-            .cache_children(&ItemId::new("s1-1"), &[], true)
+            .cache_children(local.server_snapshot(), &ItemId::new("s1-1"), &[], true)
             .expect("按空列表写缓存");
         assert!(
             !cached("s1-1-1") && !cached("s1-1-2"),
@@ -9932,7 +9981,13 @@ mod tests {
                 dropped_virtual: 2,
             }),
         };
-        super::cache_fetched_series(&local, &ItemId::new("s1"), &fetched).expect("写缓存");
+        super::cache_fetched_series(
+            &local,
+            &local.server_snapshot(),
+            &ItemId::new("s1"),
+            &fetched,
+        )
+        .expect("写缓存");
         assert!(
             local
                 .db
