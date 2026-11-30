@@ -635,15 +635,25 @@ Jellyfin 的 `UpdatePlayState` 对**片长不足 300 秒**的条目直接标记"
 不读这个编译期变量，所以**设与不设都应当全绿**。TMDB 的 live 测试用另一个变量
 `NOVA_TMDB_LIVE_KEY`。
 
-真实集成测试通过环境变量找服务端。`nova-playback-mpv` 的 live 用例缺环境就**失败**
-（见上文「缺环境 = 失败」）；`nova-app/tests/jellyfin_live.rs` 仍保留旧行为（三个变量
-缺一个就打印“跳过”并返回，算通过）。环境变量：
+真实集成测试通过环境变量找服务端。`nova-playback-mpv/tests/live.rs` 与
+`nova-app/tests/jellyfin_live.rs` 都是同一口径：**缺 `NOVA_JELLYFIN_URL` 就失败**
+（`require_server()` 直接 panic，提示先跑 `scripts/jellyfin-dev.sh up`，不再打印“跳过”并返回）；
+`NOVA_JELLYFIN_USER` / `NOVA_JELLYFIN_PASS` 有默认值 `nova` / `nova-dev-pass`。
+两边都是 `#[ignore]`，只有显式 `--ignored` 才会跑（CI 不跑，见下文「CI 策略」）。
+环境变量：
 
 ```bash
 export NOVA_JELLYFIN_URL=http://127.0.0.1:18096
+# 另外两个可省略（默认 nova / nova-dev-pass，与 jellyfin-dev.sh 建的用户一致）
 export NOVA_JELLYFIN_USER=nova
 export NOVA_JELLYFIN_PASS=nova-dev-pass
 ```
+
+`jellyfin_live.rs::refresh_persists_items_and_images` 断言登录 + 刷新后条目数增加、
+首页出现真实标题；海报那一条**只在服务端真给了海报时**才断言文件落到 `<data>/images`，
+因为 `jellyfin-dev.sh` 起的库是 `EnableInternetProviders=false` +
+`EnableChapterImageExtraction=false`，样片也没有内嵌封面，Jellyfin 不会为视频抽帧生成
+Primary 图（实测 `ImageTags` 是空对象、`Chapters` 为空）。这个环境下打一行说明，不判失败。
 
 ## CI 策略
 
