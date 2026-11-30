@@ -143,10 +143,21 @@ impl Status {
             }
             // 证书失败不给「重试」（点了只会得到同一张证书的同一个错误），改给
             // 「换地址」：换一台受信任的服务器是这个状态唯一能做的事。
+            //
+            // 文案不叠 [`headline`](Self::headline)：失败原因本身已是一整句（
+            // 「TLS 证书校验失败：证书不受信任 / 与服务器地址不匹配 / 已过期」），
+            // 再套一层「无法刷新服务器数据」既重复又把“该怎么做”挤出横幅。
+            // 完整提示（含“本地缓存仍可浏览”）仍在 [`hint`](Self::hint) 里。
             Self::RefreshFailed {
+                message,
                 kind: RefreshFailure::Tls,
-                ..
-            } => Some(BannerData::new(text, BannerLevel::Warning).with_action("换地址")),
+            } => Some(
+                BannerData::new(
+                    format!("{message}；在系统中信任该证书，或用「换地址」"),
+                    BannerLevel::Warning,
+                )
+                .with_action("换地址"),
+            ),
             Self::RefreshFailed { .. } => {
                 Some(BannerData::new(text, BannerLevel::Warning).with_action("重试"))
             }
@@ -301,6 +312,48 @@ mod tests {
                 .as_deref(),
             Some("重试")
         );
+    }
+
+    /// 证书失败的横幅**以原因为开头**：不叠「无法刷新服务器数据：」——原因本身
+    /// 已是完整一句（不受信任 / 不匹配 / 已过期），重复的标题会把“该怎么做”挤出
+    /// 960 宽的横幅（几何断言在 `tests/banner_copy_fit.rs`）。
+    #[test]
+    fn a_tls_banner_leads_with_the_certificate_reason() {
+        for reason in [
+            "证书不受信任（自签名或证书链不完整）",
+            "证书与服务器地址不匹配",
+            "证书已过期",
+        ] {
+            let status = Status::RefreshFailed {
+                message: format!("TLS 证书校验失败：{reason}"),
+                kind: RefreshFailure::Tls,
+            };
+            let banner = status.banner_data().expect("证书失败应有横幅");
+            assert!(
+                banner.text.starts_with("TLS 证书校验失败："),
+                "证书失败的原因要在最前面：{}",
+                banner.text
+            );
+            assert!(
+                banner.text.contains(reason),
+                "要保留具体原因（不受信任 / 不匹配 / 过期）：{}",
+                banner.text
+            );
+            assert!(
+                banner
+                    .text
+                    .ends_with("；在系统中信任该证书，或用「换地址」"),
+                "要做的事在句子末尾且完整：{}",
+                banner.text
+            );
+            assert!(
+                !banner.text.contains("无法刷新服务器数据"),
+                "不再叠重复的标题：{}",
+                banner.text
+            );
+            // 完整提示（含“本地缓存仍可浏览”）仍由 `hint()` 给调试通道。
+            assert!(status.hint().contains("本地缓存仍可浏览"));
+        }
     }
 
     /// 「重试」进行中的横幅：没有动作按钮（避免重复点击）。

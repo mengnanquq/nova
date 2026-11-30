@@ -130,8 +130,11 @@ TLS：`reqwest` 使用 `rustls-tls-native-roots`，默认校验证书与主机�
   io::Error{InvalidData} → rustls::Error`；`io::Error::source()` 会跳过被包裹的错误本身，
   所以还要走 `io::Error::get_ref()`）。`is_transient()` 为假，并且 `failure_status`
   把它写成 `RefreshFailed { kind: RefreshFailure::Tls }`：横幅据此**不给**「重试」按钮
-  （点了只会得到同一张证书的同一个错误），文案改成“在系统里信任这台服务器的证书，
-  或换一个受信任的地址”。其它失败是 `kind: Retryable`，横幅上仍有「重试」。
+  （点了只会得到同一张证书的同一个错误），动作换成「换地址」，文案以失败原因为开头：
+  「TLS 证书校验失败：证书不受信任 / 与服务器地址不匹配 / 已过期；在系统中信任该证书，
+  或用「换地址」」。不叠「无法刷新服务器数据：」前缀——原因本身已是完整一句，重复的
+  标题会把“该怎么做”挤出 960 / 800 宽的横幅（`crates/nova-app/tests/banner_copy_fit.rs`
+  用几何探针钉住）。其它失败是 `kind: Retryable`，横幅上仍有「重试」。
 
 > 证书错误只分类文案，**不做任何降级**：没有 `danger_accept_invalid_certs` 这类开关，也不
 > 自动信任自签名证书（见 `client.rs` 的 `build_http_client`）。
