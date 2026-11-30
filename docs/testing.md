@@ -43,7 +43,9 @@
 | `live_metrics_report_codecs_size_drops_and_first_frame` | GPU + ffmpeg（素材现生成；调试通道 `metrics` / `capture` 读的就是这份 `EngineMetrics`） |
 | `live_polled_eof_guard_ignores_stale_true_and_still_reports_the_end` | GPU + ffmpeg（素材现生成） |
 | `live_render_fills_whole_target_with_dirty_host_state` | GPU + ffmpeg（素材现生成） |
-| `live_stalled_http_stream_reports_network_error_within_the_timeout` | GPU + ffmpeg（素材现生成）；本地 HTTP 服务发完 512 KiB 后挂住，15 秒网络看门狗必须报 `Network` |
+| `live_stalled_http_stream_reports_network_error_within_the_timeout` | GPU + ffmpeg（素材现生成）；起播阶段挂住的本地 HTTP 服务，最后一次新字节后约 12 秒（网络看门狗窗口）必须报 `Network` |
+| `live_fast_local_stream_does_not_trip_the_network_watchdog` | GPU + ffmpeg（素材现生成）；快速本地 HTTP、缓存读满后稳定播放 32 秒，每 3 秒记一次 `metrics`，不能报 `Network` |
+| `live_stream_dying_mid_playback_reports_network_error` | GPU + ffmpeg（素材现生成）；服务端全速发 1.5 MB 后挂住，先进入 `paused-for-cache`，再过约 12 秒报 `Network` |
 | `live_slow_but_steady_stream_is_not_a_network_timeout` | GPU + ffmpeg（素材现生成）；限速 200 KB/s 但持续有数据，连播 20 秒不能报超时 |
 
 ```bash
@@ -68,7 +70,7 @@ WAYLAND_DISPLAY=wayland-1 XDG_RUNTIME_DIR=/run/user/1000 \
 **报告 live 结果必须写「执行 N / 跳过 M / 失败 K」**（后面可以附命令与
 `test result:` 那一行）。`cargo test` 汇总里的 `N passed` 只数执行过的用例，
 没有任何字段能区分“跑过且通过”与“跳过”，所以只写“全部通过”不算报告。按现在的策略，
-正常情况下跳过是 **0**：10 条用例在环境齐备时全部执行。
+正常情况下跳过是 **0**：12 条用例在环境齐备时全部执行。
 
 `live_hwdec_mismatch_is_reported` 钉两件事（`nova-playback::hwdec_is_acceptable` 的规则：
 `auto*` 只要没落回 `no` 就算成功；显式模式要求精确匹配）：请求 `auto` 时

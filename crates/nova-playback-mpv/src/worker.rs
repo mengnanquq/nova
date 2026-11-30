@@ -288,6 +288,48 @@ pub(crate) fn update_peak(peak: &mut Option<u64>, sample: Option<u64>) {
     }
 }
 
+/// 一次打开的网络看门狗窗口（`open` → `end-file`）。
+///
+/// 同一窗口只报一条 `Network`：报过之后必须把窗口关掉（`active = false`），否则
+/// ① 看门狗会在同一段静默里继续判；② `Session::tick` 的 15 秒卡死兜底与看门狗的结论
+/// 会叠在一起（错误卡闪一下、或同一次故障加两次重连）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct NetworkWatch {
+    /// `open` 之后、`end-file` 之前。
+    active: bool,
+    /// 本窗口已经报过 `Network`。
+    reported: bool,
+}
+
+impl NetworkWatch {
+    /// 新的一次打开：开窗、清“已报过”。
+    fn begin(&mut self) {
+        self.active = true;
+        self.reported = false;
+    }
+
+    /// `end-file`：这次打开结束，窗口关掉。
+    fn end(&mut self) {
+        self.active = false;
+    }
+
+    /// 现在要不要判（还没报过、且在窗口内）。
+    fn should_check(&self) -> bool {
+        self.active && !self.reported
+    }
+
+    /// 本窗口是否已经报过（用来吞掉 mpv 随后那条重复的 `end-file` 错误）。
+    fn reported(&self) -> bool {
+        self.reported
+    }
+
+    /// 报过了：关窗，避免同一段静默重复上报、也避免后面的兜底再盖一条结论。
+    fn report(&mut self) {
+        self.reported = true;
+        self.active = false;
+    }
+}
+
 /// 网络看门狗的计时输入（纯数据，可直接单测）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct StallSignals {
@@ -653,10 +695,8 @@ pub(crate) struct Worker {
     last_network_activity: Instant,
     /// 最近一次采样的 `stream-pos`（用来判断有没有新字节进来）。
     last_stream_pos: Option<i64>,
-    /// 这次打开已经报过网络卡死：同一次打开只报一条，不跟 mpv 自己的 end-file 错误叠加。
-    network_stall_reported: bool,
-    /// `open` 之后、`end-file` 之前为真：网络看门狗只在这个窗口里判。
-    file_active: bool,
+    /// 网络看门狗的窗口（`open` → `end-file`，同一窗口只报一次）。
+    network_watch: NetworkWatch,
 }
 
 /// 「这次片尾要不要报 `Ended`」的判定（纯状态机，可直接单测）。
@@ -786,8 +826,7 @@ impl Worker {
             subtitle_margin: 0,
             last_network_activity: Instant::now(),
             last_stream_pos: None,
-            network_stall_reported: false,
-            file_active: false,
+            network_watch: NetworkWatch::default(),
         }
     }
 
@@ -880,8 +919,7 @@ impl Worker {
         self.is_network_url = url.starts_with("http://") || url.starts_with("https://");
         self.last_network_activity = Instant::now();
         self.last_stream_pos = None;
-        self.network_stall_reported = false;
-        self.file_active = true;
+        self.network_watch.begin();
         self.log_tail.clear();
         self.loaded = false;
         self.last_time_pos = None;
@@ -991,7 +1029,9 @@ impl Worker {
     }
 
     fn on_end_file(&mut self, reason: EndFileReason, error: i32) {
-        self.file_active = false;
+        // 这次打开到此为止：下一次 `open` 会重新开窗，看门狗与 `Session::tick` 的兜底
+        // 都不会在 end-file 之后误触发。
+        self.network_watch.end();
         match reason {
             EndFileReason::Eof => {
                 if self.ended.on_end_file_eof() {
@@ -1001,7 +1041,7 @@ impl Worker {
             EndFileReason::Error => {
                 // 网络看门狗已经报过 Network：mpv 随后自己也会因为同一个卡死报一条
                 // `end-file` 错误。再报一条会让上层把自动重连次数加两次。
-                if self.network_stall_reported {
+                if self.network_watch.reported() {
                     debug!(
                         target: "nova_playback_mpv",
                         code = error,
@@ -1245,7 +1285,7 @@ impl Worker {
     /// 等数据的状态（[`StallSignals::waiting_for_data`]）一旦不成立就**重新计时**，
     /// 下次真的进入等数据状态时重新给满一个窗口，而不是拿一段旧静默直接判死。
     fn check_network_stall(&mut self) {
-        if !self.is_network_url || !self.file_active || self.network_stall_reported {
+        if !self.is_network_url || !self.network_watch.should_check() {
             return;
         }
         let signals = {
@@ -1266,7 +1306,7 @@ impl Worker {
         if !network_stall_due(signals, self.last_network_activity.elapsed()) {
             return;
         }
-        self.network_stall_reported = true;
+        self.network_watch.report();
         warn!(
             target: "nova_playback_mpv",
             timeout_secs = NETWORK_STALL_LIMIT.as_secs(),
@@ -2514,6 +2554,39 @@ mod tests {
             assert!(!signals.waiting_for_data());
             assert!(!network_stall_due(signals, Duration::from_secs(600)));
         }
+    }
+
+    /// 网络看门狗报过之后必须关窗（复审 💡5）。
+    ///
+    /// 修复前“已报过”与“文件还活着”是两个各管各的 `bool`：报告之后 `file_active`
+    /// 仍是 `true`，后面 `Session::tick` 的 15 秒兜底还会就同一次故障再判一次。
+    #[test]
+    fn a_reported_network_stall_closes_the_watch_window() {
+        let mut watch = NetworkWatch::default();
+        assert!(!watch.should_check(), "open 之前不判");
+        watch.begin();
+        assert!(watch.should_check(), "open 之后开窗");
+        assert!(!watch.reported());
+
+        watch.report();
+        assert!(
+            watch.reported(),
+            "报告后要记住，吞掉 mpv 重复的 end-file 错误"
+        );
+        assert!(
+            !watch.active,
+            "报告即结束本次窗口：否则后续 Session::tick 兜底会再判一次"
+        );
+        assert!(!watch.should_check(), "同一窗口报过之后不再判");
+
+        // 下一次 open 重新开窗。
+        watch.begin();
+        assert!(watch.should_check());
+        assert!(!watch.reported(), "新窗口要清掉“已报过”");
+
+        // end-file 之后、下一次 open 之前不判。
+        watch.end();
+        assert!(!watch.should_check());
     }
 
     /// 峰值速度只升不降、读不到时保留旧值、换片清零（复审 🟡3）。
