@@ -2491,7 +2491,7 @@ impl Shell {
         if *self.debug_refresh_pending.borrow() || self.refresh_in_flight.get() {
             let _ = reply.send(serde_json::json!({
                 "ok": false,
-                "error": "已经有一次刷新在进行（自动刷新或另一条 refresh）：等它完成，                          或先用 timings / view 看结果",
+                "error": "已经有一次刷新在进行（自动刷新或另一条 refresh）：等它完成，或先用 timings / view 看结果",
             }));
             return;
         }
