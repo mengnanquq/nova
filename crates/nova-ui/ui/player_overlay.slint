@@ -837,6 +837,18 @@ export component PlayerOverlay inherits Rectangle {
             : (root.absolute-position.y + root.height - title-row.absolute-position.y
                 + Theme.player-subtitle-gap);
 
+    // ---- 测试用几何探针 ----
+    //
+    // 标题行的上下沿（窗口坐标）：R7-C4 的对比度回归测试按它裁剪快照。
+    // 图标题行还没完成第一次布局时报 0（与 `subtitle-safe-inset` 同一口径）。
+    out property <length> probe-title-row-top: title-row.absolute-position.y;
+    out property <length> probe-title-row-bottom:
+        title-row.absolute-position.y + title-row.height;
+    // 中央大播放图标的上下沿：R7-C5 断言它不侵入字幕安全区。
+    out property <length> probe-center-play-top: root.center-play-y;
+    out property <length> probe-center-play-bottom:
+        root.center-play-y + Theme.player-icon-size;
+
     background: transparent;
 
     // ---- 调试通道：可交互目标（见 docs/ui-architecture.md）----
@@ -972,12 +984,28 @@ export component PlayerOverlay inherits Rectangle {
     property <float> drag-ratio: 0;
     property <float> shown-ratio: root.scrubbing ? root.drag-ratio : root.data.progress;
     property <bool> show-center-play: !root.data.playing && !root.data.buffering && !root.data.has-error;
+    // 中央大播放图标的位置（R7-C5）：在**字幕安全区之上**的可用高度里垂直居中。
+    //
+    // 此前它按整屏高度居中（`(height - icon) / 2`），800×600 下底边 344px 越过了
+    // 字幕安全区顶边 334px（安全区 = 控制块顶边 + `player-subtitle-gap`），与画面
+    // 底部的字幕带相触。控制层可见时安全区已经让出底部整块控制区，图标只在上半段
+    // 居中即可；安全区为 0（控制层隐藏 / 布局未完成）时退回整屏居中。
+    property <length> center-play-band: max(0px, root.height - root.subtitle-safe-inset);
+    property <length> center-play-y:
+        max(0px, (root.center-play-band - Theme.player-icon-size) / 2);
     // 传输行底边到进度条顶的距离由这几个量反推（菜单锚点也用它，不能侵入命中区）。
     property <length> progress-top: Theme.player-gutter + Theme.player-play-size
         + Theme.space-4 + Theme.player-hit-height;
     // 底部渐变高度：官方 `PlayerControlsNeo__gradient-bottom{height:20%}`；
     // 20%（1080 下 216px）装不下我们的控制块，所以取“20% 与最小高”的较大者。
     property <length> scrim-height: max(root.height * 0.2, Theme.player-scrim-min-height);
+    // 修正层（第三层底渐变）的几何：以标题行**真实布局位置**为基准，不用窗口高乘系数。
+    // 标题行还没完成第一次布局（`absolute-position.y == 0`）时不画：否则局部坐标会是
+    // 大负数，修正层会从屏幕外一直铺下来，第一帧整屏被压暗。
+    property <bool> title-scrim-visible: title-row.absolute-position.y > 0px;
+    property <length> title-scrim-top:
+        title-row.absolute-position.y - (root.height - root.scrim-height)
+            - Theme.player-title-scrim-rise;
 
     // 真实窗口：每 250ms 把时间增量交给视图模型（`pages::player::TICK_INTERVAL`）。
     // testing backend 不跑 Timer，测试直接调 `App::tick_player`。
@@ -1092,7 +1120,7 @@ export component PlayerOverlay inherits Rectangle {
     if root.show-center-play : Rectangle {
         opacity: root.controls-fade;
         x: (root.width - self.width) / 2;
-        y: (root.height - self.height) / 2;
+        y: root.center-play-y;
         width: Theme.player-icon-size;
         height: Theme.player-icon-size;
         background: transparent;
@@ -1260,6 +1288,29 @@ export component PlayerOverlay inherits Rectangle {
             width: 100%;
             height: 100%;
             background: @linear-gradient(0deg, Theme.player-scrim-floor 0%, Theme.player-scrim-floor 75%, Theme.player-scrim-top 100%);
+        }
+
+        // 第三层：**我们的修正层**（R7-C4），不是官方值。官方两层在标题行所在的
+        // 淡出段只合成到约 0.61，亮帧上副标题 `#ADADAD` 只有约 2.7:1（体检实测
+        // “几乎融入背景”）。这一层从标题行上沿上方 `player-title-scrim-rise` 处淡入，
+        // 之后一直铺到窗口底边：上沿没有硬边，底边与窗口边缘重合，不会出现横带。
+        // 颜色 / 淡入高度都是 theme token，官方两层仍原样叠在下面。
+        Rectangle {
+            visible: root.title-scrim-visible;
+            x: 0;
+            y: root.title-scrim-top;
+            width: 100%;
+            height: Theme.player-title-scrim-rise;
+            background: @linear-gradient(0deg, Theme.player-title-scrim 0%, Theme.player-scrim-top 100%);
+        }
+
+        Rectangle {
+            visible: root.title-scrim-visible;
+            x: 0;
+            y: root.title-scrim-top + Theme.player-title-scrim-rise;
+            width: 100%;
+            height: parent.height - self.y;
+            background: Theme.player-title-scrim;
         }
 
         VerticalLayout {

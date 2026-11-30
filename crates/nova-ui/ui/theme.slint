@@ -63,6 +63,15 @@ export global Theme {
     // background-image:linear-gradient(0deg,rgba(0,0,0,.3) 0,transparent)}`：
     // 控层 DOM 里的**第二层**底渐变（和 `PlayerControlsNeo__gradient-bottom` 叠加）。
     in property <color> player-scrim-floor: #0000004D;
+    // 第三层（**我们的修正层**，不是官方值）：官方两层在标题行所在的“渐变淡出段”
+    // 只有约 0.61 的合成不透明度，800×600 亮帧下副标题 `#ADADAD` 与底色对比度约
+    // 2.7:1（体检 R7-C4）。这一层从标题行上沿上方淡入、一直铺到窗口底边（不留硬边），
+    // 把标题带压到 ≥ 0.83 的合成不透明度上：`#ADADAD` 对白底的对比度 ≈ 6:1。
+    // 颜色是叠色，官方两层仍原样绘制（见 docs/ui-architecture.md「控制层」）。
+    in property <color> player-title-scrim: #00000080;
+    // 修正层在标题行上沿之上多高的范围内从透明淡入。太窄会露出硬边，
+    // 太宽会把上面一段画面压暗；2em（32px）在 800×600 / 1600×900 下都看不到接缝。
+    in property <length> player-title-scrim-rise: root.player-unit * 2;
     // 官方顶部渐变（loading 层）：`background:linear-gradient(180deg,rgba(0,0,0,.651),transparent)`；
     // 全屏层是 `linear-gradient(180deg,rgba(0,0,0,.7) 0,transparent)` + `height:20%` + `opacity:.75`。
     // 我们按 loading 层这条（任务书口径），全屏层那条记在 docs §11。

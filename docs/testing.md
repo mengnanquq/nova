@@ -278,6 +278,20 @@ cargo test -p nova-app --lib library_overview_timing -- --ignored --nocapture
 - “零请求 / 零消息 / 没写缓存”这类负面断言只能靠时间窗证明：每轮同样先排空消息，
   再检查有没有“坏事”发生（`QUIET_WINDOW`）；能用可观察的“已处理”信号时就别用窗口。
 
+## 播放页覆盖层：可读性与安全区几何（R7-C4 / R7-C5）
+
+这两条都是**无头**回归，不需要引擎 / 服务器（起播相关项目在体检时服务器不可达，只靠测试）。
+用例在 `crates/nova-ui/tests/player_overlay_geometry.rs`：
+
+| 用例 | 钉住什么 |
+|---|---|
+| `center_play_icon_never_reaches_into_the_subtitle_safe_area` | 暂停态中央大播放图标与字幕安全区（`subtitle-safe-inset` 顶边）**两矩形不相交**；800×600 / 1280×720 / 1280×800 / 1600×900 四个尺寸。探针是 `AppWindow::player-center-play-top/bottom`。修复前 800×600 下下沿 344 > 安全区顶边 333.6，必红 |
+| `title_row_metadata_stays_readable_on_a_bright_frame` | 亮帧（`common::bright_frame`）上标题行的副标题 `#ADADAD` 对底色的 WCAG 对比度 ≥ 4.5:1；标题留空，保证测的是元信息而不是白标题。按 `player-title-top/bottom` 裁 `take_snapshot()`，算 sRGB 相对亮度（背景取中位数、字色取最大值）。去掉 `player-title-scrim` 修正层后实测约 3.7:1，必红 |
+| `player_page_targets_are_unique_and_stay_stable` | 删掉 `player_shell.slint` 画布里的重复 `targets` / `background` 声明后，`targets` 清单逐字段不变（打印 `TARGET id x y w h`，修改前后可直接 diff）；同时钉住 id 不重复、传输行目标仍在 |
+
+R6-6（ASS `\pos` 字幕不受 `sub-pos` 影响）与 R7-C3（启动时无焦点指示）是**已知限制 /
+设计行为**，没有代码改动：判定依据写在 `docs/ui-architecture.md` 的「控制层」与「首页焦点模型」。
+
 ## 交互目标与"死按钮"测试
 
 这两组测试对应一个真实事故：媒体库的「排序：最近添加 ▼」**点了没反应**——回调注册了，

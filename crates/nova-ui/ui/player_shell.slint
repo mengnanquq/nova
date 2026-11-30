@@ -57,6 +57,12 @@ export component PlayerShellPage inherits Rectangle {
         root.subtitle-inset-changed();
     }
 
+    // ---- 测试用几何探针（转自 `PlayerOverlay`，回归测试用）----
+    out property <length> probe-title-row-top: overlay.probe-title-row-top;
+    out property <length> probe-title-row-bottom: overlay.probe-title-row-bottom;
+    out property <length> probe-center-play-top: overlay.probe-center-play-top;
+    out property <length> probe-center-play-bottom: overlay.probe-center-play-bottom;
+
     background: Theme.player-bg;
 
     // 视频画布：先铺黑底，起播时不会闪白。
@@ -65,12 +71,6 @@ export component PlayerShellPage inherits Rectangle {
         y: 0;
         width: 100%;
         height: 100%;
-        // ---- 调试通道：可交互目标（见 docs/ui-architecture.md）----
-    // 播放页的控件全在 `PlayerOverlay` 里（子组件），本页自己不直接摆放控件，
-    // 所以声明式数组为空；`PlayerOverlay` 会把自己的目标登记到 `TargetBus`。
-    out property <[Target]> targets: [];
-
-    background: Theme.player-bg;
 
         // 首帧到达前 / 缓冲时保留的画面（由上层推入的背景图）。
         Image {

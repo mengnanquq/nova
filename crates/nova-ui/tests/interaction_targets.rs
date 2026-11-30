@@ -1328,9 +1328,21 @@ fn center_play_icon_is_clickable_when_paused() {
         target.width,
         target.height
     );
+    // R7-C5：垂直位置在**字幕安全区之上**的可用高度里居中（不再按整屏高度居中，
+    // 800×600 下旧位置会与画面底部的字幕带相触）。水平仍然是窗口正中。
+    let safe_top = f64::from(WINDOW_H) - f64::from(app.ui().get_player_subtitle_inset());
     assert!(
-        (center_x - WINDOW_W / 2.0).abs() < 2.0 && (center_y - WINDOW_H / 2.0).abs() < 2.0,
-        "中央图标应在窗口正中，实际中心 ({center_x}, {center_y})"
+        (center_x - WINDOW_W / 2.0).abs() < 2.0,
+        "中央图标应水平居中，实际中心 ({center_x}, {center_y})"
+    );
+    assert!(
+        (f64::from(center_y) - safe_top / 2.0).abs() < 2.0,
+        "中央图标应在字幕安全区（顶边 {safe_top}）之上垂直居中，实际中心 y={center_y}"
+    );
+    assert!(
+        f64::from(target.y + target.height) <= safe_top,
+        "中央图标下沿 {} 不能压到字幕安全区 {safe_top}",
+        target.y + target.height
     );
 
     // 点它必须切到"播放"状态（暂停 → 播放）。
