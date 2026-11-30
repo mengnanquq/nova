@@ -269,6 +269,24 @@ impl Handle {
     /// `get_property demuxer-cache-state/fw-bytes` 回 `error accessing property`），
     /// 只能整份读 NODE 再取 map。读不到（属性不可用 / 没有这个键 / 不是整数）返回 `None`。
     pub(crate) fn get_map_i64(&self, name: &str, key: &str) -> Option<i64> {
+        self.map_entry_value(name, key, node_i64)
+    }
+
+    /// 读一个 `MPV_FORMAT_NODE_MAP` 属性的**布尔**子项（`demuxer-cache-state/eof` 这类）。
+    ///
+    /// 这些子项在 map 里的节点格式是 `MPV_FORMAT_FLAG`，用
+    /// [`Self::get_map_i64`] 读会得到 `None`（它只认 INT64 / DOUBLE）。
+    pub(crate) fn get_map_flag(&self, name: &str, key: &str) -> Option<bool> {
+        self.map_entry_value(name, key, node_flag)
+    }
+
+    /// 读 `name` 这个 NODE_MAP 属性里 `key` 子项，交给 `convert` 转成 Rust 值。
+    fn map_entry_value<T>(
+        &self,
+        name: &str,
+        key: &str,
+        convert: unsafe fn(&raw::mpv_node) -> Option<T>,
+    ) -> Option<T> {
         let name = CString::new(name).ok()?;
         // mpv_node 是 POD：全零等于 MPV_FORMAT_NONE（=0），是合法的初值。
         let mut node: raw::mpv_node = raw::mpv_node {
@@ -293,7 +311,7 @@ impl Handle {
             node_map(&node).and_then(|(keys, values, count)| {
                 (0..count).find_map(|index| {
                     let (entry, value) = map_entry(keys, values, count, index)?;
-                    (entry == key).then(|| node_i64(value)).flatten()
+                    (entry == key).then(|| convert(value)).flatten()
                 })
             })
         };

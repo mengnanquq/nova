@@ -48,15 +48,24 @@ const LOG_TAIL_LIMIT: usize = 60;
 /// 10 秒：够长到能盖住一次解码失败 / 一次网络抖动的爆发（TrueHD 那种每几十毫秒
 /// 一条可能要持续好几秒），又短到用户真的在排查时不会等太久就看到下一条。
 const MPV_LOG_WINDOW: Duration = Duration::from_secs(10);
-/// 网络流“多久没有任何字节进来 / 进度不动”就判死（与 `--network-timeout` 同值）。
+/// 网络流**在等数据**却连续这么久没有新字节 / 位置不动，就判死。
 ///
 /// `--network-timeout` 在 mpv 0.42 的默认 libcurl 后端上**不生效**：`stream_curl.c`
 /// 只把 `--curl-connect-timeout` 交给 libcurl（`CURLOPT_CONNECTTIMEOUT_MS`），网络读
 /// 没有超时（实测：服务端发完响应头后不回 body，`network-timeout=5` 等 2 分钟也不报错）。
-/// 所以 Nova 在 worker 里自己判“有没有新字节 / 位置有没有动”，到点报
-/// [`PlaybackError::Network`]，让上层的自动重连接手。`network-timeout` 仍然下发，
-/// 给没有 libcurl 的 mpv 构建（FFmpeg http）兜底。
+/// 所以 Nova 在 worker 里自己判，到点报 [`PlaybackError::Network`]，让上层自动重连接手。
+/// `network-timeout` 仍然下发，给没有 libcurl 的 mpv 构建（FFmpeg http）兜底。
+///
+/// **比界面的 [`nova_playback::STALL_TIMEOUT`]（15 秒）短**：两者原来同为 15 秒，先到的
+/// 那条生效，界面的"卡死"错误卡会先弹一下、再被自动重连接手（错误卡闪烁）；
+/// 网络看门狗必须先触发，界面侧那条 15 秒的兜底才不会先弹错误卡。
 const NETWORK_STALL_LIMIT: Duration = Duration::from_secs(crate::options::NETWORK_TIMEOUT_SECS);
+/// 缓存"读满"的判据：`demuxer-cache-state/total-bytes` 到这个比例的
+/// `demuxer-max-bytes`（mpv 0.42 默认 150 MiB）就算满。
+///
+/// 缓存满了以后 mpv **本来就不读流**（实测：快速本地 HTTP，5 MB / 15 MB 素材播 30–60 秒，
+/// `stream-pos` 一直不动、`cache-speed` 是 0），这不是网络故障。
+const CACHE_FULL_RATIO: f64 = 0.95;
 
 /// 同一个 prefix 在一个窗口内最多写几条原文（`error` / `warn` 共用这个额度）。
 ///
@@ -139,6 +148,12 @@ pub(crate) struct SharedState {
     pub stream_pos: Option<u64>,
     /// `file-size`：源总字节数。
     pub file_size: Option<u64>,
+    /// 缓存已读满：mpv 手上已经没有要读的字节了（`demuxer-cache-state/eof`，或
+    /// 缓存达到 `demuxer-max-bytes` 的 [`CACHE_FULL_RATIO`]）。
+    ///
+    /// 网络看门狗用它排除“缓存满了、mpv 本来就不读流”：这时的 `stream-pos` 不动
+    /// 是正常状态，不是网络故障。
+    pub cache_full: bool,
     /// `paused-for-cache`：mpv 为了等缓冲主动暂停。
     pub paused_for_cache: bool,
     pub buffering: bool,
@@ -182,6 +197,7 @@ impl SharedState {
             raw_input_rate_bps: None,
             stream_pos: None,
             file_size: None,
+            cache_full: false,
             paused_for_cache: false,
             buffering: false,
             last_render: now,
@@ -243,6 +259,7 @@ impl SharedState {
         self.raw_input_rate_bps = None;
         self.stream_pos = None;
         self.file_size = None;
+        self.cache_full = false;
         self.paused_for_cache = false;
         self.buffering = false;
         self.first_frame_at = None;
@@ -250,6 +267,69 @@ impl SharedState {
         self.last_render = self.opened_at;
         self.trace.clear();
         self.hwdec_warned = false;
+    }
+}
+
+/// 网络看门狗的计时输入（纯数据，可直接单测）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StallSignals {
+    /// 本次文件已经 `file-loaded`。
+    pub loaded: bool,
+    /// 本次打开已经真的出过一帧画面。
+    pub has_first_frame: bool,
+    /// mpv 为了等缓冲主动暂停（`paused-for-cache`）。
+    pub paused_for_cache: bool,
+    /// 缓存已经读满：mpv 手上没有还要读的字节。
+    pub cache_full: bool,
+    /// 用户暂停。
+    pub paused: bool,
+    /// 已经播到片尾。
+    pub eof: bool,
+}
+
+impl StallSignals {
+    /// 现在是否真的在**等数据**（只有这时才给网络看门狗计时）。
+    ///
+    /// 实测（mpv 0.42，本地 HTTP 服务，`docs/ui-architecture.md`「网络超时与看门狗」）：
+    ///
+    /// - 播放中途断流：缓存吃完后 `paused-for-cache=true`、`cache-buffering-state=0`；
+    /// - 起播阶段断流（响应头发完就挂住）：`paused-for-cache=false`、
+    ///   `cache-buffering-state=100`、`core-idle=true` —— 只看 `paused-for-cache` 会**漏**，
+    ///   所以起播期（`!loaded` / 还没出首帧）一律算在等数据；
+    /// - 正常播放（含整片已缓存）：`paused-for-cache=false`、`cache-buffering-state=100`，
+    ///   mpv 不读流是正常的，不计时；
+    /// - 缓存已满或用户暂停 / 播完：不计时，缓存满时 `stream-pos` 不动是正常状态。
+    pub(crate) fn waiting_for_data(self) -> bool {
+        if self.paused || self.eof || self.cache_full {
+            return false;
+        }
+        self.paused_for_cache || !self.loaded || !self.has_first_frame
+    }
+}
+
+/// 判据：在等数据、且已经连续 [`NETWORK_STALL_LIMIT`] 没有新字节。
+pub(crate) fn network_stall_due(signals: StallSignals, stalled_for: Duration) -> bool {
+    signals.waiting_for_data() && stalled_for >= NETWORK_STALL_LIMIT
+}
+
+/// 缓存是否已经读满（mpv 手上没有还要读的字节）。
+///
+/// `demuxer_eof` 是 `demuxer-cache-state/eof`（整个源已经读到末尾）；
+/// 另一条路是 `total-bytes` 达到 `demuxer-max-bytes` 的 [`CACHE_FULL_RATIO`]。
+/// 两个都读不到时返回 `false`：宁可保守地多计时，也不能把真挂死当成“缓存满了”放过。
+pub(crate) fn cache_is_full(
+    demuxer_eof: bool,
+    total_bytes: Option<u64>,
+    limit_bytes: Option<f64>,
+) -> bool {
+    if demuxer_eof {
+        return true;
+    }
+    match (total_bytes, limit_bytes) {
+        (Some(total), Some(limit)) if limit.is_finite() && limit > 0.0 => {
+            total as f64 >= limit * CACHE_FULL_RATIO
+        }
+        _ => false,
     }
 }
 
@@ -1028,6 +1108,19 @@ impl Worker {
         );
         let stream_pos = non_negative(self.handle.get_i64("stream-pos"));
         let file_size = non_negative(self.handle.get_i64("file-size"));
+        // 缓存读满：`demuxer-cache-state/eof`（已经读到源末尾）或缓存达到
+        // `demuxer-max-bytes` 的上限。两个都读不到时不当成满（看门狗宁可多一次
+        // 保守计时，也不能把真挂死当成“缓存满了”放过）。
+        let cache_eof = self
+            .handle
+            .get_map_flag("demuxer-cache-state", "eof")
+            .unwrap_or(false);
+        let cache_limit = self
+            .handle
+            .get_i64("demuxer-max-bytes")
+            .filter(|bytes| *bytes > 0)
+            .map(|bytes| bytes as f64);
+        let cache_full = cache_is_full(cache_eof, total_bytes, cache_limit);
 
         {
             let mut shared = self.lock_shared();
@@ -1045,6 +1138,7 @@ impl Worker {
             shared.raw_input_rate_bps = raw_input_rate_bps;
             shared.stream_pos = stream_pos;
             shared.file_size = file_size;
+            shared.cache_full = cache_full;
             shared.paused_for_cache = paused_for_cache;
             // 渲染后端串由 `attach_gl` 填入；没有 GL 时只报"自有 FBO"这一层。
             let renderer = shared.renderer.clone();
@@ -1098,11 +1192,10 @@ impl Worker {
         }
     }
 
-    /// 记一笔“网络还在动”：`stream-pos` 换了值、或 `time-pos` 推进了都算。
+    /// 记一笔“网络还在动”：`stream-pos` 换了值就算。
     ///
     /// **不**把“读不到 `stream-pos`”当成活动（否则起播期它一直读不到，看门狗永远
-    /// 不会响）；那种情况由 [`Self::check_network_stall`] 的“`open` 之后一直没有
-    /// 任何可观测进展”分支处理。
+    /// 不会响）；那种情况由 [`Self::check_network_stall`] 的“还没出首帧”分支处理。
     fn note_network_activity(&mut self, stream_pos: Option<u64>) {
         let current = stream_pos.map(|pos| pos as i64);
         let moved = current.is_some() && current != self.last_stream_pos;
@@ -1122,28 +1215,33 @@ impl Worker {
     /// “没有画面、点重试”，不会走自动重连。这里报 [`PlaybackError::Network`]，
     /// 让 `Player::schedule_reconnect` 接手（与 mpv 自己报网络错误同一条路径）。
     ///
-    /// 判据是“有没有新字节 / 位置有没有动”，不是“够不够快”：慢线路每秒几百 KB
-    /// 也能推进 `stream-pos`，不会被判超时；只有连续 [`NETWORK_STALL_LIMIT`] 一点
-    /// 进展都没有才算。
+    /// 判据只用「**真的在等数据** + `stream-pos` 连续 [`NETWORK_STALL_LIMIT`] 不推进」，
+    /// 不是“位置不动”：缓存读满后 mpv 本来就不读流，`stream-pos` 与 `time-pos` 都可能
+    /// 一直不动（快线路、暂停后继续消耗缓存、HLS 分段、外挂字幕的慢请求），那些都不是
+    /// 网络故障。`stream-pos` 读不到时不算活动，起播期由 `!loaded` / 还没出首帧判。
     ///
-    /// 起播期（还没 `file-loaded`）如果连 `stream-pos` 都读不到（服务端接了连接却
-    /// 一个字节也不回），同样按超时处理——这是唯一能把“挂死”和“慢”分开的信号：
-    /// 慢线路一旦开始进字节，`stream-pos` 就会可读。
+    /// 等数据的状态（[`StallSignals::waiting_for_data`]）一旦不成立就**重新计时**，
+    /// 下次真的进入等数据状态时重新给满一个窗口，而不是拿一段旧静默直接判死。
     fn check_network_stall(&mut self) {
         if !self.is_network_url || !self.file_active || self.network_stall_reported {
             return;
         }
-        // 用户暂停 / 已经播完时 mpv 本来就不读网络：不判死，从现在重新计时。
-        {
+        let signals = {
             let shared = self.lock_shared();
-            let idle_on_purpose = shared.paused || shared.eof;
-            drop(shared);
-            if idle_on_purpose {
-                self.last_network_activity = Instant::now();
-                return;
+            StallSignals {
+                loaded: self.loaded,
+                has_first_frame: shared.first_frame_at.is_some(),
+                paused_for_cache: shared.paused_for_cache,
+                cache_full: shared.cache_full,
+                paused: shared.paused,
+                eof: shared.eof,
             }
+        };
+        if !signals.waiting_for_data() {
+            self.last_network_activity = Instant::now();
+            return;
         }
-        if self.last_network_activity.elapsed() < NETWORK_STALL_LIMIT {
+        if !network_stall_due(signals, self.last_network_activity.elapsed()) {
             return;
         }
         self.network_stall_reported = true;
@@ -1152,10 +1250,12 @@ impl Worker {
             timeout_secs = NETWORK_STALL_LIMIT.as_secs(),
             stream_pos = self.last_stream_pos,
             loaded = self.loaded,
-            "网络读超时：持续没有新数据 / 进度，按网络错误处理（交给上层自动重连）"
+            paused_for_cache = signals.paused_for_cache,
+            has_first_frame = signals.has_first_frame,
+            "网络读超时：在等数据却一直没有新字节 / 进度，按网络错误处理（交给上层自动重连）"
         );
-        // 先发 `Buffering(true)`：这样即使上层不重连，会话也停在“缓冲中 + 15 秒卡死
-        // 兜底”这条路上，而不是“播放中但位置不动”。
+        // 先发 `Buffering(true)`：这样即使上层不重连，会话也停在“缓冲中 + 卡死兜底”
+        // 这条路上，而不是“播放中但位置不动”。
         self.events.emit(EngineEvent::Buffering(true));
         self.events.emit(EngineEvent::Error(PlaybackError::Network));
         // 别再让 mpv 卡在读上：暂停读流，等上层 `loadfile replace` 重开。
@@ -2297,6 +2397,121 @@ mod tests {
         // 值里的逗号必须转义，否则 mpv 会把后面的头折成续行。
         assert_eq!(joined.matches("\\,").count(), 2, "{joined}");
         assert_eq!(join_http_headers(&[]), "");
+    }
+
+    /// 网络看门狗的计时判据（复审 🔴1）。
+    ///
+    /// 修复前只有「`stream-pos` 不动 + `time-pos` 不动」，缓存读满 / 暂停后消耗缓存 /
+    /// HLS 分段 / 外挂字幕慢请求都会被误判成 Network。现在只在**真的在等数据**时计时。
+    fn playing() -> StallSignals {
+        StallSignals {
+            loaded: true,
+            has_first_frame: true,
+            paused_for_cache: false,
+            cache_full: false,
+            paused: false,
+            eof: false,
+        }
+    }
+
+    #[test]
+    fn cache_full_never_times_out() {
+        // 快线路上缓存读满：mpv 本来就不读流，`stream-pos` 不动不是网络故障。
+        let signals = StallSignals {
+            cache_full: true,
+            ..playing()
+        };
+        assert!(!signals.waiting_for_data());
+        assert!(!network_stall_due(signals, Duration::from_secs(60)));
+        // 读满 + 还没出首帧（罕见，但同样不能判死）。
+        let signals = StallSignals {
+            cache_full: true,
+            has_first_frame: false,
+            ..playing()
+        };
+        assert!(!network_stall_due(signals, Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn paused_for_cache_times_out_after_the_window() {
+        let signals = StallSignals {
+            paused_for_cache: true,
+            ..playing()
+        };
+        assert!(signals.waiting_for_data());
+        assert!(!network_stall_due(
+            signals,
+            NETWORK_STALL_LIMIT - Duration::from_millis(1)
+        ));
+        assert!(network_stall_due(signals, NETWORK_STALL_LIMIT));
+    }
+
+    /// 播放中（缓存里有数据、没在等）不计时：暂停后继续消耗缓存就是这种状态。
+    #[test]
+    fn playing_from_cache_is_not_a_network_stall() {
+        let signals = playing();
+        assert!(!signals.waiting_for_data());
+        assert!(!network_stall_due(signals, Duration::from_secs(120)));
+    }
+
+    /// 起播阶段（还没 `file-loaded` / 还没出首帧）在等数据：服务端发完响应头就挂住时
+    /// `paused-for-cache=false`、`cache-buffering-state=100`，只能靠这个分支抓。
+    #[test]
+    fn startup_stall_counts_as_waiting_for_data() {
+        let not_loaded = StallSignals {
+            loaded: false,
+            has_first_frame: false,
+            ..playing()
+        };
+        assert!(not_loaded.waiting_for_data());
+        assert!(!network_stall_due(not_loaded, Duration::from_secs(10)));
+        assert!(network_stall_due(not_loaded, Duration::from_secs(15)));
+
+        // `file-loaded` 已到但没有画面（头部读完、解码不出帧）：同样在等。
+        let loaded_no_frame = StallSignals {
+            has_first_frame: false,
+            ..playing()
+        };
+        assert!(loaded_no_frame.waiting_for_data());
+        assert!(network_stall_due(loaded_no_frame, Duration::from_secs(15)));
+    }
+
+    /// 用户暂停 / 播完时 mpv 不读流是明确的意图，永远不计时。
+    #[test]
+    fn user_pause_and_eof_never_time_out() {
+        for signals in [
+            StallSignals {
+                paused: true,
+                ..playing()
+            },
+            StallSignals {
+                eof: true,
+                ..playing()
+            },
+        ] {
+            assert!(!signals.waiting_for_data());
+            assert!(!network_stall_due(signals, Duration::from_secs(600)));
+        }
+    }
+
+    /// 缓存满的判据：源读到末尾，或缓存字节达到上限的 95%。
+    #[test]
+    fn cache_full_is_detected_from_demuxer_eof_or_the_limit() {
+        assert!(cache_is_full(true, None, None), "读到源末尾就是满");
+        assert!(!cache_is_full(false, None, None), "读不到不当成满");
+        // 150 MiB 上限的 95% = 149.0 MiB。
+        assert!(cache_is_full(
+            false,
+            Some(150 * 1024 * 1024),
+            Some(150.0 * 1024.0 * 1024.0)
+        ));
+        assert!(!cache_is_full(
+            false,
+            Some(100 * 1024 * 1024),
+            Some(150.0 * 1024.0 * 1024.0)
+        ));
+        assert!(!cache_is_full(false, Some(1 << 30), Some(0.0)));
+        assert!(!cache_is_full(false, Some(1 << 30), Some(f64::NAN)));
     }
 
     /// mpv 日志级别映射：真实的解码 / 网络错误在默认日志（`warn` 过滤）里就要能看见。

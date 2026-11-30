@@ -1213,6 +1213,7 @@ fn live_polled_eof_guard_ignores_stale_true_and_still_reports_the_end() {
 
 /// 测试用的极简 HTTP 文件服务（支持 Range，按模式限速 / 挂住）。
 ///
+/// - [`ServeMode::Fast`]：全速发完（本地 HTTP，缓存会一次读满）；
 /// - [`ServeMode::Slow`]：每 80ms 发 16 KiB（约 200 KB/s），**一直有数据**；
 /// - [`ServeMode::HeadStall`]：发完前 512 KiB 就不回了（连接保持打开）。
 ///
@@ -1220,8 +1221,10 @@ fn live_polled_eof_guard_ignores_stale_true_and_still_reports_the_end() {
 /// 的 `nm-` 前缀，用例结束自动删除）。
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ServeMode {
+    Fast,
     Slow,
     HeadStall,
+    MidStall(u64),
 }
 
 fn serve_file(listener: std::net::TcpListener, path: std::path::PathBuf, mode: ServeMode) {
@@ -1287,8 +1290,15 @@ fn serve_file(listener: std::net::TcpListener, path: std::path::PathBuf, mode: S
                 if n == 0 {
                     return;
                 }
-                if mode == ServeMode::HeadStall && sent >= 512 * 1024 {
-                    // 回完前 512 KiB 就“挂住”：连接不关、也不再发一个字节。
+                let stall = match mode {
+                    // 回完前 512 KiB 就“挂住”（起播阶段断流）。
+                    ServeMode::HeadStall => sent >= 512 * 1024,
+                    // 全速发若干 MB 之后再“挂住”（播放中途断流）。
+                    ServeMode::MidStall(after) => sent >= after,
+                    ServeMode::Slow | ServeMode::Fast => false,
+                };
+                if stall {
+                    // 连接不关、也不再发一个字节。
                     std::thread::sleep(Duration::from_secs(180));
                     return;
                 }
@@ -1338,13 +1348,16 @@ fn faststart_clip(dir: &std::path::Path, name: &str, seconds: &str) -> Option<st
     matches!(generated, Ok(status) if status.success()).then_some(path)
 }
 
-/// 服务端接了连接、发完 512 KiB 后不再回数据：mpv 默认 libcurl 后端的读没有超时，
-/// 由 worker 的网络看门狗在 15 秒没有新字节后报 [`nova_playback::PlaybackError::Network`]。
+/// 起播阶段断流（服务端回完响应头就挂住）必须在**一个超时窗口内**报
+/// [`nova_playback::PlaybackError::Network`]（可自动重连）。
 ///
-/// 判据是“无数据超时”，不是总时长超时：同一份配置下 [`live_slow_but_steady_stream_is_not_a_network_timeout`]
-/// 连续播 20 秒也不会被判超时。
+/// 判据是“在等数据 + 没有新字节”，不是总时长：同一份配置下
+/// [`live_fast_local_stream_does_not_trip_the_network_watchdog`] 连播 32 秒也不会被判。
+///
+/// 实测（mpv 0.42）：这种断流状态下 `paused-for-cache=false`、
+/// `cache-buffering-state=100`、`core-idle=true`，只看 `paused-for-cache` 会漏掉。
 #[test]
-#[ignore = "需要真实 libmpv + GPU 与 ffmpeg；本地挂住的 HTTP 服务，约 15 秒内必须报 Network"]
+#[ignore = "需要真实 libmpv + GPU 与 ffmpeg；起播阶段挂住的 HTTP 服务，约 15 秒内必须报 Network"]
 fn live_stalled_http_stream_reports_network_error_within_the_timeout() {
     let dir = tempfile::Builder::new()
         .prefix("nm-net-stall-")
@@ -1367,23 +1380,210 @@ fn live_stalled_http_stream_reports_network_error_within_the_timeout() {
         .expect("open 失败");
 
     let mut state = Pumped::default();
-    pump(&mut engine, &mut state, Duration::from_secs(35), |state| {
-        !state.errors.is_empty()
-    });
+    let mut samples = Vec::new();
+    pump_sampling(
+        &mut engine,
+        &mut state,
+        Duration::from_secs(30),
+        Duration::from_millis(500),
+        &mut samples,
+        |state| !state.errors.is_empty(),
+    );
     let elapsed = started.elapsed();
-    eprintln!("挂住的 HTTP 服务：{:?} 后收到 {:?}", elapsed, state.errors);
+    let metrics = engine.metrics();
+    // 看门狗从**最后一个新字节**开始计时，所以判据是“最后一次 stream-pos 变化 → 报错”
+    // 约一个窗口；不是从 `open` 起算（起播本身可能已经播了几秒）。
+    let mut last_move = Duration::ZERO;
+    let mut previous: Option<u64> = None;
+    for (at, sample) in &samples {
+        if sample.stream_pos.is_some() && sample.stream_pos != previous {
+            last_move = *at;
+        }
+        previous = sample.stream_pos;
+        eprintln!(
+            "  {at:>5.1?}: stream_pos={:?} pfc={} cache_s={:?}",
+            sample.stream_pos, sample.paused_for_cache, sample.demuxer_cache_duration
+        );
+    }
+    let stalled_for = elapsed.saturating_sub(last_move);
+    eprintln!(
+        "起播挂住的 HTTP 服务：{:?} 后收到 {:?}，最后一次新字节在 {:?}（等了 {stalled_for:?}）",
+        elapsed, state.errors, last_move
+    );
     assert!(
         state.errors.iter().any(|error| error == "Network"),
         "服务端挂住时必须报 Network（可自动重连），实际：{:?}",
         state.errors
     );
     assert!(
-        elapsed >= Duration::from_secs(10),
-        "报错太早（{elapsed:?}）：数据还在进的时候不能判超时"
+        !state.errors.iter().any(|error| error != "Network"),
+        "只应报一条 Network：{:?}",
+        state.errors
     );
     assert!(
-        elapsed <= Duration::from_secs(30),
-        "报错太晚（{elapsed:?}）：网络超时窗口是 15 秒"
+        stalled_for >= Duration::from_secs(13),
+        "报错太早（最后一次新字节后 {stalled_for:?}）：要等满一个超时窗口"
+    );
+    assert!(
+        stalled_for <= Duration::from_secs(18),
+        "报错太晚（最后一次新字节后 {stalled_for:?}）：网络看门狗的窗口是 15 秒"
+    );
+    let _ = block_on(engine.close());
+}
+
+/// 快速本地 HTTP：缓存读满后 mpv **本来就不读流**，稳定播放 ≥30 秒**不能**被判成
+/// Network（复审 🔴1）。
+///
+/// 修复前的判据只有“`stream-pos` 不动 + `time-pos` 不动”，缓存读满 / 暂停后消耗缓存
+/// 这些“没在等数据”的状态都会被误报。这里每 3 秒记一次 `metrics`，报告里写实测数字。
+#[test]
+#[ignore = "需要真实 libmpv + GPU 与 ffmpeg；快速本地 HTTP 连播 30 秒不能报 Network"]
+fn live_fast_local_stream_does_not_trip_the_network_watchdog() {
+    let dir = tempfile::Builder::new()
+        .prefix("nm-net-fast-")
+        .tempdir()
+        .expect("建临时目录失败");
+    let Some(media) = faststart_clip(dir.path(), "fast.mp4", "120") else {
+        eprintln!("跳过：没有可用的 ffmpeg / libx264 / aac");
+        return;
+    };
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("监听失败");
+    let address = listener.local_addr().expect("取端口失败");
+    let path = media.clone();
+    std::thread::spawn(move || serve_file(listener, path, ServeMode::Fast));
+
+    let (functions, _gl) = gl_functions();
+    let mut engine = MpvEngine::new(EngineOptions::new().audio_output("null")).expect("建引擎失败");
+    engine.attach_gl(functions).expect("attach_gl 失败");
+    block_on(engine.open(OpenRequest::new(format!("http://{address}/fast.mp4"))))
+        .expect("open 失败");
+
+    let mut state = Pumped::default();
+    let mut samples = Vec::new();
+    // 跑满 32 秒（两个超时窗口），每 3 秒取一次 `metrics`。
+    pump_sampling(
+        &mut engine,
+        &mut state,
+        Duration::from_secs(32),
+        Duration::from_secs(3),
+        &mut samples,
+        |_| false,
+    );
+    for (at, metrics) in &samples {
+        eprintln!(
+            "  {at:>5.1?}: pos={:?} stream_pos={:?} pfc={} speed={:?}",
+            state.max_position,
+            metrics.stream_pos,
+            metrics.paused_for_cache,
+            metrics.cache_speed_bps
+        );
+    }
+    eprintln!(
+        "快速本地 HTTP 32 秒：位置={:?} 错误={:?}",
+        state.max_position, state.errors
+    );
+    assert!(
+        state.errors.is_empty(),
+        "缓存读满后不读流不是网络故障，不能报 Network：{:?}",
+        state.errors
+    );
+    assert!(
+        state.max_position >= Duration::from_secs(25),
+        "32 秒里应稳定播放（位置要推进）：{:?}",
+        state.max_position
+    );
+    assert!(
+        !samples.is_empty(),
+        "至少要有一个 metrics 样本（窗口内没采到，用例本身有问题）"
+    );
+    // 稳定播放期间不该出现 paused-for-cache；缓存读满时 stream-pos 不动是正常的，
+    // 所以这里不断言它必须推进。
+    for (at, metrics) in &samples {
+        assert!(
+            !metrics.paused_for_cache,
+            "快速本地线路在 {at:?} 不该 paused-for-cache：{metrics:?}"
+        );
+    }
+    let _ = block_on(engine.close());
+}
+
+/// 播放中途断流（服务端发若干 MB 后挂住）：缓存吃完后进入 `paused-for-cache`，
+/// 再过一个超时窗口必须报 Network。
+///
+/// 这是“真的在等数据”的那一半判据；网络看门狗先于界面 15 秒卡死触发
+/// （`docs/ui-architecture.md`「网络超时与看门狗」）。
+#[test]
+#[ignore = "需要真实 libmpv + GPU 与 ffmpeg；播放中途断流，约 15 秒内必须报 Network"]
+fn live_stream_dying_mid_playback_reports_network_error() {
+    let dir = tempfile::Builder::new()
+        .prefix("nm-net-mid-")
+        .tempdir()
+        .expect("建临时目录失败");
+    let Some(media) = faststart_clip(dir.path(), "mid.mp4", "120") else {
+        eprintln!("跳过：没有可用的 ffmpeg / libx264 / aac");
+        return;
+    };
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("监听失败");
+    let address = listener.local_addr().expect("取端口失败");
+    let path = media.clone();
+    // 先全速发 1.5 MB（够起播并播几秒），然后挂住。
+    std::thread::spawn(move || serve_file(listener, path, ServeMode::MidStall(1536 * 1024)));
+
+    let (functions, _gl) = gl_functions();
+    let mut engine = MpvEngine::new(EngineOptions::new().audio_output("null")).expect("建引擎失败");
+    engine.attach_gl(functions).expect("attach_gl 失败");
+    block_on(engine.open(OpenRequest::new(format!("http://{address}/mid.mp4"))))
+        .expect("open 失败");
+
+    let mut state = Pumped::default();
+    let mut samples = Vec::new();
+    let started = Instant::now();
+    pump_sampling(
+        &mut engine,
+        &mut state,
+        Duration::from_secs(45),
+        Duration::from_secs(1),
+        &mut samples,
+        |state| !state.errors.is_empty() && state.max_position >= Duration::from_secs(2),
+    );
+    for (at, metrics) in &samples {
+        eprintln!(
+            "  {at:>5.1?}: pos={:?} stream_pos={:?} pfc={} speed={:?}",
+            state.max_position,
+            metrics.stream_pos,
+            metrics.paused_for_cache,
+            metrics.cache_speed_bps
+        );
+    }
+    let paused_for_cache_seen = samples.iter().any(|(_, metrics)| metrics.paused_for_cache);
+    eprintln!(
+        "中途断流：位置={:?} 总用时={:?} 错误={:?}（见过 paused-for-cache: {paused_for_cache_seen}）",
+        state.max_position,
+        started.elapsed(),
+        state.errors
+    );
+    assert!(
+        state.max_position >= Duration::from_secs(2),
+        "断流之前必须真的播起来：{:?}",
+        state.max_position
+    );
+    assert!(
+        paused_for_cache_seen,
+        "中途断流应当先进入 paused-for-cache（缓存吃完）：{:?}",
+        samples
+            .iter()
+            .map(|(_, metrics)| metrics.paused_for_cache)
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        state.errors.iter().any(|error| error == "Network"),
+        "中途断流必须报 Network，实际：{:?}",
+        state.errors
+    );
+    assert!(
+        started.elapsed() <= Duration::from_secs(40),
+        "断流后报错太晚：{:?}（缓存 + 15 秒窗口）",
+        started.elapsed()
     );
     let _ = block_on(engine.close());
 }
@@ -1479,6 +1679,54 @@ fn pump(
                 Ok(false) => {}
                 Err(error) => state.errors.push(format!("render: {error:?}")),
             }
+        }
+        if done(state) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(4));
+    }
+}
+
+/// 与 [`pump`] 一样驱动引擎，但每 `sample_every` 取一次
+/// [`nova_playback_mpv::EngineMetrics`]。
+///
+/// 网络相关的 live 用例要同时看两件事：事件（有没有报 Network）与属性读数
+/// （`paused_for_cache` / `stream-pos` 在断流前后怎么变）。`pump` 的 `done` 闭包拿不到
+/// `engine`，所以采样单独走这条循环。
+fn pump_sampling(
+    engine: &mut MpvEngine,
+    state: &mut Pumped,
+    timeout: Duration,
+    sample_every: Duration,
+    samples: &mut Vec<(Duration, nova_playback_mpv::EngineMetrics)>,
+    mut done: impl FnMut(&Pumped) -> bool,
+) {
+    let deadline = Instant::now() + timeout;
+    let start = Instant::now();
+    let mut next_sample = Duration::ZERO;
+    while Instant::now() < deadline {
+        for event in drain(engine) {
+            match event {
+                EngineEvent::FirstFrame => state.first_frames += 1,
+                EngineEvent::PositionChanged(position) => {
+                    state.max_position = state.max_position.max(position);
+                }
+                EngineEvent::Error(error) => state.errors.push(format!("{error:?}")),
+                EngineEvent::Ended => state.ends += 1,
+                EngineEvent::FramePresented => {}
+                _ => {}
+            }
+        }
+        if engine.needs_redraw() {
+            match engine.render(0, 640, 360) {
+                Ok(true) => state.frames += 1,
+                Ok(false) => {}
+                Err(error) => state.errors.push(format!("render: {error:?}")),
+            }
+        }
+        if start.elapsed() >= next_sample {
+            samples.push((start.elapsed(), engine.metrics()));
+            next_sample += sample_every;
         }
         if done(state) {
             return;
