@@ -387,7 +387,7 @@ const KNOWN_DEAD: &[(&str, &str, &str)] = &[
 ## 横幅上的「重试」：刷新进行中与证书失败
 
 「重试」是**界面层**的状态，不进 `nova_app::status::Status`：`Shell::retrying` 管横幅文案，
-`Shell::refresh_in_flight` 管重入，`Shell::refresh_epoch` 管“旧结果不许盖新结果”。对应的
+`Shell::refresh_in_flight`（在飞条数）管重入，`Shell::refresh_epoch` 管“旧结果不许盖新结果”。对应的
 回归测试都在 `crates/nova-app/src/ui.rs` 的 `tests` 里，用真实的 `retry_refresh` + wiremock
 （不是造一条 `Refreshed` 消息）：
 
@@ -397,6 +397,7 @@ const KNOWN_DEAD: &[(&str, &str, &str)] = &[
 | `a_failed_retry_restores_the_failure_banner_and_the_retry_button` | 服务端 500 → 横幅回到「无法刷新服务器数据」且 `banner.action` 又是「重试」，用户不用再猜该做什么 |
 | `retrying_twice_only_refreshes_once` | 连点三次只发一次 `/Views` 请求：`refresh_in_flight` 挡住重入，`refresh_epoch` 只 +1（横幅动作**不在键盘焦点链里**，键盘到不了「重试」，只能用鼠标连点） |
 | `a_stale_refresh_result_cannot_bring_the_failure_banner_back` | 旧代次的 `Refreshed`（失败）晚到，不能把已经成功、横幅已收起的界面刷回失败态 |
+| `a_finished_refresh_does_not_release_a_third_one_while_another_is_running` | 两次刷新重叠、新的那次先结束：在飞计数只减一份，调试通道的第三条 `refresh` 仍被拒绝；旧的那次也结束后才放行 |
 | `a_tls_failure_has_no_retry_button`（+ `status.rs` 的同名单元测试、`refresh.rs` 的 `a_tls_failure_is_tagged_…`） | `ProviderError::Tls` → `RefreshFailed { kind: Tls }` → 横幅没有「重试」，动作换成「换地址」，文案说“信任证书 / 换地址”；普通网络失败仍有「重试」 |
 | `the_tls_banner_action_opens_the_add_server_dialog` | 证书横幅的「换地址」真的可点（`banner.action` 目标存在），点下去打开应用内的添加服务器对话框 |
 

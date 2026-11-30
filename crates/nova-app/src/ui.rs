@@ -399,11 +399,15 @@ pub(crate) struct Shell {
     /// 任何一条异步调试回包（`metrics` / `capture` / `info remote`）都会把它清零，
     /// 于是刷新还在写库时又能再发一条，两条刷新互相覆盖缓存。
     debug_refresh_pending: RefCell<bool>,
-    /// 是否已有一次刷新（自动或调试通道发起的）在飞。
+    /// 在飞刷新的**条数**（自动、调试通道、横幅「重试」发起的都算）。
     ///
     /// 自动刷新在跑时调试通道的 `refresh` 直接回「已有刷新在进行」而不是排队：
     /// 排队会让命令线程干等一次整库同步（几十秒），而用户看到的结果也没区别。
-    refresh_in_flight: Cell<bool>,
+    ///
+    /// 用计数而不是 bool：登录 / 切服务器触发的刷新**不查**这个闸门就直接起，
+    /// 两次刷新可以真的重叠。bool 时只要**新的那次先结束**就先放行第三条，而旧的
+    /// 那条还在写库；计数按「这次刷新自己的结束」各减一份，先结束的那次放行不了。
+    refresh_in_flight: Cell<u32>,
     /// 横幅上的「重试」发起的刷新是否在飞。
     ///
     /// 与 `refresh_in_flight` 分开：后台自动刷新也要置 in-flight（防重入），但正常
@@ -589,7 +593,7 @@ pub fn run_window(
         search_started: RefCell::new(None),
         detail_started: RefCell::new(None),
         debug_refresh_pending: RefCell::new(false),
-        refresh_in_flight: Cell::new(false),
+        refresh_in_flight: Cell::new(0),
         retrying: Cell::new(false),
         banner_notice: RefCell::new(None),
         play_requested: Cell::new(false),
@@ -2088,7 +2092,7 @@ impl Shell {
             search_started: RefCell::new(None),
             detail_started: RefCell::new(None),
             debug_refresh_pending: RefCell::new(false),
-            refresh_in_flight: Cell::new(false),
+            refresh_in_flight: Cell::new(0),
             retrying: Cell::new(false),
             banner_notice: RefCell::new(None),
             play_requested: Cell::new(false),
@@ -2277,6 +2281,11 @@ impl Shell {
         self.spawn_refresh_with(force, refresh::Scope::Full, None);
     }
 
+    /// 是否有刷新在飞（判断闸门用；界面上的 `refreshing` 也是它）。
+    fn refresh_running(&self) -> bool {
+        self.refresh_in_flight.get() > 0
+    }
+
     /// 横幅上的「重试」：立刻换成“正在重新连接…”，再强制刷新一次。
     ///
     /// 三件事保证不会重复触发（鼠标再点、键盘 Enter 都到此为止）：
@@ -2287,7 +2296,7 @@ impl Shell {
     /// - `retrying` 只在这次刷新的完成信号（按代次比对）里清掉，晚到的旧结果
     ///   不会把横幅提前改回失败态。
     fn retry_refresh(self: &Rc<Self>) {
-        if self.refresh_in_flight.get() {
+        if self.refresh_running() {
             tracing::debug!("已有一次刷新在飞，忽略横幅上的重试");
             return;
         }
@@ -2322,7 +2331,7 @@ impl Shell {
         force: bool,
         reply: std::sync::mpsc::Sender<serde_json::Value>,
     ) {
-        if *self.debug_refresh_pending.borrow() || self.refresh_in_flight.get() {
+        if *self.debug_refresh_pending.borrow() || self.refresh_running() {
             let _ = reply.send(serde_json::json!({
                 "ok": false,
                 "error": "已经有一次刷新在进行（自动刷新或另一条 refresh）：等它完成，或先用 timings / view 看结果",
@@ -2368,7 +2377,9 @@ impl Shell {
         // 这次刷新的服务器代次：落地时（`apply_refresh`）比对，切换过就整份丢弃。
         let server_snapshot = self.local.server_snapshot();
         // 刷新在飞：调试通道的 `refresh` 据此直接拒绝（不排队干等整库同步）。
-        self.refresh_in_flight.set(true);
+        // 计数 +1（不是置位）：两次刷新重叠时各自的完成信号只减自己那一份。
+        self.refresh_in_flight
+            .set(self.refresh_in_flight.get().saturating_add(1));
         // 这次刷新的代次：落地 / 完成时比对，旧结果不盖新结果。发号器在 `Local` 上，
         // 因为刷新自己（`refresh::run`）写状态前也要比对同一个值。
         let refresh_epoch = self.local.begin_refresh();
@@ -4962,7 +4973,7 @@ fn debug_view_json(shell: &Shell) -> serde_json::Value {
     // 一段：此时横幅是“正在重新连接…”、没有动作按钮。
     view.insert(
         "refreshing".to_owned(),
-        serde_json::json!(shell.refresh_in_flight.get()),
+        serde_json::json!(shell.refresh_running()),
     );
     view.insert(
         "retrying".to_owned(),
@@ -5345,9 +5356,15 @@ fn apply_message(message: UiMessage) {
             debug,
             refresh_epoch,
         } => {
-            // 旧刷新的完成信号不能清掉新刷新的在飞标志（两次刷新重叠时才会发生）。
+            // 在飞计数按「这次刷新自己的结束」减一份，不看代次：两次刷新重叠时
+            // 先结束的那次只放行自己，不能把还在飞的那次一起放行（否则第三条刷新
+            // 会和旧的写库并发跑）。`saturating_sub` 兜底：重复的完成信号不会把
+            // 计数减成负数。
+            shell
+                .refresh_in_flight
+                .set(shell.refresh_in_flight.get().saturating_sub(1));
+            // 旧刷新的完成信号不能清掉新刷新的「重试」横幅（两次刷新重叠时才会发生）。
             if refresh_epoch == shell.local.refresh_epoch() {
-                shell.refresh_in_flight.set(false);
                 // 「重试」的横幅要等这次刷新**结束**才交还给状态本身：成功 → 隐藏，
                 // 失败 → 恢复失败文案 +「重试」（不需要用户再点一次）。
                 if shell.retrying.get() {
@@ -11535,7 +11552,7 @@ mod tests {
         );
 
         // 刷新自己的完成信号才清（并且两个标志一起清）。
-        shell.refresh_in_flight.set(true);
+        shell.refresh_in_flight.set(1);
         super::enqueue(
             &shell.channel.queue,
             super::UiMessage::RefreshFinished {
@@ -11548,7 +11565,7 @@ mod tests {
             !*shell.debug_refresh_pending.borrow(),
             "刷新结束要清 pending"
         );
-        assert!(!shell.refresh_in_flight.get(), "刷新结束要清 in-flight");
+        assert_eq!(shell.refresh_in_flight.get(), 0, "刷新结束要清 in-flight");
     }
 
     /// 复审 🟡（刷新并发）：调试通道的 `refresh` 被别的刷新顶掉代次后，它自己的
@@ -11566,12 +11583,12 @@ mod tests {
 
         // 调试通道的 `refresh` 在飞（代次 0）。
         *shell.debug_refresh_pending.borrow_mut() = true;
-        shell.refresh_in_flight.set(true);
+        shell.refresh_in_flight.set(1);
         assert_eq!(local.refresh_epoch(), 0, "前提：这是第 0 代");
 
-        // 登录 / 切服务器触发的刷新顶掉了代次（它自己也置了 in-flight）。
+        // 登录 / 切服务器触发的刷新顶掉了代次（它自己也占一个在飞名额）。
         local.begin_refresh();
-        shell.refresh_in_flight.set(true);
+        shell.refresh_in_flight.set(2);
         super::enqueue(
             &shell.channel.queue,
             super::UiMessage::RefreshFinished {
@@ -11585,8 +11602,9 @@ mod tests {
             "调试命令自己结束了就必须清 pending（代次被顶掉也一样）"
         );
         // 旧代次不能把新刷新的兄弟标志一起清掉。
-        assert!(
+        assert_eq!(
             shell.refresh_in_flight.get(),
+            1,
             "新刷新的 in-flight 不能被旧的完成回包放行"
         );
 
@@ -11599,7 +11617,7 @@ mod tests {
             },
         );
         super::channel_drain(&shell.channel);
-        assert!(!shell.refresh_in_flight.get(), "新刷新结束后放行");
+        assert_eq!(shell.refresh_in_flight.get(), 0, "新刷新结束后放行");
 
         let (tx, rx) = std::sync::mpsc::channel();
         let immediate = shell.debug_execute_replying(
@@ -11616,7 +11634,90 @@ mod tests {
             serde_json::json!(false),
             "代次被顶掉的那次结束后，调试通道不能再报错：{reply}"
         );
-        drain_until(&shell, "refresh 结束", || !shell.refresh_in_flight.get());
+        drain_until(&shell, "refresh 结束", || {
+            shell.refresh_in_flight.get() == 0
+        });
+    }
+
+    /// 复审 🟡（刷新并发）：`refresh_in_flight` 是计数，两次刷新重叠时**先结束的那次
+    /// 不能放行第三次**。
+    ///
+    /// 修复前它是 bool：登录 / 切服务器触发的刷新不查闸门就直接起，两次刷新真的会
+    /// 重叠；新的那次先结束时把 bool 清掉，第三条刷新立刻就能开跑——而旧的那条还在
+    /// 写库 / 清理缓存，两条刷新又会互相覆盖。
+    #[test]
+    fn a_finished_refresh_does_not_release_a_third_one_while_another_is_running() {
+        let runtime = multi_thread_runtime();
+        let dir = tempfile::tempdir().expect("临时目录");
+        let (shell, local) = debug_shell_on(&dir, &runtime);
+        super::SHELL.with(|slot| *slot.borrow_mut() = Some(Rc::clone(&shell)));
+
+        // 两次刷新重叠：旧的一次（代次 1）还在写库，新的一次（代次 2）先结束。
+        shell.refresh_in_flight.set(2);
+        local.begin_refresh();
+        let newest = local.begin_refresh();
+        super::enqueue(
+            &shell.channel.queue,
+            super::UiMessage::RefreshFinished {
+                debug: false,
+                refresh_epoch: newest,
+            },
+        );
+        super::channel_drain(&shell.channel);
+        assert_eq!(
+            shell.refresh_in_flight.get(),
+            1,
+            "先结束的那次只减自己那一份，旧刷新还在飞"
+        );
+
+        // 第三次仍然被拒绝（旧的刷新还在写库）。
+        let (tx, rx) = std::sync::mpsc::channel();
+        let immediate = shell.debug_execute_replying(
+            crate::debug::Command::Refresh {
+                scope: crate::debug::RefreshScope::Home,
+                force: false,
+            },
+            Some(tx),
+        );
+        assert!(immediate.is_none(), "异步命令：{immediate:?}");
+        let refused = rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("必须立刻回包");
+        assert_eq!(
+            refused["ok"],
+            serde_json::json!(false),
+            "还有一次刷新在飞时不能开第三条：{refused}"
+        );
+
+        // 旧的那次也结束（代次已经过期，但它的名额要还）：现在才放行。
+        super::enqueue(
+            &shell.channel.queue,
+            super::UiMessage::RefreshFinished {
+                debug: false,
+                refresh_epoch: 1,
+            },
+        );
+        super::channel_drain(&shell.channel);
+        assert_eq!(shell.refresh_in_flight.get(), 0, "两次都结束才归零");
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let immediate = shell.debug_execute_replying(
+            crate::debug::Command::Refresh {
+                scope: crate::debug::RefreshScope::Home,
+                force: false,
+            },
+            Some(tx),
+        );
+        assert!(immediate.is_none(), "异步命令：{immediate:?}");
+        let reply = drain_until_value(&shell, "这一条 refresh 的回包", || rx.try_recv().ok());
+        assert_ne!(
+            reply["ok"],
+            serde_json::json!(false),
+            "两次都结束后调试通道要能再发一条：{reply}"
+        );
+        drain_until(&shell, "refresh 结束", || {
+            shell.refresh_in_flight.get() == 0
+        });
     }
 
     /// 复审 🟡（刷新并发）：自动刷新在跑时，调试通道的 `refresh` 直接拒绝（不排队）。
@@ -11625,7 +11726,7 @@ mod tests {
         init_test_backend();
         let dir = tempfile::tempdir().expect("临时目录");
         let (shell, _local) = debug_shell(&dir);
-        shell.refresh_in_flight.set(true);
+        shell.refresh_in_flight.set(1);
         let (tx, rx) = std::sync::mpsc::channel();
         let immediate = shell.debug_execute_replying(
             crate::debug::Command::Refresh {
@@ -11923,7 +12024,7 @@ mod tests {
 
         // 刷新成功 → 横幅收起、两个标志都回 false。
         drain_until(&shell, "这次重试结束", || {
-            !shell.refresh_in_flight.get()
+            shell.refresh_in_flight.get() == 0
         });
         let after = shell.debug_execute(crate::debug::Command::View);
         assert_eq!(after["refreshing"], serde_json::json!(false), "{after}");
@@ -11962,7 +12063,7 @@ mod tests {
         assert!(retry_banner_text(&shell).contains("正在重新连接"));
 
         drain_until(&shell, "这次重试结束", || {
-            !shell.refresh_in_flight.get()
+            shell.refresh_in_flight.get() == 0
         });
         let after = shell.debug_execute(crate::debug::Command::View);
         assert_eq!(after["refreshing"], serde_json::json!(false), "{after}");
@@ -12001,7 +12102,7 @@ mod tests {
         shell.retry_refresh();
 
         drain_until(&shell, "这次重试结束", || {
-            !shell.refresh_in_flight.get()
+            shell.refresh_in_flight.get() == 0
         });
         let views = runtime.block_on(async { mock.received_requests().await.unwrap_or_default() });
         assert_eq!(
@@ -12045,7 +12146,7 @@ mod tests {
             retry_banner_text(&shell)
         );
         drain_until(&shell, "登录后的后台刷新结束", || {
-            !shell.refresh_in_flight.get()
+            shell.refresh_in_flight.get() == 0
         });
     }
 

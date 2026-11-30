@@ -188,7 +188,10 @@ TLS：`reqwest` 使用 `rustls-tls-native-roots`，默认校验证书与主机�
   后台自动刷新（启动后的那次）**进行中不显示任何东西**——静默同步，不打扰正在浏览的
   用户；失败照常出横幅（`Status::RefreshFailed`），不会因为“这次是后台刷新”被藏起来。
   刷新一有结论横幅就交还给状态本身：成功 → 收起，失败 → 失败文案 +「重试」。
-  重新刷新期间再点 / 键盘 Enter 不落到动作上（`refresh_in_flight` 为真直接返回）。
+  重新刷新期间再点 / 键盘 Enter 不落到动作上（`refresh_in_flight` 非零直接返回）。
+  `refresh_in_flight` 是在飞刷新的**条数**而不是 bool：登录 / 切服务器触发的刷新不查
+  这个闸门就直接起，两次刷新可以真的重叠；计数让先结束的那次只减自己那一份，
+  不会在旧刷新还在写库时就放行第三条。
 - **刷新代次**（`Local::refresh_epoch`，与服务器代次是两层，发号器在 `Local` 上）：
   每发起一次刷新 +1（`Local::begin_refresh`），`UiMessage::Refreshed` /
   `RefreshFinished` 都带着它，刷新自己写 `Local` 状态时也用 `Local::set_refresh_status`
