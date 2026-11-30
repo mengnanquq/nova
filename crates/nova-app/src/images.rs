@@ -170,13 +170,26 @@ pub enum PosterSource {
     Backdrop,
 }
 
+impl PosterSource {
+    /// 调试通道 `poster_source` 的取值。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Primary => "primary",
+            Self::Scraped => "scraped",
+            Self::Thumb => "thumb",
+            Self::Backdrop => "backdrop",
+        }
+    }
+}
+
 /// 海报槽位**实际会显示**哪一级图源：`primary` / `scraped` / `thumb` /
-/// `backdrop` / `none`（调试通道 `items` / `info` 的 `poster_source`）。
+/// `backdrop` / `none`（调试通道 `items` / `info` 的 `poster_source` 的静态部分）。
 ///
 /// 与真正的取图顺序同口径（[`ImageSpec::poster`] 与 `scrape::image_spec`）：
 /// 服务端 `Primary` → 刮削海报（`scraped`，只有没 `Primary` 的条目才会用到）→
-/// 服务端 `Thumb` → 服务端 `Backdrop` → 首字母（`none`）。报的是**第一次请求**的
-/// 那一级；之后的降级只在下载永久失败时才发生（见 [`PosterSource`]）。
+/// 服务端 `Thumb` → 服务端 `Backdrop` → 首字母（`none`）。这里报的是**启动时
+/// 静态选定**的第一级；下载永久失败后运行期还会降级，实际层级用
+/// [`ImageService::poster_source`] 查（会读 [`RequestState::levels`]）。
 ///
 /// `scraped` = 刮削缓存里有没有这张海报（`scrape::Overlay::poster_url` 有值）。
 /// 刻意不在这里查库：调用方（调试通道）已经批量读过一遍 `Overlay`。
@@ -720,7 +733,7 @@ impl RequestState {
             .filter(|key| !self.is_wanted(key))
             .collect();
         for key in &released {
-            self.forget(key);
+            self.forget_request(key);
         }
         released
     }
@@ -816,17 +829,33 @@ impl RequestState {
         if self.is_wanted(key) {
             return false;
         }
-        self.forget(key);
+        self.forget_request(key);
         true
     }
 
-    /// 解除"已请求"标记（例如界面的图片表把它淘汰了，需要能重新装载）。
-    fn forget(&mut self, key: &ImageKey) {
+    /// 解除"已请求"标记（滚出视口 / 页面释放 / 预取作废）。
+    ///
+    /// 只清本次请求的去重状态；永久失败、降级层级与退避排期要留着，否则滚出
+    /// 再滚回会让坏图 / 5xx 立刻重发。用户动作（解除匹配 / 重新自动匹配 /
+    /// 恢复匹配）要的是彻底忘掉，见 [`Self::forget`]。
+    fn forget_request(&mut self, key: &ImageKey) {
         self.started.remove(key);
         self.prefetched.remove(key);
         // 指纹跟着“已请求”走：重新请求时会重新记一份，留着旧的只会在下次去重时
         // 拿过期图源做比较。
         self.marks.remove(key);
+    }
+
+    /// 彻底忘掉这个键（用户动作：解除匹配 / 重新自动匹配 / 恢复匹配）。
+    ///
+    /// 除了"已请求"标记，还要清掉永久失败、降级层级与退避排期：否则一张图
+    /// 永久失败后重新刮削到同一个键也不会被重新请求，降级过的键还会从旧层级
+    /// 开始（“已经坏掉的上级”是上一次刮削的结论，重新匹配后不再成立）。
+    fn forget(&mut self, key: &ImageKey) {
+        self.forget_request(key);
+        self.failed.remove(key);
+        self.levels.remove(key);
+        self.retries.remove(key);
     }
 
     /// 记下这次请求用的图源指纹（去重时拿它和“现在的 spec”比）。
@@ -910,6 +939,24 @@ impl ImageService {
         &self.cache
     }
 
+    /// 某条目海报槽位**实际**在用哪一级图源（`primary` / `scraped` / `thumb` /
+    /// `backdrop` / `none`）。
+    ///
+    /// 先按 [`visible_poster_source`] 算出静态选定的第一级，再查
+    /// [`RequestState::levels`]：运行中永久失败降过级之后，这里报的是降级后的
+    /// 那一级（调试通道 `items` / `info` 的 `poster_source`）。
+    pub fn poster_source(&self, item: &MediaItem, scraped: bool) -> &'static str {
+        let base = visible_poster_source(item, scraped);
+        let key = if base == "scraped" {
+            ImageKey::scraped_poster(item.id.as_str())
+        } else {
+            ImageKey::poster(item.id.as_str())
+        };
+        self.state()
+            .poster_level(&key)
+            .map_or(base, PosterSource::as_str)
+    }
+
     /// 装载一张图。失败会被记录且不再重试。
     pub async fn load(&self, spec: &ImageSpec) -> Option<(ImageKey, DecodedImage)> {
         if self.state().failed.contains(&spec.key) {
@@ -962,7 +1009,7 @@ impl ImageService {
         let permit = self.prefetch_permits.acquire().await.ok()?;
         if self.prefetch_epoch.load(Ordering::SeqCst) != epoch {
             // 排队期间已经离开首页：这张图不再需要，解除标记让下次进首页重新上报。
-            self.state().forget(&spec.key);
+            self.state().forget_request(&spec.key);
             return None;
         }
         if !self.state().prefetched.contains(&spec.key) {
@@ -1193,7 +1240,7 @@ impl ImageService {
                         let Some(spec) = local.image_spec(&key) else {
                             // 条目暂时没有这张图（例如刚刷新还没写进缓存）：解除标记，
                             // 下次视图重建时可以再试一次。
-                            service.state().forget(&key);
+                            service.state().forget_request(&key);
                             return;
                         };
                         // 记下这次的图源，供之后的去重复核（见 `begin_window`）。
@@ -1204,7 +1251,7 @@ impl ImageService {
                     }
                     SpawnMode::Prefetch { epoch } => {
                         let Some(spec) = local.image_spec(&key) else {
-                            service.state().forget(&key);
+                            service.state().forget_request(&key);
                             return;
                         };
                         service.state().remember_spec(&key, &spec);
@@ -1246,7 +1293,10 @@ impl ImageService {
             .unwrap_or_default()
     }
 
-    /// 解除"已请求"标记，让淘汰掉的图在重新进入视口时能再次装载。
+    /// 彻底忘掉这些键（解除匹配 / 重新自动匹配 / 恢复匹配时调用）。
+    ///
+    /// 除了“已请求”标记，还清掉永久失败、降级层级与退避排期，让重新刮削 / 换回
+    /// 服务端图之后的同一个键能被重新请求，并从最优图源重新开始。
     pub fn forget(&self, keys: &[ImageKey]) {
         let mut state = self.state();
         for key in keys {
@@ -1256,8 +1306,8 @@ impl ImageService {
 
     /// 测试用：上报一次可见窗口，**不 spawn 下载任务**，返回这次需要新发的键。
     ///
-    /// 真正的 `request_window` 会去下载，键一旦失败就进 `failed`（`forget` 只清
-    /// `started`），断言“能重新装载”时会被失败态干扰。这里只走同一份
+    /// 真正的 `request_window` 会去下载，键一旦失败就进 `failed`（`forget_request`
+    /// 只清 `started`），断言“能重新装载”时会被失败态干扰。这里只走同一份
     /// [`RequestState::begin_window`]，用它模拟“界面已经为这些图发过请求”。
     /// 测试用：把所有退避窗口拨到现在（等价于“等够了”）。
     ///
@@ -1899,6 +1949,73 @@ mod tests {
         });
     }
 
+    /// 重新自动匹配 / 恢复匹配时界面会 `forget` 这个键：降级记忆、永久失败与
+    /// 退避排期都要一起清掉，重新从刮削海报那一级开始请求。
+    ///
+    /// 修复前 `forget` 只清 `started` / `marks`：`levels` 留着 `Thumb`，再装载时
+    /// 直接从降级后的那一级开始，用户点了「重新自动匹配」也看不到新刮削的海报。
+    #[test]
+    fn forget_restarts_a_downgraded_scraped_poster_from_the_scraped_level() {
+        runtime().block_on(async {
+            let dir = tempfile::tempdir().expect("临时目录");
+            let fetcher = Arc::new(SegmentFetcher::new(&[""]));
+            let service = service_with(dir.path(), fetcher.clone());
+            let spec = scraped_poster_spec(&scraped_fallback_item());
+            let key = spec.key.clone();
+
+            assert!(service.load(&spec).await.is_some());
+            assert_eq!(
+                fetcher.calls(),
+                vec!["".to_owned(), "poster-thumb".to_owned()],
+                "前提：刮削海报 404 后降到 Thumb"
+            );
+
+            // 模拟「重新自动匹配」：界面把已装载的键从图片表里淘汰，再上报同一键。
+            service.forget(std::slice::from_ref(&key));
+            let loaded = service.load(&spec).await.expect("forget 后要能重新装载");
+            assert_eq!(loaded.0, key);
+            assert_eq!(
+                fetcher.calls(),
+                vec!["".to_owned(), "poster-thumb".to_owned(), "".to_owned()],
+                "forget 后必须回到刮削海报那一级重新请求，而不是接着用降级后的 Thumb"
+            );
+        });
+    }
+
+    /// `forget` 也要清掉永久失败与退避排期，否则同一键在用户动作之后仍然不会重发。
+    #[test]
+    fn forget_clears_permanent_failure_and_retry_backoff() {
+        runtime().block_on(async {
+            let dir = tempfile::tempdir().expect("临时目录");
+            let fetcher = Arc::new(FakeFetcher::new(true));
+            let service = service_with(dir.path(), fetcher.clone());
+            let spec =
+                ImageSpec::new("item-1", ImageKind::Poster, POSTER_WIDTH, None).expect("请求");
+
+            assert!(service.load(&spec).await.is_none());
+            assert!(service.was_requested(&spec.key), "404 属于永久失败");
+            service.forget(std::slice::from_ref(&spec.key));
+            assert!(!service.was_requested(&spec.key), "forget 要清掉永久失败");
+            assert!(service.load(&spec).await.is_none());
+            assert_eq!(
+                fetcher.calls.load(Ordering::SeqCst),
+                2,
+                "清掉 failed 之后要真的重新请求一次"
+            );
+
+            // 退避排期同理：清掉之后不在窗口内，下一次上报立刻就能发。
+            let key = ImageKey::poster("item-2");
+            let now = Instant::now();
+            service.state().note_retry(&key, now);
+            assert!(service.state().backing_off(&key, now), "前提：刚排了退避");
+            service.forget(std::slice::from_ref(&key));
+            assert!(
+                !service.state().backing_off(&key, Instant::now()),
+                "forget 要清掉退避排期"
+            );
+        });
+    }
+
     /// 刮削海报与 `Thumb` 都 404：降到服务端 `Backdrop`。
     #[test]
     fn a_broken_scraped_poster_and_thumb_fall_back_to_the_backdrop() {
@@ -2029,7 +2146,7 @@ mod tests {
     /// 5xx（这里 526）属于可重试失败，但不能每次滚动都重发：同一个键在退避窗口内
     /// 反复进入视口只发 1 次请求，窗口过后再发 1 次。
     ///
-    /// 修复前没有退避：临时失败只 `forget` 已请求标记，下一次上报立刻又发，
+    /// 修复前没有退避：临时失败只清已请求标记，下一次上报立刻又发，
     /// 快速滚动时服务端会被同一个 5xx 键连撞好几下（Cloudflare 的 526 越撞越久）。
     #[test]
     fn a_526_is_requested_once_per_backoff_window() {

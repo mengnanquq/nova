@@ -1478,6 +1478,7 @@ impl Shell {
                 search,
             } => Some(debug_reply(crate::debug_data::items(
                 &self.local,
+                &self.images,
                 &parent,
                 limit,
                 search.as_deref(),
@@ -1585,6 +1586,7 @@ impl Shell {
         if !remote {
             return Some(debug_reply(crate::debug_data::info(
                 &self.local,
+                &self.images,
                 &item,
                 "cache",
             )));
@@ -1604,13 +1606,14 @@ impl Shell {
             return None;
         };
         let local = Arc::clone(&self.local);
+        let images = Arc::clone(&self.images);
         let channel = Arc::clone(&self.channel);
         self.runtime.spawn(async move {
             // 只读：不写缓存、不上报进度。
             let result = crate::debug_data::fetch_remote(provider.as_ref(), &item)
                 .await
                 .and_then(|(media, sources)| {
-                    crate::debug_data::info_remote(&local, &media, &sources)
+                    crate::debug_data::info_remote(&local, &images, &media, &sources)
                 });
             let value = match result {
                 Ok(value) => value,

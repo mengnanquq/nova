@@ -18,6 +18,7 @@ use nova_core::{AuthState, MediaItem, MediaSource, MediaStream, ProviderIds, Str
 use nova_provider::MediaProvider;
 use serde_json::{Value, json};
 
+use crate::images::ImageService;
 use crate::local::Local;
 use crate::scrape::Overlay;
 
@@ -88,6 +89,7 @@ pub(crate) fn libraries(local: &Local) -> Result<Value, String> {
 /// `items`：某个父项（媒体库 / 剧集 / 季）的子项，只读本地缓存。
 pub(crate) fn items(
     local: &Local,
+    images: &ImageService,
     parent: &str,
     limit: Option<u32>,
     search: Option<&str>,
@@ -143,7 +145,7 @@ pub(crate) fn items(
         "note": note,
         "items": entries
             .iter()
-            .map(|entry| item_brief(entry, poster_source_of(entry, &overlay)))
+            .map(|entry| item_brief(entry, poster_source_of(entry, &overlay, images)))
             .collect::<Vec<_>>(),
     }))
 }
@@ -152,7 +154,12 @@ pub(crate) fn items(
 ///
 /// `remote` 为真时**先**由调用方向服务端取一次（见 [`fetch_remote`]），把结果写进
 /// 本函数的 `item` / `sources`；本地模式（`remote:false`）只读缓存。
-pub(crate) fn info(local: &Local, item: &str, origin: &'static str) -> Result<Value, String> {
+pub(crate) fn info(
+    local: &Local,
+    images: &ImageService,
+    item: &str,
+    origin: &'static str,
+) -> Result<Value, String> {
     let server = require_server(local)?;
     let id = nova_core::ItemId::new(item.to_owned());
     let media = local
@@ -178,7 +185,7 @@ pub(crate) fn info(local: &Local, item: &str, origin: &'static str) -> Result<Va
         &settings,
     );
     let scraped = overlay.fields_from_scrape(&media);
-    let poster_source = poster_source_of(&media, &overlay);
+    let poster_source = poster_source_of(&media, &overlay, images);
     let resume_at = crate::views::preferences_or_default(&local.db);
     let resume = nova_playback::resume_position_for_item(&media, &resume_at);
     Ok(info_json(
@@ -216,6 +223,7 @@ pub(crate) async fn fetch_remote(
 /// 把服务端取回的条目 / 资源拼成与本地模式同形的 `info` 回包。
 pub(crate) fn info_remote(
     local: &Local,
+    images: &ImageService,
     media: &MediaItem,
     sources: &[MediaSource],
 ) -> Result<Value, String> {
@@ -230,7 +238,7 @@ pub(crate) fn info_remote(
         &settings,
     );
     let scraped = overlay.fields_from_scrape(media);
-    let poster_source = poster_source_of(media, &overlay);
+    let poster_source = poster_source_of(media, &overlay, images);
     let resume_rank = local
         .db
         .resume_rank(&server.info.id, &media.id)
@@ -361,9 +369,12 @@ fn item_brief(item: &MediaItem, poster_source: &'static str) -> Value {
     })
 }
 
-/// 条目海报槽位实际会显示哪一级图源（先问刮削缓存再看服务端兜底）。
-fn poster_source_of(item: &MediaItem, overlay: &Overlay) -> &'static str {
-    crate::images::visible_poster_source(item, overlay.poster_url(&item.id, item.kind).is_some())
+/// 条目海报槽位实际在用的图源（静态取图链 + 运行期降级后的实际层级）。
+///
+/// 降级记忆在图片服务的 [`RequestState::levels`]（`crate::images`）里，所以要
+/// 把 `ImageService` 传进来；只看 `Overlay` 会永远报第一次请求的那一级。
+fn poster_source_of(item: &MediaItem, overlay: &Overlay, images: &ImageService) -> &'static str {
+    images.poster_source(item, overlay.poster_url(&item.id, item.kind).is_some())
 }
 
 fn provider_ids(ids: &ProviderIds) -> Value {
@@ -569,8 +580,28 @@ mod tests {
         );
     }
 
+    /// 调试通道测试用的图片服务：只关心 `RequestState`，
+    /// 下载器只用来跑真实的降级链路。
+    fn image_service(
+        dir: &std::path::Path,
+        fetcher: std::sync::Arc<dyn nova_images::Fetcher>,
+    ) -> crate::images::ImageService {
+        let cache_db =
+            std::sync::Arc::new(nova_storage::Database::open_in_memory().expect("内存库"));
+        let cache = std::sync::Arc::new(
+            nova_images::ImageCache::new(
+                dir.join("images"),
+                cache_db,
+                crate::images::IMAGE_CACHE_BUDGET,
+            )
+            .expect("缓存目录"),
+        );
+        crate::images::ImageService::new(cache, fetcher)
+    }
+
     fn poster_source_for(
         db: &nova_storage::Database,
+        images: &crate::images::ImageService,
         item: &MediaItem,
         scrape_enabled: bool,
     ) -> &'static str {
@@ -582,7 +613,7 @@ mod tests {
             ..crate::scrape::ScrapeSettings::default()
         };
         let overlay = Overlay::load(db, &server_id(), std::slice::from_ref(&item.id), &settings);
-        poster_source_of(item, &overlay)
+        poster_source_of(item, &overlay, images)
     }
 
     /// `poster_source` 报**实际会显示**的那一级，而不是“有没有服务端 `Primary`”：
@@ -611,6 +642,10 @@ mod tests {
             ],
         );
         write_poster_row(&db, "scraped");
+        let images = image_service(
+            dir.path(),
+            std::sync::Arc::new(crate::images::ProviderFetcher::new(None)),
+        );
 
         for (item, enabled, want) in [
             (&primary, true, "primary"),
@@ -622,7 +657,7 @@ mod tests {
             (&backdrop, true, "backdrop"),
             (&bare, true, "none"),
         ] {
-            let reported = poster_source_for(&db, item, enabled);
+            let reported = poster_source_for(&db, &images, item, enabled);
             assert_eq!(reported, want, "条目 {}", item.id);
             // `has_poster` 的语义是“**最终有图可显示**”：靠 `Thumb` / `Backdrop` /
             // 刮削海报兜底的条目也有图，以前那种“服务端 `images.poster` 非空”的
@@ -631,5 +666,75 @@ mod tests {
             assert_eq!(brief["poster_source"], want, "条目 {}", item.id);
             assert_eq!(brief["has_poster"], want != "none", "条目 {}", item.id);
         }
+    }
+
+    /// 运行期降级后 `poster_source` 要报**实际在用**的那一级（`RequestState::levels`），
+    /// 而不是启动时静态选定的第一次请求那一级。
+    ///
+    /// 修复前总是报 `scraped`：刮削海报 404 已经降到服务端 `Thumb`，调试通道却
+    /// 看不到这个降级，排障时会以为还在用第三方图。
+    #[test]
+    fn poster_source_reports_the_runtime_fallback_level() {
+        const PNG_1X1: &[u8] = &[
+            0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1f, 0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9c, 0x63, 0x38, 0x61, 0xa3, 0xf1, 0x1f, 0x00, 0x05, 0x28, 0x02, 0x2c, 0x27, 0xfa,
+            0x01, 0xdb, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+        ];
+
+        /// 刮削图（第三方）404，服务端兜底层正常返回。
+        struct ScrapeFails;
+
+        impl nova_images::Fetcher for ScrapeFails {
+            fn fetch<'a>(&'a self, url: &'a str) -> nova_images::FetchFuture<'a> {
+                Box::pin(async move {
+                    if url.starts_with("nova-scrape://") {
+                        return Err(nova_images::FetchError::Http {
+                            status: 404,
+                            endpoint: nova_images::endpoint_of(url),
+                        });
+                    }
+                    Ok(PNG_1X1.to_vec())
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("临时目录");
+        let mut scraped = bare_item("scraped");
+        scraped.images.thumb = Some("http://127.0.0.1:8096/Items/scraped/Images/Thumb".to_owned());
+        let db = database(dir.path(), &[scraped.clone()]);
+        write_poster_row(&db, "scraped");
+        let images = image_service(dir.path(), std::sync::Arc::new(ScrapeFails));
+
+        let spec = crate::images::ImageSpec::from_scrape(
+            &nova_ui::ImageKey::scraped_poster("scraped"),
+            "https://img.invalid/poster.jpg",
+            crate::images::POSTER_WIDTH,
+        )
+        .expect("刮削海报请求")
+        .with_server_poster_fallbacks(&scraped);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("测试 runtime");
+        let loaded = runtime
+            .block_on(images.load(&spec))
+            .expect("刮削海报 404 后应当降到服务端 Thumb");
+        assert_eq!(loaded.0, spec.key);
+
+        let settings = crate::scrape::ScrapeSettings {
+            enabled: true,
+            tmdb_key: Some("0123456789abcdef0123456789abcdef".to_owned()),
+            ..crate::scrape::ScrapeSettings::default()
+        };
+        let overlay = Overlay::load(
+            &db,
+            &server_id(),
+            std::slice::from_ref(&scraped.id),
+            &settings,
+        );
+        let reported = poster_source_of(&scraped, &overlay, &images);
+        assert_eq!(reported, "thumb", "降级后要报实际在用的 Thumb");
     }
 }

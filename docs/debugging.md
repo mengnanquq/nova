@@ -379,12 +379,12 @@ printf '{"cmd":"info","item":"6489","remote":true}\n'             | socat - UNIX
 
 - 这两条**只读本地缓存**，一个请求都不发（离线可用）。缓存里的条目可能没有 `ParentId`
   （服务端列表响应不提供），`items` 会退回顶层并在 `note` 里说明。
-- `poster_source`：海报槽位**实际会显示**哪一级图源，取值 `primary` / `scraped` /
+- `poster_source`：海报槽位**实际在用**哪一级图源，取值 `primary` / `scraped` /
   `thumb` / `backdrop` / `none`，与图片服务的取图顺序同口径
   （`Primary` → 刮削海报 → 服务端 `Thumb` → 服务端 `Backdrop` → 首字母，见
-  `docs/ui-architecture.md` 的「没有 Primary 时的海报兜底」）。报的是**第一次请求**的
-  那一级：那一级之后如果永久失败还会在装载时降到下一级，`poster_source` 不跟踪这种
-  运行期降级。
+  `docs/ui-architecture.md` 的「没有 Primary 时的海报兜底」）。读取图片服务的
+  `RequestState::levels`：运行中永久失败降过级之后，这里报**降级后**的那一级
+  （例如刮削海报 404 → `thumb`），不再是启动时静态选定的第一次请求那一级。
 - `has_poster`：保留字段名，语义是“**最终有图可显示**”（`poster_source != "none"`），
   不再是“服务端 `images.poster` 非空”。只有 `Thumb` / `Backdrop` / 刮削海报兜底的条目
   现在报 `true`——以前它们一路误报 `false`，而卡片上其实有图。
