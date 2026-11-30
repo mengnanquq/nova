@@ -478,7 +478,7 @@ socket 文件本身也会 `chmod 0600`（`serve` 在 `bind` 之后立刻收紧�
 |---|---|
 | `view` / `targets` / `sweep` / `dead` / `metrics` / `servers` / `libraries` / `items` / `info` / `timings` | 开放（只读） |
 | `play` / `capture` / `refresh` / `server` | 开放（与界面上的播放 / 刷新 / 选择服务器同类；`capture` 只多一次回读） |
-| `screenshot` / `resize` / `route` / `open` / `tab` / `search` / `click` / `hover` / `scroll` / `key` / `type` / `wait` | 开放（驱动界面，与以前一致） |
+| `screenshot` / `resize` / `route` / `open` / `tab` / `search` / `click` / `hover` / `scroll` / `key` / `type` / `wait` | 开放（驱动界面） |
 | `offline` / `scrape` | **关闭**：在**解析阶段**就回 `{"ok":false,"error":"offline 只在调试构建里开放（发布构建里的命令表不含它）"}`（会伪造连接 / 刮削状态；不拖到执行时才报） |
 | `log` | 开放（只改本进程日志过滤） |
 
