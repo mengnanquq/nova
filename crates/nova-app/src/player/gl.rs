@@ -16,6 +16,9 @@
 //! `AfterRendering`），回读永远等不到。所以截图先给 [`SHOT_FRAME_TIMEOUT`] 的宽限期，
 //! 超时就改走 `slint::Window::take_snapshot()`（离屏渲染同一条渲染管线，见
 //! [`Frame::from_pixel_buffer`]），不需要任何帧回调或截屏协议。
+//!
+//! 亮度统计只看**视频画面**（[`video_sample_boxes`]），不看整窗：整窗统计会把控制层
+//! 标题 / 按钮行算进去，`视频没合成上去、只剩界面文字` 时同样报“有画面”。
 
 use std::ffi::{CStr, c_int, c_void};
 use std::time::{Duration, Instant};
@@ -62,6 +65,17 @@ impl ShotWait {
         self.snapshot_tried = true;
         true
     }
+
+    /// 宽限期已经过完的等待状态（单测用：不回读、直接走超时分支）。
+    #[cfg(test)]
+    pub(crate) fn expired() -> Self {
+        Self {
+            started: Instant::now()
+                .checked_sub(SHOT_FRAME_TIMEOUT + Duration::from_millis(1))
+                .unwrap_or_else(Instant::now),
+            snapshot_tried: false,
+        }
+    }
 }
 
 /// `glPixelStorei(GL_PACK_ALIGNMENT, 1)`。
@@ -91,6 +105,98 @@ pub(crate) struct Readback {
     get_integer: GetIntegerFn,
 }
 
+/// 窗口坐标里的一个像素矩形（左上原点、物理像素）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Region {
+    pub(crate) x: u32,
+    pub(crate) y: u32,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+}
+
+impl Region {
+    fn new(x: u32, y: u32, width: u32, height: u32) -> Self {
+        Self {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    /// `[x, y, width, height]`（调试通道回包里就这么写）。
+    pub(crate) fn to_json(self) -> [u32; 4] {
+        [self.x, self.y, self.width, self.height]
+    }
+}
+
+/// 视频画面在窗口里的矩形。
+///
+/// `player_shell.slint` 的视频 `Image` 铺满整窗、`image-fit: contain` 且居中，所以画面
+/// 矩形由**窗口物理像素**与**视频像素尺寸**（mpv 的 `video-params`，调试通道回包里的
+/// `width` / `height`）的宽高比定：等比缩放到窗口内、长边贴边、居中，剩下的部分是
+/// letterbox 黑边。
+///
+/// `video` 未知（会话还没报出尺寸）时退回整窗：后面的中间裁剪仍然躲得开控制层。
+pub(crate) fn video_picture_rect(window: (u32, u32), video: Option<(u32, u32)>) -> Region {
+    let window = Region::new(0, 0, window.0, window.1);
+    let Some((video_width, video_height)) = video.filter(|(w, h)| *w > 0 && *h > 0) else {
+        return window;
+    };
+    if window.width == 0 || window.height == 0 {
+        return window;
+    }
+    let scale = f64::min(
+        f64::from(window.width) / f64::from(video_width),
+        f64::from(window.height) / f64::from(video_height),
+    );
+    let width = ((f64::from(video_width) * scale).round() as u32).clamp(1, window.width);
+    let height = ((f64::from(video_height) * scale).round() as u32).clamp(1, window.height);
+    Region::new(
+        window.width.saturating_sub(width) / 2,
+        window.height.saturating_sub(height) / 2,
+        width,
+        height,
+    )
+}
+
+/// 亮度统计的两块区域：视频画面**垂直中间一半**里的**左右两翼**（各 25% 宽）。
+///
+/// 为什么不用整块中间 50%：画面正中正是暂停时的大播放图标与「视频画面」占位文字的位置，
+/// 视频没合成上去时它们照样能把方差顶起来。左右两翼里只会有画面本身：
+///
+/// * 垂直方向只取中间一半 → 顶部返回箭头 / 顶部渐变与底部的标题带、进度条、按钮行
+///   都被裁在外面（它们贴窗口上下边）；
+/// * 水平方向挖掉中间一半 → 居中的大播放图标、占位文字、字幕都不进统计。
+///
+/// “视频区全黑 + 控制层有白字”因此判黑；真有画面时两翼一定带结构 / 亮度。
+pub(crate) fn video_sample_boxes(window: (u32, u32), video: Option<(u32, u32)>) -> [Region; 2] {
+    let picture = video_picture_rect(window, video);
+    let height = (picture.height / 2).max(1);
+    let y = picture.y + picture.height.saturating_sub(height) / 2;
+    let width = (picture.width / 4).max(1);
+    let left = Region::new(picture.x, y, width, height);
+    let right = Region::new(
+        picture.x + picture.width.saturating_sub(width),
+        y,
+        width,
+        height,
+    );
+    [left, right]
+}
+
+/// 等不到帧回调、离屏渲染也没成功时的错误文案（`metrics` / `capture` / `screenshot` 共用）。
+///
+/// 两种情况都要说清楚：为什么没有帧（合成器停帧）以及离屏渲染为什么也没救回来。
+pub(crate) fn frame_timeout_error(offscreen: Option<&str>) -> String {
+    let mut message = "等不到帧回调（窗口被遮挡或锁屏），无法回读".to_owned();
+    if let Some(detail) = offscreen {
+        message.push_str("；离屏渲染也失败：");
+        message.push_str(detail);
+    }
+    message
+}
+
 /// 一帧窗口像素。
 pub(crate) struct Frame {
     /// 窗口像素宽。
@@ -99,7 +205,10 @@ pub(crate) struct Frame {
     pub(crate) height: u32,
     /// 行序已翻成自顶向下（PNG 顺序）的 RGBA8。
     pub(crate) rgba: Vec<u8>,
-    /// 像素统计。
+    /// 整窗像素统计（日志 / 排障用：回答“这一帧到底有没有画东西”）。
+    ///
+    /// **不要拿它做“有没有出画”的判定**：整窗含控制层文字，视频没合成上去时照样有方差。
+    /// 判定用 [`Frame::video_stats`]。
     pub(crate) stats: PixelStats,
 }
 
@@ -135,6 +244,49 @@ impl PixelStats {
         }
     }
 
+    /// 只统计给定的几块矩形（`rgba` 是整窗自顶向下的 RGBA8，`width` 是整窗行宽）。
+    ///
+    /// 矩形越界时按像素缓冲裁剪（宁可少统计，不 panic），全部落在外面时返回默认值。
+    pub(crate) fn from_boxes(rgba: &[u8], width: u32, boxes: &[Region]) -> Self {
+        if width == 0 {
+            return Self::default();
+        }
+        let stride = width as usize * 4;
+        let rows = rgba.len() / stride.max(1);
+        let mut sum = 0.0f64;
+        let mut sum_sq = 0.0f64;
+        let mut count = 0u64;
+        for region in boxes {
+            let x0 = region.x.min(width) as usize * 4;
+            let x1 = region.x.saturating_add(region.width).min(width) as usize * 4;
+            if x1 <= x0 {
+                continue;
+            }
+            let y0 = region.y as usize;
+            let y1 = region.y.saturating_add(region.height).min(rows as u32) as usize;
+            for y in y0.min(rows)..y1 {
+                let row = &rgba[y * stride + x0..y * stride + x1];
+                for px in row.chunks_exact(4) {
+                    let luma = 0.2126 * f64::from(px[0])
+                        + 0.7152 * f64::from(px[1])
+                        + 0.0722 * f64::from(px[2]);
+                    sum += luma;
+                    sum_sq += luma * luma;
+                    count += 1;
+                }
+            }
+        }
+        if count == 0 {
+            return Self::default();
+        }
+        let count = count as f64;
+        let mean = sum / count;
+        Self {
+            mean_luma: mean,
+            variance: (sum_sq / count) - mean * mean,
+        }
+    }
+
     /// 是否像一段真实画面（全黑 / 空白缓冲不算）。
     ///
     /// 调试通道 `capture` 的"通过 / 不通过"、`metrics.frame.looks_like_video` 都用它。
@@ -149,15 +301,29 @@ impl PixelStats {
     /// 方差 0）也不是黑屏。所以两个信号只要有一个成立就算有画面：有结构（方差）
     /// 或者不是暗场（均值）。
     ///
-    /// 已知限制：它统计的是**整窗**回读（含控制层 / 标题层），不是视频像素本身。
-    /// "视频没合成上去、只剩界面文字"时方差同样 > 100，这一项识别不了；判断
-    /// "有没有出画"要看 `rendered_frames` / `first_frame_at_ms`。
+    /// **只对视频区的统计有效**：传入整窗统计（`Frame::stats`）时，控制层的标题 /
+    /// 按钮文字会把方差顶到 > 100，“视频没合成上去、只剩界面文字”就识别不了。
+    /// 所以判定一律用 [`Frame::video_stats`] 的返回值。
     pub(crate) fn looks_like_video(&self) -> bool {
         self.variance > 100.0 || self.mean_luma > 8.0
     }
 }
 
 impl Frame {
+    /// 视频区（[`video_sample_boxes`]）的亮度统计——“有没有出画”的判定只看它。
+    ///
+    /// `video` 是视频像素尺寸（`metrics` 回包里的 `width` / `height`）；未知时按整窗算
+    /// （仍然裁掉上下两带与中央一列）。
+    pub(crate) fn video_stats(&self, video: Option<(u32, u32)>) -> PixelStats {
+        let boxes = video_sample_boxes((self.width, self.height), video);
+        PixelStats::from_boxes(&self.rgba, self.width, &boxes)
+    }
+
+    /// 本次统计用到的两块区域（调试通道回包里的 `frame.regions`，让人能直接对着坐标核）。
+    pub(crate) fn video_regions(&self, video: Option<(u32, u32)>) -> [Region; 2] {
+        video_sample_boxes((self.width, self.height), video)
+    }
+
     /// 从 `Window::take_snapshot()` 的像素缓冲构造一帧。
     ///
     /// 缓冲的行序已经是自顶向下（PNG 顺序），不需要像 `glReadPixels` 那样翻行；
@@ -454,5 +620,156 @@ mod tests {
         assert!((stats.mean_luma - 31.5).abs() < 1e-9);
         assert!((stats.variance - 341.25).abs() < 1e-6);
         assert!(stats.looks_like_video());
+    }
+
+    /// 构造一帧 800×600 的真机窗口：视频 1920×1080 按 `contain` 落在 y=75..525。
+    fn frame_with(window: (u32, u32), paint: impl Fn(u32, u32) -> [u8; 4]) -> Frame {
+        let (width, height) = window;
+        let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
+        for y in 0..height {
+            for x in 0..width {
+                rgba.extend_from_slice(&paint(x, y));
+            }
+        }
+        let stats = PixelStats::from_rgba(&rgba);
+        Frame {
+            width,
+            height,
+            rgba,
+            stats,
+        }
+    }
+
+    /// 视频画面矩形：`contain` 等比缩放 + 居中，letterbox 留黑边。
+    #[test]
+    fn video_picture_rect_is_letterboxed_and_centered() {
+        // 真机尺寸：800×600 窗口放 1920×1080 → 画面 800×450，上下各 75。
+        assert_eq!(
+            video_picture_rect((800, 600), Some((1920, 1080))),
+            Region {
+                x: 0,
+                y: 75,
+                width: 800,
+                height: 450,
+            }
+        );
+        // 竖屏素材：左右留黑边。
+        assert_eq!(
+            video_picture_rect((800, 600), Some((1080, 1920))),
+            Region {
+                x: 231,
+                y: 0,
+                width: 338,
+                height: 600,
+            }
+        );
+        // 尺寸未知时按整窗算（后面的中间裁剪照样生效）。
+        assert_eq!(
+            video_picture_rect((800, 600), None),
+            Region {
+                x: 0,
+                y: 0,
+                width: 800,
+                height: 600,
+            }
+        );
+    }
+
+    /// 统计区域：垂直中间一半、左右两翼；控制层与中央图标都在区域外。
+    #[test]
+    fn video_sample_boxes_avoid_the_overlay_chrome() {
+        let boxes = video_sample_boxes((800, 600), Some((1920, 1080)));
+        assert_eq!(
+            boxes,
+            [
+                Region {
+                    x: 0,
+                    y: 187,
+                    width: 200,
+                    height: 225,
+                },
+                Region {
+                    x: 600,
+                    y: 187,
+                    width: 200,
+                    height: 225,
+                },
+            ]
+        );
+    }
+
+    /// 回归（必红于修复前）：整窗统计把控制层的白字当成画面，视频区全黑也报“有画面”。
+    ///
+    /// 修复前 `looks_like_video` 用的是整窗 `Frame::stats`（均值 > 8 / 方差 > 100）：
+    /// 顶部返回箭头、底部标题带 + 按钮行、中央暂停图标足够把判据顶成 `true`。
+    #[test]
+    fn black_video_with_white_controls_is_still_black() {
+        let frame = frame_with((800, 600), |x, y| {
+            let chrome = (10..40).contains(&y)
+                || (500..560).contains(&y)
+                || ((270..330).contains(&y) && (370..430).contains(&x));
+            if chrome {
+                [255, 255, 255, 255]
+            } else {
+                [0, 0, 0, 255]
+            }
+        });
+        // 前提：整窗统计确实会被控制层顶起来（这正是修复前的错判）。
+        assert!(
+            frame.stats.looks_like_video(),
+            "前提：整窗统计把控制层白字算成画面：{:?}",
+            frame.stats
+        );
+        let video = frame.video_stats(Some((1920, 1080)));
+        assert!(
+            !video.looks_like_video(),
+            "视频区全黑就该判黑，不管控制层写着什么：{video:?}"
+        );
+    }
+
+    /// 同一帧，只要视频区（左右两翼）有内容就算有画面。
+    #[test]
+    fn video_area_with_content_looks_like_video() {
+        let frame = frame_with((800, 600), |x, y| {
+            if (75..525).contains(&y) && !(300..500).contains(&x) {
+                // 暗但有结构的画面（真机片头 logo 卡那种）。
+                let value = if (x / 20 + y / 20) % 2 == 0 { 60 } else { 0 };
+                [value, value, value, 255]
+            } else {
+                [0, 0, 0, 255]
+            }
+        });
+        let video = frame.video_stats(Some((1920, 1080)));
+        assert!(
+            video.looks_like_video(),
+            "视频区有结构就是有画面（即使均值很低）：{video:?}"
+        );
+    }
+
+    /// 视频尺寸未知时也要躲开控制层：窗口中间的 50% × 50%。
+    #[test]
+    fn unknown_video_size_still_ignores_the_controls() {
+        let frame = frame_with((800, 600), |x, y| {
+            let chrome = (0..60).contains(&y)
+                || y >= 520
+                || ((280..320).contains(&y) && (380..420).contains(&x));
+            if chrome {
+                [255, 255, 255, 255]
+            } else {
+                [0, 0, 0, 255]
+            }
+        });
+        assert!(!frame.video_stats(None).looks_like_video());
+    }
+
+    /// 等帧超时的错误文案：说清楚“等不到帧回调”，并带上离屏渲染的失败原因。
+    #[test]
+    fn frame_timeout_error_explains_what_is_missing() {
+        let bare = frame_timeout_error(None);
+        assert!(bare.contains("等不到帧回调"), "{bare}");
+        assert!(bare.contains("无法回读"), "{bare}");
+        let detailed = frame_timeout_error(Some("窗口已隐藏（没有可回读的画面）"));
+        assert!(detailed.contains("离屏渲染也失败"), "{detailed}");
+        assert!(detailed.contains("窗口已隐藏"), "{detailed}");
     }
 }

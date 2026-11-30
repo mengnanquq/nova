@@ -483,6 +483,22 @@ const KNOWN_DEAD: &[(&str, &str, &str)] = &[
 704px，800 宽只剩 652px；季菜单探针缺失时 `view.detail` 里根本没有 `season_open` / `season_cursor`。
 `view.focus_layer == "banner"` / `view.banner_focus` 是真机上的对应探针（见 `docs/debugging.md`）。
 
+## 取帧：视频区统计与等帧失败的错误文案
+
+两条都是 `crates/nova-app/src/player/gl.rs` 的纯单元测试（不建窗口、不碰 mpv / 服务器）：
+
+| 用例 | 钉住什么 |
+|---|---|
+| `black_video_with_white_controls_is_still_black` | 800×600 窗口 + 1920×1080 视频、视频区全黑，只在顶部箭头带 / 底部标题带 + 按钮行 / 中央暂停图标画白字：**视频区统计必须判黑**。修复前用整窗统计（均值 40.2、方差 8628），必红 |
+| `video_area_with_content_looks_like_video` | 同一套几何，左右两翼有暗但有结构的画面（均值 30 / 方差 900）→ 判有画面，暗场景不会被误判成全黑 |
+| `unknown_video_size_still_ignores_the_controls` | 视频尺寸未知（`metrics` 里 `width`/`height` 为 null）时退回整窗，但仍然躲开上下两带与中央一列 |
+| `video_picture_rect_is_letterboxed_and_centered` / `video_sample_boxes_avoid_the_overlay_chrome` | `image-fit: contain` 的画面矩形（横屏 800×450@y75、竖屏左右黑边）与统计区域坐标（垂直中间一半、左右各 25% 宽） |
+| `frame_timeout_error_explains_what_is_missing` | 超时文案包含“等不到帧回调”与离屏渲染的失败原因 |
+| `crates/nova-app/src/ui.rs`：`frame_timeout_on_a_hidden_window_reports_a_clear_error` | 窗口隐藏 + 宽限期已过：`Shell::take_frame` **立刻**回 `等不到帧回调…；离屏渲染也失败：窗口已隐藏`，不拿到一帧看不见的像素、也不把 `take_snapshot is not supported …` 原文丢出来。修复前拿到的是一帧软件渲染的像素，必红 |
+
+真机上这两项的对应探针：`metrics` 回包的 `frame.regions`（统计区域坐标）、
+`frame.looks_like_video`（只看视频区）与 `metrics_error`（等帧失败时的明确错误）。
+
 ## 真机测试用真实数据
 
 真机（Wayland 窗口 + 调试通道）验证一律用真实数据目录 `NOVA_DATA_DIR=$HOME/.local/share/nova`

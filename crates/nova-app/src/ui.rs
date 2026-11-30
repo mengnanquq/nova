@@ -738,8 +738,18 @@ impl Shell {
     /// 离屏渲染一张当前窗口（`take_snapshot()` 会完整跑一遍 `RenderingSetup` /
     /// `BeforeRendering` / `AfterRendering`，视频纹理也照常合成）。
     ///
-    /// 不 present、不碰用户屏幕，也不需要合成器给帧回调。
+    /// 不 present、不碰用户屏幕，也不需要合成器给帧回调：Slint 1.19 的 femtovg
+    /// OpenGL 后端自己建一张离屏纹理渲一遍再读回（`i-slint-renderer-femtovg` 的
+    /// `OpenGLBackend::take_snapshot_pixels`），锁屏 / 窗口被遮挡时这条路照样出图。
+    ///
+    /// 唯一做不到的是**渲染器没有图形上下文**：窗口隐藏后 Wayland 会销毁 surface，
+    /// 渲染器被 suspend（canvas 为空），那时 Slint 只能回
+    /// `take_snapshot is not supported by this FemtoVG backend`。窗口都隐藏了本来也没有
+    /// 像素可读，所以提前给一句人话，不把后端原文丢给调用方。
     fn snapshot_frame(&self) -> Result<player::gl::Frame, String> {
+        if !self.app.ui().window().is_visible() {
+            return Err("窗口已隐藏（没有可回读的画面）".to_owned());
+        }
         let buffer = self
             .app
             .ui()
@@ -794,13 +804,15 @@ impl Shell {
                 .snapshot_frame()
                 .map_err(|snapshot_error| format!("{error}；{snapshot_error}")),
             // 宽限期内没等到 `AfterRendering`：合成器没给帧回调（无显示器 / 锁屏），
-            // 自己离屏渲染一帧。
+            // 自己离屏渲染一帧；连离屏渲染都做不到（窗口已隐藏）就给一句明确的错误，
+            // 别让命令线程一直等到超时。
             None if wait.snapshot_due(std::time::Instant::now()) => {
                 tracing::debug!(
                     "{}ms 内没有 AfterRendering，改走 take_snapshot 离屏渲染",
                     player::gl::SHOT_FRAME_TIMEOUT.as_millis()
                 );
                 self.snapshot_frame()
+                    .map_err(|error| player::gl::frame_timeout_error(Some(&error)))
             }
             None => return None,
         };
@@ -4812,28 +4824,50 @@ fn debug_reply(result: Result<serde_json::Value, String>) -> serde_json::Value {
     }
 }
 
-/// 一帧像素的统计（亮度 / 方差 / 是否像真实画面）。
-fn frame_json(frame: &player::gl::Frame) -> serde_json::Value {
+/// 指标回包里的视频像素尺寸（mpv 的 `video-params`，`metrics` 平铺成 `width` / `height`）。
+///
+/// 它定的是画面在窗口里的矩形（[`crate::player::gl::video_picture_rect`]）：只有视频区的
+/// 亮度统计才分得清“有画面”与“只剩界面文字”。
+fn video_size_of(metrics: &serde_json::Value) -> Option<(u32, u32)> {
+    let width = metrics.get("width").and_then(serde_json::Value::as_u64)?;
+    let height = metrics.get("height").and_then(serde_json::Value::as_u64)?;
+    let width = u32::try_from(width).ok()?;
+    let height = u32::try_from(height).ok()?;
+    (width > 0 && height > 0).then_some((width, height))
+}
+
+/// 一帧像素的统计（视频区亮度 / 方差 / 是否像真实画面）。
+///
+/// 统计范围是 `frame.regions` 里那两块（视频画面垂直中间一半的左右两翼），不是整窗：
+/// 整窗统计会把控制层的标题 / 按钮文字算成画面。
+fn frame_json(frame: &player::gl::Frame, video: Option<(u32, u32)>) -> serde_json::Value {
+    let stats = frame.video_stats(video);
     serde_json::json!({
         "width": frame.width,
         "height": frame.height,
-        "mean_luma": frame.stats.mean_luma,
-        "variance": frame.stats.variance,
-        "looks_like_video": frame.stats.looks_like_video(),
+        "mean_luma": stats.mean_luma,
+        "variance": stats.variance,
+        "looks_like_video": stats.looks_like_video(),
+        "regions": frame.video_regions(video).map(player::gl::Region::to_json),
     })
 }
 
-/// `metrics` 的回包：指标字段平铺，另加一帧画面统计。
+/// `metrics` 的回包：指标字段平铺，另加一帧画面（只统计视频区）的亮度。
 fn metrics_reply(
     metrics: Option<serde_json::Value>,
     frame: Option<&player::gl::Frame>,
 ) -> serde_json::Value {
     let mut value = metrics.unwrap_or_else(player::metrics::empty_metrics);
+    // 视频尺寸就在同一份指标里（`width` / `height`）：没有会话 / 还没出画时是 null，
+    // 那就退回整窗的中间区域，照样不把控制层算进去。
+    let video = video_size_of(&value);
     if let Some(object) = value.as_object_mut() {
         object.insert("ok".to_owned(), serde_json::json!(true));
         object.insert(
             "frame".to_owned(),
-            frame.map(frame_json).unwrap_or(serde_json::Value::Null),
+            frame
+                .map(|frame| frame_json(frame, video))
+                .unwrap_or(serde_json::Value::Null),
         );
     }
     value
@@ -4877,7 +4911,8 @@ fn finish_capture(
             .and_then(|value| value.as_str())
             .unwrap_or("no")
             .to_owned(),
-        stats: frame.stats,
+        // 只看视频区：整窗统计会把控制层文字当成画面（见 `PixelStats::looks_like_video`）。
+        stats: frame.video_stats(video_size_of(metrics)),
         window: (frame.width, frame.height),
     };
     let outcome = player::capture::judge(policy, &sample);
@@ -4891,7 +4926,10 @@ fn finish_capture(
     let mut value = metrics.clone();
     if let Some(object) = value.as_object_mut() {
         object.insert("ok".to_owned(), serde_json::json!(true));
-        object.insert("frame".to_owned(), frame_json(frame));
+        object.insert(
+            "frame".to_owned(),
+            frame_json(frame, video_size_of(metrics)),
+        );
         object.insert("capture".to_owned(), outcome.to_json());
         object.insert(
             "path".to_owned(),
@@ -11645,6 +11683,31 @@ mod tests {
                 "metrics 回包泄漏了 `{marker}`：{clean}"
             );
         }
+    }
+
+    /// 回归（必红于修复前）：等帧超时改走离屏渲染时，窗口已隐藏就给一句明确的错误。
+    ///
+    /// 修复前这里会把 `take_snapshot is not supported by this FemtoVG backend` 原文丢给
+    /// 调用方（`metrics` 的 `metrics_error` / `capture` 的 `error`），或者（窗口还隐藏着但
+    /// 软件后端能画时）静默地拿到一帧“窗口看不见”的像素。现在窗口隐藏就直接回
+    /// “等不到帧回调…；离屏渲染也失败：窗口已隐藏”，不用等命令超时。
+    #[test]
+    fn frame_timeout_on_a_hidden_window_reports_a_clear_error() {
+        init_test_backend();
+        let dir = tempfile::tempdir().expect("临时目录");
+        let (shell, _local) = debug_shell(&dir);
+        shell.app.ui().hide().expect("隐藏窗口");
+        // 宽限期已经过完：不回读、直接走超时分支。
+        let mut wait = crate::player::gl::ShotWait::expired();
+        let error = match shell.take_frame(&mut wait) {
+            Some(Ok(_)) => panic!("窗口已隐藏时不该回一帧看不见的像素"),
+            Some(Err(error)) => error,
+            None => panic!("宽限期已过：必须回包，不能继续等"),
+        };
+        assert!(error.contains("等不到帧回调"), "{error}");
+        assert!(error.contains("无法回读"), "{error}");
+        assert!(error.contains("窗口已隐藏"), "{error}");
+        assert!(!error.contains("not supported"), "不回后端原文：{error}");
     }
 
     /// 复审 🟡（刷新并发）：`debug_refresh_pending` 只能被刷新**自己的**完成回包清掉。

@@ -1493,7 +1493,15 @@ impl Player {
     }
 
     /// 用 `take_snapshot()` 主动驱动一帧（无合成器帧回调时的兜底）。
+    ///
+    /// 锁屏 / 窗口被遮挡时合成器不再给帧回调，但渲染器还有图形上下文，离屏渲染照样出图
+    /// （Slint 的 femtovg OpenGL 后端把整帧渲到自己的离屏纹理再读回）。窗口**已隐藏**时
+    /// 则是另一回事：Wayland 下 hide 会销毁 surface、渲染器被 suspend，驱动也出不了帧，
+    /// 只会每次拿一句 `take_snapshot is not supported …`。所以隐藏时直接不驱动。
     fn snapshot_draw(&mut self) {
+        if !self.app.ui().window().is_visible() {
+            return;
+        }
         if let Some(at) = self.last_snapshot
             && at.elapsed() < SNAPSHOT_INTERVAL
         {

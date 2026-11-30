@@ -41,7 +41,7 @@ printf '{"cmd":"view"}\n' | socat - UNIX-CONNECT:/tmp/nova.sock
 | `{"cmd":"search","term":"..."}` | 用本地缓存过滤首页（旧行为，兼容保留） |
 | `{"cmd":"search","term":"...","page":true}` | 进搜索页并把查询词填好（本地缓存立即出结果，同时打一次服务端搜索） |
 | `{"cmd":"scrape","enable":true}` | 打开 / 关闭客户端刮削（`enable` 必填）。**只写内存**：不动 `preferences`、不碰密钥环、不产生文件，所以可以在真实数据目录上开。界面上的开关入口已经存在（首页 / 媒体库顶栏右侧「设置」→ 客户端刮削），这条命令保留作**只读调试路径**：它不写偏好，进程退出就回到偏好里的值。回包 `{"ok":true,"enabled":…,"override":…}`；开关真的变了时按当前路由从缓存重贴一次（关掉立刻回到纯服务端数据）。**release 构建直接返回 `{"ok":false,"error":"release 不支持"}`**，不会静默生效 |
-| `{"cmd":"screenshot","path":"/tmp/x.png"}` | 窗口自截（见下），**异步**：等文件出现；无显示器 / 锁屏时约 200ms 后自动改走离屏渲染，不必等帧回调 |
+| `{"cmd":"screenshot","path":"/tmp/x.png"}` | 窗口自截（见下），**异步**：等文件出现；无显示器 / 锁屏 / 窗口被遮挡时约 200ms 后自动改走离屏渲染，不必等帧回调（窗口已隐藏时回一句明确的失败，见 §2） |
 | `{"cmd":"targets"}` | 当前页面的**可交互目标清单**（按钮 / 开关 / 输入框 / 卡片 / 标签 / 滑杆 / 滚动箭头） |
 | `{"cmd":"click","target":"library.sort"}` | 按名字点一个目标（发 `PointerMoved` → `PointerPressed` → `PointerReleased`） |
 | `{"cmd":"click","x":123,"y":45}` | 按窗口坐标点（验证"名字清单是否覆盖真实可点区域"） |
@@ -267,21 +267,32 @@ printf '{"cmd":"metrics"}\n' | socat - UNIX-CONNECT:/tmp/nova.sock
  "audio_track":{"index":1,"label":"国语 · EAC3 5.1","detail":"6 声道"},
  "subtitle_track":null,
  "volume":1.0,"muted":false,"rate":1.0,
- "frame":{"width":1920,"height":1080,"mean_luma":87.4,"variance":2130.6,"looks_like_video":true}}
+ "frame":{"width":1920,"height":1080,"mean_luma":87.4,"variance":2130.6,"looks_like_video":true,
+          "regions":[[0,270,480,540],[1440,270,480,540]]}}
 ```
 
 - 每项来源：位置 / 时长 / 状态来自播放会话（与界面同一份）；编码 / 硬解 / 丢帧 / 缓冲来自
   mpv（`EngineMetrics`）；`rendered_frames` / `fps` 是**本次会话**把 mpv 纹理画进窗口的
-  次数与首帧以来的平均帧率（每次 `play` / 起播都会归零，换片后不会带着上一部片的帧数）；`frame` 是**当场 `glReadPixels` 回读**的亮度 / 方差
-  （`looks_like_video` = 方差 > 100 **或** 均值 > 8：暗但有结构的画面算有画面，
+  次数与首帧以来的平均帧率（每次 `play` / 起播都会归零，换片后不会带着上一部片的帧数）；`frame` 是**当场 `glReadPixels` 回读**的亮度 / 方差。
+- **`frame` 只统计视频区，不是整窗**（码层面见 `player::gl` 的 `video_sample_boxes`）：
+  视频在窗口里的矩形按 `image-fit: contain` 算（窗口物理尺寸 + 本回包的 `width` /
+  `height`，视频尺寸未知时按整窗），再只取**垂直中间一半**里的**左右两翼**（各占画面
+  宽 25%）。避开的是：顶部返回箭头 / 顶部渐变、底部标题带 + 进度条 + 按钮行（垂直方向
+  裁掉）以及居中的大播放图标、“视频画面”占位文字、字幕（水平方向挖掉中间一半）。
+  `frame.regions` 就是这两块矩形的 `[x, y, width, height]`，可以直接对着 PNG 核。
+  所以“视频没合成上去、只剩界面文字”现在会如实报 `looks_like_video=false`；修复前它统计
+  整窗，控制层白字能把方差顶到 > 100 而误报有画面。
+- `looks_like_video` = 方差 > 100 **或** 均值 > 8：暗但有结构的画面算有画面，
   纯色亮底也算，只有全 0 / 空白缓冲才是全黑。旧口径“均值 > 8 且方差 > 100”会把
-  真机片头黑底 logo 卡（实测均值 5.3、方差 877）误判成全黑）。
+  真机片头黑底 logo 卡（实测均值 5.3、方差 877）误判成全黑。
 - 没有会话时是明确的空态，不是失败：
   `{"ok":true,"session":false,"note":"没有播放会话：先用 {\"cmd\":\"play\",…} 起播"}`。
 - 回读时机与缓冲和 `screenshot` **完全是同一条**：`RenderingState::AfterRendering` 里对
   窗口 back buffer 做 `glReadPixels`（`metrics` / `capture` / `screenshot` 共用
   `Shell::take_frame`）。200ms 内没等到帧回调时改走 `take_snapshot()` 离屏渲染，与
-  `screenshot` 同一条兜底。
+  `screenshot` 同一条兜底；离屏渲染也做不到（窗口已隐藏）时回
+  `"metrics_error":"等不到帧回调（窗口被遮挡或锁屏），无法回读；离屏渲染也失败：窗口已隐藏（没有可回读的画面）"`，
+  不会一直挂到命令超时。
 - `capture` 判定里 `advance_ms` 是“首帧之后推进了多少”；`keep-open` 停在 EOF 时它是
   最后一个可信信号。
 
@@ -294,7 +305,8 @@ printf '{"cmd":"capture","seconds":5,"path":"/tmp/player.png"}\n'        | socat
 
 ```json
 {"ok":true,"session":true,"…":"与 metrics 相同的指标字段…",
- "frame":{"width":1920,"height":1080,"mean_luma":87.4,"variance":2130.6,"looks_like_video":true},
+ "frame":{"width":1920,"height":1080,"mean_luma":87.4,"variance":2130.6,"looks_like_video":true,
+          "regions":[[0,270,480,540],[1440,270,480,540]]},
  "capture":{"passed":true,"failures":[],"first_frame_s":0.412,"advance_s":4.9,
             "wall_s":5.0,"reached_end":false,"frames":300,"dropped":0,
             "hwdec":"vaapi","mean_luma":87.4,"variance":2130.6,"window":[1920,1080]},
@@ -305,12 +317,14 @@ printf '{"cmd":"capture","seconds":5,"path":"/tmp/player.png"}\n'        | socat
   回包**只有一条**，在播够秒数并回读窗口之后发出（脚本等这一行；超时是 `seconds + 30` 秒）。
 - 判定口径与原 `--play --capture` 相同：首帧 < 1.5s（`max_first_frame` 可覆盖）、位置推进
   ≥ 首帧后可播时长的 90%、`hwdec-current=vaapi`、画面非全黑（判据见上一节
-  `looks_like_video`：暗但有结构的画面不算全黑）、丢帧 ≤ 5（`dropped` =
+  `looks_like_video`：只统计视频区，暗但有结构的画面不算全黑）、丢帧 ≤ 5（`dropped` =
   显示侧 `frame_drop_count` + 解码器侧 `decoder_frame_drop_count`，两侧都算）。
 - `first_frame_ms` 在回包里是**浮点**（毫秒，例如 `3854.885625`）；`capture` 的判定
   按 f64 读它。整数写法（`200`）也认，别按整数解析负值 / 空值。
 - **播到素材结尾算通过**：`keep-open` 停在 EOF 时位置不再推进，这是必然现象而不是缺陷
   （旧工具把“请求 660s、素材 400s”误判成未通过）。回包里 `reached_end:true` 说明走了这条。
+- `frame` / `capture.mean_luma` / `variance` 都是**视频区**的统计（区域见上一节的
+  `frame.regions`），不是整窗。
 - `path` 可选：给就顺带把窗口像素写成 PNG（与 `screenshot` 同一套回读 / 离屏兜底）。
 - 与旧工具的区别：**不退出、不结束会话、不关窗口**。要用完就再发 `quit`；会话的退出进度
   上报仍由 `player.back` / Esc / `quit` 触发，`capture` 自己不上报任何进度。
@@ -546,12 +560,28 @@ printf '{"cmd":"screenshot","path":"/tmp/out.png"}\n'    | socat - UNIX-CONNECT:
    `slint::Window::take_snapshot()`：离屏渲染同一帧再读回像素。这条路**不需要任何**
    帧回调，也不需要截屏协议；视频画面（`BorrowedOpenGLTexture`）照样合成在图中。
 
+   实现依据（Slint 1.19）：`i-slint-renderer-femtovg` 的 `OpenGLBackend::take_snapshot_pixels`
+   会临时建一张与窗口同尺寸的离屏纹理，`render_snapshot` 把整帧渲进去（`FLIP_Y` 不设，
+   行序按 `screenshot()` 的假设），再用 `canvas.screenshot()` 读回。所以这条路在
+   winit + femtovg **OpenGL 后端上是支持的**，不需要 `renderer-software`，也不需要自建 FBO。
+
+   **唯一的失败态是渲染器没有图形上下文**：窗口隐藏后 Wayland 会销毁 surface，渲染器
+   被 suspend（离屏画布被释放），这时 Slint 只回
+   `take_snapshot is not supported by this FemtoVG backend`。Nova 提前判
+   `Window::is_visible()`，直接给
+   `等不到帧回调（窗口被遮挡或锁屏），无法回读；离屏渲染也失败：窗口已隐藏（没有可回读的画面）`，
+   不把后端原文丢出来；`Player::tick` 那边的兜底驱动也跳过隐藏的窗口，不会每 16ms 刷一条。
+   （锁屏 / 遮挡时是“有上下文、只是合成器不给帧”，离屏渲染仍然出图。）
+
 所以：
 
 - **不依赖 screencopy 协议**（这台机器的 KDE 没有，`grim` 直接失败）
 - **不会抓到别人的窗口**（`spectacle -a` 抓的是"活动窗口"，会截到用户正在播的视频）
 - **不抢焦点、不碰用户屏幕**（离屏路径连 present 都不做）
 - **没有显示器也能截**（当前机器的 HDMI 拔掉、只剩无输出的会话时就是这条路径）
+- **窗口已隐藏就没有图**：Wayland 下 hide 会销毁 surface，渲染器连离屏画布都被释放，
+  这时没有像素可读；`screenshot` 会在日志里留一条 `调试自截失败：等不到帧回调…`，
+  `metrics` / `capture` 在回包里给出同一句话
 
 **等多久再截**：用 `wait` 命令给时间。库标签要等后台刷新完成才出现，
 `{"cmd":"wait","ms":1500}` 时只能看到「首页 + 全部」，看完整标签给 `ms: 8000`。
