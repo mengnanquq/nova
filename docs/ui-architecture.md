@@ -765,6 +765,11 @@ hero 按钮行只剩「更多信息」；`pages::app` 的 `hero_slots` 随之变
 **返回后刷新（以服务端为准）**：续播点由 Emby / Jellyfin 按服务端配置裁剪（默认低于
 5% 不存、到 90% 标记已看，管理员可改），本地没法复刻，所以退出播放**不自己写续播点**。
 
+- **上报通道绑在服务器上**：`Player` 的进度 worker 在构造时固定 provider。切服务器
+  （调试通道 `server`，或应用内登录接管新会话）之后，`Player::begin` 会先
+  `Progress::rebind_if_stale` 整份重建上报通道，这次会话的 `Started` / `Progress` /
+  `Stopped` 才发往**当前**服务器；`Player` 对象本身留着（引擎级状态、心跳、渲染宿主
+  不为一次切换重建）。
 - **界面线程不回等上报**：`player_exit` 只**提交**一次 `Exit`（`report` + `stop`），
   立刻返回；`Shell::exit_player` 先用本地缓存重建一次详情 / 首页。完成信号是一个
   oneshot（`Progress::submit_exit` 返回的 receiver），交给 tokio 后台任务 `await`，

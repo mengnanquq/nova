@@ -1072,6 +1072,19 @@ impl Player {
         start: StartResume,
         post: &Post,
     ) {
+        // 切过服务器就先把进度上报重新绑到**当前** provider 上：上报通道的 provider
+        // 在构造时固定，不重绑的话这次起播的 `Started` / `Progress` 会继续发给旧
+        // 服务器（复审 🔴2）。
+        if self.progress.rebind_if_stale(&self.local, &self.runtime) {
+            tracing::info!(
+                server = self
+                    .local
+                    .server_id()
+                    .map(|id| id.as_str().to_owned())
+                    .unwrap_or_default(),
+                "切了服务器，重新绑定播放进度上报"
+            );
+        }
         // 播完之后再播**同一个条目** = 重播：用户的明确操作，必须从 0 开始。
         //
         // 不能沿用续播点：播完的条目在服务端/本地缓存里的续播点常常还贴在片尾
@@ -2731,6 +2744,60 @@ mod tests {
             runtime: Some(Duration::from_secs(30)),
             streams: Vec::new(),
         }
+    }
+
+    /// 切服务器之后起播：进度上报必须重新绑到新服务器（复审 🔴2）。
+    ///
+    /// 这个用例只验证**绑定**这一步（`ProviderSink` 固定 provider，不重绑的话
+    /// 上报会一直发往旧服务器）；实际 HTTP 落点见
+    /// `player::sink::tests::rebinding_after_a_server_switch_reports_to_the_new_server`。
+    #[test]
+    fn begin_after_a_server_switch_rebinds_progress() {
+        init_test_backend();
+        let dir = tempfile::tempdir().expect("临时目录");
+        {
+            let db = nova_storage::Database::open(dir.path().join("nova.db")).expect("建库");
+            db.upsert_server(&test_server_info(), 1).expect("写服务器");
+            let mut other = test_server_info();
+            other.id = nova_core::ServerId::new("srv-player-other");
+            other.name = "第二台".to_owned();
+            other.base_url = "http://127.0.0.1:2".to_owned();
+            db.upsert_server(&other, 2).expect("写第二台");
+        }
+        let env = crate::env::Env {
+            data_dir: dir.path().to_path_buf(),
+            credentials: crate::env::CredentialMode::Memory,
+        };
+        let local = Arc::new(Local::open_with(&env, None).expect("打开本地状态"));
+        let app = Rc::new(App::new_with(AppWindow::new().expect("窗口")));
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let host = Rc::new(RefCell::new(Host::new(true)));
+        let post: Post = Arc::new(|_| {});
+        let mut player = Player::new(
+            Rc::clone(&app),
+            Arc::clone(&local),
+            runtime.handle().clone(),
+            host,
+        );
+        let bound = player.progress.server_generation();
+        assert_eq!(bound, local.server_generation(), "新建时应绑当前会话");
+
+        // 切到另一台：代次变了，起播前必须重绑。
+        local
+            .switch_server(&nova_core::ServerId::new("srv-player-other"))
+            .expect("切服务器");
+        assert_ne!(local.server_generation(), bound);
+        // 条目不在缓存里 → 在碰引擎之前失败早退，但重绑发生在它之前。
+        player.begin("999999999", None, None, &post);
+        assert_eq!(
+            player.progress.server_generation(),
+            local.server_generation(),
+            "起播时进度上报要重新绑到当前服务器"
+        );
     }
 
     /// 体检 R3-3：错误会话不能继承上一部片子的进度 / 时长 / 标题 / 倍速 / 字幕延迟。

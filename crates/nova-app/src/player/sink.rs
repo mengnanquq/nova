@@ -355,6 +355,11 @@ enum Command {
 #[derive(Clone)]
 pub(crate) struct Progress {
     commands: Option<UnboundedSender<Command>>,
+    /// 这条通道绑在哪个「服务器代次」上（[`Local::server_generation`]）。
+    ///
+    /// `ProviderSink` 的 provider 固定在构造时，切服务器之后它指向的还是旧服务器：
+    /// 起播前用 [`Progress::rebind_if_stale`] 整份重建（复审 🔴2）。
+    server_generation: u64,
     /// 测试：`flush()`（`cfg(test)`）用它 `block_on`；生产路径不在界面线程等上报。
     #[cfg_attr(not(test), allow(dead_code))]
     runtime: Handle,
@@ -383,10 +388,12 @@ impl Progress {
     ///
     /// 没有 provider（未登录 / 离线）时返回一个空句柄：所有上报都是 no-op，不报错。
     pub(crate) fn start(local: &Arc<Local>, runtime: &Handle) -> Self {
+        let server_generation = local.server_generation();
         let Some(provider) = local.provider_dyn() else {
             tracing::debug!("没有可用 provider，本次运行不上报播放进度");
             return Self {
                 commands: None,
+                server_generation,
                 runtime: runtime.clone(),
                 gate: Arc::new(TickGate::new(
                     Arc::new(SystemClock),
@@ -403,6 +410,32 @@ impl Progress {
         };
         let sink = Arc::new(ProviderSink::new(Arc::clone(&provider)));
         Self::with_sink(local, runtime, sink, Some(provider), Arc::new(SystemClock))
+    }
+
+    /// 起播前重新绑定：句柄还绑在**旧服务器**的 provider 上时整份重建。
+    ///
+    /// 返回是否真的换了。换的是整个 worker 而不是原地换 provider：`ProviderSink`
+    /// 的 provider 与兜底标识的 provider 都在构造时固定（见 [`Progress::start`]），
+    /// 拆开它们反而更容易漏。旧 worker 的通道在这里被丢弃，处理完手上的命令后
+    /// 自然结束（`Shutdown` 不需要显式发：接收端读完缓冲就退出）。
+    ///
+    /// 为什么是“起播时重绑”而不是“切服务器时丢掉整个 Player”：`Player` 还带着
+    /// 引擎级状态（音量 / 静音 / 倍速 / 渲染宿主与心跳），丢掉它会让每次切服务器
+    /// 都重建一次引擎；真正绑死服务器的只有这条上报通道，重绑它就够了。
+    pub(crate) fn rebind_if_stale(&mut self, local: &Arc<Local>, runtime: &Handle) -> bool {
+        if self.server_generation == local.server_generation() {
+            return false;
+        }
+        let fresh = Self::start(local, runtime);
+        let changed = fresh.server_generation != self.server_generation;
+        *self = fresh;
+        changed
+    }
+
+    /// 测试：这条通道绑在哪个服务器代次上。
+    #[cfg(test)]
+    pub(crate) fn server_generation(&self) -> u64 {
+        self.server_generation
     }
 
     /// 用测试注入的 sink 起 worker（与 [`Progress::start`] 同一条路径）。
@@ -451,6 +484,7 @@ impl Progress {
         provider: Option<Arc<dyn MediaProvider>>,
         clock: Arc<dyn Clock>,
     ) -> Self {
+        let server_generation = local.server_generation();
         let prefs: UserPreferences = local.preferences.clone();
         let pending_path = local.data_dir.join("pending-progress.json");
         let gate = Arc::new(TickGate::new(
@@ -577,6 +611,7 @@ impl Progress {
         });
         Self {
             commands: Some(commands),
+            server_generation,
             runtime: runtime.clone(),
             gate,
             provider,
@@ -1290,6 +1325,7 @@ mod tests {
         let sink = ProviderSink::new(Arc::clone(&provider) as Arc<dyn MediaProvider>);
         let handle = Progress {
             commands: None,
+            server_generation: 0,
             runtime: Handle::current(),
             gate: Arc::new(TickGate::new(
                 Arc::new(SystemClock),
@@ -1313,6 +1349,135 @@ mod tests {
             provider.stopped_sessions(),
             [Some("sess-latest".to_owned())],
             "没有标识的旧条目要退回按条目查最近一次"
+        );
+    }
+
+    /// 切服务器之后再起播：`Started` / `Progress` / `Stopped` 必须发到**新**服务器
+    /// （复审 🔴2）。
+    ///
+    /// 修复前的现象：`Progress::start` 在 `Player::new` 时把 provider 固定进 worker，
+    /// 之后 `switch_server` 换了会话，上报照旧发给旧服务器——新服务器的续播点永远
+    /// 不动，旧服务器却被写入一个它已经不认识的会话。
+    #[tokio::test]
+    async fn rebinding_after_a_server_switch_reports_to_the_new_server() {
+        use nova_core::{AuthState, Language, ServerId, ServerInfo, ServerKind};
+        use nova_secrets::{CredentialStore, MemoryStore, SecretString};
+        use nova_storage::Database;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        use crate::env::{CredentialMode, Env};
+
+        async fn mount_reporting(server: &MockServer) {
+            for route in [
+                "/Sessions/Playing",
+                "/Sessions/Playing/Progress",
+                "/Sessions/Playing/Stopped",
+            ] {
+                Mock::given(method("POST"))
+                    .and(path(route))
+                    .respond_with(ResponseTemplate::new(204))
+                    .mount(server)
+                    .await;
+            }
+        }
+
+        fn info(id: &str, name: &str, base_url: &str) -> ServerInfo {
+            ServerInfo {
+                id: ServerId::new(id),
+                kind: ServerKind::Jellyfin,
+                name: name.to_owned(),
+                base_url: base_url.to_owned(),
+                version: None,
+                user_id: None,
+                auth: AuthState::Unauthorized,
+                metadata_language: Language::undetermined(),
+            }
+        }
+
+        let server_a = MockServer::start().await;
+        let server_b = MockServer::start().await;
+        mount_reporting(&server_a).await;
+        mount_reporting(&server_b).await;
+
+        let dir = tempfile::tempdir().expect("临时目录");
+        let env = Env {
+            data_dir: dir.path().to_path_buf(),
+            credentials: CredentialMode::Memory,
+        };
+        {
+            let db = Database::open(dir.path().join("nova.db")).expect("建库");
+            db.upsert_server(&info("srv-a", "第一台", &server_a.uri()), 1)
+                .expect("写服务器 A");
+            db.upsert_server(&info("srv-b", "第二台", &server_b.uri()), 2)
+                .expect("写服务器 B");
+        }
+        let mut local = Local::open_with(&env, None).expect("打开状态目录");
+        let store: Arc<dyn CredentialStore> = {
+            let store = MemoryStore::new();
+            for (id, token) in [("srv-a", "token-a"), ("srv-b", "token-b")] {
+                store
+                    .set(
+                        &format!("jellyfin/{id}/token"),
+                        &SecretString::new(token.to_owned()),
+                    )
+                    .expect("写令牌");
+            }
+            Arc::new(store)
+        };
+        local.credentials = store;
+        let local = Arc::new(local);
+        // 从 A 起：先切到 A（启动可能选中了 B），进度通道绑在 A 上。
+        local
+            .switch_server(&ServerId::new("srv-a"))
+            .expect("切到 A");
+        let runtime = Handle::current();
+        let mut progress = Progress::start(&local, &runtime);
+        let bound = progress.server_generation();
+        assert_eq!(bound, local.server_generation(), "取样必须来自当前会话");
+
+        // 切到 B：通道还绑在 A 的代次上，起播时重绑到 B。
+        local
+            .switch_server(&ServerId::new("srv-b"))
+            .expect("切到 B");
+        assert!(
+            progress.rebind_if_stale(&local, &runtime),
+            "切过服务器就必须重绑"
+        );
+        assert_eq!(progress.server_generation(), local.server_generation());
+        assert!(
+            !progress.rebind_if_stale(&local, &runtime),
+            "同一个服务器上重复调用是空操作（不能每拍重建 worker）"
+        );
+
+        let mut entry = progress_at("m1", 1, 30);
+        entry.play_session_id = Some("sess-b".to_owned());
+        let outcome = progress
+            .submit_exit(entry)
+            .expect("有上报通道")
+            .await
+            .expect("Exit 结果");
+        let _ = outcome;
+        progress.shutdown();
+
+        let received = server_b.received_requests().await.expect("读取请求");
+        assert!(
+            received
+                .iter()
+                .any(|request| request.url.path() == "/Sessions/Playing"),
+            "新服务器必须收到 Started：{:?}",
+            received
+                .iter()
+                .map(|request| request.url.path().to_owned())
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            server_a
+                .received_requests()
+                .await
+                .expect("读取请求")
+                .is_empty(),
+            "旧服务器不能再收到任何上报"
         );
     }
 }
