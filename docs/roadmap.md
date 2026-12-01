@@ -50,7 +50,7 @@
 - [ ] **B** 真实 4K HEVC 10bit / HDR 片源 + Windows(d3d11va)/macOS(videotoolbox) 硬解实测。
       Linux/VA-API 的 4K HEVC10 零拷贝已实测；**HDR 片源**仍未测；Windows/macOS
       不在批准范围，未开工。
-- [ ] ~~**C** mpv `-Dgpl=false` 构建与三平台分发可行性~~ **作废（不是通过）**：ADR-0002 定为
+- **原 C 不适用（不是通过）**：mpv `-Dgpl=false` 构建不再是当前分发的前置条件。ADR-0002 定为
       `GPL-3.0-or-later`，直接动态链接发行版的 GPL 构建 libmpv（见 `docs/packaging-distro.md`），
       不再需要 LGPL 构建。剩下的分发合规（随二进制提供 libmpv / FFmpeg 的源码获取方式）
       不是构建问题，见阶段 5。
@@ -261,7 +261,7 @@ Jellyfin `UserDataManager.UpdatePlayState` 有三道闸门，任何一条不满�
       （`version 'GLIBC_2.43' not found`，机理与实测见 `docs/packaging.md`「已知限制」1）。
       要广谱分发就得在更老的基线容器里跑同一份 `build.sh`（目标 glibc 2.28~2.31），
       代价是 mpv 版本更旧、播放行为要重新验收。
-- [ ] 崩溃日志本地落盘 + 用户可导出（并行任务负责；未完成前不勾）
+- [ ] 崩溃日志本地落盘 + 用户可导出；不得自动上传或泄露凭证。
 - [x] 隐私说明与实际行为对齐（零遥测）
 - [ ] GPLv3 分发合规：`.deb`/`.rpm`/`.pkg.tar.zst` 装了 `LICENSE` 与 TMDB logo
       `NOTICE`，但 **AppImage 包里没有这两个文件**（`build.sh` 不装）；所有产物也都
