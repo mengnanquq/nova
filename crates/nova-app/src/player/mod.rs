@@ -3288,8 +3288,7 @@ mod tests {
         assert_eq!(view.error_action.as_deref(), Some("重试"));
     }
 
-    /// 12796：`Session::begin` 在取直链之前就开始了 15 秒计时，而首帧前的
-    /// `stream-pos` 进展只进引擎的网络看门狗、不进会话活性。这里走生产 `pump_events`：
+    /// 心跳刚好到超时边界时，必须先处理已排队的字节进展，再判断是否卡死。
     /// 首帧迟迟不到但字节在涨时不能报 `Stalled`；字节停了仍然有界地报。
     #[test]
     fn byte_progress_before_the_first_frame_keeps_the_opening_session_alive() {
@@ -3304,14 +3303,13 @@ mod tests {
             .begin(Duration::from_secs(555), Some(Duration::from_secs(1400)));
 
         for bytes in [64 * 1024, 128 * 1024, 192 * 1024] {
-            manual.advance(Duration::from_secs(10));
+            manual.advance(nova_playback::STALL_TIMEOUT);
             player
                 .host
                 .borrow_mut()
                 .push_event(EngineEvent::BytesRead(bytes));
-            player.pump_events();
+            player.tick();
             assert_eq!(player.session.state(), SessionState::Opening);
-            assert_eq!(player.session.tick(), None, "字节还在涨就不能判卡死");
         }
         assert!(!player.session.started());
         assert_eq!(player.session.reportable_position(), None);
