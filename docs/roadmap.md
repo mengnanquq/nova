@@ -3,12 +3,18 @@
 每个阶段都有明确的**出口条件**。出口条件不满足就不进入下一阶段——尤其是阶段 1，
 播放引擎选错会让后面所有 UI 工作白做。
 
+对账口径：未勾选项只有拿到**当前源码 + 测试/实测证据**才打勾；部分实现、跳过的用例、
+"环境不具备所以没跑"都不算通过。外平台（Windows/macOS）、签名与 zsync、Flatpak
+不在已批准范围内，未获项目所有者批准不开工（见阶段 5）。
+
 ## 阶段 0 — 骨架（已完成）
 
 - [x] Cargo workspace、工具链、fmt/clippy/CI
-- [x] `nova-core` 统一媒体模型 + 轨道选择 + 播放状态机（41 个单元测试）
+- [x] `nova-core` 统一媒体模型 + 轨道选择 + 播放状态机（阶段收尾时 41 个单元测试；
+      现行测试清单见 [测试说明](testing.md)）
 - [x] 架构文档、ADR 流程
-- 出口：`cargo test --workspace` 与 `cargo clippy -- -D warnings` 全绿
+- 出口：`cargo test --workspace --all-targets`、`cargo clippy --workspace --all-targets -- -D warnings`、
+  `cargo fmt --all -- --check` 全绿（与 `.github/workflows/ci.yml` 的三条命令一致）
 
 ## 阶段 1 — 播放技术原型（选型已定：libmpv 零拷贝）
 
@@ -26,20 +32,40 @@
 
 1. ~~1080p60 一帧"解码 + 转 RGBA + 交给界面"的 p95 成本 < 8ms~~ → **已修正**：CPU 回读路径在 4K 上不可能达标
    （实测 21–70 ms/帧），真正的出口条件改为"**零拷贝路径**在 1080p60/4K30 下不掉帧"。
-2. 三个平台上都能确认硬解**真实生效且无回读**（本机缺 VA-API 插件，Windows/macOS 未测）
-3. 许可证与本项目兼容（ADR-0002）
-4. 结论写进 ADR，含被否决方案与反转条件
+2. 已批准发布平台（Linux/Wayland + VA-API）上硬解**真实生效且无回读**：Arc B580 实测
+   `hwdec-current=vaapi`、4K HEVC10 零丢帧（见阶段 4 的表）。Windows（d3d11va）/
+   macOS（videotoolbox）未测，且不在当前批准范围——要做得先由项目所有者批准。
+3. 许可证与本项目兼容 → **已满足**：ADR-0002 已 Accepted，定为 `GPL-3.0-or-later`，
+   与 GPL 构建的 libmpv 兼容（不再需要 `-Dgpl=false`）。
+4. 结论写进 ADR，含被否决方案与反转条件 → **已满足**（ADR-0001）。
 
-### Gate 1.5（阻塞阶段 4，不阻塞阶段 2/3）
+### Gate 1.5（曾是阶段 4 的前置；阶段 4 已落地，剩余项见下）
 
 - [x] **A** Slint + libmpv OpenGL 零拷贝实机验证（`spikes/slint-mpv-gl`）
-  - [ ] A' 解锁屏幕后补一次窗口模式（`render_mode=window`），确认 1080p60 无丢帧、缩放/全屏不崩
-- [ ] **B** 真实 4K HEVC 10bit / HDR 片源 + Windows(d3d11va)/macOS(videotoolbox) 硬解实测
-- [ ] **C** mpv `-Dgpl=false` 构建与三平台分发可行性
+  - [ ] A' 解锁屏幕后补一次窗口模式（`render_mode=window`），确认 1080p60 无丢帧、缩放/全屏不崩。
+        目前只有一次**软解 1080p** 的窗口模式参考（`spikes/slint-mpv-gl/FINDINGS.md` §3.1：
+        render p50 1233 µs、端到端 23.3 fps）；表 3 的四组零拷贝数据全是 snapshot 模式
+        （测量时会话锁屏），不能当作窗口模式的无丢帧证据。补测命令见 FINDINGS §6，
+        判据是报告里的 `render_mode=window`。
+- [ ] **B** 真实 4K HEVC 10bit / HDR 片源 + Windows(d3d11va)/macOS(videotoolbox) 硬解实测。
+      Linux/VA-API 的 4K HEVC10 零拷贝已实测；**HDR 片源**仍未测；Windows/macOS
+      不在批准范围，未开工。
+- [ ] ~~**C** mpv `-Dgpl=false` 构建与三平台分发可行性~~ **作废（不是通过）**：ADR-0002 定为
+      `GPL-3.0-or-later`，直接动态链接发行版的 GPL 构建 libmpv（见 `docs/packaging-distro.md`），
+      不再需要 LGPL 构建。剩下的分发合规（随二进制提供 libmpv / FFmpeg 的源码获取方式）
+      不是构建问题，见阶段 5。
 - [x] FFI 层按 ADR-0001"复用前必须加固"的五条改造（已在 `spikes/slint-mpv-gl/src/sys.rs` 落地）
-- [ ] **D** `hwdec-current` 运行时断言 + 帧回调 watchdog（ADR-0001 明确要求，防静默降级）
+- [x] **D（断言与 watchdog）** `hwdec-current` 运行时断言 + 帧回调 watchdog 已进产品代码：
+      `nova-playback-mpv` 的 `assert_hwdec`（首次拿到真实值时比对，不一致 warn）与
+      `MpvEngine::needs_redraw`（播放中超过阈值没 `render()` 就要求上层重绘），
+      单测 + `crates/nova-playback-mpv/tests/live.rs` 的真机用例覆盖。
+- [ ] **D（用户可见提示）** 硬解降级提示在画面上**没有**了：播放页诊断块按 Netflix 1:1
+      整块移除（`docs/ui-netflix-1to1.md` §11.6），`hwdec_notice` 只剩 `PlayerData` 里的数据
+      与 `tracing::warn!`，用户看不到。ADR-0001 要求"界面上明确提示硬件解码未生效"，
+      两者冲突，需要确认是否恢复提示。
 
-阶段 1 没通过 Gate 1.5 就不能开始阶段 4（播放与进度）。但阶段 2/3 可以并行推进。
+阶段 1 曾以 Gate 1.5 阻塞阶段 4；阶段 4 已实现并实测（见下），但上面 A'/B/提示项
+仍算未完成。阶段 2/3 不受 Gate 1.5 影响。
 
 ## 阶段 2 — 服务端接入（无界面）— 已完成
 
@@ -48,76 +74,101 @@
 - [x] `nova-secrets`：`SecretString`（不可序列化、Debug 脱敏、`expose()` 才能拿明文）+ 平台凭证存储 + 内存实现
 - [x] `nova-provider`：`MediaProvider` trait、错误模型、重试（POST 不重试）、地址校验、websocket 之外的 API 全覆盖
 - [x] Jellyfin / Emby 共用映射核心 + 各自差异（`x-emby-authorization`、`Password` 字段、`X-Emby-Token` 响应头）
-- [x] `nova-storage`：SQLite（WAL、`user_version` 前向迁移、事务回滚）、条目/资源/偏好/同步状态/图片 LRU
+- [x] `nova-storage`：SQLite（WAL、`user_version` 前向迁移、事务回滚）、条目/资源/媒体库/偏好/同步状态/图片 LRU
 - [x] 真实 Jellyfin 开发服务端：`scripts/jellyfin-dev.sh`（含 Jellyfin 12 的初始化顺序坑，见 `docs/testing.md`）
 - [x] 安全加固：拒绝基址 userinfo、拒绝 `..` 路径段、设备名严格校验、429 `Retry-After`、数组长度上限（见 provider 测试）
 - [x] ~~`nova-cli`~~：阶段 2 的验证入口（登录 / 媒体库 / 条目 / 播放地址 / 进度），**已整体移除**：
   现在只有 `nova-desktop`，界面能力全部由调试通道驱动（见 `docs/debugging.md`）
 - [x] 真机集成测试（Jellyfin 12.4.0）：登录 → 1 个库 → 8 条 → 详情时长 → 1 个资源 → `Range 206 video/mp4` → 进度上报
 - [x] 跨进程会话恢复：进程 1 `login`，进程 2/3 不重新登录即可工作（`user_id` 落库 + 惰性 `/Users/Me`）
-- [x] 离线缓存：`items --cached` 在服务端不可达时仍可列出条目
+- [x] 离线缓存：调试通道 `{"cmd":"items","parent":…}` 只读本地缓存（`data_source:"cache"`），
+  服务端不可达时仍可列出条目与媒体库（见 `docs/debugging.md` §1.1.5）
 - [x] 防泄漏实测：SQLite 里密码与令牌出现次数均为 **0**，只存 `credential_key`
 
-**出口条件已满足。** 全仓 251 个测试通过，clippy/fmt 干净。
+**出口条件已满足。** 阶段收尾时全仓 251 个测试通过，clippy/fmt 干净；现行测试分层与
+清单见 [`docs/testing.md`](testing.md)（数量随代码增长，不再抄进本文件）。
 
-### 阶段 2 遗留债（记录在案，不阻塞阶段 3）
+### 阶段 2 遗留债（已修，保留根因备查）
 
 1. ~~列表响应不带 `ParentId`~~ **已修**：递归列表按类型回填（电影/剧集是库的直接子项才回填，
    季/集的父项各不相同，不能统一写），`children()` 全量回填。
-2. **`Limit` 数的是服务端原始记录**：库里混着 `Folder` 时，按 `Limit=5` 请求可能只得到 3 条可播放条目。
-   需要能表达"只要可播放类型"的查询参数。
-3. **无法只发 `Stopped`**：用户中途退出且没有最后一次进度时，`PlaybackProgress` 表达不了"结束会话"。
+2. ~~`Limit` 数的是服务端原始记录~~ **已修**：`items()` **总是**带 `IncludeItemTypes`
+   （调用方没指定类型时用 `DEFAULT_BROWSE_KINDS` = 电影/剧集/季/集），`Folder`/`CollectionFolder`
+   不再占 `Limit` 与 `TotalRecordCount`，`Page::total` 报告过滤后的总数。
+   **注意**：没有回归测试钉住"空 `kinds` 时的默认过滤"（现有 mock 只看显式 `Movie`），
+   补测试前别把这个默认值改回去。
+3. ~~无法只发 `Stopped`~~ **已修**：`report_stopped` 是独立方法（结束会话由它独占），
+   `report_progress` 不再兼职发停播——`played=true` 也只报位置。
 4. ~~`public_info()` 返回完整 `ServerInfo`~~ **已修**：改为窄结构体 `PublicServerInfo`，
    另给 `public_info_as_server_info()` 只合并 name/kind/version，不碰会话字段。
-5. `Library` 没有被缓存（`nova-library` 落地时一起做）。
-6. `nova-core` 的 `Page<T>` / `SortBy` / `Library` 仍在 provider 里，等 `nova-library` 一起上移。
-7. `ServerInfo.version` 现在能填了（`authenticate()` 会拉一次 `/System/Info/Public`），
-   但 `--json` 与界面展示尚未使用。
+5. ~~`Library` 没有被缓存~~ **已修**：SQLite `libraries` 表（schema v4，带 `position` 保留服务端顺序，
+   `replace_libraries` 先删后插），离线启动恢复真实库名与顺序，不再是合成的「全部」标签。
+6. ~~`MediaSource` 缺 `runtime`~~ **已修**：`MediaSource::runtime` 已在，来源
+   `MediaSources[].RunTimeTicks`（详情 / `PlaybackInfo`）；列表里通常 `None`，
+   `RunTimeTicks` 不在 `ItemFields` 枚举里。
+7. ~~`ImageSet` 没有版本 tag~~ **已修**：图片缓存键是 `sha256(url ‖ 0x00 ‖ tag)`，
+   `poster_tag` / `backdrop_tag` 来自 `ImageTags`；空 tag 与没有 tag 算同一个键。
+8. ~~`ServerInfo.version` 恒为 `None`~~ **已修**：`authenticate()` 会拉一次
+   `/System/Info/Public` 填上。
 
-### 阶段 2 遗留债（记录在案，不阻塞）
+### 阶段 2 遗留债（仍开放，不阻塞）
 
-1. `nova-core` 的 `Page<T>` / `SortBy` / `Library` 目前在 provider 里临时定义；等 `nova-library`
-   做多服务器聚合时一起搬到 core，避免三处各写一份。
-2. `MediaSource` 缺 `runtime`：单集时长来自 `MediaSources[].RunTimeTicks`，现在无处安放，
-   界面显示时长前必须补（阶段 3 前）。
-3. `ImageSet` 没有版本 tag：图片缓存以 URL 为键，服务端换图后 URL 不变会一直命中旧图。
-   需要 `ImageTags` 参与缓存键（阶段 3 前）。
-4. `Language` 的 ISO 639-2 归一化表现在 provider 里；播放引擎选字幕也会用到，届时应上移到 core。
-5. `ServerInfo.version` 恒为 `None`（认证响应里没有版本号），要填就得额外请求一次
-   `/System/Info/Public`；等有实际用途再补。
+1. **`Page<T>` / `SortBy` / `Library` 仍在 `nova-provider`**：没有 `nova-library`、也没有
+   多服务器聚合，现在搬进 `nova-core` 只是改名。等真要做聚合时一起搬，避免三处各写一份。
+   分页语义（`start` / `limit`、`total` 为过滤后总数）也随类型留在 provider。
+2. **`ServerInfo.version` 还没有界面用途**：目前只用于服务器信息变更检测
+   （`nova-app/src/local.rs` 比较 version），界面不展示；`--json` 之类说法已随 `nova-cli` 移除而过时。
+3. **`Language` 的 ISO 639-2 归一化仍在 provider**：`mapping::normalize_language`
+   做 `eng→en`、`chi/zho→zh`、`zho-Hant→zh-Hant` 等；映射后 `MediaStream.language`
+   已经是归一化标签，所以播放选轨暂时不需要它。等引擎侧要按语言匹配字幕时再上移 core。
 
 ## 阶段 3 — 界面（只读浏览）— 主体完成
 
-- [x] Slint 组件：首页、媒体库、详情页、播放页外壳（`crates/nova-ui`，11 个 `ui/*.slint`，设计令牌集中在 `theme.slint`）
-- [x] 纯 Rust 视图模型（21 测试）：进度/时长/元信息格式化、badge 优先级、焦点网格移动、导航栈
-- [x] 图片：`nova-images`（24 测试）——sha256(url+tag) 为键、原子落盘、坏缓存自愈、并发去重、LRU；界面只消费 `slint::Image`
-- [x] 装配层 `nova-app`：先渲染 SQLite 缓存、后台刷新、令牌过期/未连接降级、图片并发 4
-- [x] 无头快照测试（5 张 1280×800 PNG）+ 键盘导航测试
-- [x] 端到端：真实 Jellyfin 数据渲染成快照（`/tmp/home-real.png`），真实海报与占位共存且不跳布局
-- [ ] 搜索输入即时过滤（**被 nova-ui 的接口缺口卡住**，见下）
-- [ ] 排序交互（目前只有静态外观）
-- [ ] 真实窗口下的滚动/焦点手感（需要解锁屏幕）
+- [x] Slint 组件：首页、媒体库、详情页、播放页外壳（`crates/nova-ui`，17 个 `ui/*.slint`，
+      设计令牌集中在 `theme.slint`）
+- [x] 纯 Rust 视图模型：进度/时长/元信息格式化、badge 优先级、焦点网格移动、导航栈
+      （单测在 `crates/nova-ui/src`，清单见 `docs/testing.md`）
+- [x] 图片：`nova-images`——sha256(url+tag) 为键、原子落盘、坏缓存自愈、并发去重、LRU；
+      界面只消费 `slint::Image`
+- [x] 装配层 `nova-app`：先渲染 SQLite 缓存、后台刷新、令牌过期/未连接降级、
+      可见窗口下载并发 4（预取另有独立 1 个名额，不占可见窗口）
+- [x] 无头快照测试 + 逐像素断言：`crates/nova-ui/tests/snapshots.rs`（1280×800 基准）与
+      1920×1080 的 vw 缩放基准；布局回归在 `nova-ui/tests/` 其余用例里
+- [x] 端到端：真实 Jellyfin 数据渲染成快照（历史证据 `/tmp/home-real.png`），
+      真实海报与占位共存且不跳布局
+- [x] 搜索输入即时过滤：本地缓存立即出结果（`begin_search` → `Local::search_view`）→
+      输入防抖 300ms 后再打服务端，晚到的旧结果按代次丢弃（`UiMessage::Search` +
+      `apply_search_message`；独立 `Page::Search` 路由，见 `docs/ui-architecture.md`）
+- [x] 排序交互：`LibrarySort` 四种（最近添加 → 标题 A→Z → 标题 Z→A → 年份从新到旧），
+      `cycle_library_sort` 就地重排，刷新重建视图时保留用户当前排序
+- [ ] 真实窗口下的滚动/焦点手感、窗口缩放/全屏（需要解锁屏幕；尚未验证）
 
-**出口条件基本满足**：能一路点到详情页并看到元数据；播放页只是外壳（阶段 4 接引擎）。
+**出口条件已满足**：能一路点到详情页并看到元数据；播放页已接引擎（阶段 4）。
 
 ### 阶段 3 遗留债
 
 1. ~~`nova-ui` 缺搜索框的文本属性~~ **已修**：`search-text` 双向绑定 + `search-changed/submit/clear/escape`，
-   输入即时过滤已接上（`nova-app` 的 `apply_search`）。
+   输入即时过滤已接上。
 2. ~~`nova-ui` 没有横幅/通知位~~ **已修**：`BannerData`（info/warning/danger + 可选动作），
-   登录过期与未连接服务器改用横幅，hero 恢复显示真实内容。够外加了逐像素断言：
+   登录过期与未连接服务器改用横幅，hero 恢复显示真实内容。另外加了逐像素断言：
    横幅出现只平移内容、不改任何元素尺寸。
-3. `nova-images::FetchError` 无法表达 provider 的错误分类（`FetchError::Transport` 需要不可构造的 `reqwest::Error`），
-   provider 侧的 `Network/Decode/Server` 只能降级成"空体"。应把 `Fetcher` 的错误改成上层可自定义的泛型或 trait 对象。
-4. SQLite 没有 libraries 表（`Library` 不是 `MediaItem`），离线启动时标签退化为"全部"。
-5. 真实窗口模式（滚动、焦点手感、窗口缩放）未在解锁屏幕下验证。
+3. **`nova-images::FetchError` 无法表达 provider 的错误分类**：`FetchError::Transport`
+   需要不可构造的 `reqwest::Error`，provider 的 `Decode` / `Server` 等只能落进
+   `other` 分支——记一条 warn 后返回**空体**（缓存按 `EmptyBody` 处理，界面保留占位）。
+   应把 `Fetcher` 的错误改成上层可自定义的泛型或 trait 对象。仍然开放。
+4. ~~SQLite 没有 libraries 表~~ **已修**：见阶段 2 遗留债第 5 条。
+5. 真实窗口模式（滚动、焦点手感、窗口缩放/全屏）未在解锁屏幕下验证——与阶段 3
+   清单里那一条是同一件事。
 
 ## 阶段 4 — 播放与进度（已完成）
 
-- [x] `nova-playback`：引擎无关的状态机/上报/恢复/选轨（55 测试，虚拟时钟，无 sleep）
-- [x] `nova-playback-mpv`：libmpv OpenGL render API 零拷贝（27 单测 + 3 真机用例）
-- [x] 引擎接进 `nova-app`：GL 在 Slint notifier 里、tokio 在后台、帧 watchdog、hwdec 诊断行
-- [x] 播放页控制层（对标 Infuse）：渐变遮罩、进度三态、±15s、音轨/字幕菜单、3s 自动隐藏、快捷键
+- [x] `nova-playback`：引擎无关的状态机/上报/恢复/选轨（虚拟时钟，无 sleep）
+- [x] `nova-playback-mpv`：libmpv OpenGL render API 零拷贝；`#[ignore]` 真机用例见
+      `docs/testing.md`（12 条，缺环境算失败、不算跳过）
+- [x] 引擎接进 `nova-app`：GL 在 Slint notifier 里、tokio 在后台、帧 watchdog、
+      `hwdec_notice` 数据（常驻诊断行已按 Netflix 1:1 从画面移除，见 Gate 1.5-D）
+- [x] 播放页控制层（功能对标 Infuse，现行为视觉按 Netflix 1:1 复刻，见 `docs/ui-netflix-1to1.md`）：
+      渐变遮罩、进度三态、±15s、音轨/字幕菜单、3s 自动隐藏、快捷键
 - [x] 起播与播放实测（Intel Arc B580，`hwdec-current=vaapi`）：
 
 | 素材 | 首帧 | 渲染帧 | 丢帧 | 位置推进 |
@@ -135,22 +186,31 @@
   2. 从未发 `POST /Sessions/Playing`（起播注册）→ 后续 Progress/Stopped 都无处归属
   3. `Stopped` 只在 `played=true` 时发送 → 正常退出永远不落盘。现在 `report_stopped` 是独立方法，
      由"退出播放"触发，与"看完"解耦
-- [ ] 断线重连、缓冲提示（UI 已有位置，未接线）
-- [ ] 字幕延迟/外挂字幕的界面入口已做，引擎侧 `sub-margin-y` 只做了字幕抬升
+- [x] 缓冲提示与自动重连已接线：缓冲中/重连排期都显示"缓冲中"（重连排期期间错误卡被压掉，
+  有单测 `a_scheduled_reconnect_hides_the_error_card_and_keeps_buffering`）；重连退避
+  0.5→8s、最多 5 次，约 15 秒用尽（见 `docs/ui-architecture.md`「网络超时与看门狗」）
+- [x] 文本字幕：延迟 ±0.5s 已接到 mpv `sub-delay`（可负）；控制层可见时字幕上移让开
+  按钮行（mpv `sub-pos`，对 ASS 与纯文本都生效；用 `\pos` 写死位置的事件不受影响，
+  见 `docs/ui-architecture.md`「音轨 / 字幕菜单」）。图形字幕（PGS）由引擎渲染，
+  菜单标注"引擎渲染，样式不可改"
+- [ ] 外挂字幕**未打通**：引擎侧支持本地路径与 `http://` 下载（`nova-playback-mpv/src/subtitles.rs`），
+  但界面里「加载外挂字幕…」已下架（仓库没有文件选择对话框依赖），服务端 `External`
+  字幕轨也没有转成 `SubtitleSelection::External`；`https://` 外挂地址还要求上层先下载好再传本地路径。
 - [x] **续播闭环**：同一素材第二次起播从服务端位置继续（40s 退出 → 再播 3s → 服务端记 42.9s）。
   做法：起播前用 400ms 上限向服务端刷新条目与资源（失败/超时退回缓存；本地没有播放源时
   上限放宽到 10s，等服务器的明确答复，见 `docs/ui-architecture.md`），因为续播点只有服务端的是准的——
   只读本地缓存会出现"上次看到 45 秒，这次又从 0 开始"。
 - [x] 长时间播放实测（150s）：位置 149.97s / 墙钟 150.14s（比值 0.999），丢帧 0
 - [x] 内存与句柄实测（90s）：RSS 294,976 → 295,316 kB（+340 kB），fd 稳定 41，线程稳定 40
-- [x] 自动重连：指数退避 0.5→8s、最多 5 次，重连期间显示"缓冲中"而不是错误卡
 - [x] **本机播放引擎 2 小时长跑**：640×360@30 H.264 合成片，VA-API 解码、EGL 无窗口渲染、`ao=null`。
       实测墙钟 7300.020s、播放位置 7299.853s；121 个分钟采样中位置与渲染帧均持续推进，
       共渲染 218828 帧，丢帧 0、引擎错误 0。复测方法见 [测试说明](testing.md#2-小时播放长跑soak)。
 - [x] **真实 Emby 联调**（4.10.2.0 / HTTPS / WAN）：登录、10 个媒体库、条目、直链 206、真实播放零丢帧
   —— 顺带修掉 4 个 Emby 差异（`/UserViews` 404、`/Users/Me` 500、无 `ProductName`、只认 `Pw`）
-- 出口：进度与服务端一致（Jellyfin 已验证）；本机播放引擎 2 小时长跑通过；断线重连（已实现，**未能实测触发**——
-  localhost + 整片进缓存，`docker pause` 50 秒都没造成断流）；Emby 的进度回写未闭环实测
+
+- 出口：进度与服务端一致（Jellyfin 已验证）；本机播放引擎 2 小时长跑通过；
+  网络错误分类与自动重连有单测 + 真机（Network 判定）覆盖，但**端到端重连未被真实断流
+  触发过**（localhost + 整片进缓存，`docker pause` 50 秒都没造成断流）；Emby 的进度回写未闭环实测。
 
 ### 服务端的续播策略（排查时会对你有用）
 
@@ -184,26 +244,63 @@ Jellyfin `UserDataManager.UpdatePlayState` 有三道闸门，任何一条不满�
 
 ## 阶段 5 — 发布（进行中）
 
-- [x] AppImage：`packaging/appimage/build.sh` → `dist/Nova-x86_64.AppImage`（90.6 MiB，170 个捆绑库，39 个宿主库按白名单排除）
-- [x] 平台范围：**只支持 Wayland**，X11 不在支持范围（不修 X11 下 `mpv_render_context_create()` 的崩溃）
-- [ ] **阻塞项 2：glibc 下限 2.44**——包内最高引用 `GLIBC_2.44` / `GLIBCXX_3.4.36`，
-      在 Debian stable / Ubuntu LTS 上会直接 `version not found`。需要在老基线容器里构建
-      （目标 glibc 2.28~2.31），否则"跨发行版分发"名不副实
-- [ ] 崩溃日志本地落盘 + 用户可导出
-- [x] 隐私说明与实际行为对齐（零遥测）
-- [ ] AppImage 签名与 zsync 更新通道
+**已批准范围**：Linux + Wayland；产物是 AppImage 与发行版原生包（`.deb` / `.rpm` /
+`.pkg.tar.zst`）。签名与 zsync、Flatpak、Windows/macOS 都不在其中。
 
-- [ ] Windows (MSI) / macOS (dmg + 公证) / Linux (AppImage + Flatpak)
-- [ ] 崩溃日志本地落盘、用户可导出
-- [x] 隐私说明与实际行为一致（零遥测）
+- [x] AppImage：`packaging/appimage/build.sh` → `dist/Nova-x86_64.AppImage`（94 988 792 字节
+      ≈ 90.6 MiB，170 个捆绑库，39 个宿主库按白名单排除）
+- [x] 发行版原生包：`packaging/{deb,rpm,arch}/build.sh` 在**对应发行版容器里从源码编译**，
+      动态链接系统 libmpv、不捆绑；8 个目标全部完成「容器构建 → 包 → 另起干净同发行版容器
+      安装 → `nova-desktop --version` 退出码 0」（矩阵与包大小见 `docs/packaging-distro.md`）
+- [x] 平台范围：**只支持 Wayland**，X11 不在支持范围（不修 X11 下 `mpv_render_context_create()` 的崩溃）
+- [ ] **AppImage 的旧 ABI 兼容（发布阻塞项）**：glibc 下限由构建机决定，且每次运行以
+      workflow 里 `objdump` 统计出的数字为准。现行：Actions 固定 `ubuntu-26.04`（glibc **2.43**），
+      本机 Arch 构建实测二进制要 `GLIBC_2.43`、捆绑库最高 `GLIBC_2.44`，还要
+      `GLIBCXX_3.4.36` / `CXXABI_1.3.15`。**2.43 不是"旧 ABI 兼容"**：Debian 13 是 2.41、
+      Ubuntu 24.04 是 2.39、Debian 12 是 2.36，低于下限的系统起不来
+      （`version 'GLIBC_2.43' not found`，机理与实测见 `docs/packaging.md`「已知限制」1）。
+      要广谱分发就得在更老的基线容器里跑同一份 `build.sh`（目标 glibc 2.28~2.31），
+      代价是 mpv 版本更旧、播放行为要重新验收。
+- [ ] 崩溃日志本地落盘 + 用户可导出（并行任务负责；未完成前不勾）
+- [x] 隐私说明与实际行为对齐（零遥测）
+- [ ] GPLv3 分发合规：`.deb`/`.rpm`/`.pkg.tar.zst` 装了 `LICENSE` 与 TMDB logo
+      `NOTICE`，但 **AppImage 包里没有这两个文件**（`build.sh` 不装）；所有产物也都
+      **没有**随二进制提供 libmpv / FFmpeg 的"对应源码获取方式"（GPLv3 §6），
+      发布 checklist 里还没这一项。
+- [ ] AppImage 签名与 zsync 更新通道：未做，且**需要所有者先批准**（签名密钥放哪、
+      更新源谁托管）——未批准不开工。
+
+不在已批准范围（未经所有者批准不开工）：
+
+- Windows（MSI）、macOS（dmg + 公证）：当前没有版本，跨平台硬解与分发也未验证（见未决问题 2）。
+- Flatpak：刻意不做——公开构建会把内置 TMDB key 漏出去（理由见 `docs/packaging-distro.md`）。
+- 自建 PPA/COPR/AUR/OBS 渠道：同上，只发 GitHub Release 附件 + `.sha256`。
 
 ## 未决问题
 
-1. **许可证**：ADR-0002 待项目所有者确认。引擎已定为 libmpv，故实际选项只有
-   "GPL-3.0-or-later"（与 Slint 开源版一致）或"自建 LGPL 版 libmpv + 更宽松许可"，
-   后者要多担一份构建与合规成本。
+1. **许可证**：已定 `GPL-3.0-or-later`（ADR-0002 Accepted 2026-11-16，`Cargo.toml` 与
+   `LICENSE` 一致）。剩下的是**分发合规**动作（源码 offer/checklist），见阶段 5。
 2. **跨平台硬解**：Linux/Arc B580 已实测通过；Windows（d3d11va）与 macOS（videotoolbox）
-   等价验证未做，这是"硬件解码 极高"这一项仅剩的空缺。
+   等价验证未做，且不在批准范围。所以"硬件解码 极高"这一项目前**只对 Linux 成立**。
 3. **图形字幕（PGS）**：必须由引擎渲染到画面上，不能用文本字幕层代替。
    这会把"字幕样式自定义"限制在文本字幕上。
-4. **音频输出**：原型全程 `audio=no`。多音轨切换、直通（passthrough）、音画同步都还没验。
+4. **音频输出**：所有自动化与 soak 都固定 `ao=null`；产品默认 `audio=auto`，但多音轨切换、
+   直通（passthrough）、音画同步在文档与测试里都**没有实测记录**，不能算测过。
+5. **硬解降级提示**：断言与 watchdog 已有，但用户可见的提示在画面移除后不存在
+   （Gate 1.5-D），需要决定是恢复一处提示还是接受只在日志/调试通道可见。
+6. **外挂字幕入口**：引擎能力在，界面入口与服务端外挂轨接线缺失（阶段 4 未勾项），
+   要补就得引入文件选择依赖或做"服务端字幕轨预下载"。
+7. **AppImage 兼容范围**：是否投入老基线构建（阶段 5 阻塞项）。不做就只能把 AppImage
+   定位成"新发行版专用"，跨发行版分发的承诺要相应改写。
+
+## 下一步（对账后剩下的真缺口）
+
+1. **发布阻塞**：决定 AppImage 是否做老基线构建（glibc 2.28~2.31）；不做就改写兼容承诺。
+2. **发布合规**：把 libmpv / FFmpeg 的源码获取方式写进发布 checklist（GPLv3 §6），
+   并给 AppImage 补 `LICENSE` / TMDB logo `NOTICE`。
+3. **需确认的冲突**：硬解降级提示要不要恢复用户可见（ADR-0001 vs Netflix 1:1 移除诊断块）；
+   外挂字幕入口要不要恢复（需引入文件选择依赖，或做服务端字幕轨预下载）。
+4. **待真机/环境**：窗口模式 A' 与真实窗口手感（需解锁屏幕）、真实断流下的端到端重连、
+   音频输出（多音轨/直通/音画同步）、HDR 片源。
+5. **补测试**：空 `kinds` 时默认 `IncludeItemTypes` 过滤（阶段 2 遗留债第 2 条）。
+6. **未批准不开工**：签名与 zsync、Windows/macOS、Flatpak。
