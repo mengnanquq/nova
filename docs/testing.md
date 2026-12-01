@@ -93,6 +93,78 @@ GL 上下文用 `libEGL` 的 surfaceless 平台建，音轨固定 `ao=null`（**
 钉住“不误报”那半边：片尾前 1 秒暂停、片尾后拖回中段都不许报 `Ended`，而拖到 100%
 与真的播到片尾仍然要报。
 
+## 2 小时播放长跑（soak）
+
+阶段 4 的出口条件里那条「2 小时长跑」（`docs/roadmap.md`，此前记录为「未做」）用这条入口
+验收：真实 libmpv + 真实 GPU + 真实 render，**连续 7200s 真实墙钟**、1x、不加速、不按虚拟
+时钟、不拿重复短测试冒充。出口条件以 `verify` 的 `PASS` 为准，`docs/roadmap.md` 那一项要等
+正式 run PASS 之后才勾。
+
+它**不在** `cargo test --workspace`，也**不在**上面那条「跑全部 live 用例」的命令里：
+
+| 层 | 怎么被挡住 |
+|---|---|
+| `Cargo.toml` 的 `required-features = ["soak"]` | 不开 `--features soak` 时 cargo 根本不编译 `tests/soak.rs` |
+| `#[ignore]` | 带了 feature 仍要显式 `--ignored` |
+| `NOVA_SOAK_MEDIA` / `NOVA_SOAK_DIR` | 缺环境直接失败并打印用法（不静默跳过、不拿短素材顶替） |
+| `scripts/playback-soak.sh smoke` 默认 25s | 短跑必须单独标注，不冒充正式验收 |
+
+```bash
+# 短跑（约 70s = 25s 正跑 + 8s EOF 负向对照 + 33s 暂停负向对照），素材现生成到 mktemp 目录
+scripts/playback-soak.sh smoke
+# 正式验收：7300s（≥7200）+ systemd RuntimeMaxSec=7800s；返回时已确认出首帧且在推进
+scripts/playback-soak.sh start
+scripts/playback-soak.sh status   # 单元状态 + 最新心跳 + journal 尾
+scripts/playback-soak.sh verify   # 退出码 0=PASS / 2=RUNNING / 1=FAIL
+scripts/playback-soak.sh clean    # 停单元 + 只删自己那一个 run 目录（校验所有者与标记文件）
+```
+
+`CARGO_TARGET_DIR` 取环境变量（默认 `target/`）；素材、日志都在 `mktemp -d` 建的 0700
+随机目录里，运行目录记在 `$XDG_STATE_HOME/nova-playback-soak/last-run`，所以 `status` /
+`verify` 不需要记住路径，`clean` 也不会对用户可任设的路径做 `rm -rf`。
+
+**素材**（编码/分辨率/帧率/帧数/md5 都写在 run 目录的 `media.txt`）：30s `testsrc` +
+一个横向移动的红块 → `-c:v libx264 -preset veryfast -crf 32 -g 60 -pix_fmt yuv420p`
+（640×360 @ 30fps）+ `-c:a aac -b:a 64k -ac 2`，再用
+`-stream_loop 269 … -c copy -t 8100` 拼成一段 8100s 的单文件（实测 116 MB / 242 814 帧，
+拼装约 2s，不重新编码）。生成时会比第 1s 与第 20s 的灰度帧 md5，不同才认为「真有运动」。
+音轨固定 `ao=null`，GL 用 EGL surfaceless：**不出声、不需要显示会话**。
+
+**判定**（纯逻辑在 `tests/support/soak_judge.rs`，由 `tests/soak_judge.rs` 在普通
+`cargo test --workspace` 里跑，不需要 GPU / mpv / ffmpeg）：
+
+| 代号 | 条件 | 依据 |
+|---|---|---|
+| `no_first_frame` | 20s 内没有一帧渲染进纹理 | 与 `live.rs::open_and_probe` 的首帧预算一致 |
+| `engine_error` | 出现 `EngineEvent::Error` | 任何错误都不许「吞掉继续跑」 |
+| `early_eof` | 预算没跑满就到了片尾 | `keep-open` 会停在片尾，只看「进程还活着」抓不到 |
+| `position_stalled` | `time-pos` 30s 不涨 | 12s 是引擎网络看门狗，30s = 2.5 倍窗口 |
+| `frames_stalled` | 渲染帧数 30s 不涨 | 钉住「有进程没播」（位置在走、画面没动） |
+| `too_short` | 墙钟 < 7200s | 出口条件本身 |
+| `rate_too_slow` / `rate_too_fast` | 位置/墙钟比不在 0.95..=1.05 | 150s 实测 0.999；区间只用来抓加速 / 虚拟时钟 |
+
+**证据**（每个 run 目录一份，可回查）：
+
+- `soak.log`：每分钟一行 `t=+hh:mm:ss elapsed=… pos=… rendered=… dropped=… errors=… hwdec=… codec=… size=… rate=… buffering=… rss_kb=… fds=… threads=…`
+- `metrics.csv`：同一批读数的机器可读版，`verify` 校验位置与帧数**严格单调增长**
+- `status.json`：原子替换的心跳（`state` / `elapsed_seconds` / `position_seconds` /
+  `rendered_frames` / `dropped_frames` / `errors` / `fails` / `rss_kb` / `open_fds` /
+  `threads`）；`state=running` 时 `verify` 要求心跳 180s 内更新
+- 单元：`systemd-run --user --unit=nova-playback-soak-<UTC>`，`RuntimeMaxSec` 兜底，
+  `journalctl --user -u <unit>` 看 stdout；`start` 只有在「首帧 + 位置 + 帧数都推进」之后
+  才报 running
+
+负向对照（`smoke` 每次都跑，证明「卡住会失败」不是纸面规则）：
+`soak_negative_control_short_clip_is_rejected`（8s 素材 + 60s 预算 → 实测 8.0s 即判
+`early_eof`）、`soak_negative_control_paused_playback_is_rejected`（第 3s 主动 `pause()`
+→ 实测 33.1s 判 `position_stalled`）。
+
+**覆盖边界**：不覆盖窗口 / 合成器（无窗口，EGL surfaceless 直连 render API）、音频输出
+设备（`ao=null`）、真实服务器直链与断线重连（本地文件，不碰网络 / Jellyfin / 用户数据 /
+凭证）、非本机硬解（`hwdec` 走平台默认，本机实测 `vaapi`）、磁盘 I/O 压力（素材在 tmpfs
+上）。硬解是否生效只记录（每分钟一行的 `hwdec=` 与 `status.json` 的 `hwdec`），**不**作为
+这条长跑的失败条件——硬解断言归 `live_hwdec_*` 与调试通道的 `metrics` / `capture`。
+
 ## 播放失败的错误分类（`err-526`）
 
 状态码分类的回归全部是单测 / wiremock，不需要真机（真实 mpv 0.42 的 prefix 是实测的，

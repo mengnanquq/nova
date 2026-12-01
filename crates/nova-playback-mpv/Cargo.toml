@@ -39,6 +39,19 @@ url = { workspace = true }
 # 外挂字幕必须先落盘再 sub-add（调研 §六.2：sub-file 是否接受 http 未验证，不赌）。
 tempfile = { workspace = true }
 
+[features]
+# 2 小时播放长跑（`tests/soak.rs`）的开关。**默认关闭**：不开 feature 时 cargo 根本
+# 不编译那个目标，所以 `cargo test --workspace` 与 `cargo test --test live -- --ignored`
+# 都不会多花两小时。它不 gate 任何生产代码，只 gate 测试目标（见 `[[test]]`）。
+soak = []
+
+# 长跑是独立目标 + 必须显式 opt-in：`required-features` 让 cargo 在没开 feature 时
+# 直接跳过 build/run，连编译都不做。运行方式见 `docs/testing.md`「2 小时播放长跑」。
+[[test]]
+name = "soak"
+path = "tests/soak.rs"
+required-features = ["soak"]
+
 [dev-dependencies]
 # 集成测试要在没有显示会话的机器上拿到一个真实的 GL 上下文：用 dlopen("libEGL.so.1")
 # 建 surfaceless 上下文。**不链接** libEGL/libGL（只用 dlsym），所以 libc 只在测试里出现。
