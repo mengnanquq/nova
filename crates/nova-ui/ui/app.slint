@@ -148,6 +148,10 @@ export component AppWindow inherits Window {
     in property <string> settings-key-status: "";
     in property <string> settings-key-error: "";
     in property <string> settings-tmdb-notice: "";
+    // ---- 设置页：崩溃日志导出（本地文件，零遥测）----
+    // 成功 = 导出文件的完整路径；失败 = 原因。只在点过之后才显示。
+    in property <string> settings-crash-status: "";
+    in property <string> settings-crash-error: "";
     in property <[CreditLineData]> settings-credits;
     // 返回按钮只在导航栈不止一层时实例化（否则点了没反应）。
     in property <bool> settings-back-available: false;
@@ -304,6 +308,8 @@ export component AppWindow inherits Window {
     // 设置页：保存 / 删除 TMDB key（明文只经 `settings-key-save` 出去一次）。
     callback settings-key-save(string);
     callback settings-key-delete();
+    // 设置页「导出崩溃日志」：写 `<数据目录>/crash/exports/`，结果回填上面两行。
+    callback settings-crash-export();
     // 设置页 Key 输入框里的 ↑ / ↓（把焦点交还全局键盘层后再移一格）。
     callback settings-key-move(int);
     // 署名 / 许可链接：点是打开浏览器（https + 白名单在上层校验）。
@@ -792,6 +798,8 @@ export component AppWindow inherits Window {
                 key-status: root.settings-key-status;
                 key-error: root.settings-key-error;
                 tmdb-notice: root.settings-tmdb-notice;
+                crash-status: root.settings-crash-status;
+                crash-error: root.settings-crash-error;
                 credits: root.settings-credits;
                 back-available: root.settings-back-available;
                 focus-index <=> root.settings-focus;
@@ -813,6 +821,10 @@ export component AppWindow inherits Window {
                 key-delete => {
                     root.focus-global();
                     root.settings-key-delete();
+                }
+                crash-export => {
+                    root.focus-global();
+                    root.settings-crash-export();
                 }
                 key-blur => {
                     root.focus-global();

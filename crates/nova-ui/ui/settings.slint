@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Nova contributors
 
-//! 设置页：客户端刮削开关、TMDB API Key、来源与许可。
+//! 设置页：客户端刮削开关、TMDB API Key、崩溃日志导出、来源与许可。
 //!
 //! 这一页只放**真的有作用**的控件：返回、刮削开关、Key 输入框与保存 / 删除、
 //! 说明文字、来源许可链接与错误区。写给谁、写到哪里都在 `nova-app`（写库、
@@ -36,6 +36,11 @@ export component SettingsPage inherits Rectangle {
     in property <string> key-status: "";
     in property <string> key-error: "";
     in property <string> tmdb-notice: "";
+    // ---- 崩溃日志（本地落盘，用户可导出）----
+    // 成功 = 导出文件的完整路径；失败 = 原因。只在点过之后才出现（空串 = 不占高度）。
+    // 不含 panic 文案 / URL / 凭证 / 媒体路径：报告字段是白名单（见 `nova-app::crash`）。
+    in property <string> crash-status: "";
+    in property <string> crash-error: "";
     // ---- 数据来源与许可 ----
     in property <[CreditLineData]> credits;
     // 返回按钮只在导航栈不止一层时实例化。
@@ -56,6 +61,8 @@ export component SettingsPage inherits Rectangle {
     callback key-blur();
     // 输入框里按 ↑ / ↓（`dy` = -1 / 1）：交给 Rust 在焦点槽之间移动。
     callback key-move(int);
+    // 导出崩溃日志（写 `<数据目录>/crash/exports/`，成功 / 失败由上层回填文案）。
+    callback crash-export();
     // 许可 / 署名链接：点是打开浏览器（白名单在上层）。
     callback credit-open(string);
 
@@ -67,8 +74,9 @@ export component SettingsPage inherits Rectangle {
     property <int> slot-key-save: 2;
     property <int> slot-key-delete: 3;
     property <int> slot-back: root.builtin-key ? 1 : 4;
-    // 许可链接的起始槽号：第 `i` 行 = `slot-credits + i`（不写死 `5`）。
-    property <int> slot-credits: root.slot-back + 1;
+    // 导出按钮紧跟「返回」；许可链接的起始槽号：第 `i` 行 = `slot-credits + i`。
+    property <int> slot-export: root.slot-back + 1;
+    property <int> slot-credits: root.slot-back + 2;
 
     // ---- 调试通道：可交互目标（见 docs/ui-architecture.md）----
     // 开关是常驻的直接子控件 → 声明式列出；Key 输入框 / 保存 / 删除（key 区是
@@ -638,17 +646,107 @@ export component SettingsPage inherits Rectangle {
                     width: parent.width;
                     spacing: Theme.space-3;
 
-                    Text {
-                        text: "隐私";
-                        color: Theme.text;
-                        font-family: Theme.font-family;
-                        font-size: Theme.text-h6-size;
-                        font-weight: Theme.text-h6-weight;
+                    // 标题行右侧挂「导出崩溃日志」：崩溃报告只在本机，用户要报问题时
+                    // 自己决定是否把这份文件附出去（Nova 不上传）。
+                    HorizontalLayout {
+                        spacing: Theme.space-4;
+
+                        property <int> scroll-seq: root.scroll-request;
+                        changed scroll-seq => {
+                            root.follow-focus(root.slot-export,
+                                self.absolute-position.y - flick.absolute-position.y, self.height);
+                        }
+
+                        Text {
+                            text: "隐私";
+                            color: Theme.text;
+                            font-family: Theme.font-family;
+                            font-size: Theme.text-h6-size;
+                            font-weight: Theme.text-h6-weight;
+                            vertical-alignment: center;
+                        }
+
+                        Rectangle {
+                            horizontal-stretch: 1;
+                            height: 1px;
+                            background: transparent;
+                        }
+
+                        Rectangle {
+                            width: export-label.preferred-width + Theme.space-5;
+                            height: Theme.input-height;
+                            border-radius: Theme.radius-button;
+                            background: Theme.btn-secondary-bg;
+
+                            export-label := Text {
+                                width: parent.width;
+                                height: parent.height;
+                                text: "导出崩溃日志";
+                                color: Theme.text;
+                                font-family: Theme.font-family;
+                                font-size: Theme.font-14;
+                                font-weight: Theme.weight-medium;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+
+                            export-area := TouchArea {
+                                clicked => {
+                                    // 鼠标点击也算焦点到了这个按钮（方向键从这里继续）。
+                                    root.focus-index = root.slot-export;
+                                    root.crash-export();
+                                }
+                            }
+
+                            FocusRing {
+                                x: -Theme.focus-offset;
+                                y: -Theme.focus-offset;
+                                width: parent.width + Theme.focus-offset * 2;
+                                height: parent.height + Theme.focus-offset * 2;
+                                ring-radius: Theme.radius-button + Theme.focus-offset;
+                                active: root.nav-active && root.content-focused
+                                    && root.focus-index == root.slot-export;
+                            }
+
+                            property <int> target-gen: TargetBus.gen;
+                            changed target-gen => {
+                                if (root.visible) {
+                                    TargetBus.register({
+                                        id: "settings.crash.export",
+                                        kind: "button",
+                                        label: "导出崩溃日志",
+                                        x: export-area.absolute-position.x,
+                                        y: export-area.absolute-position.y,
+                                        width: export-area.width,
+                                        height: export-area.height,
+                                    });
+                                }
+                            }
+                        }
                     }
 
                     Text {
                         text: "只发送外部 id（TMDB id、IMDb id、TVDB id）。不发送片名、简介、服务器地址、访问令牌、观看记录或账号信息。图片从对方的图片 CDN 下载并缓存到本地。";
                         color: Theme.text-muted;
+                        font-family: Theme.font-family;
+                        font-size: Theme.font-14;
+                        wrap: word-wrap;
+                    }
+
+                    // 导出结果：成功给完整路径（用户据此找文件），失败只说原因。
+                    if (root.crash-status != "") : Text {
+                        width: parent.width;
+                        text: root.crash-status;
+                        color: Theme.text-muted;
+                        font-family: Theme.font-family;
+                        font-size: Theme.font-12;
+                        wrap: word-wrap;
+                    }
+
+                    if (root.crash-error != "") : Text {
+                        width: parent.width;
+                        text: root.crash-error;
+                        color: Theme.danger;
                         font-family: Theme.font-family;
                         font-size: Theme.font-14;
                         wrap: word-wrap;

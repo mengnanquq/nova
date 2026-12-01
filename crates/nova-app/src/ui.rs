@@ -470,6 +470,10 @@ pub(crate) struct Shell {
     settings_error: RefCell<Option<String>>,
     /// 设置页 key 区的错误（写密钥环失败 / 形状不合法；同样在打开设置页时清空）。
     settings_key_error: RefCell<Option<String>>,
+    /// 上一次「导出崩溃日志」的结果（`Ok` = 导出文件路径，`Err` = 原因）。
+    ///
+    /// 不随打开设置页清空：用户可能来回切页对照这个路径去找文件。
+    settings_crash_export: RefCell<Option<Result<String, String>>>,
     /// 测试：替换退出播放后回拉观看状态用的 provider（生产走 `Local` 的 provider）。
     ///
     /// 回拉要求“`Exit` 已确认送达”，顺序与失败分支都要能用假 provider 断言，
@@ -610,6 +614,7 @@ pub fn run_window(
         scrape_inflight: Arc::new(Mutex::new(HashSet::new())),
         settings_error: RefCell::new(None),
         settings_key_error: RefCell::new(None),
+        settings_crash_export: RefCell::new(None),
         #[cfg(test)]
         refetch_provider: RefCell::new(None),
     });
@@ -2124,6 +2129,7 @@ impl Shell {
             scrape_inflight: Arc::new(Mutex::new(HashSet::new())),
             settings_error: RefCell::new(None),
             settings_key_error: RefCell::new(None),
+            settings_crash_export: RefCell::new(None),
             #[cfg(test)]
             refetch_provider: RefCell::new(None),
         }
@@ -3846,6 +3852,7 @@ impl Shell {
         let mut view = self.local.settings_view();
         view.error = self.settings_error.borrow().clone();
         view.key_error = self.settings_key_error.borrow().clone();
+        view.crash_export = self.settings_crash_export.borrow().clone();
         view
     }
 
@@ -3983,6 +3990,21 @@ impl Shell {
     /// 打开一个署名 / 许可链接（https + 白名单由 `settings::open_external` 校验）。
     fn open_credit(&self, url: &str) {
         crate::settings::open_external(url);
+    }
+
+    /// 导出本地崩溃日志：写 `<数据目录>/crash/exports/`，成功显示完整路径。
+    ///
+    /// 不做后台任务：只拼一个几百字节到 1 MiB 的文件，`spawn_blocking` 的调度成本
+    /// 比写盘还大，而设置页在写盘期间也不该让用户以为"点了没反应"。失败（没有报告 /
+    /// 目录被换成符号链接 / 没有写权限）只回填原因，不伪造路径、不改任何设置。
+    fn export_crash_logs(&self) {
+        let outcome = crate::crash::export(&self.local.data_dir).map(|outcome| {
+            // 日志只记份数：路径是本机信息，界面已经给用户看了。
+            tracing::info!(reports = outcome.reports, "已导出本地崩溃日志");
+            outcome.path.display().to_string()
+        });
+        *self.settings_crash_export.borrow_mut() = Some(outcome);
+        self.repaste_settings();
     }
 
     /// 设置页的刮削开关：**运行值立刻生效**，写库在后台。
@@ -4407,6 +4429,15 @@ fn install_callbacks(shell: &Rc<Shell>) {
         });
     }
     {
+        // 设置页「导出崩溃日志」：本地写盘（0600），成功显示路径、失败显示原因。
+        let weak = Rc::downgrade(shell);
+        shell.app.on_settings_crash_export(move || {
+            if let Some(shell) = weak.upgrade() {
+                shell.export_crash_logs();
+            }
+        });
+    }
+    {
         // 署名 / 许可链接：白名单与 https 校验在 `settings::open_external` 里。
         let weak = Rc::downgrade(shell);
         shell.app.on_credit_open(move |url| {
@@ -4611,6 +4642,9 @@ fn settings_focus_target(index: i32, settings: &nova_ui::SettingsView) -> Option
     if slot == settings.back_slot() {
         return Some("settings.back".to_owned());
     }
+    if slot == settings.export_slot() {
+        return Some("settings.crash.export".to_owned());
+    }
     let credit = slot.checked_sub(settings.credits_slot())?;
     (credit < settings.credits.len()).then(|| format!("settings.credit.{credit}"))
 }
@@ -4637,6 +4671,10 @@ fn settings_debug_json(shell: &Shell, ui: &nova_ui::AppWindow) -> serde_json::Va
         object.insert(
             "key_error".to_string(),
             serde_json::json!(shell.settings_key_error.borrow().clone()),
+        );
+        object.insert(
+            "crash_export".to_string(),
+            serde_json::json!(shell.settings_crash_export.borrow().clone()),
         );
     }
     json
@@ -10998,6 +11036,112 @@ mod tests {
         assert!(!outcome.key_saved);
     }
 
+    /// 设置页「导出崩溃日志」：真实写盘（0600）并把完整路径回填到设置页。
+    ///
+    /// panic hook 的端到端（子进程真 panic）在 `tests/crash_report.rs`；这里只钉
+    /// 上层装配：点按钮 → `crash::export` → 状态行 / 错误行。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn settings_export_writes_a_private_bundle_and_shows_the_path() {
+        use crate::env::{CredentialMode, Env};
+        use std::os::unix::fs::PermissionsExt;
+
+        init_test_backend();
+        let dir = tempfile::tempdir().expect("临时目录");
+        // 造一条本地崩溃报告（报告本身的白名单字段由 crash 模块的用例钉住）。
+        let crash_dir = crate::crash::crash_dir(dir.path());
+        std::fs::create_dir_all(&crash_dir).expect("建崩溃目录");
+        std::fs::write(
+            crash_dir.join("crash-20260101T000000Z-1-000.txt"),
+            "format=1\nversion=0.1.0\ntime=2026-01-01T00:00:00Z\n",
+        )
+        .expect("写报告");
+
+        let env = Env {
+            data_dir: dir.path().to_path_buf(),
+            credentials: CredentialMode::Memory,
+        };
+        let local = Arc::new(crate::local::Local::open_with(&env, None).expect("打开状态目录"));
+        let app = Rc::new(App::new_with(AppWindow::new().expect("窗口")));
+        let shell = Rc::new(super::Shell::for_test(
+            Rc::clone(&app),
+            Arc::clone(&local),
+            tokio::runtime::Handle::current(),
+        ));
+
+        assert!(shell.settings_crash_export.borrow().is_none());
+        shell.export_crash_logs();
+
+        let result = shell
+            .settings_crash_export
+            .borrow()
+            .clone()
+            .expect("点过之后必须有结果");
+        let path = result.expect("有报告时导出应当成功");
+        let path = std::path::PathBuf::from(path);
+        assert!(path.exists(), "导出的文件要真的在：{path:?}");
+        assert_eq!(
+            std::fs::metadata(&path)
+                .expect("导出文件可读")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600,
+            "导出包必须 0600"
+        );
+        assert_eq!(
+            std::fs::metadata(&crash_dir)
+                .expect("崩溃目录可读")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700,
+            "导出后崩溃目录仍是 0700"
+        );
+        let status = app.ui().get_settings_crash_status();
+        assert!(
+            status.contains("nova-crash-") && status.contains("exports"),
+            "状态行要给完整路径：{status}"
+        );
+        assert!(app.ui().get_settings_crash_error().is_empty());
+    }
+
+    /// 没有崩溃记录时导出只显示原因：不造空文件、不显示假路径。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn settings_export_without_reports_shows_the_reason_only() {
+        use crate::env::{CredentialMode, Env};
+
+        init_test_backend();
+        let dir = tempfile::tempdir().expect("临时目录");
+        let env = Env {
+            data_dir: dir.path().to_path_buf(),
+            credentials: CredentialMode::Memory,
+        };
+        let local = Arc::new(crate::local::Local::open_with(&env, None).expect("打开状态目录"));
+        let app = Rc::new(App::new_with(AppWindow::new().expect("窗口")));
+        let shell = Rc::new(super::Shell::for_test(
+            Rc::clone(&app),
+            Arc::clone(&local),
+            tokio::runtime::Handle::current(),
+        ));
+
+        shell.export_crash_logs();
+        let reason = app.ui().get_settings_crash_error();
+        assert!(
+            reason.contains("没有本地崩溃记录"),
+            "失败文案要说明没有记录：{reason}"
+        );
+        assert!(
+            app.ui().get_settings_crash_status().is_empty(),
+            "失败时不能显示路径"
+        );
+        assert!(
+            !crate::crash::crash_dir(dir.path()).join("exports").exists(),
+            "失败时不该留下导出目录"
+        );
+    }
+
     /// 内置 key 的构建：保存 / 删除 key 的入口直接拒绝——key 不变、不 purge、不起后台任务。
     ///
     /// 设置页本来就不实例化 key 区（`ui/settings.slint` 的 `if`），但回调仍注册着。
@@ -11105,13 +11249,18 @@ mod tests {
         );
         assert_eq!(
             settings_focus_target(5, &settings).as_deref(),
+            Some("settings.crash.export"),
+            "返回之后是导出按钮"
+        );
+        assert_eq!(
+            settings_focus_target(6, &settings).as_deref(),
             Some("settings.credit.0")
         );
         assert_eq!(
-            settings_focus_target(8, &settings).as_deref(),
+            settings_focus_target(9, &settings).as_deref(),
             Some("settings.credit.3")
         );
-        assert_eq!(settings_focus_target(9, &settings), None, "越界给 null");
+        assert_eq!(settings_focus_target(10, &settings), None, "越界给 null");
         assert_eq!(settings_focus_target(-1, &settings), None, "负下标给 null");
     }
 
@@ -11121,7 +11270,7 @@ mod tests {
         let mut settings = nova_ui::SettingsView::new();
         settings.tmdb_key_source = nova_ui::TmdbKeySource::Builtin;
         settings.tmdb_key_set = true;
-        assert_eq!(settings.credits_slot(), 2);
+        assert_eq!(settings.credits_slot(), 3);
         assert_eq!(
             settings_focus_target(1, &settings).as_deref(),
             Some("settings.back"),
@@ -11129,13 +11278,18 @@ mod tests {
         );
         assert_eq!(
             settings_focus_target(2, &settings).as_deref(),
+            Some("settings.crash.export"),
+            "槽 2 是导出（内置 key 没有保存槽）"
+        );
+        assert_eq!(
+            settings_focus_target(3, &settings).as_deref(),
             Some("settings.credit.0")
         );
         assert_eq!(
-            settings_focus_target(5, &settings).as_deref(),
+            settings_focus_target(6, &settings).as_deref(),
             Some("settings.credit.3")
         );
-        assert_eq!(settings_focus_target(6, &settings), None);
+        assert_eq!(settings_focus_target(7, &settings), None);
         for index in [1, 2, 3] {
             let target = settings_focus_target(index, &settings);
             assert!(

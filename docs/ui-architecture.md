@@ -495,8 +495,9 @@ tag、重新刮削换了地址都会重新请求），但 `Primary` 自己的版
 | 搜索页 `Esc` | 清空查询并回首页 |
 
 设置页（`ui/settings.slint`）是单列内容页，焦点槽**不存在的整格跳过**。槽号由
-`SettingsView` 算（`back_slot()` / `credits_slot()`，`.slint` 的 `slot-back` /
-`slot-credits` 用同一个判据），**没有任何一处写死许可链接的起始槽号**：
+`SettingsView` 算（`back_slot()` / `export_slot()` / `credits_slot()`，`.slint` 的
+`slot-back` / `slot-export` / `slot-credits` 用同一个判据），**没有任何一处写死许可链接的
+起始槽号**：
 
 | 槽 | 控件 | 何时存在 | `Enter` |
 |---|---|---|---|
@@ -505,17 +506,23 @@ tag、重新刮削换了地址都会重新请求），但 `Primary` 自己的版
 | `2` | 「保存」 | 没有内置 key 且**输入框非空** | 保存（形状校验 → 写密钥环 → 必要时清 TMDB 缓存） |
 | `3` | 「删除 key」 | 没有内置 key 且**已保存 key** | 删除（删密钥环条目 + 清 TMDB 缓存） |
 | `back_slot()` | 「返回」 | **导航栈不止一层** | 返回进入设置前的页面 |
+| `export_slot()` | 「导出崩溃日志」（在「隐私」标题行右侧） | 常驻 | 把 `<数据目录>/crash/` 里的本地报告拼成一个文件（没有报告时只显示原因） |
 | `credits_slot() + i` | 第 `i` 条许可链接 | `credits[i].url` 非空 | 打开那一行的外链（见下文「外部链接」） |
 
 `back_slot()` 在有 key 区时是 `4`，**内置 key 时是 `1`**（`0` 开关之后直接是返回：
-key 区整块不实例化，见下）；`credits_slot() = back_slot() + 1`。
+key 区整块不实例化，见下）；`export_slot() = back_slot() + 1`、
+`credits_slot() = back_slot() + 2`。导出按钮常驻：有没有崩溃记录都能点，失败文案说清
+「没有本地崩溃记录」；成功时页面上显示导出文件的**完整路径**（
+`<数据目录>/crash/exports/nova-crash-<UTC>-<pid>.txt`，`0600`）。报告只含白名单字段、
+不联网，范围见 [`docs/privacy.md`](privacy.md)。
 
 `↑` / `↓` 在存在的槽之间移动（`SettingsView::move_focus`），`←` / `→` 不动（每槽一行）；
 Key 输入框里的 `↑` / `↓` / `Esc` 先把焦点还给全局键盘层再移动 / 退出。说明与来源
 许可（TVmaze / Wikidata / 维基百科正文 / 维基自由许可图片）在开关与 key 区之后，每一行来源
 许可都是可点击链接（`settings.credit.N`，见下文「外部链接」）**并且占一个焦点槽**
 （`credits_slot()` 起，顺序与 `credits` 一致，`url` 为空的行不占槽）：`↓` 从「返回」
-一路能走到最后一条，`Enter` 与鼠标点击走同一条 `credit-open` 回调。
+先到导出按钮（`export_slot()`），再一路走到最后一条许可链接，`Enter` 与鼠标点击走同一条
+回调（导出走 `settings-crash-export`，链接走 `credit-open`）。
 
 内容区是单列 `Flickable`，800×600 下「数据来源与许可」整段落在折叠线以下，所以焦点
 移动要**滚动跟随**（与详情页选集 / 库页网格同一套做法：焦点数学在 Rust，滚动几何在

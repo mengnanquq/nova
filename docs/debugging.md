@@ -187,7 +187,7 @@ UI 属性）；`view.focus` 是 Rust 侧镜像，只在键盘移动 / 确认时�
 | `detail.scrape` | 客户端刮削状态（详情页才有）：`enabled`（实际生效，含调试覆盖）/ `override`（是否来自 `{"cmd":"scrape"}`）/ `dismissed`（已解除匹配）/ `sources`（`[{source,status,fetched_at,fail_count,next_retry_at}]`）/ `fields_from_scrape`（实际补到的字段：`overview` / `poster` / `backdrop` / `episode_stills`）/ `credits`（署名行，`[[文字, URL], …]`；`URL` 为空串的行（TMDB notice）不可点击）/ `buttons`（详情页此刻**存在**的纠错按钮：有刮削内容且未解除时是 `["unmatch","rematch"]`，解除后只剩 `["rematch"]`（文案变「恢复匹配」，目标 id 不变），关闭刮削 / 没有刮削内容时是 `[]`）。核对“开关是否生效、哪个来源成功、补了哪些字段、按钮该不该在”先读它 |
 | `detail.season_open` / `detail.season_cursor` | 季菜单是否展开、菜单光标停在第几季（下标）。核对“切季后焦点停在季选择器上”“Enter 重新打开菜单”“没误播第一集”时先读这两个值（真机事故后加的探针）。它与顶层 `detail_drop_open` 是**两个不同的菜单**：后者是 hero 里「播放版本：…」下拉的展开态（片源多到要选版本时才有这个入口），两者可同时存在、互不影响 |
 | `detail.episodes` | 选集面板**实际渲染**的集：`[{id, number, progress}]`（集 id / 集号 / 进度，没有进度时 `progress` 是 `null`）。核对“真机 18778 有 16 集”“点第 3 集播的是第 3 集”“进度条只在 progress > 0 时出现”用它 |
-| `settings` | 设置页：`scrape_enabled`（实际生效 = 偏好 \|\| 调试覆盖）/ `pref_scrape_enabled`（落库真值，也就是开关显示的值）/ `override`（是否来自 `{"cmd":"scrape"}`）/ `tmdb_key_set`（有没有生效的 TMDB key，**永不输出 key**；`state_digest` 也只放输入框的长度指纹）/ `tmdb_key_source`（生效 key 的来源：`builtin`（发布包内置）/ `user`（设置页自填、存密钥环）/ `none`；**永不输出 key 本身、长度或前缀**；`builtin` 时设置页没有 key 输入区）/ `tmdb_rows`（缓存里还有多少行 TMDB 刮削结果；删 / 换 key 后应归零）/ `credentials_persistent`（`NOVA_CREDENTIALS=memory` / 密钥环不可用时是 `false`）/ `credential_note`（凭证后端的退化说明）/ `key_status`（key 区的状态行原文）/ `credits`（来源许可链接，`[[文字, URL], …]`，与界面上的行一一对应）/ `focus`（`{index, target}`：焦点槽下标 + 控件 id；槽号由视图模型算——`0` 开关，有 key 区时 `1` Key 输入框 / `2` 保存 / `3` 删除 key / `4` 返回，**内置 key 时没有 key 区、返回是 `1`**，许可链接从返回的下一槽起（`target` 给 `settings.credit.i`），不存在的槽被跳过）/ `error`（开关写库失败的文案）/ `key_error`（保存 / 删除 key 失败的文案，**不含明文**）。核对“开关真的写进偏好没有”“key 存进去了没有”“删 key 有没有清掉 TMDB 行”先读它 |
+| `settings` | 设置页：`scrape_enabled`（实际生效 = 偏好 \|\| 调试覆盖）/ `pref_scrape_enabled`（落库真值，也就是开关显示的值）/ `override`（是否来自 `{"cmd":"scrape"}`）/ `tmdb_key_set`（有没有生效的 TMDB key，**永不输出 key**；`state_digest` 也只放输入框的长度指纹）/ `tmdb_key_source`（生效 key 的来源：`builtin`（发布包内置）/ `user`（设置页自填、存密钥环）/ `none`；**永不输出 key 本身、长度或前缀**；`builtin` 时设置页没有 key 输入区）/ `tmdb_rows`（缓存里还有多少行 TMDB 刮削结果；删 / 换 key 后应归零）/ `credentials_persistent`（`NOVA_CREDENTIALS=memory` / 密钥环不可用时是 `false`）/ `credential_note`（凭证后端的退化说明）/ `key_status`（key 区的状态行原文）/ `credits`（来源许可链接，`[[文字, URL], …]`，与界面上的行一一对应）/ `focus`（`{index, target}`：焦点槽下标 + 控件 id；槽号由视图模型算——`0` 开关，有 key 区时 `1` Key 输入框 / `2` 保存 / `3` 删除 key / `4` 返回、`5` 导出崩溃日志，**内置 key 时没有 key 区、返回是 `1`、导出是 `2`**，许可链接从导出的下一槽起（`target` 给 `settings.credit.i`），不存在的槽被跳过）/ `crash_export`（上一次「导出崩溃日志」的结果：`Ok(路径)` / `Err(原因)` / `null`；本机路径，不联网）/ `error`（开关写库失败的文案）/ `key_error`（保存 / 删除 key 失败的文案，**不含明文**）。核对“开关真的写进偏好没有”“key 存进去了没有”“删 key 有没有清掉 TMDB 行”先读它 |
 | `dialog.open` / `address` / `user` / `password_len` / `error` | 「添加服务器」对话框的字段与错误文案；**密码只报字符长度**，不回显明文 |
 | `player.playing` / `player.buffering` / `player.ended` / `player.position_ms` / `player.error` / `player.volume` / `player.muted` | 播放页即时状态。`ended` 是**引擎侧**的“已播完”（`SessionState::Ended` 直传，不靠“位置 ≥ 时长”猜）；界面侧的播完判定是 `ended && !playing`。要确认“是不是真的播完了”就看这三个字段，或看日志。播完后 `Enter` / 播放键 / 拖动进度条都已生效：重播会把 `position_ms` 拉回 0（新会话），拖动会落到目标位置并回到 `playing: true`。**从片尾往回拖之后必须仍是 `playing: true` 且位置在中段**；如果拖完立刻变回 `playing: false` + 位置到底，就是引擎又把旧 `eof-reached=true` 当成了一次新片尾（日志里会有一条 `忽略重复 / 过期的 eof-reached=true`）。片尾后**直接拖到 100%**（或 `→` 连按到片尾）时 `ended` 可能仍是 `false`（mpv 不会为“seek 到时长”再报一次 `Ended`），但 `position_ms` 会钉在时长上：宿主按“停在片尾”处理（`Player::at_end_of_media`：位置距时长一帧以内，**或**引擎自己已报到 `eof-reached`——后者兜底“元数据时长比真实文件长”，这时 `position_ms` 会停在真实 EOF、离元数据时长还差一截；但引擎报的 EOF 只在“位置仍在它记下的片尾附近”时算数，而且 seek **不清**这份引擎侧记账：拖回中段后 `eof-reached=false` 还没到的窗口里不会再被当成播完，拖到 100% 时位置正好落在记下的片尾上、仍算播完；过期的 `eof-reached=true` 不会再报一次 `Ended`，也不会写回引擎状态），所以此时按播放 / `Enter` 仍是**从头重播**而不是从片尾恢复一秒 |
 | `player.controls_visible` | 控制层当前是否可见。**隐藏时 `targets` 里绝大多数 `player.*` 会消失**（控制块不布局，只剩 `player.mute` 这类登记总线的快照），按 id 点它们会得到 `unknown target`：先发一个唤醒键（例如 `{"cmd":"key","key":"Down"}`，控制层可见时 `↑` / `↓` 才是音量键）或一次 `hover` / `click` 再点。验证“片尾 / 隐藏控制层”的分支时先读这个字段，别靠猜 |
@@ -727,6 +727,25 @@ player 的每拍（8ms）先问 `Progress::tick_due`，不到上报间隔（默�
 “`图片响应为空`”是 `ImageError::EmptyBody` 的文本，**只**在真的拿到 2xx 且响应体为空时出现；
 provider 的 `Decode` / `Server` 等以前被当成空体，现在走 `图片请求无法完成（不重试）`，
 两者在日志和回归测试里都能分开（见 `docs/testing.md`「下载错误的分类」）。
+
+### 崩溃日志（panic 报告）
+
+进程因 Rust **panic** 退出时，`nova-app` 的 panic hook 会在 `<数据目录>/crash/` 写一份
+报告（目录 `0700`、文件 `0600`，最多 20 份）。报告只有白名单字段：`format` / `version` /
+`time` / `os` / `arch` / `thread` / `payload`（类型，不含文案）/ `location`（`crates/…`
+相对路径）。**没有** panic 文案、URL、令牌、媒体路径——排查靠源码位置 + 版本 + 时间，
+不靠原文。
+
+设置页「隐私」一行右侧的「导出崩溃日志」把这些报告拼成
+`<数据目录>/crash/exports/nova-crash-<UTC>-<pid>.txt`（`0600`，最多 10 份），成功后
+页面上给出完整路径。没有崩溃记录时按钮只显示「没有本地崩溃记录可导出」，不产生空文件。
+导出只读普通文件，不跟随符号链接，也不覆盖上一份导出。
+
+**抓不到原生崩溃**：`SIGSEGV` / `SIGBUS` / `SIGKILL` 不经过 Rust 运行时，不会进 panic hook。
+需要这类现场时用发行版的 core dump（`systemd-coredump` + `coredumpctl`，或内核
+`kernel.core_pattern`）；core 文件是整段进程内存，可能带令牌 / 媒体路径，Nova 不读取、
+不上传、不自动打开。**推测 / 未在本仓库验证**：不同发行版默认是否落 core 各不相同，
+且可能被 `ulimit -c 0` 关掉——具体按发行版文档确认。
 
 ## 用 `targets` + `sweep` 找"死按钮"
 

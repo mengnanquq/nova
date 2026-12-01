@@ -50,6 +50,8 @@
 
 pub mod args;
 pub mod connect;
+// 崩溃日志（panic hook + 本地导出）：不联网、不含 panic 文案，见模块文档。
+pub mod crash;
 mod debug;
 mod debug_data;
 pub mod env;
@@ -87,6 +89,12 @@ pub fn run(argv: Vec<String>) -> Result<(), AppError> {
         }
         Mode::Window => {
             let environment = env::Env::from_process()?;
+            // 崩溃日志只落本地（`<数据目录>/crash/`，0600）：装不上就说一声，不猜路径。
+            // 放在解析参数之后：`--help` / 参数错误不建目录。只能抓 Rust panic，
+            // 原生 SIGSEGV / SIGKILL 见 `crash` 模块文档。
+            if crash::install(&environment.data_dir).is_none() {
+                tracing::warn!("崩溃日志目录不可用，本次运行不写崩溃报告");
+            }
             let local = Arc::new(Local::open(&environment)?);
             let runtime = build_runtime()?;
             ui::run_window(local, runtime.handle().clone(), cli.debug_socket)

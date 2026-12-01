@@ -953,6 +953,8 @@ impl Local {
             credits: nova_ui::credit_links(),
             error: None,
             key_error: None,
+            // 导出结果只活在 UI 层（`Shell`），`Local` 不持有也不落库。
+            crash_export: None,
         }
     }
 

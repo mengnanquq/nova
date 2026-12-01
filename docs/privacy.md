@@ -13,6 +13,27 @@ Nova 不要求注册 Nova 账号，也不向项目方发送使用统计或崩溃
 
 如果不想向元数据来源发起新查询，在设置中关闭「客户端刮削」。关闭后不显示已有的补全内容，但不会因此删除缓存，也不影响媒体服务器同步或播放上报。
 
+## 崩溃日志（只在本机，可自己导出）
+
+Nova 不是崩溃上报服务的一部分：**不上传、不自动发送**任何崩溃信息。
+
+- Rust panic 时，`nova-app` 的 panic hook 在数据目录的 `crash/` 下写一份报告（目录 `0700`、
+  文件 `0600`，最多保留 20 份，旧的先删）。报告只有**白名单字段**：格式版本、应用版本、
+  UTC 时间、操作系统与架构、线程名（只留 `[A-Za-z0-9_-]`）、panic payload 的**类型**
+  （`string` / `other`）、源码位置（编译期常量，`crates/…` 相对路径）。
+- 报告**不记录** panic 的动态文案、URL、访问令牌、TMDB key、媒体路径、数据目录路径或用户名。
+  不联网、不写 `nova.db`、不改任何设置。
+- 设置页「隐私」一行的「导出崩溃日志」把这些报告拼成一个文件写到
+  `<数据目录>/crash/exports/nova-crash-<UTC>-<pid>.txt`（`0600`，最多 10 份），成功后页面上
+  显示**完整路径**。是否把它附给维护者由你决定；Nova 不会替你发出去。导出只读普通文件，
+  不跟随符号链接，也不覆盖已有文件。
+- **原生崩溃抓不到**：`SIGSEGV` / `SIGBUS` / `SIGKILL`（例如 libmpv / GL 驱动里炸掉、被
+  OOM killer 或 `kill -9` 杀掉）不经过 Rust 运行时，panic hook 不会执行，所以没有报告。这类
+  现场归操作系统的 core dump 管（发行版常见的 `systemd-coredump` + `coredumpctl`，或内核
+  `kernel.core_pattern`），Nova 不读取、不上传、也不会替你打开 core 文件：core 是整段进程
+  内存，可能包含令牌与媒体路径。需要时请按发行版文档自行处理（例如
+  `coredumpctl list nova-desktop` / `coredumpctl info`），并注意其中的隐私内容。
+
 ## 哪些数据留在设备上？
 
 - **数据目录**由 `NOVA_DATA_DIR` 指定；未指定时用 `$XDG_DATA_HOME/nova`，再回退到 `~/.local/share/nova`。`nova.db` 保存服务器记录、媒体索引、偏好及本地列表，`images/` 保存图片，`pending-progress.json` 用于待补发的进度。删除整个目录不是只清海报：本地设置、列表和尚未送达的进度也会丢失。已经上报到服务器的数据不因此删除。
@@ -24,4 +45,4 @@ Nova 不要求注册 Nova 账号，也不向项目方发送使用统计或崩溃
 
 - [本地数据与凭证后端](../crates/nova-app/src/env.rs)、[数据库与图片缓存](../crates/nova-app/src/local.rs)、[进度上报与补发](../crates/nova-app/src/player/sink.rs)
 - [默认偏好](../crates/nova-core/src/prefs.rs)、[元数据来源](../crates/nova-scrape/src/config.rs)、[百科查询](../crates/nova-scrape/src/wikimedia.rs)、[元数据补全与开关](../crates/nova-app/src/scrape.rs)
-- [外部链接与密钥设置](../crates/nova-app/src/settings.rs)、[日志输出](../crates/nova-app/src/logging.rs)、[调试通道及可执行命令](debugging.md)
+- [外部链接与密钥设置](../crates/nova-app/src/settings.rs)、[日志输出](../crates/nova-app/src/logging.rs)、[崩溃报告与本地导出](../crates/nova-app/src/crash.rs)、[调试通道及可执行命令](debugging.md)

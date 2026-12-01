@@ -126,6 +126,7 @@ fn settings_page_targets_are_registered_and_unique() {
     for id in [
         "settings.scrape.toggle",
         "settings.back",
+        "settings.crash.export",
         // 顶栏标签照常可点（从设置页直接切库）。
         "settings.nav.tab.0",
     ] {
@@ -575,6 +576,7 @@ fn focus_path(credits: usize) -> Vec<String> {
         "settings.key.save",
         "settings.key.delete",
         "settings.back",
+        "settings.crash.export",
     ]
     .iter()
     .map(|id| (*id).to_owned())
@@ -691,6 +693,56 @@ fn keyboard_walks_to_the_last_license_link_and_scrolls_it_into_view() {
         notice_top >= viewport_top - 0.5 && notice_bottom <= viewport_bottom + 0.5,
         "走到最后一条链接后 notice 要被完整滚进视口：{notice_top}..{notice_bottom} \
          vs 视口 {viewport_top}..{viewport_bottom}（最后一条是 {last}）"
+    );
+}
+
+/// 导出崩溃日志：`Enter` 恰好触发一次回调；成功显示完整路径，失败显示原因。
+///
+/// 报告本身不含 panic 文案 / URL / 凭证 / 媒体路径（白名单在 `nova-app::crash`），
+/// 所以这里只钉界面：路径是用户唯一能拿到导出文件位置的地方，不能省略。
+#[test]
+fn enter_on_the_crash_export_row_exports_once_and_shows_the_outcome() {
+    let app = setup_settings();
+    let exports = Rc::new(Cell::new(0));
+    {
+        let exports = Rc::clone(&exports);
+        app.on_settings_crash_export(move || exports.set(exports.get() + 1));
+    }
+    // 0 开关 → 1 输入框 →（保存 / 删除不存在）4 返回 → 5 导出。
+    for _ in 0..3 {
+        press(&app, Key::DownArrow);
+        settle(&app);
+    }
+    assert_eq!(app.ui().get_settings_focus(), 5, "导出按钮紧跟「返回」之后");
+    assert_eq!(exports.get(), 0, "只是移动焦点，不能导出");
+
+    press(&app, Key::Return);
+    assert_eq!(exports.get(), 1, "Enter 只能触发一次导出");
+    assert_eq!(app.page(), Page::Settings, "导出不离开设置页");
+
+    let mut view = app.settings_view();
+    view.crash_export = Some(Ok(
+        "/home/user/.local/share/nova/crash/exports/nova-crash-1.txt".into(),
+    ));
+    app.set_settings(&view);
+    assert!(
+        app.ui()
+            .get_settings_crash_status()
+            .contains("crash/exports/nova-crash-1.txt"),
+        "成功要给用户完整路径（实际：{}）",
+        app.ui().get_settings_crash_status()
+    );
+    assert!(app.ui().get_settings_crash_error().is_empty());
+
+    view.crash_export = Some(Err("没有本地崩溃记录可导出。".into()));
+    app.set_settings(&view);
+    assert!(app.ui().get_settings_crash_status().is_empty());
+    assert!(
+        app.ui()
+            .get_settings_crash_error()
+            .contains("没有本地崩溃记录"),
+        "失败要显示原因（实际：{}）",
+        app.ui().get_settings_crash_error()
     );
 }
 
@@ -853,11 +905,18 @@ fn builtin_key_build_has_no_key_area_and_focus_reaches_the_last_credit() {
         "状态行不能带 key 片段"
     );
 
-    // 槽位：0 开关、1 返回、2 起是许可链接（Rust 算，不写死 5）。
+    // 槽位：0 开关、1 返回、2 导出、3 起是许可链接（Rust 算，不写死）。
     assert_eq!(app.ui().get_settings_focus(), 0);
-    assert_eq!(view.credits_slot(), 2);
+    assert_eq!(view.export_slot(), 2);
+    assert_eq!(view.credits_slot(), 3);
     press(&app, Key::DownArrow);
     assert_eq!(app.ui().get_settings_focus(), 1, "↓ 直接落到「返回」");
+    press(&app, Key::DownArrow);
+    assert_eq!(
+        app.ui().get_settings_focus(),
+        2,
+        "「返回」之后是导出（内置 key 时没有 key 槽）"
+    );
     let opened = Rc::new(RefCell::new(Vec::<String>::new()));
     {
         let opened = Rc::clone(&opened);

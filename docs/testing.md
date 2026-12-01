@@ -40,6 +40,26 @@
 （本来就在 `Cargo.lock` 里，不新增下载）；比在测试里现生成更接近“用户手上那张自签名证书”，
 也不需要系统 `openssl` 二进制。
 
+## 崩溃日志（`nova-app` `tests/crash_report.rs` + `ui.rs` 单测）
+
+panic hook 是**进程级**的，装进测试进程会改掉 libtest 自己的 hook，所以端到端用
+**同一测试二进制的子进程**（环境变量 `NOVA_CRASH_TEST_CHILD=panic` 标记，子进程里装
+hook 后带哨兵 payload panic）。真机文件权限按 `unix` 断言。
+
+| 用例 | 钉住什么 |
+|---|---|
+| `crash_report.rs::panic_writes_a_private_report_without_the_payload` | 真实子进程 panic → `<数据目录>/crash/` 一份报告，目录 `0700` / 文件 `0600`；报告含版本 / 时间 / 平台 / 源码位置 / `payload=string`，**不含** payload 里的 URL、令牌、媒体路径，也不含数据目录路径；stderr 的原有 panic 输出照旧（旧 hook 仍被链式调用） |
+| `crash_report.rs::old_reports_are_pruned_to_the_retention_limit` | 预置 25 份旧报告 + 一次真 panic → 只剩最新 `MAX_REPORTS`（20）份，最旧的 6 份被删 |
+| `crash_report.rs::export_bundles_reports_privately_and_skips_symlinks` | 两份真报告 → 一个 `0600` 导出包（含正文、无 payload 哨兵）；符号链接伪装成报告不被读入；再导一次是新文件，不覆盖上一份 |
+| `crash_report.rs::export_with_only_symlinks_fails` / `export_without_reports_fails_and_writes_nothing` | 没有可导出的普通文件时明确失败，不产生 `exports/` 空文件 |
+| `crash_report.rs::a_symlinked_crash_directory_is_refused` | `crash/` 被换成符号链接时拒绝导出，外部目录里不多任何文件 |
+| `nova-app` `ui.rs::settings_export_writes_a_private_bundle_and_shows_the_path` / `.._without_reports_shows_the_reason_only` | 设置页按钮走 `crash::export`：真实写盘 `0600`、状态行给完整路径；没有记录时只显示原因、不留空文件 |
+| `nova-ui` `tests/settings_page.rs::enter_on_the_crash_export_row_exports_once_and_shows_the_outcome` | 焦点槽（`export_slot()` = 返回之后）、`Enter` 恰好触发一次回调；成功行显示路径、失败行显示原因 |
+| `nova-ui` `viewmodel::settings::tests::export_and_credit_links_take_focus_slots_after_the_back_button` | 槽号由视图模型算：返回 → 导出 → 许可链接；内置 key 时整体前移 |
+
+报告字段的白名单是硬约束：加字段前先确认它不是运行时拼出来的用户数据（panic 文案、
+URL、凭证、媒体路径都不行），并同时改 `docs/privacy.md` 与这里的断言。
+
 ## libmpv 真机用例（`nova-playback-mpv/tests/live.rs`）
 
 全部 `#[ignore]`，默认不跑（CI 没有 libmpv / GPU）：
@@ -372,7 +392,7 @@ cargo test -p nova-app --lib library_overview_timing -- --ignored --nocapture
 | `nova-app` `tests/builtin_key_shape.rs::ambiguous_shapes_are_resolved_the_same_way_on_both_sides` | 两条最易漂移的形状与 `nova_scrape::TmdbKey::parse` 同判：总长 32 的 `eyJ` + 29 位十六进制算 v4 令牌；32 位、含 `-` / `_`、不以 `eyJ` 开头的一律拒绝 |
 | `nova-app` `tests/builtin_key_shape.rs::build_script_shape_matches_nova_scrape` | `build.rs` 的形状校验（`build_support/tmdb_key_shape.rs`）与 `nova_scrape::validate_tmdb_key` 对同一组输入逐条一致（含上面两条、首尾空白、31/33 位、非十六进制、`eyJ` 边界） |
 | `nova-app` `ui::tests::builtin_key_build_rejects_save_and_delete` | 内置 key 构建：保存 / 删除 key 的回调直接拒绝（写序号不动、key 仍是内置值、`tmdb_rows` 不变） |
-| `nova-app` `ui::tests::settings_focus_target_names_the_license_links` | `view.settings.focus.target` 对许可链接槽给 `settings.credit.N`（越界 / 没有链接时给 `null`） |
+| `nova-app` `ui::tests::settings_focus_target_names_the_license_links` | `view.settings.focus.target` 对导出槽给 `settings.crash.export`、对许可链接槽给 `settings.credit.N`（越界 / 没有链接时给 `null`） |
 | `nova-app` `settings::tests::debug_json_never_prints_the_key` | 调试快照里永远没有 key 明文（只有 `tmdb_key_set` / `tmdb_key_source` / `tmdb_rows` / 凭证后端口径 / 许可链接） |
 | `nova-app` `settings::tests::debug_json_reports_the_builtin_key_source_without_the_key` | 内置 key 构建：快照只有 `tmdb_key_source=builtin` 与「已内置于本构建」状态行，**没有** key 本身 |
 | `nova-app` `settings::tests::builtin_key_wins_and_leaves_the_user_entry_alone` | 内置 key 优先：`Local::tmdb_key()` / `ScrapeSettings.tmdb_key` 都是内置 key；密钥环里的用户条目原样留着（不读不用不删） |
@@ -387,8 +407,8 @@ cargo test -p nova-app --lib library_overview_timing -- --ignored --nocapture
 | `nova-app` `settings::tests::allowlist_rejects_ip_literals_and_punycode_lookalikes` | IP 字面量（`https://1.2.3.4/`）与 `xn--` 同形域（显式 punycode / IDN 规范化）都拒绝 |
 | `nova-app` `settings::tests::open_external_uses_the_injected_opener_and_skips_rejected_urls` | 注入的 opener：只记录调用、被拒的 URL 一次都不打开、opener 失败只记 warn |
 | `nova-ui` `tests/settings_page.rs::arrows_walk_the_settings_rows_and_enter_activates_each` | 有 key 区时槽位 `0..4`，不存在的槽被跳过；`Enter` 各触发**恰好一次**回调 |
-| `nova-ui` `tests/settings_page.rs::builtin_key_build_has_no_key_area_and_focus_reaches_the_last_credit` | 内置 key 构建：清单里没有任何 `settings.key.*` 目标、状态行是「TMDB：已内置于本构建」；槽位由 Rust 算（开关 → 返回 → 许可链接），`↓` 走到最后一条、`Enter` 只触发那一条 opener；`state_digest` 有 `key_source=builtin` 且没有 32 位十六进制串 |
-| `nova-ui` `viewmodel::settings::tests::builtin_key_drops_the_key_slots_and_keeps_the_credits_reachable` | 内置 key 时 `back_slot()=1`、`credits_slot()=2`，中间不经过任何 key 槽 |
+| `nova-ui` `tests/settings_page.rs::builtin_key_build_has_no_key_area_and_focus_reaches_the_last_credit` | 内置 key 构建：清单里没有任何 `settings.key.*` 目标、状态行是「TMDB：已内置于本构建」；槽位由 Rust 算（开关 → 返回 → 导出 → 许可链接），`↓` 走到最后一条、`Enter` 只触发那一条 opener；`state_digest` 有 `key_source=builtin` 且没有 32 位十六进制串 |
+| `nova-ui` `viewmodel::settings::tests::builtin_key_drops_the_key_slots_and_keeps_the_credits_reachable` | 内置 key 时 `back_slot()=1`、`export_slot()=2`、`credits_slot()=3`，中间不经过任何 key 槽 |
 | `nova-app` `ui::tests::settings_focus_target_follows_a_builtin_key_build` | 内置 key 构建的 `view.settings.focus.target`：槽 `1` 是 `settings.back`、`2` 起是 `settings.credit.N`，不会给出 key 区 id |
 | `nova-ui` `tests/settings_page.rs::save_and_delete_buttons_follow_the_input_and_the_saved_key` | 「保存」只在输入非空时出现、「删除 key」只在已保存时出现（目标清单） |
 | `nova-ui` `tests/settings_page.rs::enter_on_the_key_rows_saves_and_deletes_once` | `Enter` 在保存 / 删除上各只触发一个回调；保存回调本身不清空输入，成功落地后 `clear_settings_key_input` 清空、焦点回到输入槽 |

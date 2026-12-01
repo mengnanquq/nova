@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Nova contributors
 
-//! 设置页绑定层：视图模型 → Slint 属性。
+//! 设置页绑定层：视图模型 → Slint 属性（含崩溃日志导出的结果行）。
 
 use crate::AppWindow;
 use crate::pages::convert;
@@ -25,6 +25,14 @@ pub fn apply(ui: &AppWindow, view: &SettingsView) {
     ui.set_settings_key_status(view.key_status.clone().into());
     ui.set_settings_key_error(view.key_error.clone().unwrap_or_default().into());
     ui.set_settings_tmdb_notice(view.tmdb_notice.clone().into());
+    // 崩溃日志导出结果：成功显示路径（本机文件，用户自己决定是否附出去），失败只显示原因。
+    let (status, error) = match &view.crash_export {
+        Some(Ok(path)) => (path.clone(), String::new()),
+        Some(Err(reason)) => (String::new(), reason.clone()),
+        None => (String::new(), String::new()),
+    };
+    ui.set_settings_crash_status(status.into());
+    ui.set_settings_crash_error(error.into());
     ui.set_settings_credits(convert::model(
         view.credits.iter().map(convert::credit_line_data).collect(),
     ));

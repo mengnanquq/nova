@@ -78,6 +78,14 @@ const TOUCH_AREAS: &[Case] = &[
         pages: &["settings"],
         coverage: Coverage::Targets(&["settings.back"]),
     },
+    // 崩溃日志导出：常驻按钮（没有报告时点它只显示"没有可导出的记录"）。
+    Case {
+        file: "settings.slint",
+        component: "SettingsPage",
+        entry: "export-area",
+        pages: &["settings"],
+        coverage: Coverage::Targets(&["settings.crash.export"]),
+    },
     // key 区整块是条件子树（内置 key 的构建不实例化；有输入 / 已保存 key 决定
     // 保存 / 删除在不在），`settings.key.*` 目标都由那一块自己登记，由
     // `settings-key` 场景断言（见 `settings_key_and_credit_targets_are_registered`）。
@@ -1727,6 +1735,10 @@ fn settings_page_has_its_controls_registered() {
     let ids: BTreeSet<&str> = targets.iter().map(|target| target.id.as_str()).collect();
     assert!(ids.contains("settings.scrape.toggle"), "缺少刮削开关");
     assert!(ids.contains("settings.back"), "缺少返回按钮");
+    assert!(
+        ids.contains("settings.crash.export"),
+        "缺少「导出崩溃日志」按钮（清单：{ids:?}）"
+    );
     assert!(
         !ids.contains("settings.nav.settings"),
         "设置页顶栏不该有「设置」入口（清单：{ids:?}）"

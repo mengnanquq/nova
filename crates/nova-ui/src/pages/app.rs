@@ -296,6 +296,8 @@ struct Callbacks {
     settings_key_save: Option<StrHandler>,
     /// 设置页「删除 key」。
     settings_key_delete: Option<VoidHandler>,
+    /// 设置页「导出崩溃日志」：写盘与结果文案在上层（`nova-app`），这里只转发。
+    settings_crash_export: Option<VoidHandler>,
     /// 署名 / 许可链接：上层按 https + 白名单校验后打开浏览器。
     credit_open: Option<StrHandler>,
     // 添加服务器：参数是（地址，用户名，密码明文）——密码只在这一次函数调用里存在。
@@ -2321,6 +2323,11 @@ impl App {
         self.state.borrow_mut().callbacks.settings_key_delete = Some(Rc::new(handler));
     }
 
+    /// 设置页「导出崩溃日志」（本地文件，零遥测）。
+    pub fn on_settings_crash_export(&self, handler: impl Fn() + 'static) {
+        self.state.borrow_mut().callbacks.settings_crash_export = Some(Rc::new(handler));
+    }
+
     /// 署名 / 许可链接被点击（已通过白名单校验的 URL）。
     pub fn on_credit_open(&self, handler: impl Fn(&str) + 'static) {
         self.state.borrow_mut().callbacks.credit_open = Some(Rc::new(handler));
@@ -2540,6 +2547,15 @@ fn wire(ui: &AppWindow, state: &Rc<RefCell<State>>) {
         let state = state.clone();
         ui.on_settings_key_delete(move || {
             let handler = state.borrow().callbacks.settings_key_delete.clone();
+            if let Some(handler) = handler {
+                handler();
+            }
+        });
+    }
+    {
+        let state = state.clone();
+        ui.on_settings_crash_export(move || {
+            let handler = state.borrow().callbacks.settings_crash_export.clone();
             if let Some(handler) = handler {
                 handler();
             }
@@ -3911,6 +3927,11 @@ fn activate_settings(ui: &AppWindow, state: &Rc<RefCell<State>>) -> bool {
         // 返回与许可链接的槽号**由视图模型算**（内置 key 时没有 key 区，返回紧跟
         // 开关、链接整体前移），这里不写死编号。
         _ if focus == settings.back_slot() => go_back(ui, state),
+        // 导出按钮在「返回」之后、许可链接之前：只发回调，写盘与文案在上层。
+        _ if focus == settings.export_slot() => {
+            ui.invoke_settings_crash_export();
+            true
+        }
         _ if focus >= settings.credits_slot() => {
             // 许可链接：`Enter` 与鼠标点击走同一条回调（`settings.credit-open`），
             // URL 的白名单 / https 校验在上层（`nova-app` 的 `open_external`）。

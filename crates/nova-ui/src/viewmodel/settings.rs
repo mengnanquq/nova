@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Nova contributors
 
-//! 设置页视图模型：客户端刮削开关、TMDB key 状态与来源许可。
+//! 设置页视图模型：客户端刮削开关、TMDB key 状态、崩溃日志导出与来源许可。
 //!
-//! 纯数据，无 I/O。写库 / 写密钥环 / 打开外部链接都在上层（`nova-app`），这里只描述
-//! “界面该显示什么”。
+//! 纯数据，无 I/O。写库 / 写密钥环 / 打开外部链接 / 导出崩溃日志都在上层
+//! （`nova-app`），这里只描述“界面该显示什么”。
 
 /// 焦点槽：客户端刮削开关。
 pub const SLOT_SCRAPE_TOGGLE: usize = 0;
@@ -20,8 +20,8 @@ pub const SLOT_KEY_DELETE: usize = 3;
 
 /// 焦点槽：「返回」按钮在有 key 区时的编号（内置 key 时没有 key 区，返回挪到 `1`）。
 ///
-/// 只有 `SettingsView::back_slot()` 该用它；许可链接的槽号一律从
-/// [`SettingsView::credit_slot`] 取，**不要写死**。
+/// 只有 `SettingsView::back_slot()` 该用它；导出按钮与许可链接的槽号一律从
+/// [`SettingsView::export_slot`] / [`SettingsView::credit_slot`] 取，**不要写死**。
 pub const SLOT_BACK: usize = 4;
 
 /// TMDB key 的来源（`view.settings.tmdb_key_source`）。
@@ -134,6 +134,11 @@ pub struct SettingsView {
     pub error: Option<String>,
     /// key 保存 / 删除失败的文案（key 区块的错误区，**不含明文**）。
     pub key_error: Option<String>,
+    /// 上一次「导出崩溃日志」的结果（成功 = 导出文件路径；失败 = 原因）。
+    ///
+    /// 只由上层（`nova-app`）填：路径是本机文件路径，会显示给用户决定是否附给
+    /// 维护者；**不写日志、不联网**。`None` = 本次运行还没点过。
+    pub crash_export: Option<Result<String, String>>,
 }
 
 impl SettingsView {
@@ -164,10 +169,21 @@ impl SettingsView {
         }
     }
 
-    /// 「数据来源与许可」第一条链接的槽号（`返回` 之后一行）。
+    /// 「导出崩溃日志」按钮的槽号（「返回」之后一行，常驻）。
+    #[must_use]
+    pub fn export_slot(&self) -> usize {
+        self.back_slot() + 1
+    }
+
+    /// 「数据来源与许可」第一条链接的槽号（导出按钮之后一行）。
     #[must_use]
     pub fn credits_slot(&self) -> usize {
-        self.back_slot() + 1
+        self.back_slot() + 2
+    }
+
+    /// 一共有多少个焦点槽（`0..slot_count()`）：最后一条许可链接之后。
+    fn slot_count(&self) -> usize {
+        self.credits_slot() + self.credits.len()
     }
 
     /// 第 `index` 条许可链接的槽号；`.slint` 的 `slot-credits` 与它同口径。
@@ -195,6 +211,10 @@ impl SettingsView {
         if slot == self.back_slot() {
             return back_available;
         }
+        // 导出按钮常驻（有没有崩溃记录都能点：没有就明确说没有）。
+        if slot == self.export_slot() {
+            return true;
+        }
         slot.checked_sub(self.credits_slot())
             .and_then(|index| self.credits.get(index))
             .is_some_and(|credit| !credit.url.is_empty())
@@ -202,7 +222,7 @@ impl SettingsView {
 
     /// 此刻存在的焦点槽（升序）。
     pub fn present_slots(&self, back_available: bool, key_input_filled: bool) -> Vec<usize> {
-        (0..self.credit_slot(self.credits.len()))
+        (0..self.slot_count())
             .filter(|slot| self.slot_present(*slot, back_available, key_input_filled))
             .collect()
     }
@@ -213,7 +233,7 @@ impl SettingsView {
     /// 没有槽），条件控件消失时对应行宽为 0——`.slint` 侧的焦点环与 `nova-app` 的
     /// `view.settings.focus.target` 都按同一个槽号比较，不各自算一份。
     pub fn focus_rows(&self, back_available: bool, key_input_filled: bool) -> Vec<usize> {
-        (0..self.credit_slot(self.credits.len()))
+        (0..self.slot_count())
             .map(|slot| usize::from(self.slot_present(slot, back_available, key_input_filled)))
             .collect()
     }
@@ -262,42 +282,51 @@ mod tests {
         let view = SettingsView::new();
         assert_eq!(
             view.focus_rows(true, false),
-            vec![1, 1, 0, 0, 1, 1, 1, 1, 1],
-            "开关 + 输入框 + 返回 + 4 条许可链接；没有输入时没有「保存」，没有 key 时没有「删除」"
+            vec![1, 1, 0, 0, 1, 1, 1, 1, 1, 1],
+            "开关 + 输入框 + 返回 + 导出 + 4 条许可链接；没有输入时没有「保存」，没有 key 时没有「删除」"
         );
         assert_eq!(
             view.focus_rows(false, false),
-            vec![1, 1, 0, 0, 0, 1, 1, 1, 1]
+            vec![1, 1, 0, 0, 0, 1, 1, 1, 1, 1]
         );
     }
 
     #[test]
     fn focus_rows_follow_the_input_and_the_saved_key() {
         let mut view = SettingsView::new();
-        assert_eq!(view.focus_rows(true, true), vec![1, 1, 1, 0, 1, 1, 1, 1, 1]);
+        assert_eq!(
+            view.focus_rows(true, true),
+            vec![1, 1, 1, 0, 1, 1, 1, 1, 1, 1]
+        );
         view.tmdb_key_set = true;
-        assert_eq!(view.focus_rows(true, true), vec![1, 1, 1, 1, 1, 1, 1, 1, 1]);
+        assert_eq!(
+            view.focus_rows(true, true),
+            vec![1, 1, 1, 1, 1, 1, 1, 1, 1, 1]
+        );
     }
 
-    /// 许可链接也是焦点槽（`5` 起，顺序与 `credits` 一致）：`↓` 能一条条走到最后。
+    /// 导出按钮 + 许可链接各占一个槽（导出在「返回」之后、链接之前）：`↓` 一路走到底。
     #[test]
-    fn credit_links_take_focus_slots_after_the_back_button() {
+    fn export_and_credit_links_take_focus_slots_after_the_back_button() {
         let view = SettingsView::new();
         assert_eq!(
             view.credits_slot(),
-            5,
-            "槽号由 Rust 算：开关 + 3 个 key 槽 + 返回"
+            6,
+            "槽号由 Rust 算：开关 + 3 个 key 槽 + 返回 + 导出"
         );
-        assert_eq!(view.credit_slot(0), 5);
-        assert_eq!(view.credit_slot(3), 8);
+        assert_eq!(view.export_slot(), 5, "导出紧跟返回");
+        assert!(view.slot_present(view.export_slot(), false, false));
+        assert_eq!(view.credit_slot(0), 6);
+        assert_eq!(view.credit_slot(3), 9);
         assert!(view.slot_present(view.credit_slot(3), true, false));
         assert!(
             !view.slot_present(view.credit_slot(4), true, false),
             "没有第 5 条链接"
         );
 
-        // 从「返回」一路 `↓`：依次经过每一条许可链接，最后停在那里。
-        let mut focus = SLOT_BACK;
+        // 从「返回」一路 `↓`：先导出按钮，再依次经过每一条许可链接，最后停在那里。
+        let mut focus = view.move_focus(SLOT_BACK, 1, true, false);
+        assert_eq!(focus, view.export_slot(), "返回之后是导出按钮");
         for index in 0..view.credits.len() {
             focus = view.move_focus(focus, 1, true, false);
             assert_eq!(focus, view.credit_slot(index), "第 {index} 条许可链接");
@@ -310,6 +339,10 @@ mod tests {
         );
         assert_eq!(
             view.move_focus(view.credit_slot(0), -1, true, false),
+            view.export_slot()
+        );
+        assert_eq!(
+            view.move_focus(view.export_slot(), -1, true, false),
             SLOT_BACK
         );
     }
@@ -341,8 +374,8 @@ mod tests {
         );
         assert_eq!(
             view.move_focus(SLOT_KEY_INPUT, 1, false, false),
-            view.credit_slot(0),
-            "「保存」/「删除」/「返回」都不存在：直接落到第一条许可链接"
+            view.export_slot(),
+            "「保存」/「删除」/「返回」都不存在：先落到导出按钮"
         );
         assert_eq!(
             view.move_focus(SLOT_SCRAPE_TOGGLE, -1, false, false),
@@ -390,6 +423,7 @@ mod tests {
         assert!(view.key_error.is_none());
         assert!(view.key_status.is_empty());
         assert!(view.tmdb_notice.is_empty());
+        assert!(view.crash_export.is_none(), "还没点过导出：不显示任何结果");
         assert_eq!(
             view.credits.len(),
             4,
@@ -409,12 +443,13 @@ mod tests {
         view.tmdb_key_set = true;
         assert!(!view.key_area_present());
         assert_eq!(view.back_slot(), 1, "key 区没有槽：返回紧跟开关");
-        assert_eq!(view.credits_slot(), 2);
-        assert_eq!(view.credit_slot(3), 5);
+        assert_eq!(view.export_slot(), 2, "内置 key 时导出紧跟返回");
+        assert_eq!(view.credits_slot(), 3);
+        assert_eq!(view.credit_slot(3), 6);
 
-        // 开关 → 返回 → 4 条许可链接；没有输入框 / 保存 / 删除的槽。
-        assert_eq!(view.focus_rows(true, true), vec![1, 1, 1, 1, 1, 1]);
-        // 槽 `1` 是「返回」，不是 Key 输入框；`2` / `3` 是许可链接，不是保存 / 删除。
+        // 开关 → 返回 → 导出 → 4 条许可链接；没有输入框 / 保存 / 删除的槽。
+        assert_eq!(view.focus_rows(true, true), vec![1, 1, 1, 1, 1, 1, 1]);
+        // 槽 `1` 是「返回」，不是 Key 输入框；`2` 是导出，不是「保存」。
         assert!(view.slot_present(SLOT_KEY_INPUT, true, true), "槽 1 = 返回");
         assert!(
             !view.slot_present(SLOT_KEY_INPUT, false, true),
@@ -422,22 +457,22 @@ mod tests {
         );
         assert_eq!(
             view.credit_slot(0),
-            SLOT_KEY_SAVE,
-            "内置 key 时槽 2 就是第一条许可链接"
+            SLOT_KEY_DELETE,
+            "内置 key 时槽 3 就是第一条许可链接"
         );
-        assert_eq!(view.credit_slot(1), SLOT_KEY_DELETE);
+        assert_eq!(view.credit_slot(1), SLOT_BACK, "槽 4 是第二条链接");
 
         // `↓` 从开关一路走到最后一条链接，中途不落在任何 key 槽上。
         let mut focus = SLOT_SCRAPE_TOGGLE;
         let mut visited = vec![focus];
-        for _ in 0..view.credits.len() + 2 {
+        for _ in 0..view.credits.len() + 3 {
             focus = view.move_focus(focus, 1, true, true);
             visited.push(focus);
         }
         assert_eq!(
             visited,
-            vec![0, 1, 2, 3, 4, 5, 5],
-            "开关 → 返回 → 第 0..3 条许可链接，最后一条再 `↓` 不动"
+            vec![0, 1, 2, 3, 4, 5, 6, 6],
+            "开关 → 返回 → 导出 → 第 0..3 条许可链接，最后一条再 `↓` 不动"
         );
     }
 
