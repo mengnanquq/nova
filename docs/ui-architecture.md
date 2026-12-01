@@ -376,7 +376,7 @@ export struct Target {
 **没有 Primary 的卡片（`Poster` 的兜底）**：缓存里有条目没有 `Primary`（有 `Thumb` 或有
 父条目的 `Backdrop`）。**取哪一级是启动时静态选定的**：`ImageSpec::poster` 扫一遍条目现有的
 图，`Primary` → `Thumb` 端点 → `Backdrop`，三种都没有才返回 `None`（卡片上留首字母）。
-装载时这条链上唯一会变的降级是：选中的 `poster-thumb` **永久失败**（4xx / 解码错 / 空体）时，
+装载时这条链上唯一会变的降级是：选中的 `poster-thumb` **永久失败**（4xx / 解码错 / provider 拒绝 / 空体）时，
 同一个界面键改请求 `poster-backdrop`（条目或父条目有背景图时），两级都坏才留首字母；
 降过的键记在 `RequestState::levels` 里，之后的装载直接从那一级开始，不回头重试已经
 失败掉的上级。临时失败（5xx / 网络 / 超时）不降级：那是“这次没联网”，按同一个键的
@@ -398,7 +398,7 @@ export struct Target {
 **刮削海报失败也降级**：刮削海报用的是同一个界面键 `ImageKey::ScrapedPoster`，层级链写在
 `ImageSpec::with_server_poster_fallbacks` 里：`nova-scrape://`（第三方，`ImageOrigin::Remote`）
 → 服务端 `poster-thumb` → 服务端 `poster-backdrop`。第三方图**永久失败**（4xx / 解码错 /
-空体）时同一界面键改请求服务端 `Thumb`，还坏再换 `Backdrop`，三级都坏才留首字母；降过的键
+provider 拒绝 / 空体）时同一界面键改请求服务端 `Thumb`，还坏再换 `Backdrop`，三级都坏才留首字母；降过的键
 同样记在 `RequestState::levels`（`PosterSource::Scraped` / `Thumb` / `Backdrop`）里，之后的
 装载直接从那一级开始，**每一级只请求一次**。临时失败（5xx / 网络 / 超时）照旧不降级，走
 同一个键的 30s → 2min → 10min 退避。刮削行已经不在了（解除匹配 / 重新刮削中）时，同一个

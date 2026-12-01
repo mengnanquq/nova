@@ -29,7 +29,7 @@
 //! # 并发与失败
 //!
 //! - 同时最多 [`MAX_CONCURRENT_DOWNLOADS`] 张图在下载（`tokio::sync::Semaphore`）；
-//! - 每个 `ImageKey` 只发起一次；**永久**失败（404、解码错、空体）记进 `failed`
+//! - 每个 `ImageKey` 只发起一次；**永久**失败（404、解码错、provider 拒绝、空体）记进 `failed`
 //!   集合，之后不再重试，避免“坏图 → 重试 → 依然坏”的死循环，界面保留首字母占位；
 //!   海报兜底例外：刮削海报（`nova-scrape://`）永久失败先降到服务端 `Thumb`、
 //!   再降到 `Backdrop`，`poster-thumb` 永久失败降到 `poster-backdrop`（同一界面键，
@@ -63,7 +63,8 @@ use std::time::{Duration, Instant};
 
 use nova_core::{ItemId, MediaItem};
 use nova_images::{
-    DecodedImage, FetchError, FetchFuture, Fetcher, ImageCache, ImageError, ImageRequest, cache_key,
+    DecodedImage, FetchError, FetchFuture, Fetcher, ImageCache, ImageError, ImageRequest,
+    RejectKind, cache_key,
 };
 use nova_provider::{
     ImageKind as ProviderImageKind, ImageRequest as ProviderImageRequest, MediaProvider,
@@ -346,7 +347,7 @@ impl ImageSpec {
 
     /// 给刮削海报接上**服务端**兜底层级：`Thumb` → `Backdrop`。
     ///
-    /// 第三方图永久失败（404 / 解码错 / 空体）时不能停在首字母：同一界面键换请求
+    /// 第三方图永久失败（404 / 解码错 / provider 拒绝 / 空体）时不能停在首字母：同一界面键换请求
     /// 服务端 `Thumb`，还坏再换 `Backdrop`。降级后的请求是 `nova-image://` 合成
     /// 地址（[`ImageOrigin::Server`]），由 [`ProviderFetcher`] 带会话令牌发出——
     /// **不**复用刮削图片那个无令牌的独立客户端。
@@ -523,8 +524,12 @@ impl ProviderFetcher {
             return Err(FetchError::Unavailable);
         };
         let Some(parsed) = parse_synthetic_url(url) else {
+            // 这个请求根本没发出去：不能返回空体（那会被当成“服务端 2xx 空响应”）。
             tracing::warn!(endpoint, "无法解析图片请求，按失败处理");
-            return Ok(Vec::new());
+            return Err(FetchError::Rejected {
+                endpoint,
+                kind: RejectKind::Unsupported,
+            });
         };
         let mut request =
             ProviderImageRequest::new(ItemId::new(parsed.item_id), parsed.provider_kind);
@@ -536,39 +541,73 @@ impl ProviderFetcher {
         }
         match provider.image(request).await {
             Ok(bytes) => Ok(bytes),
-            Err(error) => match error {
-                // 本机没有令牌：请求根本没发出去，不是服务端 401。
-                ProviderError::NoToken => {
-                    tracing::debug!(endpoint, "本机没有令牌：跳过本次图片请求（不记为失败）");
-                    Err(FetchError::Unavailable)
-                }
-                ProviderError::Unauthorized => Err(FetchError::Http {
-                    status: 401,
-                    endpoint,
-                }),
-                // 403 是“没权限”，不是“令牌过期”：只保留真实状态码，不谎报成 401。
-                ProviderError::Forbidden => Err(FetchError::Http {
-                    status: 403,
-                    endpoint,
-                }),
-                ProviderError::NotFound => Err(FetchError::Http {
-                    status: 404,
-                    endpoint,
-                }),
-                ProviderError::Http { status } => Err(FetchError::Http { status, endpoint }),
-                // 网络 / 超时：本次跳过，下次视口（或会话恢复）再试。
-                // （以前这里走 `Ok(Vec::new())` → `EmptyBody` → 永久记进 `failed`，
-                // 断网一次之后整屏海报就再也不请求了。）
-                ProviderError::Network(_) => Err(FetchError::Transient { endpoint }),
-                other => {
-                    // provider 的 Decode / Server 等无法构造进 FetchError
-                    // （`FetchError::Transport` 需要 `reqwest::Error`，它不可构造）。
-                    // 记一条 warn 后返回空体，缓存层按 EmptyBody 处理，界面保留占位。
-                    tracing::warn!(endpoint, error = %other, "图片请求失败");
-                    Ok(Vec::new())
-                }
-            },
+            Err(error) => Err(fetch_error(error, &endpoint)),
         }
+    }
+}
+
+/// 把 provider 的失败映射成下载层错误。
+///
+/// - 401 / 403 / 404 / 5xx / 429 保留**真实状态码**（上层据此判断要不要重试）；
+/// - 没有令牌 / 网络 / 超时属于“本次跳过”，用 `Unavailable` / `Transient` 表达；
+/// - provider 的 `Decode` / `Server` / `Tls` 等不是 HTTP 状态码能表达的失败，归一为
+///   [`FetchError::Rejected`]（静态分类）。以前这些在 `other` 分支里返回空体，
+///   下游按 `ImageError::EmptyBody` 处理，与真实的“2xx 空响应”混为一谈。
+fn fetch_error(error: ProviderError, endpoint: &str) -> FetchError {
+    match error {
+        // 本机没有令牌：请求根本没发出去，不是服务端 401。
+        ProviderError::NoToken => {
+            tracing::debug!(endpoint, "本机没有令牌：跳过本次图片请求（不记为失败）");
+            FetchError::Unavailable
+        }
+        ProviderError::Unauthorized => FetchError::Http {
+            status: 401,
+            endpoint: endpoint.to_owned(),
+        },
+        // 403 是“没权限”，不是“令牌过期”：只保留真实状态码，不谎报成 401。
+        ProviderError::Forbidden => FetchError::Http {
+            status: 403,
+            endpoint: endpoint.to_owned(),
+        },
+        ProviderError::NotFound => FetchError::Http {
+            status: 404,
+            endpoint: endpoint.to_owned(),
+        },
+        ProviderError::Http { status } => FetchError::Http {
+            status,
+            endpoint: endpoint.to_owned(),
+        },
+        // 网络 / 超时：本次跳过，下次视口（或会话恢复）再试。
+        // （以前这里走 `Ok(Vec::new())` → `EmptyBody` → 永久记进 `failed`，
+        // 断网一次之后整屏海报就再也不请求了。）
+        ProviderError::Network(_) => FetchError::Transient {
+            endpoint: endpoint.to_owned(),
+        },
+        ProviderError::Decode(_) => rejected(endpoint, RejectKind::Decode, &error),
+        ProviderError::InvalidResponse(_) => {
+            rejected(endpoint, RejectKind::InvalidResponse, &error)
+        }
+        error @ ProviderError::Server { .. } => rejected(endpoint, RejectKind::Server, &error),
+        error @ ProviderError::Tls(_) => rejected(endpoint, RejectKind::Tls, &error),
+        error @ ProviderError::Credentials { .. } => {
+            rejected(endpoint, RejectKind::Credentials, &error)
+        }
+        error @ ProviderError::Unsupported(_) => {
+            rejected(endpoint, RejectKind::Unsupported, &error)
+        }
+        // `ProviderError` 是 `#[non_exhaustive]`：新增变体在这里先按“本层不支持”
+        // 的永久失败处理（不再静默当成空响应），需要不同语义（如可重试）时在
+        // 上面加显式分支。
+        other => rejected(endpoint, RejectKind::Unsupported, &other),
+    }
+}
+
+/// 构造 [`FetchError::Rejected`]，并把 provider 的原始消息记进日志（不进错误）。
+fn rejected(endpoint: &str, kind: RejectKind, error: &ProviderError) -> FetchError {
+    tracing::warn!(endpoint, kind = kind.as_str(), error = %error, "图片请求无法完成（不重试）");
+    FetchError::Rejected {
+        endpoint: endpoint.to_owned(),
+        kind,
     }
 }
 
@@ -1065,7 +1104,7 @@ impl ImageService {
                     self.state().note_retry(&spec.key, Instant::now());
                     return None;
                 }
-                // 这一级永久失败（4xx / 解码错 / 空体）：兜底图源还有下一级就换一级
+                // 这一级永久失败（4xx / 解码错 / provider 拒绝 / 空体）：兜底图源还有下一级就换一级
                 // 再试，不要把整张卡片判死。
                 Err(error) => {
                     let next = current.fallback().cloned();
@@ -1433,6 +1472,9 @@ fn is_retryable(error: &ImageError) -> bool {
         ImageError::Fetch(FetchError::Unavailable | FetchError::Transient { .. }) => true,
         ImageError::Fetch(FetchError::Transport { .. }) => true,
         ImageError::Fetch(FetchError::Http { status, .. }) => *status >= 500 || *status == 429,
+        // 下载器明确拒绝（响应无法解析 / 凭证故障 / TLS 校验失败）：重试同一个请求
+        // 不会变好，按永久失败处理——有下一级图源就换源。
+        ImageError::Fetch(FetchError::Rejected { .. }) => false,
         _ => false,
     }
 }
@@ -1596,8 +1638,12 @@ impl RemoteImageFetcher {
     async fn download(&self, url: &str) -> Result<Vec<u8>, FetchError> {
         let endpoint = nova_images::endpoint_of(url);
         let Some(parsed) = parse_scrape_url(url) else {
-            tracing::warn!(endpoint, "无法解析刮削图片请求，按空响应处理");
-            return Ok(Vec::new());
+            // 请求没发出去：不能返回空体（那会被当成“第三方 2xx 空响应”）。
+            tracing::warn!(endpoint, "无法解析刮削图片请求，按失败处理");
+            return Err(FetchError::Rejected {
+                endpoint,
+                kind: RejectKind::Unsupported,
+            });
         };
         let real_endpoint = nova_images::endpoint_of(&parsed.url);
         let Some(client) = &self.client else {
@@ -1753,12 +1799,24 @@ mod tests {
         }
     }
 
+    /// 永远返回空字节的下载器：模拟“服务端 2xx，但响应体是空的”。
+    struct EmptyFetcher;
+
+    impl Fetcher for EmptyFetcher {
+        fn fetch<'a>(&'a self, _url: &'a str) -> FetchFuture<'a> {
+            Box::pin(async move { Ok(Vec::new()) })
+        }
+    }
+
     /// 按合成 URL 的末段（`poster-thumb` / `poster-backdrop` …）决定成败的下载器。
     ///
     /// 记录每一次请求的段，用来断言“每一级只请求一次”。
     struct SegmentFetcher {
         failing: Vec<&'static str>,
         status: u16,
+        /// 非 `None` 时失败段返回 [`FetchError::Rejected`]（provider 拒绝的静态分类），
+        /// 而不是 HTTP 状态码。
+        reject: Option<RejectKind>,
         calls: Mutex<Vec<String>>,
         /// 每次请求的完整合成 URL（断言“刮削图 / 服务端图走的是哪条客户端路径”用）。
         urls: Mutex<Vec<String>>,
@@ -1774,8 +1832,17 @@ mod tests {
             Self {
                 failing: failing.to_vec(),
                 status,
+                reject: None,
                 calls: Mutex::new(Vec::new()),
                 urls: Mutex::new(Vec::new()),
+            }
+        }
+
+        /// 失败段返回 [`FetchError::Rejected`]（provider 的 Decode / Server 等）。
+        fn rejecting(failing: &[&'static str], kind: RejectKind) -> Self {
+            Self {
+                reject: Some(kind),
+                ..Self::new(failing)
             }
         }
 
@@ -1801,6 +1868,12 @@ mod tests {
                 lock(&self.calls).push(segment.clone());
                 lock(&self.urls).push(url.to_owned());
                 if self.failing.contains(&segment.as_str()) {
+                    if let Some(kind) = self.reject {
+                        return Err(FetchError::Rejected {
+                            endpoint: nova_images::endpoint_of(url),
+                            kind,
+                        });
+                    }
                     return Err(FetchError::Http {
                         status: self.status,
                         endpoint: nova_images::endpoint_of(url),
@@ -2823,6 +2896,327 @@ mod tests {
                 other => panic!("应当是一次 403：{other:?}"),
             }
             server.verify().await;
+        });
+    }
+
+    /// 只实现 `image()` 的假 provider：其余方法测试用不到。
+    struct DecodeFailingProvider;
+
+    #[async_trait::async_trait]
+    impl MediaProvider for DecodeFailingProvider {
+        fn kind(&self) -> nova_core::ServerKind {
+            nova_core::ServerKind::Jellyfin
+        }
+
+        fn base_url(&self) -> &str {
+            "http://127.0.0.1:1"
+        }
+
+        fn server_info(&self) -> nova_core::ServerInfo {
+            unreachable!("测试只关心图片下载")
+        }
+
+        async fn public_info_as_server_info(&self) -> Result<nova_core::ServerInfo, ProviderError> {
+            unreachable!("测试只关心图片下载")
+        }
+
+        async fn public_info(&self) -> Result<nova_provider::PublicServerInfo, ProviderError> {
+            unreachable!("测试只关心图片下载")
+        }
+
+        async fn authenticate(
+            &self,
+            _user: &str,
+            _password: &nova_secrets::SecretString,
+        ) -> Result<nova_core::ServerInfo, ProviderError> {
+            unreachable!("测试只关心图片下载")
+        }
+
+        async fn libraries(&self) -> Result<Vec<nova_provider::Library>, ProviderError> {
+            unreachable!("测试只关心图片下载")
+        }
+
+        async fn items(
+            &self,
+            _query: nova_provider::ItemQuery,
+        ) -> Result<nova_provider::Page<MediaItem>, ProviderError> {
+            unreachable!("测试只关心图片下载")
+        }
+
+        async fn item(&self, _id: &ItemId) -> Result<MediaItem, ProviderError> {
+            unreachable!("测试只关心图片下载")
+        }
+
+        async fn children(&self, _id: &ItemId) -> Result<Vec<MediaItem>, ProviderError> {
+            unreachable!("测试只关心图片下载")
+        }
+
+        async fn sources(
+            &self,
+            _id: &ItemId,
+        ) -> Result<Vec<nova_core::MediaSource>, ProviderError> {
+            unreachable!("测试只关心图片下载")
+        }
+
+        async fn stream_target(
+            &self,
+            _item: &ItemId,
+            _source: &nova_core::SourceId,
+        ) -> Result<nova_provider::StreamTarget, ProviderError> {
+            unreachable!("测试只关心图片下载")
+        }
+
+        async fn report_started(
+            &self,
+            _progress: &nova_core::PlaybackProgress,
+        ) -> Result<(), ProviderError> {
+            unreachable!("测试只关心图片下载")
+        }
+
+        async fn report_stopped(
+            &self,
+            _progress: &nova_core::PlaybackProgress,
+        ) -> Result<(), ProviderError> {
+            unreachable!("测试只关心图片下载")
+        }
+
+        async fn report_progress(
+            &self,
+            _progress: &nova_core::PlaybackProgress,
+        ) -> Result<(), ProviderError> {
+            unreachable!("测试只关心图片下载")
+        }
+
+        async fn image(&self, _request: ProviderImageRequest) -> Result<Vec<u8>, ProviderError> {
+            Err(ProviderError::Decode("SECRET-BODY".to_owned()))
+        }
+
+        async fn logout(&self) -> Result<(), ProviderError> {
+            unreachable!("测试只关心图片下载")
+        }
+    }
+
+    /// `ProviderFetcher` 必须真的把 provider 的 `Decode` 交给上层：
+    /// 修复前它的 `other` 分支返回 `Ok(Vec::new())`，于是下载层拿到的是“空体”，
+    /// 与真实的 2xx 空响应无法区分。
+    #[test]
+    fn a_provider_decode_failure_reaches_the_fetcher_as_a_rejection() {
+        runtime().block_on(async {
+            let provider: Arc<dyn MediaProvider> = Arc::new(DecodeFailingProvider);
+            let fetcher = ProviderFetcher::new(Some(provider));
+            let spec = ImageSpec::new("abc", ImageKind::Poster, POSTER_WIDTH, Some("t".to_owned()))
+                .expect("请求");
+
+            match fetcher.fetch(&spec.url).await {
+                Err(FetchError::Rejected { endpoint, kind }) => {
+                    assert_eq!(kind, RejectKind::Decode, "分类要保留");
+                    assert!(
+                        !endpoint.contains('?') && !endpoint.contains("SECRET"),
+                        "只带脱敏地址：{endpoint}"
+                    );
+                }
+                other => panic!("provider 拒绝不能变成空体：{other:?}"),
+            }
+        });
+    }
+
+    /// provider 的 `Decode` / `Server` / `Tls` 等不是 HTTP 状态码能表达的失败。
+    ///
+    /// 以前它们（以及“解析不了合成 URL”）在 `other` 分支返回 `Ok(Vec::new())`，
+    /// 缓存层于是报 `ImageError::EmptyBody`——与“服务端回了 2xx 但体为空”混成
+    /// 同一类。这里的断言就是回归线：这些失败必须是 `Rejected` + 对应的静态分类，
+    /// 且错误信息不带服务端文本。
+    #[test]
+    fn provider_rejections_are_not_reported_as_empty_bodies() {
+        let endpoint = "http://host/Items/m1/Images/Primary";
+        let cases = [
+            (
+                ProviderError::Decode("SECRET-BODY".to_owned()),
+                RejectKind::Decode,
+            ),
+            (
+                ProviderError::InvalidResponse("缺关键字段"),
+                RejectKind::InvalidResponse,
+            ),
+            (
+                ProviderError::server_message("SECRET-BODY 权限不足"),
+                RejectKind::Server,
+            ),
+            (
+                ProviderError::Tls("证书不受信任（自签名或证书链不完整）"),
+                RejectKind::Tls,
+            ),
+            (
+                ProviderError::Credentials {
+                    message: "SECRET-BODY 钥匙环未解锁".to_owned(),
+                },
+                RejectKind::Credentials,
+            ),
+            (
+                ProviderError::Unsupported("服务器地址必须是 http 或 https"),
+                RejectKind::Unsupported,
+            ),
+        ];
+
+        for (error, want) in cases {
+            let rendered = error.to_string();
+            let mapped = fetch_error(error, endpoint);
+            match &mapped {
+                FetchError::Rejected {
+                    endpoint: got,
+                    kind,
+                } => {
+                    assert_eq!(*kind, want, "分类要保留：{rendered}");
+                    assert_eq!(got, endpoint, "只带脱敏地址");
+                }
+                other => panic!("provider 拒绝不能变成空体 / 其它错误（{want}）：{other:?}"),
+            }
+            let message = mapped.to_string();
+            assert!(
+                !message.contains("SECRET-BODY"),
+                "错误信息不能带服务端文本：{message}"
+            );
+            assert!(!message.contains("?"), "错误信息不能带查询串：{message}");
+        }
+    }
+
+    /// 401 / 403 / 404 / 5xx / 429 / 网络 / 没有令牌的语义在重构后保持不变：
+    /// 状态码原样保留、临时失败才可重试、provider 拒绝是永久失败。
+    #[test]
+    fn provider_failures_keep_their_status_and_retry_semantics() {
+        let endpoint = "http://host/Items/m1/Images/Primary";
+        let status = |status: u16| -> FetchError {
+            match fetch_error(ProviderError::from_status(status), endpoint) {
+                FetchError::Http { status: got, .. } => {
+                    assert_eq!(got, status, "状态码要原样保留");
+                    FetchError::Http {
+                        status: got,
+                        endpoint: endpoint.to_owned(),
+                    }
+                }
+                other => panic!("HTTP {status} 应当保留状态码：{other:?}"),
+            }
+        };
+
+        assert!(matches!(
+            fetch_error(ProviderError::NoToken, endpoint),
+            FetchError::Unavailable
+        ));
+        for code in [400, 401, 403, 404, 429, 500, 503] {
+            let mapped = status(code);
+            let retryable = is_retryable(&ImageError::Fetch(mapped));
+            assert_eq!(
+                retryable,
+                code >= 500 || code == 429,
+                "{code} 的可重试判定要保持原样"
+            );
+        }
+        assert!(!is_retryable(&ImageError::Fetch(fetch_error(
+            ProviderError::Unauthorized,
+            endpoint
+        ))));
+        assert!(!is_retryable(&ImageError::Fetch(fetch_error(
+            ProviderError::Forbidden,
+            endpoint
+        ))));
+        assert!(matches!(
+            fetch_error(ProviderError::Network("timeout".to_owned()), endpoint),
+            FetchError::Transient { .. }
+        ));
+        assert!(is_retryable(&ImageError::Fetch(fetch_error(
+            ProviderError::Network("timeout".to_owned()),
+            endpoint
+        ))));
+        // 永久失败（不重试、换下一级图源），与 4xx 同一条退化路径。
+        for error in [
+            ProviderError::Decode("bad".to_owned()),
+            ProviderError::InvalidResponse("缺字段"),
+            ProviderError::server_message("坏了"),
+            ProviderError::Tls("证书"),
+            ProviderError::Credentials {
+                message: "钥匙环".to_owned(),
+            },
+            ProviderError::Unsupported("地址"),
+        ] {
+            assert!(!is_retryable(&ImageError::Fetch(fetch_error(
+                error, endpoint
+            ))));
+        }
+    }
+
+    /// 真正的 2xx 空响应仍走 `EmptyBody`，provider 拒绝走 `Rejected`：
+    /// 两者在缓存层的错误上必须能分开（以前都走 `EmptyBody`）。
+    #[test]
+    fn a_rejected_fetch_is_not_an_empty_body() {
+        runtime().block_on(async {
+            let dir = tempfile::tempdir().expect("临时目录");
+            let db = Arc::new(Database::open_in_memory().expect("内存库"));
+            let cache = ImageCache::new(
+                dir.path().join("images"),
+                Arc::clone(&db),
+                IMAGE_CACHE_BUDGET,
+            )
+            .expect("缓存目录");
+            let request = ImageRequest::new("nova-image://image/item/m1/poster?w=300&tag=t");
+
+            let rejecting = SegmentFetcher::rejecting(&["poster"], RejectKind::Decode);
+            let error = cache
+                .get_or_fetch(&request, &rejecting)
+                .await
+                .expect_err("provider 拒绝应当是错误");
+            match error {
+                ImageError::Fetch(FetchError::Rejected {
+                    endpoint,
+                    kind: RejectKind::Decode,
+                }) => {
+                    assert_eq!(endpoint, "nova-image://image/item/m1/poster", "去掉查询串");
+                }
+                other => panic!("provider 拒绝不能报成空体：{other:?}"),
+            }
+
+            // 对照：真实的 2xx 空响应还是 `EmptyBody`。
+            let error = cache
+                .get_or_fetch(
+                    &ImageRequest::new("nova-image://image/item/m2/poster?w=300"),
+                    &EmptyFetcher,
+                )
+                .await
+                .expect_err("空响应应当是错误");
+            assert!(
+                matches!(error, ImageError::EmptyBody { .. }),
+                "2xx 空响应仍走 EmptyBody：{error:?}"
+            );
+        });
+    }
+
+    /// provider 拒绝仍然按“永久失败 → 换下一级图源”处理：不重试同一个键，
+    /// 但也不能把整张卡判死（与 4xx / 空体同一条退化路径）。
+    #[test]
+    fn a_rejected_fallback_thumb_still_falls_back_to_the_backdrop() {
+        runtime().block_on(async {
+            let dir = tempfile::tempdir().expect("临时目录");
+            let fetcher = Arc::new(SegmentFetcher::rejecting(
+                &["poster-thumb"],
+                RejectKind::Server,
+            ));
+            let service = service_with(dir.path(), fetcher.clone());
+            let mut item = item_with_images(
+                None,
+                Some("http://host/Items/parent/Images/Backdrop?tag=btag"),
+            );
+            item.images.thumb = Some("http://host/Items/item-1/Images/Thumb?tag=ttag".to_owned());
+            let spec = ImageSpec::from_key(&ImageKey::poster("item-1"), &item).expect("兜底海报");
+
+            let loaded = service
+                .load(&spec)
+                .await
+                .expect("provider 拒绝 Thumb 后应当降到 Backdrop");
+            assert_eq!(loaded.0, ImageKey::poster("item-1"));
+            assert_eq!(
+                fetcher.calls(),
+                vec!["poster-thumb".to_owned(), "poster-backdrop".to_owned()],
+                "先试 Thumb（被拒），再降 Backdrop，每级只请求一次"
+            );
         });
     }
 

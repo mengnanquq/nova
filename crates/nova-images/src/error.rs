@@ -114,6 +114,66 @@ pub enum FetchError {
         /// 脱敏地址（`scheme://host/path`）。
         endpoint: String,
     },
+
+    /// 下载器明确没能完成这次请求，而原因不是 HTTP 状态码能表达的
+    /// （响应无法解析、凭证存储故障、TLS 校验失败……）。
+    ///
+    /// **不能**用“返回空 `Vec`”冒充这一类失败：空体属于
+    /// [`ImageError::EmptyBody`]，含义是“服务端回了 2xx，但响应体是空的”，
+    /// 与“请求根本没成功”是两件事。两者都按永久失败处理（不重试、换下一级
+    /// 图源），但日志、诊断与回归测试必须分得清是哪一种。
+    ///
+    /// 载荷只有脱敏地址与静态分类：服务端文本、原始地址、令牌都不进错误。
+    #[error("图片请求无法完成（{endpoint}）：{kind}")]
+    Rejected {
+        /// 脱敏地址（`scheme://host/path`）。
+        endpoint: String,
+        /// 静态分类，见 [`RejectKind`]。
+        kind: RejectKind,
+    },
+}
+
+/// [`FetchError::Rejected`] 的分类。
+///
+/// 只有静态标签，不承载服务端文本或地址：具体原因留在构造方的日志里
+/// （那里知道完整的 `ProviderError`）。所有分类都按**永久失败**处理——重试
+/// 同一个请求不会变样；真正的临时失败用 [`FetchError::Transient`] /
+/// [`FetchError::Unavailable`] 表达。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RejectKind {
+    /// 响应无法解析成预期结构（多半是服务端版本不兼容）。
+    Decode,
+    /// 响应结构不合规：缺关键字段、类型对不上等。
+    InvalidResponse,
+    /// 服务端自己给出的错误原因。
+    Server,
+    /// TLS 证书校验失败（自签名、证书链不完整、主机名不匹配等）。
+    Tls,
+    /// 本机凭证存储故障（钥匙串未解锁、后端不可用）。
+    Credentials,
+    /// 下载器不支持该请求（地址不合规、方案的实现缺失等）。
+    Unsupported,
+}
+
+impl RejectKind {
+    /// 静态标签，用于日志与错误信息（不含服务端文本与地址）。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Decode => "响应无法解析",
+            Self::InvalidResponse => "响应结构不合规",
+            Self::Server => "服务端报错",
+            Self::Tls => "TLS 证书校验失败",
+            Self::Credentials => "本机凭证存储故障",
+            Self::Unsupported => "下载器不支持该请求",
+        }
+    }
+}
+
+impl std::fmt::Display for RejectKind {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.as_str())
+    }
 }
 
 /// 图片缓存的统一错误类型。

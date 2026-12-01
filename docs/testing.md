@@ -241,6 +241,15 @@ CI 的 `tmdb-live` job 只在 master 的 push 上运行，从 GitHub environment
 `scrape_urls_never_reach_the_provider_fetcher`（两个方向都钉：`nova-scrape://` 不走
 `ProviderFetcher`，所以不可能带服务器令牌；刮削海报降级后的服务端图反过来必须走它）。
 
+**下载错误的分类**（provider 拒绝 vs 真实 2xx 空响应；以前两者都是 `EmptyBody`）：
+
+| 用例 | 钉住什么 |
+|---|---|
+| `nova-app` `images::tests::a_provider_decode_failure_reaches_the_fetcher_as_a_rejection` | `ProviderFetcher` 真的把 provider 的 `Decode` 交给上层：`Err(FetchError::Rejected { kind: Decode })`，不是 `Ok(Vec::new())`（修复前这里返回空体，回归线就靠它） |
+| `nova-app` `images::tests::provider_rejections_are_not_reported_as_empty_bodies` | `Decode` / `InvalidResponse` / `Server` / `Tls` / `Credentials` / `Unsupported` 各自映射到对应的 `RejectKind`，只带脱敏地址，错误文本不带服务端文本与查询串 |
+| `nova-app` `images::tests::provider_failures_keep_their_status_and_retry_semantics` | 401 / 403 / 404 / 5xx / 429 保留真实状态码；`Unavailable` / `Transient` 可重试；`Rejected` 永久失败；`NoToken` 仍走“本次跳过” |
+| `nova-app` `images::tests::a_rejected_fetch_is_not_an_empty_body` | 缓存层能分开：`Rejected{Decode}` → `ImageError::Fetch(FetchError::Rejected)`，真空响应 → `ImageError::EmptyBody` |
+
 **没有 `Primary` 时的海报兜底**（起始层级静态选定；`Thumb` 永久失败才降到 `Backdrop`，最后是首字母）：
 
 | 用例 | 钉住什么 |
@@ -254,6 +263,7 @@ CI 的 `tmdb-live` job 只在 master 的 push 上运行，从 GitHub environment
 | `nova-app` `images::tests::a_broken_thumb_and_backdrop_leave_only_the_initials` | `Thumb` 与 `Backdrop` 都 404 → 每级只请求一次，最后留首字母 |
 | `nova-app` `images::tests::a_526_is_requested_once_per_backoff_window` | 可重试失败（5xx）按键退避：窗口内反复进视口只发一次，窗口过后再发一次 |
 | `nova-app` `images::tests::a_refreshed_primary_replaces_the_fallback_poster` | 已显示兜底图的条目刷新后有了 `Primary` → 再进视口时改请求 `Primary` |
+| `nova-app` `images::tests::a_rejected_fallback_thumb_still_falls_back_to_the_backdrop` | provider 拒绝（`FetchError::Rejected`）也是永久失败：`poster-thumb` 被拒后改请求 `poster-backdrop`，每级只试一次 |
 
 **刮削海报的服务端兜底层级**（`ScrapedPoster` 键：第三方 → 服务端 `Thumb` → `Backdrop` → 首字母）：
 

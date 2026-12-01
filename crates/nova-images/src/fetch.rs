@@ -41,8 +41,11 @@ pub type FetchFuture<'a> = Pin<Box<dyn Future<Output = Result<Vec<u8>, FetchErro
 /// 约定：
 ///
 /// - 成功返回**原始响应体**（已经是 PNG/JPEG/WebP 的字节），不做解码；
-/// - 返回空 `Vec` 表示"拿到了 2xx 但体为空"，缓存层会报
+/// - 返回空 `Vec` **只**表示"拿到了 2xx 但体为空"，缓存层会报
 ///   [`ImageError::EmptyBody`](crate::ImageError::EmptyBody)；
+///   其它失败一律返回错误——HTTP 状态码表达不了的失败（响应无法解析、
+///   凭证存储故障、TLS 校验失败）用 [`FetchError::Rejected`]，
+///   **不要**用"返回空 `Vec`"冒充它们；
 /// - 错误里不要放完整 URL，用 [`endpoint_of`](crate::endpoint_of) 同等口径脱敏。
 pub trait Fetcher: Send + Sync {
     /// 下载 `url` 指向的图片字节。

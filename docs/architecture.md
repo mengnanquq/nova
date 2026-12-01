@@ -219,6 +219,12 @@ TLS：`reqwest` 使用 `rustls-tls-native-roots`，默认校验证书与主机�
   请求会被丢掉，不占下载名额。离屏时整份空集；会话恢复重排预取时详情页也只交
   「海报 / 背景图 + 当前可见窗口的剧照」，不拿整季去顶 `MAX_PREFETCH`。
 - `FetchError::Unavailable` / `FetchError::Transient` **不**进入失败名单（不把短暂/不可用记成永久失败）。
+- 下载失败分三类，**不要互相冒充**：HTTP 状态码（`FetchError::Http`，401 / 403 / 404 原样保留）、
+  网络/超时/5xx（`Transient`，本次跳过并退避）、以及“请求根本没成功但状态码表达不了”的
+  provider 拒绝（`FetchError::Rejected`，带静态 `RejectKind`：`Decode` / `InvalidResponse` /
+  `Server` / `Tls` / `Credentials` / `Unsupported`）。只有**真的拿到 2xx 且响应体为空**才是
+  `ImageError::EmptyBody`；`Rejected` 与 `EmptyBody` 同属永久失败（不重试、有下一级图源就换源），
+  但日志、诊断与回归测试能分开（以前 provider 拒绝返回空体，与真空响应混成一类）。
 
 ## 元数据补全（nova-scrape）
 

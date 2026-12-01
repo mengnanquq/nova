@@ -50,5 +50,5 @@ mod fetch;
 
 pub use cache::{ImageCache, ImageRequest, cache_key};
 pub use decode::DecodedImage;
-pub use error::{FetchError, ImageError, endpoint_of};
+pub use error::{FetchError, ImageError, RejectKind, endpoint_of};
 pub use fetch::{DEFAULT_TIMEOUT, FetchFuture, Fetcher, HttpFetcher, MAX_IMAGE_BYTES};
