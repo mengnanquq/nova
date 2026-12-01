@@ -897,7 +897,8 @@ stderr 那条（panic hook 链式调用旧 hook）与本地报告是两条独立
 - `player.menu.audio.*` / `player.menu.subtitle.*`（按**前缀**匹配）：菜单行点下去会
   `close_menus()`，选中某条轨道还会写偏好（`remember_language` / `remember_subtitle_off`）
   并上报一次 `TrackChange`，三件都撤不回来；而且菜单一关，清单里后面那些菜单行的坐标
-  就落到画面上，扫出一堆假 dead。
+  就落到画面上，扫出一堆假 dead。同一前缀里的 `player.menu.subtitle.external`
+  （「加载外挂字幕…」）还会弹**系统文件对话框**并等一个没人点的回执，同样不点。
 - `settings.scrape.toggle`：设置页的刮削开关会写用户偏好（`prefs.scrape_enabled`），
   恢复器撤不回来，扫描不该替用户改设置；手动 `click` 与真机验收照常可用；
 - `settings.key.save` / `settings.key.delete`（精确 id）：写系统密钥环（`tmdb/api-key`），

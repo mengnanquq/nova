@@ -371,6 +371,8 @@ export component AppWindow inherits Window {
     callback player-mute-toggle();
     callback player-volume-set(float);
     callback player-subtitle-delay(float);
+    // 「加载外挂字幕…」：本地字幕文件选取（上层异步弹系统文件对话框，不阻塞界面）。
+    callback player-subtitle-file();
     // 控制层布局 / 窗口高度变化时重算字幕安全区（值从 `player-subtitle-inset` 读）。
     callback player-subtitle-reflow();
     // 控制层显隐变化时把字幕应该抬多高（px）报出去（mpv 的 sub-margin-y）。
@@ -434,6 +436,13 @@ export component AppWindow inherits Window {
                 }
                 if (!event.modifiers.control && (event.text == "s" || event.text == "S")) {
                     root.player-key(10);
+                    return accept;
+                }
+                // `U`：选本地字幕文件（字幕菜单里「加载外挂字幕…」的同一入口）。
+                // 遥控器发的也是文本键事件，所以这一下同时是键盘与遥控的入口。
+                if (!event.modifiers.control && (event.text == "u" || event.text == "U")) {
+                    // 14 号：13 号是已删除的 Ctrl+D（诊断行），编号不复用。
+                    root.player-key(14);
                     return accept;
                 }
                 if (!event.modifiers.control && (event.text == "f" || event.text == "F")) {
@@ -899,6 +908,10 @@ export component AppWindow inherits Window {
 
         subtitle-selected(index) => {
             root.player-subtitle-selected(index);
+        }
+
+        subtitle-file-requested => {
+            root.player-subtitle-file();
         }
 
         retry => {

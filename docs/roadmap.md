@@ -191,9 +191,13 @@
   按钮行（mpv `sub-pos`，对 ASS 与纯文本都生效；用 `\pos` 写死位置的事件不受影响，
   见 `docs/ui-architecture.md`「音轨 / 字幕菜单」）。图形字幕（PGS）由引擎渲染，
   菜单标注"引擎渲染，样式不可改"（合成色块夹具的像素验证见 `docs/testing/track-acceptance.md`）
-- [ ] 外挂字幕**未打通**：引擎侧支持本地路径与 `http://` 下载（`nova-playback-mpv/src/subtitles.rs`），
-  但界面里「加载外挂字幕…」已下架（仓库没有文件选择对话框依赖），服务端 `External`
-  字幕轨也没有转成 `SubtitleSelection::External`；`https://` 外挂地址还要求上层先下载好再传本地路径。
+- [ ] 外挂字幕**只通了一半**：界面入口已恢复——字幕菜单「加载外挂字幕…」/`U` 走系统
+  XDG FileChooser portal 挑**本地**文件（`nova-app/src/player/subtitle_file.rs`，
+  只接受本地绝对路径，见 `docs/ui-architecture.md`「外挂字幕（本地文件）」）；引擎侧
+  支持本地路径与 `http://` 下载（`nova-playback-mpv/src/subtitles.rs`）。**仍未做**的是
+  服务端 `External` 字幕轨：没有任何代码把 `MediaStream.url`（`DeliveryUrl`）转成
+  `SubtitleSelection::External`；接之前必须先解决同源问题——引擎的下载分支会把播放请求的
+  header（含服务器令牌）写进对字幕地址的请求。`https://` 外挂地址也还要求上层先下载好再传本地路径。
 - [x] **续播闭环**：同一素材第二次起播从服务端位置继续（40s 退出 → 再播 3s → 服务端记 42.9s）。
   做法：起播前用 400ms 上限向服务端刷新条目与资源（失败/超时退回缓存；本地没有播放源时
   上限放宽到 10s，等服务器的明确答复，见 `docs/ui-architecture.md`），因为续播点只有服务端的是准的——
@@ -309,8 +313,9 @@ Jellyfin `UserDataManager.UpdatePlayState` 有三道闸门，任何一条不满�
    音画同步仍**没有实测记录**，不能算测过。
 5. **硬解降级提示**：断言与 watchdog 已有，但用户可见的提示在画面移除后不存在
    （Gate 1.5-D），需要决定是恢复一处提示还是接受只在日志/调试通道可见。
-6. **外挂字幕入口**：引擎能力在，界面入口与服务端外挂轨接线缺失（阶段 4 未勾项），
-   要补就得引入文件选择依赖或做"服务端字幕轨预下载"。
+6. **外挂字幕**：本地文件入口已做（XDG FileChooser portal）；**服务端外挂轨接线仍缺**
+   （阶段 4 未勾项）。补它要先决定同源策略：引擎的 `http://` 下载分支会把播放请求的
+   header（含服务器令牌）发给 `DeliveryUrl` 的 host，跨 host 就等于把令牌交给服务端随手指的地址。
 7. **AppImage 兼容范围**：老基线已实测（`debian:bullseye` 出包、包内上限 `GLIBC_2.30`、
    干净容器 `--version` 通过；但卡在 libmpv 0.32 < 0.37 下限与 Debian 11 EOL，2.28 实测
    不可达——见阶段 5 阻塞项与 `docs/packaging.md`「已知限制」1），等所有者在 A/B/C/D 里
@@ -326,7 +331,6 @@ Jellyfin `UserDataManager.UpdatePlayState` 有三道闸门，任何一条不满�
    [`docs/release-checklist.md`](release-checklist.md)，剩下按它归档源码与许可证、留证并
    由所有者签署（现状仍只有取源码指引，见 `docs/packaging.md`「第三方库与源码获取」）。
 3. **需确认的冲突**：硬解降级提示要不要恢复用户可见（ADR-0001 vs Netflix 1:1 移除诊断块）；
-   外挂字幕入口要不要恢复（需引入文件选择依赖，或做服务端字幕轨预下载）。
+   服务端外挂字幕仍需安全接线，且不得将媒体服务器凭据转发给第三方。
 4. **待真机/环境**：物理显示器下的 1080p60 丢帧与实际输入手感、真实 WAN 断流恢复（私有本地 HTTP 端到端已验）、真实音频输出/直通/音画同步。PGS 位图渲染已用自造色块 `.sup` 在 headless 真机路径验过（不是真实片源，见 `docs/testing/track-acceptance.md`）；合成 HDR10 解码与 SDR 输出已测，不代表 HDR 上屏。
-5. **补测试**：空 `kinds` 时默认 `IncludeItemTypes` 过滤（阶段 2 遗留债第 2 条）。
-6. **未批准不开工**：签名与 zsync、Windows/macOS、Flatpak。
+5. **未批准不开工**：签名与 zsync、Windows/macOS、Flatpak。

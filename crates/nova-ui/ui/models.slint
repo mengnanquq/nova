@@ -203,6 +203,8 @@ export struct PlayerData {
     rate-text: string,
     // 字幕延迟文案（例如 "+0.5s"），字幕菜单里显示当前值。
     subtitle-delay-text: string,
+    // 字幕菜单底部的短提示（选文件失败的原因），空串 = 不显示。不含路径。
+    subtitle-notice: string,
     audio-tracks: [TrackData],
     subtitle-tracks: [TrackData],
     // 当前没有选中字幕（字幕菜单里"关闭"打勾）

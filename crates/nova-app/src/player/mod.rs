@@ -29,9 +29,11 @@ pub(crate) mod gl;
 pub(crate) mod metrics;
 mod open;
 mod sink;
+mod subtitle_file;
 mod view;
 
 use std::cell::RefCell;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -188,6 +190,13 @@ pub(crate) enum Message {
         generation: u64,
         /// `OpenRequest` 或失败原因。
         request: Result<Box<OpenRequest>, OpenFailure>,
+    },
+    /// 「加载外挂字幕…」的文件选择回执（取消 / 失败 / 选中的本地路径）。
+    SubtitleFilePicked {
+        /// 发起选择时的代数（见 [`Player::subtitle_pick_seq`]）：过期回执整条丢掉。
+        generation: u64,
+        /// 选择的结局。
+        outcome: subtitle_file::PickOutcome,
     },
 }
 
@@ -688,6 +697,13 @@ impl Host {
     }
 
     fn select_subtitle(&mut self, runtime: &Handle, selection: SubtitleSelection) {
+        #[cfg(test)]
+        self.trace_push(match &selection {
+            SubtitleSelection::Off => "subtitle:off".to_owned(),
+            SubtitleSelection::Track(index) => format!("subtitle:track:{index}"),
+            // 只记"外挂"，不记路径（测试断言路径走 `Player::selected_subtitle`）。
+            SubtitleSelection::External { .. } => "subtitle:external".to_owned(),
+        });
         if let Some(engine) = self.engine.as_mut()
             && let Err(error) = runtime.block_on(engine.select_subtitle(selection))
         {
@@ -948,6 +964,25 @@ pub(crate) struct Player {
     subtitle_margin: i64,
     /// 当前字幕延迟（秒，可为负）：菜单显示用，同时下发给 mpv `sub-delay`。
     subtitle_delay: f64,
+    /// 在飞的「选外挂字幕文件」请求（`None` = 没有）。
+    subtitle_pick: Option<SubtitlePick>,
+    /// 文件选择请求的代数：每次发起 +1，晚到的旧回执靠它丢弃。
+    subtitle_pick_seq: u64,
+    /// 字幕菜单里的短提示（文件选择失败的原因）。**不落库、不进日志、不含路径**。
+    subtitle_notice: Option<String>,
+}
+
+/// 在飞的「选外挂字幕文件」请求。
+///
+/// 两个快照缺一不可：`generation` 挡住被新一次选择取代的旧回执，`session_seq`
+/// 挡住「对话框开着的时候换了片 / 退出播放页」之后才到的回执——后者如果放进来，
+/// 就会把上一部的字幕路径加到新会话上，还顺手改轨道选择。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SubtitlePick {
+    /// 请求代数（[`Player::subtitle_pick_seq`] 的快照）。
+    generation: u64,
+    /// 发起时的会话代号（[`Player::session_seq`]）。
+    session_seq: u64,
 }
 
 /// 当前播放目标。
@@ -1141,6 +1176,9 @@ impl Player {
             rate: 1.0,
             subtitle_margin: 0,
             subtitle_delay: 0.0,
+            subtitle_pick: None,
+            subtitle_pick_seq: 0,
+            subtitle_notice: None,
         }
     }
 
@@ -1254,6 +1292,10 @@ impl Player {
         self.tracks = TrackSet::default();
         self.dirty = true;
         self.subtitle_margin = 0;
+        // 文件选择属于**上一会话**：在飞请求与它的提示一并撤掉（晚到的回执由
+        // `on_subtitle_file_picked` 按会话代号丢掉）。
+        self.subtitle_pick = None;
+        self.subtitle_notice = None;
 
         // 倍速 / 字幕延迟是 mpv 的引擎级属性：上一部片子调过的值如果不复位，
         // 新片子会直接沿用（体检 R3-3 的“会话级状态全部复位”）。
@@ -1917,6 +1959,121 @@ impl Player {
             let language = stream.language.clone();
             self.remember_language(false, &language);
         }
+        self.report(ProgressTrigger::TrackChange);
+        self.dirty = true;
+    }
+
+    /// 「加载外挂字幕…」：在后台弹系统文件选择对话框（XDG FileChooser portal）。
+    ///
+    /// 返回 `false` = 现在没有活的播放会话（还没起播 / 已经退出）：这时**不弹**
+    /// 对话框——选了也用不上，弹出来只是打扰。
+    ///
+    /// 不阻塞：`tokio::spawn` 之后立刻返回，回执走 [`Message::SubtitleFilePicked`]。
+    pub(crate) fn pick_subtitle_file(&mut self) -> bool {
+        if self.request.is_none() {
+            return false;
+        }
+        self.subtitle_pick_seq = self.subtitle_pick_seq.wrapping_add(1);
+        let generation = self.subtitle_pick_seq;
+        self.subtitle_pick = Some(SubtitlePick {
+            generation,
+            session_seq: self.session_seq,
+        });
+        // 新一次尝试：上一轮的失败提示先撤掉（取消也该把它清干净）。
+        self.subtitle_notice = None;
+        self.dirty = true;
+        self.spawn_subtitle_picker(generation);
+        true
+    }
+
+    /// 起一个后台任务弹对话框；回执用 [`Post`] 送回主线程。
+    fn spawn_subtitle_picker(&mut self, generation: u64) {
+        // 单测里**不弹真对话框**：会把无头用例挂住，也会在开发机上突然弹窗。
+        // 回执由用例显式喂给 [`Player::on_subtitle_file_picked`]。
+        //
+        // 用 `cfg!(test)` 而不是 `#[cfg(test)]` 分裂整个函数体：后者会让
+        // `Message::SubtitleFilePicked` 在测试构建里"从未构造"，`-D warnings` 直接红。
+        if cfg!(test) {
+            return;
+        }
+        let Some(post) = self.post.clone() else {
+            return;
+        };
+        let token = subtitle_file::request_token(generation);
+        self.runtime.spawn(async move {
+            let outcome = subtitle_file::choose_subtitle_file(&token).await;
+            post(Message::SubtitleFilePicked {
+                generation,
+                outcome,
+            });
+        });
+    }
+
+    /// 文件选择的回执（在主线程处理）。
+    ///
+    /// 三道门：没有在飞请求 / 被新一次选择取代 / 会话已经换掉。任何一道不过都**整条丢掉**
+    /// （不动轨道、不动提示），否则对话框开着时换片，上一部的字幕就会落到新会话上。
+    pub(crate) fn on_subtitle_file_picked(
+        &mut self,
+        generation: u64,
+        outcome: subtitle_file::PickOutcome,
+    ) {
+        let Some(pick) = self.subtitle_pick else {
+            tracing::debug!(%generation, "丢弃没有在飞请求的外挂字幕回执");
+            return;
+        };
+        if pick.generation != generation {
+            tracing::debug!(%generation, "丢弃被新一次选择取代的外挂字幕回执");
+            return;
+        }
+        self.subtitle_pick = None;
+        if pick.session_seq != self.session_seq || self.request.is_none() {
+            tracing::debug!(%generation, "丢弃上一会话的外挂字幕回执");
+            return;
+        }
+        match outcome {
+            // 取消：不动轨道、不写偏好、不弹提示。
+            subtitle_file::PickOutcome::Cancelled => {}
+            subtitle_file::PickOutcome::Failed(text) => {
+                self.subtitle_notice = Some(text.to_owned());
+                self.dirty = true;
+            }
+            subtitle_file::PickOutcome::Picked(path) => self.select_subtitle_external(path),
+        }
+    }
+
+    /// 外挂字幕：把本地文件作为字幕选择交给引擎（不重启播放）。
+    ///
+    /// 不写偏好、不落库：外挂文件是**本次会话**的选择，路径只活在
+    /// [`Player::selected_subtitle`]（会话级）里，不进日志。
+    ///
+    /// **只接本地绝对路径**：用户挑的是一个文件，不是地址。带 scheme 的地址会落到引擎
+    /// 的下载分支（`nova-playback-mpv/src/subtitles.rs` 的 `http://` 那个），而那条分支会把
+    /// 播放请求的 header——**含服务器令牌**——写进对那个地址的请求里。服务器给的外挂字幕轨
+    /// （`MediaStream { is_external, url: DeliveryUrl }`）是另一条没接线的路径，见
+    /// `docs/ui-architecture.md`「外挂字幕（本地文件）」的「范围」。
+    fn select_subtitle_external(&mut self, path: PathBuf) {
+        let Some(path) = path.to_str().map(str::to_owned) else {
+            // 非 UTF-8 路径交给引擎也只能失败（引擎接口是 `String`）：
+            // 与其“选中了但其实没加载”，不如直接告诉用户文件不可用。
+            self.subtitle_notice = Some(subtitle_file::MISSING_FILE.to_owned());
+            self.dirty = true;
+            return;
+        };
+        if !std::path::Path::new(&path).is_absolute() {
+            // 防御：`file://` / `http://` / 相对路径都不该走到这里（门户校验已经拦了）。
+            // 走到这条分支说明上游有 bug——宁可给一句"文件不可用"，也不把地址交给引擎。
+            tracing::warn!(target: "nova_app", "外挂字幕：拒绝非本地绝对路径");
+            self.subtitle_notice = Some(subtitle_file::MISSING_FILE.to_owned());
+            self.dirty = true;
+            return;
+        }
+        tracing::info!(target: "nova_app", "外挂字幕：加载本地字幕文件");
+        let selection = SubtitleSelection::External { path };
+        self.selector.select_subtitle(selection.clone());
+        self.selected_subtitle = selection.clone();
+        let runtime = self.runtime.clone();
+        self.host.borrow_mut().select_subtitle(&runtime, selection);
         self.report(ProgressTrigger::TrackChange);
         self.dirty = true;
     }
@@ -2787,6 +2944,7 @@ impl Player {
 
         view.audio_tracks = view::audio_tracks(&self.tracks, self.selected_audio);
         view.subtitle_tracks = view::subtitle_tracks(&self.tracks, &self.selected_subtitle);
+        view.subtitle_notice = self.subtitle_notice.clone();
 
         let diagnostics = self.host.borrow().diagnostics().unwrap_or_default();
         view.hwdec_notice = diagnostics.hwdec_notice();
@@ -3014,6 +3172,175 @@ mod tests {
             0,
             "新会话必须从 0 开始数帧"
         );
+    }
+
+    /// 「加载外挂字幕…」的接线：回执带来**本地路径** → 字幕选择变成 `External` 并真的
+    /// 下发给引擎；取消 / 失败 / 上一会话 / 没有在飞请求的回执一律不动轨道。
+    ///
+    /// 这几条是"别伪造选中"的底线：只有引擎真的收到 `External` 才会在
+    /// `TracksChanged` 里多出一条外挂字幕轨，界面再按引擎报的轨道打勾。
+    #[test]
+    fn subtitle_file_receipts_only_apply_to_the_session_that_asked() {
+        let (_dir, _local, mut player, _runtime, _posted) = resume_fixture(true);
+        // 模拟"正在播"：`request` 只在引擎请求真正下发后才有值（`on_open_ready`），
+        // 这里直接摆成那个状态，用例就不依赖取直链的网络路径。
+        player.request = Some(OpenRequest::new("http://127.0.0.1:1/stream"));
+        player.session_seq = 3;
+        let subtitle_path = std::env::temp_dir().join("nova-subtitle-picker-test.srt");
+        let other_path = std::env::temp_dir().join("nova-subtitle-picker-other.ass");
+
+        // 1) 没有在飞请求的回执：整条丢掉（不许凭空改轨道）。
+        player
+            .on_subtitle_file_picked(1, subtitle_file::PickOutcome::Picked(subtitle_path.clone()));
+        assert_eq!(
+            player.selected_subtitle,
+            SubtitleSelection::Off,
+            "没有发起过选择，回执不能改任何东西"
+        );
+        assert!(
+            !subtitle_trace(&player)
+                .iter()
+                .any(|entry| entry == "subtitle:external"),
+            "引擎不该收到外挂字幕命令"
+        );
+
+        // 2) 选了本地文件：选择 = External(路径)，并真的交给引擎。
+        assert!(player.pick_subtitle_file(), "有会话时应该发起选择");
+        let generation = player.subtitle_pick.expect("应有在飞请求").generation;
+        player.on_subtitle_file_picked(
+            generation,
+            subtitle_file::PickOutcome::Picked(subtitle_path.clone()),
+        );
+        let expected = SubtitleSelection::External {
+            path: subtitle_path.display().to_string(),
+        };
+        assert_eq!(
+            player.selected_subtitle, expected,
+            "选中项就是用户挑的那个本地文件"
+        );
+        assert!(
+            subtitle_trace(&player)
+                .iter()
+                .any(|entry| entry == "subtitle:external"),
+            "必须真的下发给引擎（sub-add）：{:?}",
+            subtitle_trace(&player)
+        );
+        assert!(player.subtitle_pick.is_none(), "回执用掉后不能再挂着");
+        assert!(player.subtitle_notice.is_none(), "成功不该有提示");
+
+        // 3) 取消：无副作用（轨道、提示、在飞请求都不变）。
+        assert!(player.pick_subtitle_file());
+        let generation = player.subtitle_pick.expect("应有在飞请求").generation;
+        player.on_subtitle_file_picked(generation, subtitle_file::PickOutcome::Cancelled);
+        assert_eq!(player.selected_subtitle, expected, "取消不改轨道");
+        assert!(player.subtitle_notice.is_none(), "取消不弹提示");
+        assert!(player.subtitle_pick.is_none());
+
+        // 4) 失败：只给短提示（不含路径），轨道不动。
+        assert!(player.pick_subtitle_file());
+        let generation = player.subtitle_pick.expect("应有在飞请求").generation;
+        player.on_subtitle_file_picked(
+            generation,
+            subtitle_file::PickOutcome::Failed(subtitle_file::NO_PORTAL),
+        );
+        assert_eq!(player.selected_subtitle, expected, "失败不改轨道");
+        assert_eq!(
+            player.subtitle_notice.as_deref(),
+            Some(subtitle_file::NO_PORTAL),
+            "失败要有可读提示（否则就是点了没反应）"
+        );
+
+        // 5) 对话框开着的时候换了会话（`begin` 会 +1 会话代号并清掉在飞请求）：
+        //    上一会话的回执照样要丢。
+        assert!(player.pick_subtitle_file());
+        let stale = player.subtitle_pick.expect("应有在飞请求").generation;
+        player.session_seq += 1;
+        player.subtitle_pick = None;
+        player.on_subtitle_file_picked(
+            stale,
+            subtitle_file::PickOutcome::Picked(other_path.clone()),
+        );
+        assert_eq!(
+            player.selected_subtitle, expected,
+            "上一会话的回执不能污染新会话"
+        );
+
+        // 6) 被新一次选择取代的旧回执：也丢（只认最新一次）。
+        assert!(player.pick_subtitle_file());
+        let older = player.subtitle_pick.expect("应有在飞请求").generation;
+        assert!(player.pick_subtitle_file());
+        let newest = player.subtitle_pick.expect("应有在飞请求").generation;
+        player.on_subtitle_file_picked(
+            older,
+            subtitle_file::PickOutcome::Picked(other_path.clone()),
+        );
+        assert_eq!(player.selected_subtitle, expected, "旧回执丢掉");
+        player.on_subtitle_file_picked(
+            newest,
+            subtitle_file::PickOutcome::Picked(other_path.clone()),
+        );
+        assert_eq!(
+            player.selected_subtitle,
+            SubtitleSelection::External {
+                path: other_path.display().to_string()
+            },
+            "最新一次回执才生效"
+        );
+
+        // 7) 没有会话（还没起播 / 已经退出）时不弹对话框。
+        player.request = None;
+        assert!(!player.pick_subtitle_file(), "没有会话不该弹文件对话框");
+        assert!(player.subtitle_pick.is_none());
+    }
+
+    /// 外挂字幕只接**本地绝对路径**：地址（`http://` / `file://`）一律拒绝，绝不交给引擎。
+    ///
+    /// 理由：引擎的 `SubtitleCache::resolve` 对带 scheme 的地址会走下载分支，而那条分支
+    /// 会把播放请求的 header（含服务器令牌）写进对**那个地址**的请求里。用户挑的是本地
+    /// 文件，这条路没有理由、也没有权限把令牌发到任意主机上。
+    #[test]
+    fn external_subtitles_only_take_local_absolute_paths() {
+        let (_dir, _local, mut player, _runtime, _posted) = resume_fixture(true);
+        player.request = Some(OpenRequest::new("http://127.0.0.1:1/stream"));
+
+        for address in [
+            PathBuf::from("http://evil.example/字幕.srt"),
+            PathBuf::from("https://evil.example/字幕.srt"),
+            PathBuf::from("file:///tmp/字幕.srt"),
+            PathBuf::from("relative/字幕.srt"),
+        ] {
+            player.subtitle_notice = None;
+            let before = subtitle_trace(&player).len();
+            player.select_subtitle_external(address.clone());
+            assert_eq!(
+                player.selected_subtitle,
+                SubtitleSelection::Off,
+                "{address:?} 不该被选中"
+            );
+            assert_eq!(
+                player.subtitle_notice.as_deref(),
+                Some(subtitle_file::MISSING_FILE),
+                "{address:?} 要给「文件不可用」，不能静默"
+            );
+            assert_eq!(
+                subtitle_trace(&player).len(),
+                before,
+                "{address:?} 绝不能下发引擎（那条路会把令牌发给这个地址）"
+            );
+        }
+    }
+
+    /// `Host` 测试 trace 里的字幕相关条目。
+    fn subtitle_trace(player: &Player) -> Vec<String> {
+        let trace = Arc::clone(&player.host.borrow().trace);
+        let trace = trace
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        trace
+            .iter()
+            .filter(|entry| entry.starts_with("subtitle:"))
+            .cloned()
+            .collect()
     }
 
     /// 切服务器之后起播：进度上报必须重新绑到新服务器（复审 🔴2）。
@@ -3502,8 +3829,10 @@ mod tests {
                 };
                 if !queue.is_empty() {
                     let message = queue.remove(0);
-                    let Message::OpenReady { request, .. } = message;
-                    return request;
+                    return match message {
+                        Message::OpenReady { request, .. } => request,
+                        _ => unreachable!("begin() 只会投递 OpenReady"),
+                    };
                 }
             }
             assert!(
@@ -3746,8 +4075,12 @@ mod tests {
                 };
                 if !queue.is_empty() {
                     let message = queue.remove(0);
-                    let Message::OpenReady { request, .. } = message;
-                    break request.expect_err("没有令牌时取直链必须失败");
+                    break match message {
+                        Message::OpenReady { request, .. } => {
+                            request.expect_err("没有令牌时取直链必须失败")
+                        }
+                        _ => unreachable!("begin() 只会投递 OpenReady"),
+                    };
                 }
             }
             assert!(

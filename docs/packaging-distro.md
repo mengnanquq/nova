@@ -108,6 +108,9 @@ depends=(glibc gcc-libs mpv>=0.37 dbus fontconfig libxkbcommon wayland)
 
 - 前 5 项对应二进制的 `NEEDED`（`libmpv.so.2` / `libfontconfig.so.1` / `libdbus-1.so.3`
   / `libgcc_s.so.1` / `libc.so.6`）；
+- **外挂字幕的文件对话框**要 `xdg-desktop-portal` 加一个后端（`xdg-desktop-portal-gtk` /
+  `-kde` 等）：它走会话总线，不是链接期依赖，所以**不进 `depends` / `Requires`**
+  （缺了只是「加载外挂字幕…」给一句提示，界面本身照常可用）。打包说明里提一句即可；
 - `libxkbcommon`、`wayland` 是 **dlopen 的运行时依赖**（winit / wayland-rs 不进 `NEEDED`），
   所以 `namcap` 会报 “Dependency included, but may not be needed”——这是按 ELF `NEEDED`
   判断的，**刻意保留**；其余 `namcap` 输出只有 `W:`（description 含包名、`ld-linux`

@@ -65,6 +65,10 @@ nova-app ─┬─> nova-ui
 `nova-provider` 不依赖 `nova-storage`：provider 只负责把服务端数据变成 `nova-core` 类型，
 落库由调用方决定。这样 provider 的集成测试不需要数据库，storage 的测试不需要网络。
 
+`nova-app` 另外直接依赖 `zbus 5`，只为 XDG FileChooser portal（本地外挂字幕的选取，
+见 `docs/ui-architecture.md` 的「外挂字幕」）：它与 `nova-ui` 的 winit 后端用的是同一个
+zbus 版本与 feature（`async-io`），**不新增下载**、也没有新的 unsafe。
+
 `nova-scrape` 只依赖 `nova-core`：它不知道数据库、界面与 `nova-app` 的存在，也不读密钥环
 （TMDB key 由调用方传入）。决定「用哪个 key」在 `nova-app`：发布包在编译期通过
 `NOVA_TMDB_KEY` 内置（`build.rs` 校验形状，`src/tmdb_key.rs` 的 `option_env!` 读取），

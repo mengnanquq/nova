@@ -116,6 +116,11 @@ pub struct PlayerView {
     pub audio_tracks: Vec<TrackItem>,
     /// 字幕列表（"关闭"不在此列，界面上单独一条）。
     pub subtitle_tracks: Vec<TrackItem>,
+    /// 字幕菜单底部的短提示（例如「无法打开文件选择对话框」）。
+    ///
+    /// 只在字幕菜单展开时看得见（菜单收起时那一行自然不渲染）；文案由上层给，
+    /// **不含文件路径**。选文件失败时给出原因，避免“点了没反应”。
+    pub subtitle_notice: Option<String>,
     /// 音轨菜单是否展开。
     pub audio_menu_open: bool,
     /// 字幕菜单是否展开。

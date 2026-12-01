@@ -36,6 +36,8 @@ export component PlayerShellPage inherits Rectangle {
     callback mute-toggle();
     callback volume-set(float);
     callback subtitle-delay(float);
+    // 「加载外挂字幕…」：本地文件选择（上层异步弹系统文件对话框）。
+    callback subtitle-file-requested();
     // 字幕安全区（逻辑像素）：控制块顶边到窗口底边 + theme 安全间距。
     // 控制层真实布局 / 窗口高度变化时推一次，Rust 侧再换算成 `sub-pos` 百分比。
     callback subtitle-inset-changed();
@@ -194,6 +196,10 @@ export component PlayerShellPage inherits Rectangle {
 
         subtitle-delay(seconds) => {
             root.subtitle-delay(seconds);
+        }
+
+        subtitle-file-requested => {
+            root.subtitle-file-requested();
         }
     }
 }

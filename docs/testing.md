@@ -524,6 +524,59 @@ cargo test -p nova-app --lib library_overview_timing -- --ignored --nocapture
 ASS `\pos` 字幕不受 `sub-pos` 影响、启动时无焦点指示，这两条是**已知限制 /
 设计行为**，没有代码改动：判定依据写在 `docs/ui-architecture.md` 的「控制层」与「首页焦点模型」。
 
+## 外挂字幕的文件选择（XDG portal）
+
+「加载外挂字幕…」/`U` 走系统文件对话框（`org.freedesktop.portal.FileChooser`，`zbus`）。
+
+测试分两层：
+
+1. **纯函数**（URI→路径、后缀白名单、回执代号、请求路径、过滤器签名、错误归类）；
+2. **真 D-Bus 往返，但在一条私有总线上**：用例自己起一个
+   `dbus-daemon --session --nofork`（独立 socket，`Drop` 时杀掉），再挂一个只实现
+   `FileChooser.OpenFile` 的**桩门户**。它不连用户自己的会话总线——那条路上可能真有一个
+   门户，会弹出一个没人点的真对话框。`dbus-daemon` 不在的机器上这些用例打印一行原因后跳过。
+
+生产路径在测试构建里由 `Player::pick_subtitle_file` 的 `cfg!(test)` 短路，**界面测试
+不会弹窗**；D-Bus 层由 `pick_with(connection, token, timeout)` 直接跑。
+
+| 用例 | 钉住什么 |
+|---|---|
+| `nova-app` `player::subtitle_file::tests::file_uris_become_local_paths` | `file:///a/b.srt` → `/a/b.srt`；`file://localhost/...` 视为本机；`file://other-host/...` 拒绝 |
+| `…remote_and_relative_locations_are_rejected` | `http(s)://`、`ftp://`、裸相对路径一律 `None`——**绝不把 URL 交给网络** |
+| `…only_common_subtitle_extensions_are_accepted` | 白名单（`srt/ass/ssa/vtt/sub/smi/sami/ttml/dfxp/sup`），大小写不敏感，`.mp4` / 无后缀拒绝 |
+| `…response_codes_map_to_outcomes` | 门户回执代号 0 → `Picked`、1 → `Cancelled`、2 及其它 → `Failed` |
+| `…unusable_results_are_reported_without_leaking_paths` | 没有 URI / 远端 URI / 非字幕 / 文件不存在四种失败，**文案里不出现路径**（不记敏感信息） |
+| `…request_path_follows_the_portal_naming_rule` | 请求对象路径 = `…/request/<唯一名去掉冒号、点换下划线>/<令牌>`（`:1.42` + `nova_subtitle_7` → `…/request/1_42/nova_subtitle_7`） |
+| `…options_filters_use_the_portal_signature` | 过滤器签名是 `a(sa(us))`：每个通配符是 `(0u32, glob)` 结构而不是字符串（写错门户会回 `InvalidArgs`） |
+| `player::tests::subtitle_file_receipts_only_apply_to_the_session_that_asked` | 接线：本地路径 → `SubtitleSelection::External` 并真的下发引擎；取消无副作用；失败只给短提示；`session_seq` 变了 / 被新一次选择取代 / 没有在飞请求的回执整条丢弃；没有会话时不弹 |
+| `player::view::tests::external_subtitle_marks_the_engine_external_track` | 引擎报上来的外挂轨（`is_external`）在 `External` 选择下打勾并标「外挂文件」；选内嵌轨 / 关闭时外挂轨不打勾 |
+| `…portal_success_survives_a_response_that_arrives_before_the_handle` | 私有总线 + 桩门户：回执在 `OpenFile` 返回**之前**就到了（先订阅再调用）+ 按发送者过滤 → `Picked(那个文件)`，早到信号不丢 |
+| `…portal_cancel_arriving_after_the_handle_is_cancelled` | 正常时序（先 handle、回执晚一步）→ `Cancelled` |
+| `…portal_silence_times_out` | 没人发回执 → 在给定超时（用例给 300ms）后返回 `Failed`，不挂住 |
+| `…portal_errors_come_back_as_static_text` | 门户 `OpenFile` 报错（错误文本里带路径）→ 结局是**静态**文案 |
+| `…forged_responses_from_other_senders_are_ignored` | 另一个连接往同一请求路径发伪造 `Response(0, {uris:[真字幕]})`、门户随后发"取消" → 必须是 `Cancelled`。去掉 `sender` 过滤这条立刻变红（等于让任意本机进程替用户选文件） |
+| `…error_classes_are_static_tags` | `zbus::Error` 的 `Display` 可能带路径（`IOError` / 门户自由文本 / `Connection` 的 socket 地址）：归类只能是固定短标签，日志里没有动态文本 |
+| `player::tests::external_subtitles_only_take_local_absolute_paths` | 带 scheme 的地址（`http(s)://` / `file://`）与相对路径**不下发引擎**、给「字幕文件不存在或无法读取」——那条路会把服务器令牌写进对那个地址的请求 |
+| `nova-ui` `tests/player.rs::subtitle_file_row_and_u_key_request_a_local_subtitle_file` | 点 `player.menu.subtitle.external` 与按 `U` 走**同一条**回调；菜单保持打开、不伪造提示 |
+| `…subtitle_notice_reaches_the_ui_and_grows_the_menu_by_one_row` | 失败文案到达界面，菜单整块向上长一行（提示行必须算进菜单高度；漏掉就会被砍在面板外面） |
+| `nova-ui` `tests/interaction_targets.rs` | `player.menu.subtitle.external` 在 `ActionRow` 的覆盖率清单里（真的注册成可点目标） |
+
+真机（需要桌面会话 + `xdg-desktop-portal` 与 `-gtk`/`-kde` 后端之一），手动：
+
+```bash
+cargo run -p nova-app            # 连真实服务器，播任意条目
+# 1. 按 S（或点控制条的字幕按钮）→ 点「加载外挂字幕…」，或直接按 U
+# 2. 系统文件对话框出现；选一个 .srt/.ass → 菜单多一条「外挂文件」并打勾，画面出现字幕
+# 3. 再点一次、在对话框里取消 → 轨道与提示都不变（无副作用）
+# 4. 选一个 .mp4 / 不存在的文件 → 菜单末尾多一行「选中的文件不是字幕文件」/「字幕文件不存在或无法读取」
+# 5. 在没有 portal 的机器（或停掉 xdg-desktop-portal）→ 同一行给「无法打开文件选择对话框」
+```
+
+第 4、5 步的文案由纯逻辑用例钉住，第 1、2、3 步的**协议时序**由私有总线 + 桩门户的
+用例钉住，但**真实门户（`xdg-desktop-portal` + GTK/KDE 后端）一次都没跑过**：
+本仓库的 CI 与开发容器里没有桌面会话，这一段仍然是"未验证"，只有真机能确认
+（装了 portal 的机器上执行上面 5 步）。私有总线上的桩门户**不能**替代真门户的验证。
+
 ## 交互目标与"死按钮"测试
 
 这两组测试对应一个真实事故：媒体库的「排序：最近添加 ▼」**点了没反应**——回调注册了，

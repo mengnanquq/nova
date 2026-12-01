@@ -51,6 +51,10 @@ png = "0.18"
 
 tokio = { workspace = true }
 url = { workspace = true }
+# XDG FileChooser portal（本地字幕文件选取，`player::subtitle_file`）。
+# 与 slint 的 winit 后端用同一个 zbus（已在 `Cargo.lock` 里、feature 也一致：
+# `async-io`），不新增下载与编译。
+zbus = { version = "5", default-features = false, features = ["async-io"] }
 # 第三方（刮削）图片用独立客户端：只有 UA，绝不带服务器令牌。
 reqwest = { workspace = true }
 thiserror = { workspace = true }

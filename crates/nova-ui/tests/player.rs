@@ -450,6 +450,86 @@ fn audio_track_selection_pushes_engine_command_and_closes_menu() {
     assert_eq!(subtitles.borrow().as_slice(), &[None], "-1 表示关闭字幕");
 }
 
+/// 让「可交互目标」重新登记两轮再读清单（同 `interaction_targets::settle`：
+/// 第一轮刷新已存在的元素，第二轮才收进刚创建的条件子树）。
+fn settle_targets(app: &App) {
+    for _ in 0..2 {
+        app.refresh_targets();
+        i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(40));
+    }
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(80));
+}
+
+/// 字幕菜单里的「加载外挂字幕…」：鼠标点那一行与键盘 `U` 走**同一条**回调。
+///
+/// 界面只上报意图：点完 / 按完菜单不关、没有任何伪造的“已选中”，
+/// 真实文件选择在 `nova-app`（异步弹门户），回执到了才走轨道刷新。
+#[test]
+fn subtitle_file_row_and_u_key_request_a_local_subtitle_file() {
+    let app = player_app();
+    app.ui().show().expect("显示窗口");
+    app.set_player(&common::player_subtitle_menu());
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(300));
+    settle_targets(&app);
+
+    let calls = Rc::new(RefCell::new(0usize));
+    let counter = calls.clone();
+    app.on_player_subtitle_file(move || *counter.borrow_mut() += 1);
+
+    // 鼠标：字幕菜单里的那一行（`player.menu.subtitle.external`）。
+    let target = app
+        .click_target("player.menu.subtitle.external")
+        .expect("「加载外挂字幕…」这一行必须可点");
+    assert!(target.label.contains("外挂字幕"), "{}", target.label);
+    assert_eq!(*calls.borrow(), 1, "点一行只发一次意图");
+    let data = app.ui().get_player();
+    assert!(data.subtitle_menu_open, "等回执期间菜单不能被关掉");
+    assert!(data.subtitle_notice.is_empty(), "还没有回执，不该有提示");
+
+    // 键盘 / 遥控：`U` 是同一个入口。
+    press_text(&app, "u");
+    assert_eq!(*calls.borrow(), 2, "U 与点那一行同一条回调");
+}
+
+/// 选文件失败的短提示：文案走数据到界面，并且**多占一行**菜单高度。
+///
+/// 高度算错时提示会画到菜单框外（或者把「−0.5s」那行挤出可见区），
+/// 所以这里对比同一菜单在“有提示 / 无提示”时顶行的 y：整块要上移一行。
+#[test]
+fn subtitle_notice_reaches_the_ui_and_grows_the_menu_by_one_row() {
+    let app = player_app();
+    app.ui().show().expect("显示窗口");
+
+    app.set_player(&common::player_subtitle_menu());
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(300));
+    settle_targets(&app);
+    let without = app
+        .target("player.menu.subtitle.off")
+        .expect("「关闭」行")
+        .y;
+
+    let mut noted = common::player_subtitle_menu();
+    noted.subtitle_notice = Some("无法打开文件选择对话框".to_owned());
+    app.set_player(&noted);
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(300));
+    settle_targets(&app);
+    assert_eq!(
+        app.ui().get_player().subtitle_notice.as_str(),
+        "无法打开文件选择对话框",
+        "提示文案必须到界面数据里"
+    );
+    let with = app
+        .target("player.menu.subtitle.off")
+        .expect("「关闭」行")
+        .y;
+
+    let shift = without - with;
+    assert!(
+        (40.0..=48.0).contains(&shift),
+        "带提示时菜单整块上移一行（实际 {shift}px）：提示行必须算进菜单高度"
+    );
+}
+
 #[test]
 fn error_and_hwdec_status_are_surfaced_in_the_data() {
     let app = player_app();

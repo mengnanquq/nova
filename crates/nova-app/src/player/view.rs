@@ -24,19 +24,42 @@ pub(crate) fn audio_tracks(tracks: &TrackSet, selected: Option<u32>) -> Vec<Trac
 
 /// 引擎枚举出的字幕列表（"关闭"由界面上单独一项表示，不在这里）。
 pub(crate) fn subtitle_tracks(tracks: &TrackSet, selected: &SubtitleSelection) -> Vec<TrackItem> {
-    let selected = selected.track_index();
+    let selected_index = selected.track_index();
+    let external_index = external_subtitle_index(tracks, selected);
     tracks
         .subtitles()
         .map(|stream| {
             let mut item = TrackItem::new(stream.index, subtitle_label(stream))
                 .with_detail(subtitle_detail(stream))
-                .with_selected(selected == Some(stream.index));
+                .with_selected(
+                    selected_index == Some(stream.index) || external_index == Some(stream.index),
+                );
             if is_bitmap_subtitle(stream) {
                 item = item.with_bitmap_subtitle();
             }
             item
         })
         .collect()
+}
+
+/// 外挂字幕当前落在哪条**引擎轨道**上。
+///
+/// 用户选的是 `External { path }`（没有 sid），引擎 `sub-add <path> select` 之后会在
+/// 轨道表里多出一条 `is_external` 的字幕轨。菜单上要把它标成当前项，否则加载成功后
+/// 仍然显示"关闭"打勾，与实际画面不符。
+///
+/// 取序号最大的那条：引擎加载前会先 `sub-remove` 掉已有的外挂轨（`worker.rs` 的
+/// `remove_external_subtitles`），所以同一时刻只有一条；不取"第一条"是为了万一
+/// 服务端也带外挂轨时选中**刚加载的**那一条（mpv 的 `sub-add` 追加在末尾）。
+fn external_subtitle_index(tracks: &TrackSet, selected: &SubtitleSelection) -> Option<u32> {
+    if !matches!(selected, SubtitleSelection::External { .. }) {
+        return None;
+    }
+    tracks
+        .subtitles()
+        .filter(|stream| stream.is_external)
+        .map(|stream| stream.index)
+        .max()
 }
 
 /// 诊断行：`直连 · hwdec=vaapi · 1920x1080`。
@@ -97,6 +120,9 @@ fn subtitle_label(stream: &MediaStream) -> String {
 
 fn subtitle_detail(stream: &MediaStream) -> String {
     let mut parts: Vec<String> = Vec::new();
+    if stream.is_external {
+        parts.push("外挂文件".to_owned());
+    }
     if stream.is_forced {
         parts.push("强制".to_owned());
     }
@@ -194,6 +220,41 @@ mod tests {
             "{:?}",
             items[1].detail
         );
+    }
+
+    /// 外挂字幕：选择是 `External { path }`（没有 sid），但引擎 `sub-add ... select`
+    /// 之后报上来的那条外挂字幕轨要标成当前项——否则加载成功后菜单还显示“关闭”打勾。
+    #[test]
+    fn external_subtitle_marks_the_engine_external_track() {
+        let embedded = subtitle(3, "subrip");
+        let mut external = subtitle(4, "ass");
+        external.is_external = true;
+        let set = TrackSet::new(vec![embedded, external]);
+
+        let selection = SubtitleSelection::External {
+            path: "/tmp/a.ass".to_owned(),
+        };
+        let items = subtitle_tracks(&set, &selection);
+        assert!(!items[0].selected, "内嵌轨不该被标成选中：{items:?}");
+        assert!(items[1].selected, "外挂轨才是当前项：{items:?}");
+        assert!(
+            items[1]
+                .detail
+                .as_deref()
+                .unwrap_or("")
+                .contains("外挂文件"),
+            "外挂轨要标出来源：{:?}",
+            items[1].detail
+        );
+
+        // 选内嵌轨时，外挂轨不再自动打勾。
+        let items = subtitle_tracks(&set, &SubtitleSelection::Track(3));
+        assert!(items[0].selected);
+        assert!(!items[1].selected);
+
+        // 关字幕：谁都不打勾（外挂选择只影响 External 那一种情形）。
+        let items = subtitle_tracks(&set, &SubtitleSelection::Off);
+        assert!(items.iter().all(|item| !item.selected));
     }
 
     #[test]

@@ -191,6 +191,8 @@ pub enum PlayerKey {
     AudioMenu,
     /// `S`：字幕菜单。
     SubtitleMenu,
+    /// `U`：选本地字幕文件（「加载外挂字幕…」）。
+    SubtitleFile,
     /// `F`：全屏开关。
     Fullscreen,
     /// `Esc` / `Backspace`：先提交进度再退出。
@@ -213,6 +215,10 @@ impl PlayerKey {
             10 => Some(Self::SubtitleMenu),
             11 => Some(Self::Fullscreen),
             12 => Some(Self::Exit),
+            // 13 不复用：它曾经是 Ctrl+D（诊断行），那条键位已从播放页删除
+            // （`nova-ui/tests/player.rs` 的 `engine_detail_stays_data_only_and_is_never_rendered`
+            // 钉住"13 号意图不存在"）。新键从 14 往后排。
+            14 => Some(Self::SubtitleFile),
             _ => None,
         }
     }
@@ -279,6 +285,8 @@ struct Callbacks {
     player_exit: Option<SeekHandler>,
     player_subtitle_delay: Option<SecondsHandler>,
     player_subtitle_margin: Option<MarginHandler>,
+    /// 「加载外挂字幕…」：文件选择在上层（界面不碰文件系统 / D-Bus）。
+    player_subtitle_file: Option<VoidHandler>,
     // 图片按可见窗口请求：网格上报自己的窗口键；首页逐行上报区间。
     library_images: Option<ImagesHandler>,
     search_images: Option<ImagesHandler>,
@@ -588,7 +596,8 @@ fn restore_failure_reason(
 ///   [`SWEEP_NEVER_CLICK_PREFIXES`]）：选了轨道会 `close_menus()`，还会写偏好
 ///   （`remember_language` / `remember_subtitle_off`）并上报一次 `TrackChange`——
 ///   三件都撤不回来；更麻烦的是菜单一关，清单里后面那些菜单行的坐标就落到
-///   画面上，扫出一堆假 dead；
+///   画面上，扫出一堆假 dead。同一前缀里的「加载外挂字幕…」
+///   （`player.menu.subtitle.external`）会弹系统文件对话框，扫描更不该替用户点；
 /// - `detail.scrape.unmatch` / `detail.scrape.rematch`（S3b 详情页刮削纠错）：
 ///   **会写入库**（`scrape_dismissed` / `scrape_cache`）**并发第三方请求**
 ///   （解除后重新打开会再刮一次；重新匹配会立即重新拉来源）。与
@@ -2171,6 +2180,11 @@ impl App {
     }
 
     /// "加载外挂字幕…"回调：文件选择在上层（界面不碰文件系统）。
+    /// 界面只负责把「用户想选本地字幕」这件事报上去（鼠标点行 / 键盘 `U` 同一入口）。
+    pub fn on_player_subtitle_file(&self, handler: impl Fn() + 'static) {
+        self.state.borrow_mut().callbacks.player_subtitle_file = Some(Rc::new(handler));
+    }
+
     /// 空状态的“连接服务器”回调（真正的连接流程在上层）。
     pub fn on_connect_server(&self, handler: impl Fn() + 'static) {
         self.state.borrow_mut().callbacks.connect_server = Some(Rc::new(handler));
@@ -3005,6 +3019,15 @@ fn wire(ui: &AppWindow, state: &Rc<RefCell<State>>) {
         ui.on_player_subtitle_selected(move |index| {
             if let Some(ui) = weak.upgrade() {
                 player_subtitle_selected(&ui, &state, index);
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_player_subtitle_file(move || {
+            if let Some(ui) = weak.upgrade() {
+                player_subtitle_file(&ui, &state);
             }
         });
     }
@@ -4842,6 +4865,18 @@ fn player_subtitle_selected(ui: &AppWindow, state: &Rc<RefCell<State>>, index: i
     }
 }
 
+/// 「加载外挂字幕…」（字幕菜单那一行 / 键盘 `U`）：只上报意图。
+///
+/// 真实的文件选择在 `nova-app`（异步、不阻塞），这里不改任何状态：
+/// 菜单保持原样，用户取消回来什么都看不出来（无副作用）。
+fn player_subtitle_file(ui: &AppWindow, state: &Rc<RefCell<State>>) {
+    player_note_input(ui, state);
+    let handler = state.borrow().callbacks.player_subtitle_file.clone();
+    if let Some(handler) = handler {
+        handler();
+    }
+}
+
 fn player_cycle_rate(ui: &AppWindow, state: &Rc<RefCell<State>>) {
     let (rate, handler) = {
         let mut state = state.borrow_mut();
@@ -4957,6 +4992,7 @@ fn handle_player_key(ui: &AppWindow, state: &Rc<RefCell<State>>, key: PlayerKey)
         PlayerKey::Mute => player_toggle_mute(ui, state),
         PlayerKey::AudioMenu => player_toggle_menu(ui, state, true),
         PlayerKey::SubtitleMenu => player_toggle_menu(ui, state, false),
+        PlayerKey::SubtitleFile => player_subtitle_file(ui, state),
         PlayerKey::Fullscreen => player_toggle_fullscreen(ui, state),
         PlayerKey::Exit => return player_exit_or_close_menus(ui, state),
     }
@@ -4994,10 +5030,11 @@ mod tests {
             "player.menu.subtitle.row.0",
             "player.menu.subtitle.delay-up",
             "player.menu.subtitle.delay-down",
+            "player.menu.subtitle.external",
         ] {
             assert!(
                 sweep_never_click(id),
-                "{id} 会关菜单 / 写轨道偏好 / 上报 TrackChange，必须跳过"
+                "{id} 会关菜单 / 写轨道偏好 / 上报 TrackChange / 弹文件对话框，必须跳过"
             );
         }
         // 别把整个播放页都当跳过的：控制键照旧要扫。

@@ -560,13 +560,17 @@ component TrackMenu inherits Rectangle {
     in property <[TrackData]> tracks;
     in property <bool> show-close: false;
     in property <bool> close-selected: false;
-    // 字幕菜单底部多两行动作（延迟 -0.5s / +0.5s）。外挂字幕已下架，见文件末尾说明。
+    // 字幕菜单底部多三行动作（延迟 -0.5s / +0.5s、「加载外挂字幕…」）。
     in property <bool> show-subtitle-actions: false;
     // 当前字幕延迟文案（"+0.5s" / "0.0s"），字幕菜单里显示，让用户知道挪了多少。
     in property <string> delay-text: "";
+    // 菜单底部的短提示（选文件失败的原因）。空串 = 不占位；文案由上层给（不含路径）。
+    in property <string> note: "";
     callback item-selected(int);
     callback close-activated();
     callback delay-step(float);
+    // 打开系统的文件选择对话框（外挂字幕）。
+    callback file-requested();
     // 调试通道：本菜单的目标 id 前缀（音轨 / 字幕两套）。
     in property <string> target-prefix: "";
     in property <bool> targets-visible: true;
@@ -575,10 +579,12 @@ component TrackMenu inherits Rectangle {
     property <length> actions-height: root.show-subtitle-actions
         ? Theme.space-2 + 1px + Theme.player-menu-row * 2
         : 0px;
+    // 提示行只在有文案时占一行高度（同 `actions-height` 的做法：布局数学一致）。
+    property <length> note-height: root.note == "" ? 0px : Theme.player-menu-row;
 
     width: Theme.player-menu-width;
     // 行高跟控制层一致（`Theme.player-control-size` = 官方 3.2222em），标题条 24px。
-    height: Theme.space-4 + Theme.space-5 + Theme.player-control-size * root.row-count + root.actions-height;
+    height: Theme.space-4 + Theme.space-5 + Theme.player-control-size * root.row-count + root.actions-height + root.note-height;
     background: Theme.player-panel-solid;
     border-radius: Theme.radius-panel;
     border-width: 1px;
@@ -657,9 +663,29 @@ component TrackMenu inherits Rectangle {
             }
         }
 
-        // 「加载外挂字幕…」已下架：仓库里没有文件选择对话框依赖（rfd / xdg-desktop-portal），
-        // 引擎侧也没有 `sub-add` 通路。留着一个点了没反应的按钮比没有更糟，
-        // 所以先移除；将来补上依赖与引擎通路后再加回来。
+        // 「加载外挂字幕…」：本地文件选择走系统门户（`xdg-desktop-portal` 的 FileChooser），
+        // 选中后引擎 `sub-add` 加载并把轨道列表刷新回来。行 id `player.menu.subtitle.external`
+        // 在 `--debug-socket` 的点击不点击清单里（会弹对话框），见 docs/debugging.md。
+        if root.show-subtitle-actions : ActionRow {
+            label: "加载外挂字幕…";
+            target-id: root.target-prefix + "external";
+            targets-visible: root.targets-visible;
+            activated => {
+                root.file-requested();
+            }
+        }
+
+        // 选文件失败的短提示（取消不产生提示）。只在有文案时占一行：
+        // 菜单本来就开着，用户看得见失败原因，而不是“点了没反应”。
+        if root.note != "" : Text {
+            height: Theme.player-menu-row;
+            text: root.note;
+            color: Theme.warning;
+            font-family: Theme.font-family;
+            font-size: Theme.font-12;
+            vertical-alignment: center;
+            overflow: elide;
+        }
     }
 }
 
@@ -816,6 +842,8 @@ export component PlayerOverlay inherits Rectangle {
     callback subtitle-toggle();
     callback audio-selected(int);
     callback subtitle-selected(int);
+    // 「加载外挂字幕…」：上层异步弹系统文件对话框（不阻塞界面）。
+    callback subtitle-file-requested();
     callback retry();
     callback fullscreen-toggle();
     callback rate-cycle();
@@ -1585,6 +1613,7 @@ export component PlayerOverlay inherits Rectangle {
         close-selected: root.data.subtitles-off;
         show-subtitle-actions: true;
         delay-text: root.data.subtitle-delay-text;
+        note: root.data.subtitle-notice;
 
         item-selected(index) => {
             root.subtitle-selected(index);
@@ -1598,5 +1627,8 @@ export component PlayerOverlay inherits Rectangle {
             root.subtitle-delay(seconds);
         }
 
+        file-requested => {
+            root.subtitle-file-requested();
+        }
     }
 }

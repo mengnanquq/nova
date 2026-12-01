@@ -1429,6 +1429,19 @@ impl Shell {
                 }));
                 self.after_player_borrow();
             }
+            Message::SubtitleFilePicked {
+                generation,
+                outcome,
+            } => {
+                // 回执本身也可能晚到（用户开着对话框换了片 / 退出播放页）：
+                // 会话门在 `Player::on_subtitle_file_picked` 里，这里只管交给它。
+                self.run_player_action(Box::new(move |slot: &mut Option<Player>| {
+                    if let Some(player) = slot.as_mut() {
+                        player.on_subtitle_file_picked(generation, outcome);
+                    }
+                }));
+                self.after_player_borrow();
+            }
         }
     }
 
@@ -4576,6 +4589,18 @@ fn install_callbacks(shell: &Rc<Shell>) {
         shell.app.on_player_subtitle_track(move |index| {
             if let Some(shell) = weak.upgrade() {
                 shell.with_player(move |player| player.select_subtitle(index));
+            }
+        });
+    }
+    {
+        // 「加载外挂字幕…」：异步弹系统文件选择门户（XDG FileChooser），
+        // 回执经 `Message::SubtitleFilePicked` 回到主线程；这里**不阻塞**。
+        let weak = Rc::downgrade(shell);
+        shell.app.on_player_subtitle_file(move || {
+            if let Some(shell) = weak.upgrade() {
+                shell.with_player(|player| {
+                    player.pick_subtitle_file();
+                });
             }
         });
     }

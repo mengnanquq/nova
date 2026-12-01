@@ -417,10 +417,11 @@ const TOUCH_AREAS: &[Case] = &[
         component: "ActionRow",
         entry: "action-area",
         pages: &["player-subtitle-menu"],
-        // 外挂字幕那一行已下架（缺文件选择依赖），所以只剩两条延迟行。
+        // 三条动作行：两条字幕延迟 + 「加载外挂字幕…」（本地文件选择走系统门户）。
         coverage: Coverage::Targets(&[
             "player.menu.subtitle.delay-down",
             "player.menu.subtitle.delay-up",
+            "player.menu.subtitle.external",
         ]),
     },
     // 播放页中央大播放图标：点它 = 播放/暂停（`player.center-play`）。
@@ -1470,13 +1471,18 @@ fn player_targets_cover_transport_and_menus() {
     assert_coverage("player-audio-menu", &targets);
     assert!(app.target("player.menu.audio.row.1").is_some());
 
-    // 字幕菜单（含「关闭」与两条延迟动作行；外挂字幕已下架）。
+    // 字幕菜单（含「关闭」、两条延迟动作行与「加载外挂字幕…」）。
     app.set_player(&player_subtitle_menu());
     i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(300));
     let targets = settle(&app, 80);
     assert_invariants("player-subtitle-menu", &targets);
     assert_coverage("player-subtitle-menu", &targets);
     assert!(app.target("player.menu.subtitle.off").is_some());
+    // 外挂字幕那一行真的注册成可点目标（鼠标能点到；键盘 `U` 是另一条入口）。
+    assert!(
+        app.target("player.menu.subtitle.external").is_some(),
+        "「加载外挂字幕…」必须是可点目标"
+    );
 
     // 错误卡的重试按钮。
     app.set_player(&player_error());
