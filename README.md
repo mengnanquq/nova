@@ -66,6 +66,9 @@ Nova 是一个开源的 Linux 桌面媒体中心，用来浏览和播放你自�
 - 本地数据位于 `~/.local/share/nova`（可用 `NOVA_DATA_DIR` 改），删掉它只会丢缓存，
   下次连接服务器会重新同步。
 
+详细的行为对照（网络目标、缓存、密钥环、日志、调试通道等）见
+[`docs/privacy.md`](docs/privacy.md)。
+
 ## 从源码构建
 
 需要 Rust stable（版本由 `rust-toolchain.toml` 固定）和下列系统库。

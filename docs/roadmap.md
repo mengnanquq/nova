@@ -189,12 +189,12 @@ Jellyfin `UserDataManager.UpdatePlayState` 有三道闸门，任何一条不满�
       在 Debian stable / Ubuntu LTS 上会直接 `version not found`。需要在老基线容器里构建
       （目标 glibc 2.28~2.31），否则"跨发行版分发"名不副实
 - [ ] 崩溃日志本地落盘 + 用户可导出
-- [ ] 隐私说明与实际行为对齐（零遥测）
+- [x] 隐私说明与实际行为对齐（零遥测）
 - [ ] AppImage 签名与 zsync 更新通道
 
 - [ ] Windows (MSI) / macOS (dmg + 公证) / Linux (AppImage + Flatpak)
 - [ ] 崩溃日志本地落盘、用户可导出
-- [ ] 隐私说明与实际行为一致（零遥测）
+- [x] 隐私说明与实际行为一致（零遥测）
 
 ## 未决问题
 
