@@ -46,22 +46,28 @@ Nova 就是为这个场景写的 Linux 桌面客户端：Rust + Slint 编出来�
 字幕和音轨菜单里的每一条都是引擎真正枚举出来的，不是猜的；控制栏升起来时字幕会自动让开，
 不会被按钮压住。
 
+剧集不是只能自己翻：详情页下面就是一整套选集面板，可以切季，每集一行带缩略图、时长、
+简介和看到哪儿的进度条；上面那颗按钮直接写「播放 第1季第2集」——下一集按整部剧算，
+服务端给了 NextUp 就用它。
+
 整套操作键盘和遥控器都能走完：方向键移动焦点、`Enter` 打开、`Esc` 返回，
 播放时 `Space` 暂停、`←` `→` 快退快进、`S` 字幕、`A` 音轨、`F` 全屏。
 完整键位表在 [`docs/ui-architecture.md`](docs/ui-architecture.md)。
 
 <p align="center">
-  <img src="docs/screenshots/detail.jpg" width="49%" alt="详情页：背景大图、简介、播放与我的列表">
-  <img src="docs/screenshots/player.jpg" width="49%" alt="播放页：进度条、音量、字幕、音轨、倍速">
+  <img src="docs/screenshots/detail.jpg" width="49%" alt="电影详情：背景大图、简介、播放与我的列表">
+  <img src="docs/screenshots/series.jpg" width="49%" alt="剧集详情：下一集按钮与选集面板">
 </p>
+
+![播放页：进度条、音量、字幕、音轨、倍速](docs/screenshots/player.jpg)
 
 ## 不收集，也不外传
 
 没有 Nova 账号，没有遥测，没有崩溃上报。访问令牌只存进系统密钥环，本地数据库里只记键名，
 密码不落盘；HTTPS 始终校验证书，也不提供「跳过证书校验」这类开关。本地数据在
 `~/.local/share/nova`（可用 `NOVA_DATA_DIR` 改），删掉只是丢缓存，下次连服务器会重新同步。
-联网只发生在你的媒体服务器，以及（默认关闭的）客户端元数据补全；逐条说明在
-[`docs/privacy.md`](docs/privacy.md)。
+联网只发生在你的媒体服务器，以及（默认关闭、设置页里可以关掉或打开的）客户端元数据补全；
+逐条说明在 [`docs/privacy.md`](docs/privacy.md)。
 
 ## 装起来
 
@@ -83,9 +89,10 @@ packaging/appimage/build.sh        # 产物 dist/Nova-x86_64.AppImage
 - **只支持 Wayland**。X11 会话下启动播放会崩，这条路径不打算修。
 - **AppImage 的兼容范围取决于构建机器**：在 Arch 这类新发行版上打的包，跑不进 Debian stable / Ubuntu LTS。
 - 没有 Windows / macOS 版本。
-- **剧集详情没有播放入口**：片源挂在单集上，本体没有可播版本，选集面板还没做，
-  所以剧集（和季）的详情页不显示「播放」；电影和单集不受影响。首页主推是剧集时同样只剩「更多信息」。
-- 还没有下一集自动播放、选集面板和投屏。
+- **播放页没有「下一集」按钮，也不会自动连播**：一集播完回到详情页，从选集面板接着点。
+  投屏也没做——播放器就是本机的 mpv。
+- 剧集详情要算得出「下一集」才显示播放按钮：离线、缓存里又没有这一季的集时，只剩「更多信息」
+  （首页主推是剧集时同理）。
 
 ## 想改点什么
 

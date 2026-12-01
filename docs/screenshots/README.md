@@ -9,10 +9,11 @@ README 里用的界面截图，都是应用**自己**拍的（窗口 back buffer
 | `library.jpg` | 媒体库 | 「海外电影」库的网格，海报齐全，带数量与排序按钮 |
 | `detail.jpg` | 详情页 | 电影详情：背景大图、简介、播放 / 我的列表、播放版本下拉 |
 | `search.jpg` | 搜索页 | 查询词「蜘蛛侠」，本地缓存立即出结果 |
+| `series.jpg` | 剧集详情 | 「鬼灭之刃」：hero 的「播放 第1季第1集」+ 选集面板（季选择器、集行缩略图与进度） |
 | `player.jpg` | 播放页 | 播到 70%，控制层可见（进度条、音量、字幕、音轨、倍速、全屏） |
 
 图片从 1920×1052 的原始截图缩到 1440 宽、转 JPEG（质量 86，`-strip`），
-每张 100–200 KB，五张合计不到 700 KB。
+每张 90–180 KB，六张合计约 850 KB。
 
 ## 重新生成
 
@@ -47,6 +48,12 @@ send '{"cmd":"search","term":"蜘蛛侠","page":true}'
 send '{"cmd":"wait","ms":800}'
 shot /tmp/search.png
 
+# 剧集详情：open 一个**剧集**条目，等缩略图落地再截（集行没有缩略图时文字顶格，
+# 看着像没加载完）；选集面板在 hero 下方，1024 以上的窗口能一屏带到前两集
+send '{"cmd":"open","item":"<剧集 id>"}'
+send '{"cmd":"wait","ms":2000}'
+shot /tmp/series.png
+
 # 播放页：open 后按 Enter 起播（先 view 确认焦点在播放入口），
 # 控制层 3 秒无输入就隐藏，所以截之前先 `key Down` 唤醒
 send '{"cmd":"open","item":"<条目 id>"}'
@@ -62,7 +69,7 @@ send '{"cmd":"quit"}'
 [`../debugging.md`](../debugging.md)。缩放与压缩：
 
 ```bash
-for n in home library detail search player; do
+for n in home library detail series search player; do
   magick /tmp/$n.png -resize 1440x -strip -quality 86 -sampling-factor 4:2:0 -interlace JPEG \
     docs/screenshots/$n.jpg
 done
