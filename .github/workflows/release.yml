@@ -125,6 +125,26 @@ jobs:
               ;;
           esac
 
+          # (c) 许可文件随包：GPL 正文、TMDB NOTICE/logo、第三方库清单
+          #     （缺了就是“发出去的副本没有许可证正文”，见 docs/packaging.md）。
+          for f in LICENSE tmdb-logo.NOTICE tmdb-logo.svg bundled-libraries.txt; do
+            if [ ! -f "squashfs-root/usr/share/licenses/nova/$f" ]; then
+              echo "::error::包里缺 usr/share/licenses/nova/$f"
+              exit 1
+            fi
+          done
+          # 清单必须有条目，且“包 版本”列不能带空格（曾因 pacman 输出本地化而整串进列）。
+          manifest="squashfs-root/usr/share/licenses/nova/bundled-libraries.txt"
+          rows="$(grep -vc '^#' "$manifest" || true)"
+          if [ "$rows" -lt 1 ]; then
+            echo "::error::bundled-libraries.txt 没有库条目"
+            exit 1
+          fi
+          if awk -F '\t' '!/^#/ && ($3 ~ / / || $4 ~ / /) {bad=1} END {exit bad ? 0 : 1}' "$manifest"; then
+            echo "::error::bundled-libraries.txt 有条目的“包/版本”列含空格（解析坏了）"
+            exit 1
+          fi
+
       # 解包后的二进制里必须含当前 key：沿用 build.sh 的做法，key 只经进程替换喂给
       # grep（文件描述符），不进 argv、不回显。
       - name: Verify key in AppImage

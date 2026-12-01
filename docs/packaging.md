@@ -6,7 +6,8 @@
 AppImage 的定位：一份文件、无需安装、不需要 root，是自建媒体中心用户最省事的形态；
 deb/rpm 见上面链接的文档，Flatpak 不做。
 
-产物：`dist/Nova-x86_64.AppImage`（**94 988 792 字节 ≈ 90.6 MiB**，本机实测）。
+产物：`dist/Nova-x86_64.AppImage`（**97 249 784 字节 ≈ 92.8 MiB**，本机实测 2026-12；
+体积随捆绑库数量浮动）。
 
 ## 构建
 
@@ -48,6 +49,11 @@ NOVA_SKIP_BUILD=1 packaging/appimage/build.sh   # 复用 target/release/nova-des
 squashfs-tools 也能打包。
 **不需要 sudo**：appimagetool 从 GitHub `AppImage/appimagetool` 的 continuous 构建下载后
 `--appimage-extract` 解包，用 `squashfs-root/AppRun` 调用，避免依赖 FUSE。
+
+两个只给 `packaging/appimage/tests/` 用的钩子（正常打包不要设）：`NOVA_BIN` 覆盖
+复用的二进制路径；`NOVA_APPDIR_ONLY=1` 让脚本在 AppDir 组装完（含许可文件与第三方库
+清单）就退出——不跑 appimagetool、不下载、不碰 `dist/`，回归测试因此不需要网络与完整
+编译。
 
 中间目录 `.dev/appimage/`（AppDir）与 `.dev/cache/`（appimagetool）都在 `.gitignore` 里，
 仓库只提交 `packaging/appimage/{build.sh,nova.desktop,nova.svg,nova.png}`；
@@ -120,7 +126,9 @@ mpv 版本差得更多，而播放行为没测过。由此决定的 **glibc 下�
    `ldd squashfs-root/usr/bin/nova-desktop`：输出不得出现 `not found`；
 3. 用 `grep -qF -f <(printf %s …)` 复核解包后的二进制里含当前 key（沿用 `build.sh` 的
    做法：key 走文件描述符，不进 argv、不回显）；
-4. `objdump` 统计 glibc 下限、`sha256sum` 算哈希，写进 job summary。
+4. `objdump` 统计 glibc 下限、`sha256sum` 算哈希，写进 job summary；
+5. 解包后 `squashfs-root/usr/share/licenses/nova/` 必须有 `LICENSE`、`tmdb-logo.NOTICE`、
+   `tmdb-logo.svg`、`bundled-libraries.txt`，缺一个就失败（见「第三方库与源码获取」一节）。
 
 **权限**：workflow 顶层 `permissions: contents: read`；只有建 Release 的那个 job 给
 `contents: write`，它只下载 artifact，不接触 key、不跑构建。`actions/checkout` 设
@@ -137,6 +145,7 @@ mpv 版本差得更多，而播放行为没测过。由此决定的 **glibc 下�
 packaging/appimage/
 ├── build.sh      # 打包脚本
 ├── tests/skip_build_rejects_a_binary_without_the_key.sh  # 复用二进制的 key 核对（失败路径）
+├── tests/appdir_ships_license_and_notice.sh  # AppDir 必须带 LICENSE / TMDB NOTICE（NOVA_APPDIR_ONLY=1）
 ├── nova.desktop  # Name=Nova / Exec=nova-desktop / Categories=AudioVideo;Video;Player; / StartupWMClass=Nova
 ├── nova.svg      # 品牌图标：深色圆角方块 + 琥珀色 "N"，纯 path/rect，不依赖字体
 └── nova.png      # nova.svg 导出的 256×256 PNG（rsvg-convert 生成）
@@ -144,14 +153,67 @@ packaging/appimage/
 AppDir/
 ├── AppRun                                   # 设 LD_LIBRARY_PATH 后 exec，参数原样透传
 ├── nova.desktop / nova.svg / nova.png / .DirIcon
-└── usr/{bin/nova-desktop, lib/*（170 个库）, share/{applications,icons}}
+└── usr/{bin/nova-desktop, lib/*（173 个库）,
+         share/{applications,icons},
+         share/licenses/nova/{LICENSE, tmdb-logo.NOTICE, tmdb-logo.svg, bundled-libraries.txt}}
 ```
+
+许可文件（与 deb/rpm/arch 同口径，只是路径按 Linux 惯例放 `usr/share/licenses/nova/`）：
+
+```
+usr/share/licenses/nova/LICENSE                 # GPL-3.0-or-later 正文（仓库根 LICENSE 原文）
+usr/share/licenses/nova/tmdb-logo.NOTICE        # TMDB logo 不在 GPL 授权范围内
+usr/share/licenses/nova/tmdb-logo.svg           # 原样 logo（与 NOTICE 配套）
+usr/share/licenses/nova/bundled-libraries.txt   # 本次捆绑的库：文件名 + sha256 + 包 + 版本
+```
+
+回归测试：`packaging/appimage/tests/appdir_ships_license_and_notice.sh`（假 key、
+假二进制、`NOVA_APPDIR_ONLY=1`，不编译、不下载、不碰 `dist/`；修复前四个文件一个都
+没有，测试失败）。
 
 图标用 `rsvg-convert` 生成（SVG 里刻意没有 `<text>`，`N` 是一条 `path`，避免某些工具链不出字）：
 
 ```bash
 rsvg-convert -w 256 -h 256 -o packaging/appimage/nova.png packaging/appimage/nova.svg
 ```
+
+## 第三方库与源码获取（AppImage）
+
+**包里的 libmpv / FFmpeg 是什么版本**：AppImage 捆绑的库来自**构建机的发行版包**，
+没有单独编译过。每次打包由 `build.sh` 把清单写进包里：
+`usr/share/licenses/nova/bundled-libraries.txt`——每行是
+`文件名<TAB>sha256<TAB>发行版包<TAB>版本`，开头记录构建时间、`/etc/os-release` 与
+构建机 glibc。查包名/版本用 `pacman -Qo`（Arch，脚本里固定 `LC_ALL=C`，免得本地化文案
+混进列）或 `dpkg -S` + `dpkg-query -W`（Debian/Ubuntu），查不到就写 `未知`，不会让打包失败。
+当前两个构建环境的 libmpv：
+
+| 构建环境 | libmpv | 依据 |
+|---|---|---|
+| GitHub `ubuntu-26.04` runner（发布包） | 0.41 | 见「GitHub 构建」一节；实测数以当次 job summary 为准 |
+| 本机 Arch（开发验证包） | 0.42 | `pacman -Qi mpv`；注意 `pkg-config --modversion mpv` 给的是 client API 版本（如 `2.6.0`），**不是** mpv 发行版号 |
+
+FFmpeg 同理：`libavcodec`/`libavformat`/… 都是构建机发行版的版本，逐个记在
+`bundled-libraries.txt` 里（Ubuntu 26.04 的 ffmpeg 见当次 `apt-cache policy`）。
+
+**怎么拿到对应源码**：
+
+1. 解包看清单：`./dist/Nova-x86_64.AppImage --appimage-extract`，读
+   `squashfs-root/usr/share/licenses/nova/bundled-libraries.txt`；
+2. 按清单里的**包 + 版本**回发行版源码仓取源码：
+   - Debian/Ubuntu：`apt-get source <包>=<版本>`（`sources.list` 里要有 `deb-src` 行），
+     或 https://deb.debian.org / https://archive.ubuntu.com 的 pool 目录；
+   - Arch：`pacman -S --print-src <包>`、包页 https://archlinux.org/packages/ 与
+     https://gitlab.archlinux.org/archlinux/packaging/packages/<包>；
+3. 上游原码（发行版补丁之外的通用参考）：FFmpeg https://ffmpeg.org/releases、
+   mpv https://github.com/mpv-player/mpv、libass/libplacebo/libbluray 等各自 release 页；
+4. Rust 侧依赖不在这份清单里：以仓库 `Cargo.lock` + crates.io 对应版本为准，
+   `cargo vendor` 可一次性导出全部源码。
+
+**这不是完整的法律合规**：包里只带了 Nova 自己的 LICENSE、TMDB 的 NOTICE/logo 和这份
+清单；**没有**逐个附上 173 个第三方库各自的许可证全文，也没有在仓库或任何服务器上架设
+对应源码的镜像/要约（GPL 第 6 节对下游的完整履行仍未完成）。`bundled-libraries.txt`
+只提供“哪个包、哪个版本、hash 是什么”的可核查线索，**不能**当作合规声明；
+完整合规要做的事列在「待办」。
 
 ## 自证（无显示环境）
 
@@ -208,7 +270,7 @@ LD_DEBUG=libs ./dist/Nova-x86_64.AppImage --version 2>&1 \
 泄漏进来的私有运行时一律不捆（例如本机 Intel oneAPI 的 `libOpenCL/libsvml/libimf`），
 否则等于把某台机器的编译器运行时塞进包里。
 
-实测捆绑 **170 个库**（AppDir 未压缩 241 MiB：`usr/lib` 204 MiB + 二进制 38 MiB），
+实测捆绑 **173 个库**（AppDir 未压缩 249 MiB：`usr/lib` 205 MiB + 二进制 45 MiB），
 按白名单跳过 **39 个宿主库**。核心是 `libmpv` 与它那一整套 ffmpeg 依赖：
 `libavcodec`、`libavformat`、`libavfilter`、`libavdevice`、`libavutil`、`libswscale`、
 `libswresample`，以及 `libass`、`libplacebo`、`libdav1d`、`libx264`/`libx265`、
@@ -269,6 +331,21 @@ exec "$APPDIR/usr/bin/nova-desktop" "$@"
      objdump -p "$f" 2>/dev/null | grep -o 'GLIBC_[0-9.]*'; done | sort -uV | tail -1
    ```
 
+   **老基线（2.28~2.31）实测过、暂未采用**（2026-12，本机实跑）：同一份 `build.sh` 在
+   `debian:bullseye`（glibc 2.31）容器里能编译、能打包，包内上限 `GLIBC_2.30` /
+   `GLIBCXX_3.4.25`，并在**干净**的 `debian:bullseye` 容器里跑通
+   `AppRun --version` → `nova-desktop 0.1.0`（rc=0，`ldd` 无缺库）。没采用的原因：
+   1. 包里捆绑的是 `libmpv 0.32`（`libmpv.so.1`）与 ffmpeg 4.3.9，低于项目既定下限
+      **libmpv ≥ 0.37**（见 `docs/packaging-distro.md`）——得先改支持下限，并在 mpv 0.32
+      上重做播放验收；
+   2. Debian 11 的 LTS 已于 **2026-08-31** 结束（wiki.debian.org/LTS/Bullseye），
+      live security 源的 pool 文件已 404，只能钉 `snapshot.debian.org`——构建环境不再维护；
+   3. `debian:buster`（glibc 2.28）实测 `version 'GLIBC_2.29'/'GLIBC_2.30' not found`，
+      这条路的下限是 **2.30**，够不到 2.28；
+   4. glibc ≤ 2.31 的发行版里**没有** mpv ≥ 0.37（bullseye 0.32、focal 0.32；mpv 0.37
+      最早见于 `ubuntu:24.04` / glibc 2.39，均已实测 `apt-cache policy`）。要么改下限，
+      要么在老容器里从源码编 mpv+ffmpeg（大量第三方编译）。
+
 2. 宿主需要 **OpenGL 3.2+**（Slint 的 femtovg 后端）。Mesa 软件渲染能起来但 4K 播放会很慢。
    无 GL 的环境起不了窗口，只能跑 `--version` / `--help` 这类不建窗口的参数。
 3. 硬解走宿主驱动：VA-API 需要宿主装了 iHD/radeonsi 等驱动；NVIDIA 需要宿主 `libcuda`/`nvidia-vaapi`。
@@ -287,7 +364,7 @@ exec "$APPDIR/usr/bin/nova-desktop" "$@"
 6. 图标同时提供 256×256 PNG（`nova.png`）与 SVG，二者都放进 `usr/share/icons/hicolor/`，
    根目录也有 `nova.png`/`nova.svg`/`.DirIcon`；个别老桌面环境只认固定尺寸 PNG。
 7. 字体看宿主（`libfontconfig`/`libfreetype` 用宿主的），建议装 Noto Sans CJK 之类。
-8. 体积 90.6 MiB 主要来自 ffmpeg 全家桶（`libx265`、`libaom`、`libSvtAv1Enc`、`libicudata`…）。
+8. 体积 92.8 MiB 主要来自 ffmpeg 全家桶（`libx265`、`libaom`、`libSvtAv1Enc`、`libicudata`…）。
    要瘦身可在 `build.sh` 里额外排除编码器（`libx265/libaom/librav1e/libSvtAv1Enc/libvpx/libx264`），
    代价是这些格式只能软解/无法编码。
 9. 未做签名与更新通道（`zsync`）、未带 `.desktop` 安装器（需要 `AppImageLauncher`
@@ -295,4 +372,10 @@ exec "$APPDIR/usr/bin/nova-desktop" "$@"
 
 ## 待办
 
-- 引入老基线容器构建，把 glibc 下限压到 2.28~2.31 量级，否则跨发行版分发名不副实。
+- 老基线容器（glibc 2.28~2.31）：**已实测可行**（bullseye 容器出包、干净容器 `--version`
+  通过，包内上限 `GLIBC_2.30`），但卡在支持下限与环境维护性上（libmpv 0.32 < 0.37、
+  Debian 11 已 EOL），见「已知限制」1。选定方向后才改：降下限并补 mpv 0.32 播放验收，
+  或老容器里从源码编 mpv+ffmpeg，或把下限改成受支持环境里可达的 2.39（`ubuntu:24.04`）。
+- 许可合规未完成：第三方库的许可证全文与对应源码供给（GPL 第 6 节）目前只到
+  `bundled-libraries.txt` 的线索级别；要补齐得逐库收集许可证文本、并提供可访问的源码
+  获取渠道（见「第三方库与源码获取」一节，已如实标注不是完整合规）。

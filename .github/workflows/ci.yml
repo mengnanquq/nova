@@ -39,6 +39,9 @@ jobs:
       # 打包脚本只走失败路径：复用了一个不含当前 key 的二进制时必须在打包前退出
       # （不设 NOVA_TMDB_KEY、不编译、不碰 target/release 与 dist/）。
       - run: packaging/appimage/tests/skip_build_rejects_a_binary_without_the_key.sh
+      # AppDir 必须带 LICENSE 与 TMDB NOTICE（与 deb/rpm/arch 同口径）+ 第三方库清单。
+      # 只组装 AppDir（NOVA_APPDIR_ONLY=1）：不编译、不碰 dist/ 与 target/、不下载。
+      - run: packaging/appimage/tests/appdir_ships_license_and_notice.sh
 
   # 发行版包的 build.sh 必须在**任何文件操作 / 编译之前**拒绝缺失的 NOVA_TMDB_KEY
   # （与 packaging/appimage/tests/ 那条同源）。这里只走失败路径：不设 key、不编译、

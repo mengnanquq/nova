@@ -9,6 +9,8 @@
 #   NOVA_SKIP_BUILD=1 packaging/appimage/build.sh   # 复用已有 target/release/nova-desktop
 #   NOVA_OUT_NAME=Foo-x86_64.AppImage ...           # 覆盖产物名（默认 Nova-x86_64.AppImage）
 #   NOVA_BIN=/path/to/nova-desktop ...              # 只给 tests/ 用：覆盖复用的二进制路径
+#   NOVA_APPDIR_ONLY=1 ...                          # 只组装 AppDir 就退出（只给 tests/ 用：
+#                                                   # 不跑 appimagetool、不下载、不碰 dist/）
 #
 # 环境变量 NOVA_TMDB_KEY 是**必需的**：发布包内置 TMDB key，未设置（或只有空白）
 # 时脚本在任何文件操作 / 编译之前就报错退出。开发构建不需要它。
@@ -157,6 +159,15 @@ install -m 0644 "$SCRIPT_DIR/nova.svg" "$APPDIR/nova.svg"
 install -m 0644 "$SCRIPT_DIR/nova.png" "$APPDIR/nova.png"
 install -m 0644 "$SCRIPT_DIR/nova.png" "$APPDIR/.DirIcon"
 
+# 许可文件随包（与 deb/rpm/arch 同口径）：AppImage 是"一个文件发出去"的形态，
+# 包里没有许可证正文就等于发出去的副本缺 GPL 正文（GPL 第 4 节），TMDB logo 的
+# 归属条款原文也不能只留在应用界面里。tmdb-logo.* 不在 GPL 授权范围内，必须带 NOTICE。
+LIC_DIR="$APPDIR/usr/share/licenses/nova"
+install -d -m 0755 "$LIC_DIR"
+install -m 0644 "$ROOT/LICENSE" "$LIC_DIR/LICENSE"
+install -m 0644 "$ROOT/crates/nova-ui/ui/assets/tmdb-logo.NOTICE" "$LIC_DIR/tmdb-logo.NOTICE"
+install -m 0644 "$ROOT/crates/nova-ui/ui/assets/tmdb-logo.svg" "$LIC_DIR/tmdb-logo.svg"
+
 # ---------------------------------------------------------------------------
 # 3) 收集并捆绑依赖库（白名单之外的全部捆绑）
 # ---------------------------------------------------------------------------
@@ -177,6 +188,8 @@ done
 
 BUNDLED=()
 SKIPPED=()
+# 每项 `文件名<TAB>源路径`：源路径用于查发行版包（生成 bundled-libraries.txt）。
+BUNDLED_SRCS=()
 declare -A SEEN=()
 for path in "${CANDIDATES[@]}"; do
   base=$(basename "$path")
@@ -201,6 +214,7 @@ for path in "${CANDIDATES[@]}"; do
   # 解引用符号链接：AppDir 里落地成实体文件，文件名保留 soname
   cp -L --preserve=mode,timestamps "$path" "$APPDIR/usr/lib/$base"
   BUNDLED+=("$base")
+  BUNDLED_SRCS+=("$base"$'\t'"$path")
 done
 
 log "捆绑 ${#BUNDLED[@]} 个库；按白名单跳过 ${#SKIPPED[@]} 个宿主库"
@@ -220,6 +234,56 @@ if [[ ${#LEAKED[@]} -gt 0 ]]; then
 fi
 
 # ---------------------------------------------------------------------------
+# 3b) 第三方库清单：本次捆绑了哪些库、来自构建机的哪个包
+# ---------------------------------------------------------------------------
+# 每个捆绑库对应"发行版包 + 版本"（查得到的话），外加 sha256——它是找回这份二进制
+# 对应源码的钥匙（见 docs/packaging.md「第三方库与源码获取」）。**这不是完整的许可
+# 清单**：库自身的许可证文本没有逐个随包，合规状态也在文档里写成"未完成"。
+# 查包只做尽力而为（pacman / dpkg 两套），查不到就写"未知"，不让打包失败。
+pkg_ver_of() { # $1=源路径；stdout 输出 `包 版本`，查不到输出空
+  local p="$1" out pkg ver
+  if command -v pacman >/dev/null 2>&1; then
+    # LC_ALL=C：`pacman -Qo` 的文案随语言变（实测中文环境是“… 被 mpv 1:0.42.0-3 所拥有”），
+    # 固定 C locale 才有 "is owned by"；再用 awk 取末两列兜底。
+    out=$(LC_ALL=C pacman -Qo -- "$p" 2>/dev/null) || return 0
+    ver=$(printf '%s\n' "$out" | awk '/ is owned by /{print $(NF-1) "\t" $NF}')
+    [[ -n "$ver" ]] && printf '%s' "$ver"
+    return 0
+  elif command -v dpkg >/dev/null 2>&1; then
+    out=$(dpkg -S -- "$p" 2>/dev/null) || return 0
+    pkg=${out%%:*}
+    [[ -n "$pkg" ]] || return 0
+    ver=$(dpkg-query -W -f='${Version}' "$pkg" 2>/dev/null) || return 0
+    printf '%s\t%s' "$pkg" "$ver"
+    return 0
+  fi
+}
+
+MANIFEST="$LIC_DIR/bundled-libraries.txt"
+{
+  printf '# Nova AppImage 捆绑的第三方库（本次打包的记录）\n'
+  printf '# 构建时间：%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  if [[ -r /etc/os-release ]]; then
+    printf '# 构建环境：%s\n' "$(. /etc/os-release && printf '%s' "${PRETTY_NAME:-unknown}")"
+  fi
+  printf '# 构建机 glibc：%s\n' "$(ldd --version 2>/dev/null | head -n 1)"
+  printf '# 源码获取方式见 docs/packaging.md「第三方库与源码获取」。\n'
+  printf '# 注意：这不是完整的许可清单，第三方库自身的许可证文本未逐个随包。\n'
+  printf '#\n'
+  printf '# <文件名>\t<sha256>\t<发行版包>\t<版本>（查不到则包与版本都为 未知）\n'
+  if [[ ${#BUNDLED_SRCS[@]} -eq 0 ]]; then
+    printf '# 本次打包没有捆绑任何库（依赖全部来自白名单/宿主）。\n'
+  fi
+  for entry in "${BUNDLED_SRCS[@]}"; do
+    base=${entry%%$'\t'*}
+    src=${entry#*$'\t'}
+    ver=$(pkg_ver_of "$src")
+    printf '%s\t%s\t%s\n' "$base" "$(sha256sum "$APPDIR/usr/lib/$base" | cut -d' ' -f1)" "${ver:-未知}"
+  done
+} >"$MANIFEST"
+log "第三方库清单：$MANIFEST（${#BUNDLED_SRCS[@]} 条）"
+
+# ---------------------------------------------------------------------------
 # 4) AppRun
 # ---------------------------------------------------------------------------
 cat >"$APPDIR/AppRun" <<'APPRUN'
@@ -233,6 +297,12 @@ export APPDIR
 exec "$APPDIR/usr/bin/nova-desktop" "$@"
 APPRUN
 chmod 0755 "$APPDIR/AppRun"
+
+# 只给 tests/ 用：AppDir 组装完就收工，不跑 appimagetool（不下载、不碰 dist/）。
+if [[ "${NOVA_APPDIR_ONLY:-0}" == "1" ]]; then
+  log "NOVA_APPDIR_ONLY=1：AppDir 已就绪，跳过 appimagetool（$APPDIR）"
+  exit 0
+fi
 
 # ---------------------------------------------------------------------------
 # 5) appimagetool（下载 + 解包，避免运行期依赖 FUSE）
