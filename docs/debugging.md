@@ -315,7 +315,7 @@ printf '{"cmd":"metrics"}\n' | socat - UNIX-CONNECT:/tmp/nova.sock
 | `speed_mbps` | 上一条 ×8 / 1e6 | 兆比特/秒，与 `bitrate_bps` 同单位，可直接和码率比 |
 | `fw_bytes` | `demuxer-cache-state/fw-bytes` | 当前解码位置往后已缓冲的字节 |
 | `total_bytes` | `demuxer-cache-state/total-bytes` | 整个 demuxer 队列的字节（手册列在 “other fields”） |
-| `stream_pos` | `stream-pos` | 已经读到的源字节位置（**不是总下载量**，seek 后会往回走）；首帧前 worker 只在同一次打开里严格上涨时发 `EngineEvent::BytesRead` 给会话当活性证据，首帧后不参与卡死判定 |
+| `stream_pos` | `stream-pos` | 已经读到的源字节位置（**不是总下载量**，seek 后会往回走）；首帧前 worker 只在同一次打开里严格上涨时发 `EngineEvent::BytesRead` 给会话当活性证据，首帧后不参与卡死判定；`file-loaded` 之前读不到（见下），所以首帧前的字节心跳实际从 `file-loaded` 那一拍才开始 |
 | `file_size` | `file-size` | 源总字节数（容器声明的大小） |
 | `raw_input_rate_bps` | `demuxer-cache-state/raw-input-rate` | 同 `speed_bps`，两个都留着（实测偶尔只有一份可读） |
 | `bitrate_bps` | `sources`（服务端给的 `MediaSource.BitRate`） | 该资源声明的总码率，**不是** mpv 读的值 |
@@ -338,9 +338,21 @@ printf '{"cmd":"metrics"}\n' | socat - UNIX-CONNECT:/tmp/nova.sock
   8 Mbps 线路，首帧 7.5s；去掉附件 1.7s。
 - **`speed_bps` 为 `null`** → 还没开始读（刚 `play`）、已经读完（本地 / 缓存满且
   demuxer 空闲），或这个 mpv 构建读不到。别把它当“速度 0”。
+- **`file-loaded` 之前上表这一组全是 `null`**：`demuxer` 属性此刻是空串，
+  `stream-pos` / `file-size` / `cache-speed` / `stream-end` / `demuxer-cache-state`
+  都回 `property unavailable`（`file-loaded` 本身不是 mpv 0.42 的公开属性，IPC 回
+  `property not found`）。实测（mpv 0.42 + EGL surfaceless，`ao=null`，本地 Range 服务，
+  24 MB MKV、头部约 21 MB 附件）：1.5 MB/s 时 `file-loaded` 在 13.35 s，之前每 250 ms
+  采样全是 `null`，第一个读数 `stream_pos=21008220` / `file_size=24854555` 出现在
+  13.50 s 的采样；同一段时间服务端一直在发（12 s 已发 18.7 MB，15 s 已发 23.4 MB，
+  15.94 s 发完全部 24854555 字节）。也就是说首帧前的这段**预读在 `net` 里不可见**，
+  不能拿它当“还在下数据”的证据；网络看门狗按“还没 `file-loaded` = 在等数据”计时，
+  预读超过 12 秒就会先报 `Network`（同一次打开里 12.37 s 报，1.2 秒后 13.55 s 仍然
+  出了首帧；同一文件换 3 MB/s、`file-loaded` 6.74 s，就不报）。
 - 起播阶段（`Opening` / `Buffering`）这些值每 2 秒会写一条 `info!` 日志
   （`起播网络进度`：速度、已读字节、文件大小、码率，**不含 URL / 令牌**），
-  事后翻日志就能看出是线路慢还是头部大。
+  事后翻日志就能看出是线路慢还是头部大。注意 `file-loaded` 之前这几个字段都是
+  `null`（见上），日志里能看到的已读字节从 `file-loaded` 之后才有。
 
 ### 1.1.3 `capture`：播 N 秒后判定通过 / 不通过
 
