@@ -95,10 +95,9 @@ GL 上下文用 `libEGL` 的 surfaceless 平台建，音轨固定 `ao=null`（**
 
 ## 2 小时播放长跑（soak）
 
-阶段 4 的出口条件里那条「2 小时长跑」（`docs/roadmap.md`，此前记录为「未做」）用这条入口
-验收：真实 libmpv + 真实 GPU + 真实 render，**连续 7200s 真实墙钟**、1x、不加速、不按虚拟
-时钟、不拿重复短测试冒充。出口条件以 `verify` 的 `PASS` 为准，`docs/roadmap.md` 那一项要等
-正式 run PASS 之后才勾。
+[路线图](roadmap.md)中的两小时验收使用真实 libmpv 和 GPU 渲染：以 1 倍速连续播放至少
+7200 秒墙钟时间，播放位置与渲染帧数都必须推进。以正式运行的 `verify` 返回 `PASS` 为准；
+短跑只用来检查环境与判定逻辑。
 
 它**不在** `cargo test --workspace`，也**不在**上面那条「跑全部 live 用例」的命令里：
 
