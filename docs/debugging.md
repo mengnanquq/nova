@@ -315,7 +315,7 @@ printf '{"cmd":"metrics"}\n' | socat - UNIX-CONNECT:/tmp/nova.sock
 | `speed_mbps` | 上一条 ×8 / 1e6 | 兆比特/秒，与 `bitrate_bps` 同单位，可直接和码率比 |
 | `fw_bytes` | `demuxer-cache-state/fw-bytes` | 当前解码位置往后已缓冲的字节 |
 | `total_bytes` | `demuxer-cache-state/total-bytes` | 整个 demuxer 队列的字节（手册列在 “other fields”） |
-| `stream_pos` | `stream-pos` | 已经读到的源字节位置（**不是总下载量**，seek 后会往回走）；首帧前 worker 只在同一次打开里严格上涨时发 `EngineEvent::BytesRead` 给会话当活性证据，首帧后不参与卡死判定；`file-loaded` 之前读不到（见下），所以首帧前的字节心跳实际从 `file-loaded` 那一拍才开始 |
+| `stream_pos` | `stream-pos` | 已经读到的源字节位置（**不是总下载量**，seek 后会往回走）；首帧前 worker 只在同一次打开里严格上涨时发 `EngineEvent::BytesRead` 给会话当活性证据，首帧后不参与卡死判定；第一个可读样本只建立基线，本身不是进展 |
 | `file_size` | `file-size` | 源总字节数（容器声明的大小） |
 | `raw_input_rate_bps` | `demuxer-cache-state/raw-input-rate` | 同 `speed_bps`，两个都留着（实测偶尔只有一份可读） |
 | `bitrate_bps` | `sources`（服务端给的 `MediaSource.BitRate`） | 该资源声明的总码率，**不是** mpv 读的值 |
@@ -331,14 +331,13 @@ printf '{"cmd":"metrics"}\n' | socat - UNIX-CONNECT:/tmp/nova.sock
 
 判读方法：
 
-- **`throughput_ok:false`** → 线路吞吐低于码率，起播慢 / 卡顿是线路问题（换片源的上限
-  就在那里），不是解码或渲染。
-- **`throughput_ok:true` 但首帧慢** → 看 `stream_pos` / `file_size`：如果读了很多字节
-  才出画，说明是**头部太大**（mkv 里的字体附件等），不是速度不够。实测：6 MB 附件 +
-  8 Mbps 线路，首帧 7.5s；去掉附件 1.7s。
-- **`speed_bps` 为 `null`** → 还没开始读（刚 `play`）、已经读完（本地 / 缓存满且
-  demuxer 空闲），或这个 mpv 构建读不到。别把它当“速度 0”。
-- **`file-loaded` 之前上表这一组全是 `null`**：`demuxer` 属性此刻是空串，
+- **`throughput_ok` 比较的是已采到的峰值与声明码率**。`false` 表示还没测到足够高的速度；
+  `true` 表示曾达到，不保证持续吞吐。单凭这个值不能定位卡顿。
+- **首帧慢**时，头部附件是一种可能。本地 8 Mbps 限速对照：带 6 MB 附件时首帧 7.5s，
+  去掉附件后 1.7s。其他文件不能单凭 `stream_pos` 大小认定同因。
+- **`speed_bps` 为 `null`** 只代表没有可用读数，不是“速度 0”。
+- **预读容器头时，mpv 的流位置、速度和缓存指标可能都不可见**（不包括由服务端提供的码率）。
+  在下述 mpv 0.42 实验中，`file-loaded` 事件前 `demuxer` 属性是空串，
   `stream-pos` / `file-size` / `cache-speed` / `stream-end` / `demuxer-cache-state`
   都回 `property unavailable`（`file-loaded` 本身不是 mpv 0.42 的公开属性，IPC 回
   `property not found`）。实测（mpv 0.42 + EGL surfaceless，`ao=null`，本地 Range 服务，
@@ -347,12 +346,11 @@ printf '{"cmd":"metrics"}\n' | socat - UNIX-CONNECT:/tmp/nova.sock
   13.50 s 的采样；同一段时间服务端一直在发（12 s 已发 18.7 MB，15 s 已发 23.4 MB，
   15.94 s 发完全部 24854555 字节）。也就是说首帧前的这段**预读在 `net` 里不可见**，
   不能拿它当“还在下数据”的证据；网络看门狗按“还没 `file-loaded` = 在等数据”计时，
-  预读超过 12 秒就会先报 `Network`（同一次打开里 12.37 s 报，1.2 秒后 13.55 s 仍然
+  因此可能把慢预读误报为 `Network`（同一次打开里 12.37 s 报，1.2 秒后 13.55 s 仍然
   出了首帧；同一文件换 3 MB/s、`file-loaded` 6.74 s，就不报）。
 - 起播阶段（`Opening` / `Buffering`）这些值每 2 秒会写一条 `info!` 日志
   （`起播网络进度`：速度、已读字节、文件大小、码率，**不含 URL / 令牌**），
-  事后翻日志就能看出是线路慢还是头部大。注意 `file-loaded` 之前这几个字段都是
-  `null`（见上），日志里能看到的已读字节从 `file-loaded` 之后才有。
+  可对齐首次可读的 `stream_pos` 与首帧时间；若此前一直是 `null`，仅靠该日志不能区分慢预读和断流。
 
 ### 1.1.3 `capture`：播 N 秒后判定通过 / 不通过
 
