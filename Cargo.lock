@@ -3391,6 +3391,7 @@ dependencies = [
  "nova-ui",
  "png 0.18.1",
  "reqwest",
+ "rustix 1.1.6",
  "rustls",
  "serde",
  "serde_json",

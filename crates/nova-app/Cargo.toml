@@ -57,6 +57,10 @@ thiserror = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 
+# 崩溃日志只读打开用 `O_NOFOLLOW`（不跟随符号链接）。rustix 是安全 crate：这里不写 unsafe。
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
 [dev-dependencies]
 nova-core = { path = "../nova-core" }
 nova-storage = { path = "../nova-storage" }

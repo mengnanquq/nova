@@ -121,9 +121,9 @@ TLS：`reqwest` 使用 `rustls-tls-native-roots`，默认校验证书与主机�
 产品默认不发送任何行为数据。未来若增加，必须满足：显式告知、默认关闭、可随时关闭且不影响功能。
 
 崩溃日志同理：只在**本机**写（`<数据目录>/crash/`），由设置页的「导出崩溃日志」按钮
-交给用户自己处理（`nova-app::crash`）。报告字段是白名单（版本 / 时间 / 平台 / 线程名 /
-源码位置 / payload 类型），不含 panic 文案、URL、凭证或媒体路径；不装 `unsafe`、不加锁，
-写盘失败就放弃。原生信号（`SIGSEGV` / `SIGKILL`）不经过 Rust panic hook，因此不产生报告，
+交给用户自己处理（`nova-app::crash`）。报告字段是白名单（版本 / 时间 / 平台 / 线程**类别** /
+源码位置 / payload 类型），不含 panic 文案、URL、凭证或媒体路径；导出只按白名单重建、
+不原样拼文件内容；不装 `unsafe`、不加锁，写盘失败就放弃。原生信号（`SIGSEGV` / `SIGKILL`）不经过 Rust panic hook，因此不产生报告，
 core dump 由发行版机制负责（详见 `docs/privacy.md`）。
 
 ## 在线 / 离线状态模型

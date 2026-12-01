@@ -81,6 +81,34 @@ fn report_files(data_dir: &Path) -> Vec<PathBuf> {
     files
 }
 
+/// 与 `nova-app::crash` 的严格文件名同形：`crash-<stamp>-<pid>-<seq>.txt`。
+fn is_strict_report_name(name: &str) -> bool {
+    let Some(rest) = name
+        .strip_prefix("crash-")
+        .and_then(|rest| rest.strip_suffix(".txt"))
+    else {
+        return false;
+    };
+    let mut parts = rest.split('-');
+    let (Some(stamp), Some(pid), Some(seq), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    stamp.len() == 16
+        && stamp.as_bytes()[8] == b'T'
+        && stamp.as_bytes()[15] == b'Z'
+        && stamp
+            .bytes()
+            .enumerate()
+            .all(|(at, byte)| matches!(at, 8 | 15) || byte.is_ascii_digit())
+        && !pid.is_empty()
+        && pid.len() <= 10
+        && pid.bytes().all(|byte| byte.is_ascii_digit())
+        && seq.len() == 3
+        && seq.bytes().all(|byte| byte.is_ascii_digit())
+}
+
 fn mode_of(path: &Path) -> u32 {
     fs::metadata(path).expect("路径可读").permissions().mode() & 0o777
 }
@@ -133,6 +161,15 @@ fn panic_writes_a_private_report_without_the_payload() {
     assert!(
         text.contains("payload=string"),
         "要记 payload 的类型（不是内容）：{text}"
+    );
+    // 线程**类别**是固定集合（不是线程名本身）：测试线程名不落盘。
+    let thread = text
+        .lines()
+        .find_map(|line| line.strip_prefix("thread="))
+        .unwrap_or_else(|| panic!("缺线程类别：{text}"));
+    assert!(
+        matches!(thread, "main" | "tokio" | "nova" | "other"),
+        "线程只能记固定类别，不能是线程名 / 任意 token：{thread}"
     );
     for sentinel in SENTINELS {
         assert!(
@@ -230,6 +267,122 @@ fn export_bundles_reports_privately_and_skips_symlinks() {
     let second = nova_app::crash::export(dir.path()).expect("第二次导出成功");
     assert_ne!(second.path, first.path, "导出不能覆盖上一份");
     assert!(first.path.exists(), "上一份导出包要留着");
+}
+
+/// 本程序的严格报告格式（导出只认这个形状；下面几份「手改 / 非本程序」文件都不该进包）。
+const REPORT_HEADER: &str = "# Nova 崩溃报告（本地生成，不上传；不含 panic 文案）";
+
+fn valid_report_body(location: &str) -> String {
+    format!(
+        "{REPORT_HEADER}\nformat=1\nversion=0.1.0\ntime=2026-01-01T00:00:00Z\n\
+         os=linux\narch=x86_64\nthread=other\npayload=string\nlocation={location}\n"
+    )
+}
+
+/// 导出只按**白名单重建**：手改文件（URL 版 location、夹带额外行）整份丢弃，
+/// 合法报告只写回固定字段，不写原文件名、不原样拼正文。
+#[test]
+fn export_rebuilds_only_whitelisted_fields() {
+    let dir = tempfile::tempdir().expect("临时数据目录");
+    let crash = crash_dir(dir.path());
+    fs::create_dir_all(&crash).expect("建崩溃目录");
+    let write = |name: &str, body: &str| fs::write(crash.join(name), body).expect("写报告");
+
+    // location 不是本程序的 `crates/...:line:col`（URL 形状）：整份不导出。
+    write(
+        "crash-20260101T000000Z-1-000.txt",
+        &valid_report_body("https://example.invalid/leak:1:1"),
+    );
+    // 合法字段之后夹带私货行：整份不导出（不原样拼正文）。
+    write(
+        "crash-20260101T000000Z-1-001.txt",
+        &format!(
+            "{}leak=SENTINEL-EXTRA-LINE\n",
+            valid_report_body("crates/nova-app/src/lib.rs:1:1")
+        ),
+    );
+    // 真正合法的一份（字段全在白名单里，没有任何敏感值）。
+    write(
+        "crash-20260101T000000Z-1-002.txt",
+        &valid_report_body("crates/nova-app/src/lib.rs:1:1"),
+    );
+
+    let outcome = nova_app::crash::export(dir.path()).expect("导出成功");
+    assert_eq!(outcome.reports, 1, "只有重建后合法的那一份进包");
+    let bundle = fs::read_to_string(&outcome.path).expect("导出包是文本");
+    assert!(
+        bundle.contains("location=crates/nova-app/src/lib.rs:1:1"),
+        "白名单字段要写回去：{bundle}"
+    );
+    for leaked in ["example.invalid", "SENTINEL-EXTRA-LINE", "crash-20260101"] {
+        assert!(
+            !bundle.contains(leaked),
+            "导出包不能带非白名单内容（命中 {leaked}）：{bundle}"
+        );
+    }
+}
+
+/// 有文件但全都不是本程序的固定格式：说清「格式不匹配」，不谎报「没有记录」。
+#[test]
+fn export_reports_a_format_mismatch_when_nothing_parses() {
+    let dir = tempfile::tempdir().expect("临时数据目录");
+    let crash = crash_dir(dir.path());
+    fs::create_dir_all(&crash).expect("建崩溃目录");
+    fs::write(
+        crash.join("crash-20260101T000000Z-1-000.txt"),
+        "not a nova report\n",
+    )
+    .expect("写手改文件");
+    let error = nova_app::crash::export(dir.path()).expect_err("没有合法报告时必须失败");
+    assert!(error.contains("格式不匹配"), "要说清是格式不匹配：{error}");
+    assert!(
+        !error.contains("没有本地崩溃记录"),
+        "不能谎报没有记录：{error}"
+    );
+    assert!(!crash.join("exports").exists(), "失败时不该留下导出目录");
+}
+
+/// 剪枝只认本程序的严格文件名：别的 `crash-*.txt` / `notes.txt` 一根不动。
+#[test]
+fn prune_ignores_files_that_are_not_nova_reports() {
+    if std::env::var(CHILD_ENV).as_deref() == Ok("panic") {
+        child_panic();
+    }
+
+    let dir = tempfile::tempdir().expect("临时数据目录");
+    let crash = crash_dir(dir.path());
+    fs::create_dir_all(&crash).expect("建崩溃目录");
+    let limit = nova_app::crash::MAX_REPORTS;
+    for index in 0..(limit + 5) {
+        fs::write(
+            crash.join(format!("crash-20200101T000000Z-1-{index:03}.txt")),
+            valid_report_body("crates/nova-app/src/lib.rs:1:1"),
+        )
+        .expect("写旧报告");
+    }
+    // 前后缀对得上、但不是本程序的严格文件名：不能被删。
+    let foreign = crash.join("crash-20200101T000000Z-evil.txt");
+    let notes = crash.join("notes.txt");
+    fs::write(&foreign, "FOREIGN").expect("写外来文件");
+    fs::write(&notes, "NOTES").expect("写 note");
+
+    let output = run_panicking_child(dir.path());
+    assert!(!output.status.success(), "子进程应当 panic 后失败退出");
+
+    let strict = report_files(dir.path())
+        .into_iter()
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(is_strict_report_name)
+        })
+        .count();
+    assert_eq!(
+        strict, limit,
+        "严格命名的报告保留 {limit} 份，实际 {strict}"
+    );
+    assert!(foreign.exists(), "非严格文件名的 crash-*.txt 不能被删");
+    assert!(notes.exists(), "notes.txt 不能被删");
 }
 
 /// 崩溃目录里只有符号链接（所有报告都是伪装的）：明确失败。

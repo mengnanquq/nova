@@ -48,17 +48,23 @@ hook 后带哨兵 payload panic）。真机文件权限按 `unix` 断言。
 
 | 用例 | 钉住什么 |
 |---|---|
-| `crash_report.rs::panic_writes_a_private_report_without_the_payload` | 真实子进程 panic → `<数据目录>/crash/` 一份报告，目录 `0700` / 文件 `0600`；报告含版本 / 时间 / 平台 / 源码位置 / `payload=string`，**不含** payload 里的 URL、令牌、媒体路径，也不含数据目录路径；stderr 的原有 panic 输出照旧（旧 hook 仍被链式调用） |
+| `crash_report.rs::panic_writes_a_private_report_without_the_payload` | 真实子进程 panic → `<数据目录>/crash/` 一份报告，目录 `0700` / 文件 `0600`；报告含版本 / 时间 / 平台 / 源码位置 / `payload=string`，`thread` 只能是固定类别（`main`/`tokio`/`nova`/`other`，不是测试名）；**不含** payload 里的 URL、令牌、媒体路径，也不含数据目录路径；stderr 的原有 panic 输出照旧（旧 hook 仍被链式调用，与本地报告是两条路径） |
 | `crash_report.rs::old_reports_are_pruned_to_the_retention_limit` | 预置 25 份旧报告 + 一次真 panic → 只剩最新 `MAX_REPORTS`（20）份，最旧的 6 份被删 |
-| `crash_report.rs::export_bundles_reports_privately_and_skips_symlinks` | 两份真报告 → 一个 `0600` 导出包（含正文、无 payload 哨兵）；符号链接伪装成报告不被读入；再导一次是新文件，不覆盖上一份 |
+| `crash_report.rs::prune_ignores_files_that_are_not_nova_reports` | 剪枝只认严格文件名：`crash-…-evil.txt` / `notes.txt` 一根不动（前后缀匹配不算） |
+| `crash_report.rs::export_rebuilds_only_whitelisted_fields` | 手改文件（URL 版 `location`、合法字段后夹带额外行）整份丢弃；合法报告按白名单重建成 `===== report =====`，**不写原文件名、不照抄正文**（URL / 哨兵 / 原文件名都不在包里） |
+| `crash_report.rs::export_bundles_reports_privately_and_skips_symlinks` | 两份真报告 → 一个 `0600` 导出包（含重建后的白名单字段、无 payload 哨兵）；符号链接伪装成报告不被读入；再导一次是新文件，不覆盖上一份 |
+| `crash_report.rs::export_reports_a_format_mismatch_when_nothing_parses` | 有候选文件但全解析不出来 → 「格式不匹配」，不是「没有本地崩溃记录」，且不留 `exports/` |
 | `crash_report.rs::export_with_only_symlinks_fails` / `export_without_reports_fails_and_writes_nothing` | 没有可导出的普通文件时明确失败，不产生 `exports/` 空文件 |
 | `crash_report.rs::a_symlinked_crash_directory_is_refused` | `crash/` 被换成符号链接时拒绝导出，外部目录里不多任何文件 |
+| `nova-app` `crash.rs::thread_names_map_to_fixed_categories` / `file_names_must_match_the_exact_shape` / `parse_report_is_strict` / `export_errors_tell_not_found_from_permission` / `private_dir_tightens_existing_permissions` | 线程名→固定类别；文件名严格形状；解析拒绝多余行 / URL 版 location / 任意线程名；NotFound 与 PermissionDenied 文案不同；已有目录收紧后复查 `0700` |
 | `nova-app` `ui.rs::settings_export_writes_a_private_bundle_and_shows_the_path` / `.._without_reports_shows_the_reason_only` | 设置页按钮走 `crash::export`：真实写盘 `0600`、状态行给完整路径；没有记录时只显示原因、不留空文件 |
 | `nova-ui` `tests/settings_page.rs::enter_on_the_crash_export_row_exports_once_and_shows_the_outcome` | 焦点槽（`export_slot()` = 返回之后）、`Enter` 恰好触发一次回调；成功行显示路径、失败行显示原因 |
 | `nova-ui` `viewmodel::settings::tests::export_and_credit_links_take_focus_slots_after_the_back_button` | 槽号由视图模型算：返回 → 导出 → 许可链接；内置 key 时整体前移 |
 
 报告字段的白名单是硬约束：加字段前先确认它不是运行时拼出来的用户数据（panic 文案、
-URL、凭证、媒体路径都不行），并同时改 `docs/privacy.md` 与这里的断言。
+URL、凭证、媒体路径都不行），并同时改 `docs/privacy.md` 与这里的断言。导出侧同理：
+**只按白名单重建**，不原样拼文件内容，也不把原文件名 / 任意 `location` 写进包。
+`open_no_follow` 用 `rustix` 的 `O_NOFOLLOW`（安全 crate，本仓库不新增 `unsafe`）。
 
 ## libmpv 真机用例（`nova-playback-mpv/tests/live.rs`）
 

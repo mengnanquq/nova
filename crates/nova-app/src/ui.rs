@@ -11053,7 +11053,10 @@ mod tests {
         std::fs::create_dir_all(&crash_dir).expect("建崩溃目录");
         std::fs::write(
             crash_dir.join("crash-20260101T000000Z-1-000.txt"),
-            "format=1\nversion=0.1.0\ntime=2026-01-01T00:00:00Z\n",
+            "# Nova 崩溃报告（本地生成，不上传；不含 panic 文案）\n\
+             format=1\nversion=0.1.0\ntime=2026-01-01T00:00:00Z\n\
+             os=linux\narch=x86_64\nthread=other\npayload=string\n\
+             location=crates/nova-app/src/lib.rs:1:1\n",
         )
         .expect("写报告");
 

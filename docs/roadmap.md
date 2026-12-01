@@ -259,7 +259,9 @@ Jellyfin `UserDataManager.UpdatePlayState` 有三道闸门，任何一条不满�
       （`version 'GLIBC_2.43' not found`，机理与实测见 `docs/packaging.md`「已知限制」1）。
       要广谱分发就得在更老的基线容器里跑同一份 `build.sh`（目标 glibc 2.28~2.31），
       代价是 mpv 版本更旧、播放行为要重新验收。
-- [ ] 崩溃日志本地落盘 + 用户可导出；不得自动上传或泄露凭证。
+- [x] 崩溃日志本地落盘 + 用户可导出；不得自动上传或泄露凭证。**Rust panic** 已支援
+      （白名单字段、目录 `0700` / 文件 `0600`、设置页导出、零上传）；Native `SIGSEGV` /
+      `SIGBUS` / `SIGKILL` 不经过 panic hook，归发行版 core dump，不在本项范围。
 - [x] 隐私说明与实际行为对齐（零遥测）
 - [ ] GPLv3 分发合规：`.deb`/`.rpm`/`.pkg.tar.zst` 装了 `LICENSE` 与 TMDB logo
       `NOTICE`，但 **AppImage 包里没有这两个文件**（`build.sh` 不装）；所有产物也都
