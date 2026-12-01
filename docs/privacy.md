@@ -1,71 +1,27 @@
-# 隐私与网络行为
+# Nova 会发送和保存哪些数据？
 
-本文对照当前源码列出 Nova 在运行时会向外/向本地发送什么、存什么、不做什么。
-不是抓包结论，所有条目都附源码位置，读者可自行复核。
+Nova 不要求注册 Nova 账号，也不向项目方发送使用统计或崩溃报告。下面说明桌面客户端的运行行为，不包括系统包管理器、浏览器或媒体服务器自己的日志和更新检查。说明依据是源码核对，不是对所有部署的网络抓包。
 
-## 结论先说
+## 哪些操作会联网？
 
-- **没有账号体系、没有遥测、没有自动更新**。代码里没有遥测或 updater 相关实现。
-- 默认不发任何第三方请求；客户端刮削默认关闭（`crates/nova-core/src/prefs.rs:67,92`）。
-- 所有出网只发生在：连接你自己的媒体服务器、你主动开启刮削、你点击外部链接。
-- 密钥只进系统密钥环，不在 SQLite / 日志里。
+| 场景 | 接收方与数据 |
+|---|---|
+| 连接、浏览媒体库 | 你配置的 Emby / Jellyfin 服务器接收登录请求，以及之后带访问令牌的库、条目、图片等请求。有已保存的服务器时，后台刷新也会联网，不需要再次点击登录。 |
+| 播放与续播 | Nova 请求播放资源，向媒体服务器上报正在播放的条目、位置及停止状态。网络失败时部分上报会在本机排队，恢复后重试。播放和图片的实际网络目标还取决于资源地址与重定向。 |
+| 客户端元数据补全（默认关闭） | 开启后，Nova 根据条目的外部 ID 到 TVmaze、Wikidata / Wikipedia 或 TMDB 查缺失内容，不拿你的媒体库片名做模糊搜索。后续请求可能使用来源返回的百科页面标题、图片路径等；图片由相应图床或 CDN 提供。第三方能看到连接的 IP 和所请求的内容，但 Nova 不把媒体服务器的登录凭证或播放进度附给刮削服务。 |
+| 点击来源或许可链接 | Nova 只把允许域名下的 HTTPS 链接交给系统浏览器。网页随后发出哪些请求，由浏览器和网站决定。 |
 
-## 运行期默认行为（不需用户操作）
+如果不想向元数据来源发起新查询，在设置中关闭「客户端刮削」。关闭后不显示已有的补全内容，但不会因此删除缓存，也不影响媒体服务器同步或播放上报。
 
-- 日志只写 `stderr`，默认级别 `warn`（`crates/nova-app/src/logging.rs:28,40-49`）；`NOVA_LOG` 可调，不会落盘。
-- 本地数据目录 `~/.local/share/nova`（`NOVA_DATA_DIR` 可改）；删除只丢缓存（README）。
-- 图片缓存落盘在数据目录下（`crates/nova-images/src/cache.rs:257-280`）。
-- 进度补发队列落盘在数据目录下（`crates/nova-playback/src/progress.rs:1545-1569`）。
+## 哪些数据留在设备上？
 
-## 用户主动触发的网络
+- **数据目录**由 `NOVA_DATA_DIR` 指定；未指定时用 `$XDG_DATA_HOME/nova`，再回退到 `~/.local/share/nova`。`nova.db` 保存服务器记录、媒体索引、偏好及本地列表，`images/` 保存图片，`pending-progress.json` 用于待补发的进度。删除整个目录不是只清海报：本地设置、列表和尚未送达的进度也会丢失。已经上报到服务器的数据不因此删除。
+- **登录凭证**与媒体索引分开。密码不写入应用数据库；持久化的媒体服务器访问令牌和用户填写的 TMDB key 使用系统密钥环（Secret Service）。密钥环不可用时退回内存；`NOVA_CREDENTIALS=memory` 可显式使用内存。删除数据目录不等于删除系统密钥环中的条目。
+- **发布包的 TMDB key** 是随程序分发的共享读取凭证，可从二进制提取，不是用户自己的密钥。有内置 key 时不会为此读取用户的 TMDB 密钥环条目；有 key 不会自动打开刮削。
+- **日志与调试**：Nova 默认以 `warn` 级别写标准错误，不自动上传日志；终端重定向或系统日志服务可能保留输出。调试通道默认关闭，只有传入 `--debug-socket <path>` 才创建权限为 `0600` 的本地 Unix socket。能访问它的同一系统用户进程可以查询媒体信息、触发播放甚至请求窗口截图；不要把它转发给不受信任的程序。
 
-### 连接媒体服务器
+## 核对入口
 
-- 服务器地址由用户填写；出网目标仅该地址（`crates/nova-provider/src/client.rs:103,121,225`）。
-- 请求带 `User-Agent: Nova/<version>`（`crates/nova-provider/src/client.rs:1381`）。
-- HTTPS 始终校验证书，无跳过选项（`crates/nova-provider/src/client.rs:1379-1384`）。
-- 播放进度按用户设置的间隔（默认 10s，最小 5s）上报到该服务器
-  （`crates/nova-core/src/prefs.rs:64,133`）；失败落盘、恢复后补发。
-
-### 客户端刮削（默认关）
-
-- 开关：`prefs.scrape_enabled`，默认 `false`（`crates/nova-core/src/prefs.rs:92`）。
-- 关闭时：不发请求、不显示已缓存内容（`crates/nova-app/src/scrape.rs:1-40`）。
-- 开启后，只把条目的外部 id（TMDB/IMDb/TVDB id）发给第三方；不发片名、简介、服务器地址、令牌、观看记录（README + `crates/nova-app/src/scrape.rs`）。
-- 第三方来源与默认地址：
-  - TVmaze `https://api.tvmaze.com`（`crates/nova-scrape/src/config.rs:17,34`）
-  - Wikidata `https://www.wikidata.org`（`...:19,35`）
-  - Wikipedia `https://zh.wikipedia.org` / `https://en.wikipedia.org`（`...:21-23,36-37`）
-  - TMDB `https://api.themoviedb.org/3`（`...:25`），仅在有 key 时参与（`crates/nova-app/src/scrape.rs:74-80`）。
-- 图片会下载到本地缓存；TMDB 条款下缓存最长 180 天（`crates/nova-app/src/scrape.rs:52`）。
-- 来源优先级见 `crates/nova-app/src/scrape.rs` 的 `priority`。
-
-### 外部链接（浏览器）
-
-- 仅 `xdg-open` 打开白名单域的 https 链接（`crates/nova-app/src/settings.rs:39-45,238-245`）：
-  `themoviedb.org`、`tvmaze.com`、`wikidata.org`、`wikipedia.org`、`creativecommons.org`。
-- 拒绝 http、userinfo、非白名单域、IP 字面量、punycode 同形域（`crates/nova-app/src/settings.rs:224-228`）。
-
-## 凭证与密钥
-
-- 访问令牌与 TMDB API Key 存进系统密钥环（Secret Service），SQLite 只记键名
-  （`crates/nova-secrets/src/lib.rs:13,166-201`；`crates/nova-app/src/settings.rs:13`）。
-- TMDB key 条目名 `tmdb/api-key`（`crates/nova-app/src/settings.rs:23`）。
-- `NOVA_CREDENTIALS=memory` 时凭证只在本次运行内有效（`crates/nova-app/src/settings.rs:920-935`）。
-- 密钥不写日志；调试快照只记录 `tmdb_key_set` / `tmdb_key_source`（README 测试说明）。
-
-## 调试通道
-
-- `--debug-socket <path>` 仅本地 Unix socket，不监听网络，无鉴权/加密，仅开发用
-  （`crates/nova-app/src/debug.rs:1-30`；`crates/nova-app/src/args.rs:21,59`）。
-- 默认不开启。
-
-## 未实现 / 不做的
-
-- 无遥测、无崩溃上报、无自动更新（代码检索无相关实现）。
-- 清缓存不会清密钥环；密钥环条目需在设置页删除或卸载应用时处理。
-
-## 注意
-
-- 服务器图片与播放地址指向的主机由用户配置的服务器决定，Nova 不控制这些主机。
-- 本说明以源码为准；若发现不一致请以源码为准并提 issue。
+- [本地数据与凭证后端](../crates/nova-app/src/env.rs)、[数据库与图片缓存](../crates/nova-app/src/local.rs)、[进度上报与补发](../crates/nova-app/src/player/sink.rs)
+- [默认偏好](../crates/nova-core/src/prefs.rs)、[元数据来源](../crates/nova-scrape/src/config.rs)、[百科查询](../crates/nova-scrape/src/wikimedia.rs)、[元数据补全与开关](../crates/nova-app/src/scrape.rs)
+- [外部链接与密钥设置](../crates/nova-app/src/settings.rs)、[日志输出](../crates/nova-app/src/logging.rs)、[调试通道及可执行命令](debugging.md)
