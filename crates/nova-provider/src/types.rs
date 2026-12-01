@@ -16,6 +16,22 @@ use nova_core::{ItemId, MediaItem, MediaKind, ServerKind, SourceId};
 // [`mapping::sort_to_api`](crate::mapping::sort_to_api)。
 pub use nova_core::{Library, Page, SortBy};
 
+/// 兼容入口：保留原来的 `SortBy::as_api()` 调用写法。
+///
+/// `SortBy` 上移到 `nova-core` 后，固有方法无法跨 crate 实现（E0116），所以用 trait
+/// 保留同名方法：`use nova_provider::SortByApi;` 后 `sort.as_api()` 照旧可用。
+/// 取值与 `mapping::sort_to_api` 是同一个映射，wire 字符串没有变。
+pub trait SortByApi {
+    /// 服务端查询参数 `SortBy` 的取值。
+    fn as_api(&self) -> &'static str;
+}
+
+impl SortByApi for SortBy {
+    fn as_api(&self) -> &'static str {
+        crate::mapping::sort_to_api(*self)
+    }
+}
+
 /// 条目查询条件。
 ///
 /// 所有字段都是可选的：默认是"从服务端根目录开始、不限类型、按服务端默认顺序"。

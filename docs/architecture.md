@@ -84,7 +84,8 @@ Emby 与 Jellyfin 的字段差异（`RunTimeTicks`、`IndexNumber`、`MediaSourc
 （`crates/nova-core/src/library.rs`）一处定义：界面视图模型、缓存与将来多服务器聚合
 都直接用它。`nova-provider` 仍在原路径 re-export（`nova_provider::Library` 等），
 旧调用点无需改 `use`；只属于接口的 wire 细节（`IncludeItemTypes` / `SortBy` 的取值）
-留在 provider 的 `mapping`（`kind_to_api` / `sort_to_api`），**不要**反向塞进 core。
+留在 provider 的 `mapping`（`kind_to_api` / `sort_to_api`），**不要**反向塞进 core；
+旧的 `SortBy::as_api()` 用 trait `SortByApi` 保留同一方法名（固有方法无法跨 crate 实现）。
 落库不用 `Library` 本身：`nova-storage` 有独立的持久化投影 `StoredLibrary`
 （只含 `libraries` 表的列），两者由 `nova-app` 显式转换。界面自己的 `Page`
 （`crates/nova-ui/src/pages/app.rs` 的导航页枚举）与此无关，同名不同物。

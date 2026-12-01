@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 use common::{JELLYFIN_TOKEN, USER_ID, json_fixture, mount_login, provider};
 use nova_core::MediaKind;
-use nova_provider::{Flavor, ItemQuery, MediaProvider, SortBy};
+use nova_provider::{Flavor, ItemQuery, MediaProvider, SortBy, SortByApi};
 use nova_secrets::{MemoryStore, SecretString};
 use wiremock::matchers::{method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -63,6 +63,15 @@ fn provider_reexports_are_the_core_types() {
     let mut set = std::collections::HashSet::new();
     set.insert(sort);
     assert!(set.contains(&nova_core::SortBy::DatePlayed));
+}
+
+/// 旧调用写法 `SortBy::as_api()` 仍可用（trait `SortByApi` 保留同名方法），
+/// 取值与内部 `mapping::sort_to_api` 一致。
+#[test]
+fn legacy_sort_by_as_api_syntax_still_works() {
+    assert_eq!(SortBy::Random.as_api(), "Random");
+    assert_eq!(SortBy::DatePlayed.as_api(), "DatePlayed");
+    assert_eq!(SortByApi::as_api(&nova_core::SortBy::SortName), "SortName");
 }
 
 /// 空 `kinds` + 分页：默认 `IncludeItemTypes` 与 `StartIndex` / `Limit`
