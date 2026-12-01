@@ -7,8 +7,13 @@
 //! `ParentId` 都靠它：只放在内存里的话，进程一退、离线一启动，真实库名就消失了，
 //! 标签只能退化成一个合成的「全部」。
 //!
-//! 这里只做"存 / 读"，不掺业务判断。与 `nova-provider::Library` 的转换放在
+//! 这里只做"存 / 读"，不掺业务判断。与 `nova_core::Library` 的转换放在
 //! `nova-app`（本 crate 不依赖 provider，见 crate 文档的依赖方向）。
+//!
+//! `StoredLibrary` 是**持久化投影**，不是 `nova_core::Library` 的别名：前者只包含
+//! `libraries` 表的列与 `codec` 的文本编码规则（`kind` 落成字符串、`item_count`
+//! 可空），后者的字段含义跟着服务端返回走。两者形状碰巧相同，但反序列化 / 默认值 /
+//! 列顺序都归 storage 管，合并会把手写 SQL 的改动绑到领域模型上。
 
 use rusqlite::params;
 

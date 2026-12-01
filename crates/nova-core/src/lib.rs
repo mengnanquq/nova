@@ -19,6 +19,7 @@
 
 mod ids;
 mod language;
+mod library;
 mod media;
 mod playback;
 mod prefs;
@@ -29,6 +30,7 @@ mod track_selection;
 
 pub use ids::{ItemId, ServerId, SourceId};
 pub use language::Language;
+pub use library::{Library, Page, SortBy};
 pub use media::{ImageSet, MediaItem, MediaKind, ProviderIds, UserData};
 pub use playback::{PlayMethod, PlaybackProgress, PlaybackSession, PlaybackStatus};
 pub use prefs::{SubtitleMode, Theme, UserPreferences};

@@ -80,6 +80,15 @@ nova-app ─┬─> nova-ui
 Emby 与 Jellyfin 的字段差异（`RunTimeTicks`、`IndexNumber`、`MediaSources` 结构、字幕索引含义）
 全部在各自 provider 内消化。上层只认 `nova-core`。这样新增一个服务端不需要改界面。
 
+列表领域的共享类型（`Library`、`Page<T>`、`SortBy`）只有 `nova-core`
+（`crates/nova-core/src/library.rs`）一处定义：界面视图模型、缓存与将来多服务器聚合
+都直接用它。`nova-provider` 仍在原路径 re-export（`nova_provider::Library` 等），
+旧调用点无需改 `use`；只属于接口的 wire 细节（`IncludeItemTypes` / `SortBy` 的取值）
+留在 provider 的 `mapping`（`kind_to_api` / `sort_to_api`），**不要**反向塞进 core。
+落库不用 `Library` 本身：`nova-storage` 有独立的持久化投影 `StoredLibrary`
+（只含 `libraries` 表的列），两者由 `nova-app` 显式转换。界面自己的 `Page`
+（`crates/nova-ui/src/pages/app.rs` 的导航页枚举）与此无关，同名不同物。
+
 ### 2. core 不做 I/O
 
 `nova-core` 只依赖 `serde`。轨道选择、进度判定这类最容易出错的逻辑因此可以用纯单元测试覆盖，

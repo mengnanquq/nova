@@ -1771,7 +1771,9 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// `nova-provider::Library` → 存储层记录（schema v3 的 `libraries` 表）。
+/// `nova_core::Library` → 存储层记录（schema v3 的 `libraries` 表）。
+///
+/// 显式转换而不是复用同一个结构体：`StoredLibrary` 是 `libraries` 表的持久化投影。
 fn library_to_stored(library: &Library) -> nova_storage::StoredLibrary {
     nova_storage::StoredLibrary {
         id: library.id.clone(),
@@ -1782,7 +1784,10 @@ fn library_to_stored(library: &Library) -> nova_storage::StoredLibrary {
     }
 }
 
-/// 存储层记录 → `nova-provider::Library`。
+/// 存储层记录 → `nova_core::Library`。
+///
+/// `StoredLibrary` 是 `libraries` 表的持久化投影，不是 `Library` 的别名：
+/// 这里显式转换，避免把 SQL 列结构绑到共享领域模型上。
 fn library_from_stored(library: nova_storage::StoredLibrary) -> Library {
     Library {
         id: library.id,
