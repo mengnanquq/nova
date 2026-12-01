@@ -36,9 +36,9 @@ use serde::Deserialize;
 use url::Url;
 
 use nova_core::{
-    AudioDetails, HdrFormat, ImageSet, ItemId, Language, MediaItem, MediaKind, MediaSource,
-    MediaStream, PlayMethod, ProviderIds, ServerKind, SourceId, StreamKind, SubtitleDetails,
-    UserData, VideoDetails,
+    AudioDetails, HdrFormat, ImageSet, ItemId, MediaItem, MediaKind, MediaSource, MediaStream,
+    PlayMethod, ProviderIds, ServerKind, SourceId, StreamKind, SubtitleDetails, UserData,
+    VideoDetails, normalize_language,
 };
 
 use crate::error::ProviderError;
@@ -757,99 +757,6 @@ pub(crate) fn duration_to_ticks(duration: Duration) -> i64 {
 }
 
 // ---------------------------------------------------------------------------
-// 语言
-// ---------------------------------------------------------------------------
-
-/// ISO 639-2（3 字母）→ ISO 639-1（2 字母）。
-///
-/// 服务端给的语言是 3 字母码（`eng` / `chi` / `zho`），而 `nova_core::Language::matches`
-/// 只比较主语言子标签，`eng` 与 `en` 匹配不上——不归一化的话，界面按语言挑字幕会全部落空。
-/// 这张表只覆盖常见语种；查不到就原样保留（宁可匹配失败，也不要匹配错）。
-const ISO639_2_TO_1: &[(&str, &str)] = &[
-    ("ara", "ar"),
-    ("bul", "bg"),
-    ("ces", "cs"),
-    ("chi", "zh"),
-    ("zho", "zh"),
-    ("dan", "da"),
-    ("dut", "nl"),
-    ("nld", "nl"),
-    ("ell", "el"),
-    ("gre", "el"),
-    ("eng", "en"),
-    ("est", "et"),
-    ("fin", "fi"),
-    ("fra", "fr"),
-    ("fre", "fr"),
-    ("ger", "de"),
-    ("deu", "de"),
-    ("heb", "he"),
-    ("hin", "hi"),
-    ("hrv", "hr"),
-    ("hun", "hu"),
-    ("ind", "id"),
-    ("ita", "it"),
-    ("jpn", "ja"),
-    ("kor", "ko"),
-    ("lav", "lv"),
-    ("lit", "lt"),
-    ("may", "ms"),
-    ("msa", "ms"),
-    ("nor", "nb"),
-    ("pol", "pl"),
-    ("por", "pt"),
-    ("ron", "ro"),
-    ("rum", "ro"),
-    ("rus", "ru"),
-    ("slo", "sk"),
-    ("slk", "sk"),
-    ("slv", "sl"),
-    ("spa", "es"),
-    ("srp", "sr"),
-    ("swe", "sv"),
-    ("tha", "th"),
-    ("tur", "tr"),
-    ("ukr", "uk"),
-    ("vie", "vi"),
-];
-
-/// 把服务端语言字段归一化成 [`Language`]。
-///
-/// - 空串 / `und` / `unknown` / `mul` → [`Language::undetermined`]
-/// - 3 字母 ISO 639-2 码 → 2 字母 ISO 639-1（`chi` / `zho` → `zh`）
-/// - 主语言统一小写，区域子标签保持原样（`ZH-Hans` → `zh-Hans`）
-pub(crate) fn normalize_language(raw: Option<&str>) -> Language {
-    let Some(raw) = raw else {
-        return Language::undetermined();
-    };
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Language::undetermined();
-    }
-
-    let mut parts = trimmed.split(['-', '_']);
-    let Some(primary_raw) = parts.next() else {
-        return Language::undetermined();
-    };
-    let primary = primary_raw.to_ascii_lowercase();
-    if matches!(primary.as_str(), "und" | "unknown" | "mul" | "zxx") {
-        return Language::undetermined();
-    }
-
-    let normalized = ISO639_2_TO_1
-        .iter()
-        .find(|(three, _)| *three == primary)
-        .map_or(primary, |(_, two)| (*two).to_owned());
-
-    let suffix: Vec<&str> = parts.filter(|part| !part.is_empty()).collect();
-    if suffix.is_empty() {
-        Language::new(normalized)
-    } else {
-        Language::new(format!("{normalized}-{}", suffix.join("-")))
-    }
-}
-
-// ---------------------------------------------------------------------------
 // 条目
 // ---------------------------------------------------------------------------
 
@@ -1392,6 +1299,7 @@ fn absolute_url(base: &Url, raw: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nova_core::Language;
 
     fn base() -> Url {
         crate::parse_base_url("http://127.0.0.1:8096").unwrap()
@@ -1570,32 +1478,18 @@ mod tests {
     }
 
     #[test]
-    fn language_normalization() {
-        assert_eq!(normalize_language(Some("eng")).as_str(), "en");
-        assert_eq!(normalize_language(Some("ENG")).as_str(), "en");
-        assert_eq!(normalize_language(Some("chi")).as_str(), "zh");
-        assert_eq!(normalize_language(Some("zho")).as_str(), "zh");
-        assert_eq!(normalize_language(Some("zho-Hant")).as_str(), "zh-Hant");
-        assert_eq!(
-            normalize_language(Some("ZH-Hans-CN")).as_str(),
-            "zh-Hans-CN"
-        );
-        assert_eq!(normalize_language(Some("en_US")).as_str(), "en-US");
-        assert_eq!(normalize_language(Some("jpn")).as_str(), "ja");
-        // 不认识的三字母码原样保留（小写），不要猜。
-        assert_eq!(normalize_language(Some("tlh")).as_str(), "tlh");
-        assert!(normalize_language(Some("und")).is_undetermined());
-        assert!(normalize_language(Some("unknown")).is_undetermined());
-        assert!(normalize_language(Some("   ")).is_undetermined());
-        assert!(normalize_language(None).is_undetermined());
-    }
-
-    #[test]
-    fn normalized_language_matches_core_language() {
-        // 归一化的意义就在这里：服务端的 eng 要能和用户偏好的 en 匹配上。
-        let from_server = normalize_language(Some("eng"));
-        assert!(from_server.matches(&Language::english()));
-        assert!(normalize_language(Some("chi")).matches(&Language::new("zh-CN")));
+    fn map_streams_normalizes_server_language_to_core_rule() {
+        // 归一化规则只有 `nova_core::normalize_language` 一份；这里只验证映射层确实用了它。
+        let raw: Vec<RawMediaStream> = serde_json::from_str(
+            r#"[{"Type":"Audio","Index":1,"Codec":"aac","Language":"eng","Channels":2},
+                {"Type":"Subtitle","Index":2,"Codec":"subrip","Language":"chi"}]"#,
+        )
+        .unwrap();
+        let streams = map_streams(&raw, &base());
+        assert_eq!(streams[0].language, Language::new("en"));
+        assert_eq!(streams[1].language, Language::new("zh"));
+        // 归一化的意义：服务端的 eng 要能和用户偏好的 en 匹配上（选轨靠这个）。
+        assert!(streams[0].language.matches(&Language::english()));
     }
 
     #[test]

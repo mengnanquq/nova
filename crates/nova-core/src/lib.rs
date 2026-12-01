@@ -29,7 +29,7 @@ mod text;
 mod track_selection;
 
 pub use ids::{ItemId, ServerId, SourceId};
-pub use language::Language;
+pub use language::{Language, normalize_language};
 pub use library::{Library, Page, SortBy};
 pub use media::{ImageSet, MediaItem, MediaKind, ProviderIds, UserData};
 pub use playback::{PlayMethod, PlaybackProgress, PlaybackSession, PlaybackStatus};

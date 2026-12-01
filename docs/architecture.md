@@ -89,6 +89,12 @@ Emby 与 Jellyfin 的字段差异（`RunTimeTicks`、`IndexNumber`、`MediaSourc
 （只含 `libraries` 表的列），两者由 `nova-app` 显式转换。界面自己的 `Page`
 （`crates/nova-ui/src/pages/app.rs` 的导航页枚举）与此无关，同名不同物。
 
+语言码同理只有一份归一化：`nova_core::normalize_language`
+（`crates/nova-core/src/language.rs`）把 ISO 639-2 的 `eng` / `chi` / `zho-Hant`
+归一到 `en` / `zh` / `zh-Hant`，provider 映射与 mpv 的 `track-list` → `TrackSet`
+都调它——两份规则会让引擎轨道的 `eng` 与用户偏好的 `en` 匹配不上。
+`Language::new` 与 serde 仍原样保存，旧偏好（已存下的 `chi`）不被静默改写。
+
 ### 2. core 不做 I/O
 
 `nova-core` 只依赖 `serde`。轨道选择、进度判定这类最容易出错的逻辑因此可以用纯单元测试覆盖，

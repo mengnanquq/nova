@@ -15,6 +15,16 @@
 `--snapshot` / `--play` / `--window-size` 等移除掉的参数逐个列在用例里）。界面能力（尺寸 / 搜索 /
 自截 / 起播）不靠启动参数，由调试通道覆盖。
 
+## 共享领域类型与语言归一化
+
+| 用例 | 钉住什么 |
+|---|---|
+| `nova-provider` `tests/core_type_compat.rs::provider_reexports_are_the_core_types` | `nova_provider::{Library, Page, SortBy}` 与 `nova_core::{Library, Page, SortBy}` 是**同一个类型**（函数签名互换的编译期断言），旧公共路径不能靠重复定义“兼容” |
+| `core_type_compat.rs::empty_kinds_and_paged_request_keep_wire_params` | 空 `kinds` 的默认 `IncludeItemTypes=Movie,Series,Season,Episode`、`StartIndex` / `Limit`、`SortBy=DatePlayed` / `SortOrder=Ascending` 原样发出；`Page` 的 `start` / `limit` / `total` 回显不变 |
+| `nova-core` `tests/language_normalization.rs` | ISO 639-2 → 639-1（`eng`/`chi`/`zho-Hant`）、大小写与区域子标签、`und`/`unknown`/`mul`/`zxx` → 未标注；`Language::new` 与旧 prefs JSON（存的是 `chi`/`zho`）保持原样，不被静默改写 |
+| `nova-playback-mpv` `events::tests::mpv_language_codes_use_the_shared_normalization_rule` | mpv 的 `lang=eng` 归一成 `en` 后用 `select_audio` 能命中用户偏好的 `en`（与 provider 同一规则） |
+
+
 ## 添加服务器的连接失败分类（证书 vs. 连不上）
 
 | 用例 | 钉住什么 |

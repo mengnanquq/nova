@@ -9,7 +9,9 @@
 
 use std::time::Duration;
 
-use nova_core::{AudioDetails, Language, MediaStream, StreamKind, SubtitleDetails, VideoDetails};
+use nova_core::{
+    AudioDetails, MediaStream, StreamKind, SubtitleDetails, VideoDetails, normalize_language,
+};
 use nova_playback::{EngineEvent, TrackSet};
 
 use crate::ffi::{RawTrack, TrackKind};
@@ -25,11 +27,10 @@ pub(crate) fn track_set(tracks: &[RawTrack]) -> TrackSet {
     let streams = tracks
         .iter()
         .map(|track| {
-            let language = track
-                .lang
-                .as_deref()
-                .map(Language::new)
-                .unwrap_or_else(Language::undetermined);
+            // mpv 的 `lang` 通常是 ISO 639-2/B（`eng` / `jpn`），与 provider 一样交给
+            // `nova_core::normalize_language` 归一化：选轨只比较主语言子标签，否则
+            // 引擎轨道 `eng` 与用户偏好 `en` 永远匹配不上。
+            let language = normalize_language(track.lang.as_deref());
             let mut stream = match track.kind {
                 TrackKind::Video => MediaStream::video(
                     track.id,
@@ -161,6 +162,7 @@ pub(crate) enum ObservedProperty {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nova_core::Language;
 
     fn video(id: u32) -> RawTrack {
         RawTrack {
@@ -278,6 +280,32 @@ mod tests {
         // 没有字幕轨的文件（硬字幕）就是空列表：界面只有「关闭」，这是正确行为。
         let hard_subbed = track_set(&[video(1), audio_track(2, "eng", 6)]);
         assert_eq!(hard_subbed.subtitles().count(), 0);
+    }
+
+    /// mpv 的 `lang` 通常是 ISO 639-2/B（`eng` / `jpn`）：必须与 provider 用同一份
+    /// 归一化规则，否则 `select_audio` 拿用户偏好的 `en` 匹配不到引擎音轨 `eng`。
+    #[test]
+    fn mpv_language_codes_use_the_shared_normalization_rule() {
+        let set = track_set(&[
+            video(1),
+            audio_track(2, "eng", 6),
+            audio_track(3, "jpn", 2),
+            subtitle_track(4, "chi", false),
+        ]);
+        assert_eq!(
+            set.audio_at(2).expect("音轨").language,
+            Language::new("en"),
+            "eng 应当归一到 en（与 provider 同一规则）"
+        );
+        assert_eq!(
+            set.subtitle_at(4).expect("字幕").language,
+            Language::new("zh")
+        );
+
+        // 选轨只看主语言子标签：归一化后用户偏好的 en / zh 才能命中引擎轨道。
+        let prefs = nova_core::UserPreferences::default();
+        let audio = nova_core::select_audio(set.streams(), &prefs).expect("应当选中一条音轨");
+        assert_eq!(audio.index, 2, "用户默认偏好 zh，其次 en -> 选 eng 轨");
     }
 
     #[test]
