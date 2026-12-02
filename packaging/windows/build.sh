@@ -13,7 +13,8 @@
 #
 # 平台前提（x86_64 Windows 的 Git Bash，也就是 GitHub 的 windows-2025 runner）：
 #   7z、curl、sha256sum、rustc/cargo（MSVC 目标）、python3（读 PE 头）、
-#   lib.exe 或 llvm-dlltool 至少一个——都没有就明确报错，不静默降级。
+#   lib.exe 或 llvm-dlltool 至少一个、以及 MSVC 的 cl + vcvars64.bat（ABI 冒烟要
+#   用真实 mpv/client.h 编译）——缺哪个都明确报错，不静默降级。
 
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
@@ -38,7 +39,7 @@ USAGE
 
 PIN_FILE="packaging/windows/pins.lock"
 PE_TOOL="packaging/windows/pe.py"
-LINK_SMOKE="packaging/windows/link-smoke.rs"
+LINK_SMOKE_C="packaging/windows/link-smoke.c"
 KEY_MODE="env"
 DIST_DIR="dist"
 JOBS="${CARGO_BUILD_JOBS:-9}"
@@ -313,6 +314,38 @@ find_msvc_tool() {
     done
     return 0
 }
+
+# 找 vcvars64.bat：冒烟要用 cl 编译真实 mpv/client.h，而 cl 不在 PATH 上，只能先进
+# MSVC 开发环境。找不到就明确报错（上面的 find_msvc_tool 只找 lib.exe/llvm-dlltool）。
+find_vcvars64() {
+    local bat="" root=""
+    if [ -n "${VCINSTALLDIR:-}" ]; then
+        bat="${VCINSTALLDIR%/}/Auxiliary/Build/vcvars64.bat"
+        if [ -f "$bat" ]; then
+            printf '%s' "$bat"
+            return 0
+        fi
+    fi
+    local vswhere="/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe"
+    if [ -x "$vswhere" ]; then
+        root="$("$vswhere" -latest -products '*' \
+            -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 \
+            -property installationPath 2>/dev/null | head -n1 || true)"
+        if [ -n "$root" ] && [ -f "$root/VC/Auxiliary/Build/vcvars64.bat" ]; then
+            printf '%s' "$root/VC/Auxiliary/Build/vcvars64.bat"
+            return 0
+        fi
+    fi
+    for bat in \
+        "/c/Program Files/Microsoft Visual Studio"/*/VC/Auxiliary/Build/vcvars64.bat \
+        "/c/Program Files (x86)/Microsoft Visual Studio"/*/VC/Auxiliary/Build/vcvars64.bat; do
+        if [ -f "$bat" ]; then
+            printf '%s' "$bat"
+            return 0
+        fi
+    done
+    return 1
+}
 LIB_EXE="$(find_msvc_tool lib.exe)"
 DLLTOOL="$(find_msvc_tool llvm-dlltool.exe)"
 if [ -z "$DLLTOOL" ] && [ -x "/c/Program Files/LLVM/bin/llvm-dlltool.exe" ]; then
@@ -357,14 +390,38 @@ if [ ! -s "$MPV_DIR/mpv.lib" ]; then
 fi
 echo "链接候选：${LIB_CANDIDATE}（$(wc -c <"$MPV_DIR/mpv.lib") 字节）"
 
-echo "== 链接 + 加载冒烟（先于整仓编译） =="
+echo "== 链接 + 加载冒烟（先于整仓编译；C 客户端由真实 mpv/client.h 编译） =="
 SMOKE_LIBS="$WORK/smoke"
 mkdir -p "$SMOKE_LIBS"
 # 冒烟 exe 与 libmpv-2.dll 放同一个目录：Windows 找 DLL 的第一顺位就是 exe 同目录，
 # 不用碰 PATH，也不会和 runner 上别的 mpv 混淆。
 cp "$MPV_DIR/libmpv-2.dll" "$SMOKE_LIBS/libmpv-2.dll"
-if ! rustc --edition 2021 -O -o "$SMOKE_LIBS/link-smoke.exe" "$LINK_SMOKE" \
-    -L "native=$MPV_DIR" -l mpv >"$WORK/smoke-link.log" 2>&1; then
+
+# 冒烟客户端必须是 C，且必须 #include 上游 mpv/client.h 再编译链接——只有这样才是在
+# 自检「头文件声明」与「mpv.lib + libmpv-2.dll」同一套 ABI。手写 FFI 声明只能证明
+# “我自己写对了”：2026-12-02 的 run 46888273578 就是手写 extern 把
+# `unsigned long mpv_client_api_version(void)` 写成两个出参，探针读到 0.0 直接 panic。
+# Nova 自己的链接与运行由 cargo build + accept.sh 独立验收，这里不代劳。
+VCVARS="$(find_vcvars64)" || {
+    echo "错误：找不到 vcvars64.bat——没有 MSVC 环境，没法用真实头文件做 ABI 自检" >&2
+    exit 1
+}
+# 落成 .bat 再执行，而不是把一长串塞进 cmd //c：路径里的空格与引号在 Git Bash → cmd
+# 之间极易错位。.bat 里一律用 cygpath -w 的 Windows 路径，且任何路径都不以反斜杠结尾
+# （结尾的 \" 会把引号转义掉，后面的参数全乱）。
+SMOKE_BAT="$WORK/build-smoke.bat"
+{
+    printf '@echo off\r\n'
+    printf 'call "%s" >nul 2>&1\r\n' "$VCVARS"
+    printf 'if errorlevel 1 exit /b 1\r\n'
+    printf 'cl /nologo /W3 /I"%s" /Fo"%s" /Fe"%s" "%s" /link /LIBPATH:"%s" mpv.lib\r\n' \
+        "$(cygpath -w "$MPV_DIR/include")" \
+        "$(cygpath -w "$SMOKE_LIBS/link-smoke.obj")" \
+        "$(cygpath -w "$SMOKE_LIBS/link-smoke.exe")" \
+        "$(cygpath -w "$PWD/$LINK_SMOKE_C")" \
+        "$(cygpath -w "$MPV_DIR")"
+} >"$SMOKE_BAT"
+if ! cmd //c "$(cygpath -w "$SMOKE_BAT")" >"$WORK/smoke-link.log" 2>&1; then
     echo "错误：链接冒烟失败——Windows 包在链接这一步就出不去，别出包。最后 30 行：" >&2
     tail -n 30 "$WORK/smoke-link.log" >&2
     exit 1

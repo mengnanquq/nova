@@ -4,10 +4,14 @@
 #
 # 红/绿：证明 accept.sh 的播放证据入口**真的会拦**。
 #
-# 背景：`packaging/native-smoke/native-smoke.sh` 由另一路提供（正在修安全边界、
-# 尚未合入）。本测试只验两件事，全程在临时夹具上跑，不联网、不编译、不碰 dist/：
-#   红 A：脚本不存在 + 要求播放证据 → 必须红（不能静默跳过这项）；
-#   绿 B：脚本存在（用桩代替）→ 必须按指定接口调用：
+# `packaging/native-smoke/native-smoke.sh` 由另一路提供、已经合入上游。本测试
+# **绝不碰真实 checkout 下的那份脚本**：两个用例都在 `$TMP/sandbox` 这个隔离副本里
+# 跑（副本自带 packaging/macos/accept.sh + Cargo.toml + dist/，accept.sh 会 cd 到
+# 自己上面两层，所以副本里相对路径就是仓库根），缺脚本/桩都在副本里造，真实
+# `packaging/` 的内容由前后的目录摘要核对，保证一个字节都没被改。
+#
+#   红 A：副本里没有 native-smoke.sh + 要求播放证据 → 必须红（不能静默跳过）；
+#   绿 B：副本里放桩 → 必须按指定接口调用：
 #         run --binary <解包后的 .app/Contents/MacOS/nova-desktop>
 #             --report <.../native-smoke.json>
 #         且桩生成非空 report 后，这一项才算 OK。
@@ -24,6 +28,14 @@ ACCEPT="packaging/macos/accept.sh"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 FAILED=0
+
+if command -v sha256sum >/dev/null 2>&1; then HASH=sha256sum; else HASH=shasum; fi
+
+# 真实源码树的摘要：跑完两个用例后必须一模一样，否则就是测试改了源码目录。
+repo_digest() {
+    find packaging Cargo.toml -type f 2>/dev/null | LC_ALL=C sort |
+        while IFS= read -r f; do "$HASH" "$f"; done | "$HASH" | awk '{print $1}'
+}
 
 note_ok() { printf '绿   %s\n' "$*"; }
 note_xx() {
@@ -46,54 +58,30 @@ EOF
     printf 'fake notice\n' >"$stage/Nova.app/Contents/Resources/tmdb-logo.NOTICE"
     printf 'fake svg\n' >"$stage/Nova.app/Contents/Resources/tmdb-logo.svg"
     (cd "$stage" && find Nova.app -type f | sort | while IFS= read -r f; do
-        shasum -a 256 "$f" 2>/dev/null || sha256sum "$f"
+        "$HASH" "$f"
     done >SHA256SUMS)
     mkdir -p "$dist"
     (cd "$stage" && tar -czf "$dist/nova-0.0.0-macos-arm64.tar.gz" Nova.app SHA256SUMS)
-    (cd "$dist" && (shasum -a 256 nova-0.0.0-macos-arm64.tar.gz 2>/dev/null ||
-        sha256sum nova-0.0.0-macos-arm64.tar.gz) >nova-0.0.0-macos-arm64.tar.gz.sha256)
+    (cd "$dist" && "$HASH" nova-0.0.0-macos-arm64.tar.gz >nova-0.0.0-macos-arm64.tar.gz.sha256)
 }
 
-# 跑一次 accept 的第 7 项，把输出存起来供断言。
-run_accept() {
-    local dist="$1" report_dir="$2"
-    RUNNER_TEMP="$report_dir" bash "$ACCEPT" \
-        --dist "$dist" --arch arm64 --no-gui --require-playback-smoke 2>&1
-}
-
-echo "== 红 A：native-smoke 不存在时，要求播放证据必须红 =="
-DIST_A="$TMP/dist-a"
-make_fake_package "$DIST_A"
-if [ -f packaging/native-smoke/native-smoke.sh ]; then
-    note_xx "packaging/native-smoke/native-smoke.sh 已经存在了——本用例的前置（尚未合入）变了，改用别的方式验缺失分支"
-else
-    OUT_A="$(run_accept "$DIST_A" "$TMP/report-a")"
-    if printf '%s' "$OUT_A" | grep -q "缺 packaging/native-smoke/native-smoke.sh"; then
-        note_ok "缺脚本 → 第 7 项明确红（不静默跳过）"
-    else
-        note_xx "缺脚本却没有报「缺 packaging/native-smoke/native-smoke.sh」"
-        printf '%s\n' "$OUT_A" | tail -n 8 >&2
+# 隔离副本：accept.sh + 它 cd 上两层后会用到的相对路径 + 假包。with_stub=1 时才放桩。
+make_sandbox() {
+    local dist="$1" with_stub="$2" s="$TMP/sandbox"
+    rm -rf "$s"
+    mkdir -p "$s/packaging/macos" "$s/dist" "$s/rt"
+    cp "$ACCEPT" "$s/packaging/macos/accept.sh"
+    if [ -f packaging/macos/check-closure.sh ]; then
+        cp packaging/macos/check-closure.sh "$s/packaging/macos/"
     fi
-    if printf '%s' "$OUT_A" | grep -q "OK   native-smoke"; then
-        note_xx "缺脚本却把 native-smoke 这项判成了 OK"
-    else
-        note_ok "缺脚本不会被记成 OK"
-    fi
-fi
-
-echo "== 绿 B：桩存在时，必须按指定接口调用并读 report =="
-DIST_B="$TMP/dist-b"
-make_fake_package "$DIST_B"
-STUB_DIR="$TMP/stub"
-mkdir -p "$STUB_DIR/packaging/native-smoke" "$STUB_DIR/packaging/macos" "$STUB_DIR/dist"
-cp "$ACCEPT" "$STUB_DIR/packaging/macos/accept.sh"
-cp -R packaging/macos/check-closure.sh "$STUB_DIR/packaging/macos/" 2>/dev/null || true
-cp -R Cargo.toml "$STUB_DIR/" 2>/dev/null || true
-# accept.sh 会 cd 到自己上面两层，所以按同样布局把仓库最小骨架复制过去。
-STUB_LOG="$STUB_DIR/argv.log"
-cat >"$STUB_DIR/packaging/native-smoke/native-smoke.sh" <<EOF
+    if [ -f Cargo.toml ]; then cp Cargo.toml "$s/"; fi
+    cp "$dist/nova-0.0.0-macos-arm64.tar.gz" "$s/dist/"
+    cp "$dist/nova-0.0.0-macos-arm64.tar.gz.sha256" "$s/dist/"
+    if [ "$with_stub" = "1" ]; then
+        mkdir -p "$s/packaging/native-smoke"
+        cat >"$s/packaging/native-smoke/native-smoke.sh" <<EOF
 #!/usr/bin/env bash
-printf '%s\n' "\$*" >"$STUB_LOG"
+printf '%s\n' "\$*" >"$s/argv.log"
 report=""
 prev=""
 for a in "\$@"; do
@@ -104,15 +92,49 @@ done
 printf '{"fake":"native-smoke-report"}\n' >"\$report"
 exit 0
 EOF
-chmod +x "$STUB_DIR/packaging/native-smoke/native-smoke.sh"
-cp -R "$DIST_B/." "$STUB_DIR/dist/"
-OUT_B="$(cd "$STUB_DIR" && RUNNER_TEMP="$STUB_DIR/rt" bash packaging/macos/accept.sh \
-    --dist dist --arch arm64 --no-gui --require-playback-smoke 2>&1)"
-if [ ! -f "$STUB_LOG" ]; then
+        chmod +x "$s/packaging/native-smoke/native-smoke.sh"
+    fi
+    printf '%s' "$s"
+}
+
+run_accept() {
+    local sandbox="$1"
+    (cd "$sandbox" && RUNNER_TEMP="$sandbox/rt" bash packaging/macos/accept.sh \
+        --dist dist --arch arm64 --no-gui --require-playback-smoke 2>&1)
+}
+
+BEFORE="$(repo_digest)"
+case "$TMP" in
+"$(pwd)"/*) note_xx "临时目录落在源码树里（$TMP），后续写入会污染 checkout" ;;
+esac
+
+echo "== 红 A：隔离副本里没有 native-smoke.sh 时，要求播放证据必须红 =="
+DIST_A="$TMP/dist-a"
+make_fake_package "$DIST_A"
+SBX_A="$(make_sandbox "$DIST_A" 0)"
+OUT_A="$(run_accept "$SBX_A")"
+if printf '%s' "$OUT_A" | grep -q "缺 packaging/native-smoke/native-smoke.sh"; then
+    note_ok "缺脚本 → 第 7 项明确红（不静默跳过）"
+else
+    note_xx "缺脚本却没有报「缺 packaging/native-smoke/native-smoke.sh」"
+    printf '%s\n' "$OUT_A" | tail -n 8 >&2
+fi
+if printf '%s' "$OUT_A" | grep -q "OK   native-smoke"; then
+    note_xx "缺脚本却把 native-smoke 这项判成了 OK"
+else
+    note_ok "缺脚本不会被记成 OK"
+fi
+
+echo "== 绿 B：隔离副本里有桩时，必须按指定接口调用并读 report =="
+DIST_B="$TMP/dist-b"
+make_fake_package "$DIST_B"
+SBX_B="$(make_sandbox "$DIST_B" 1)"
+OUT_B="$(run_accept "$SBX_B")"
+if [ ! -f "$SBX_B/argv.log" ]; then
     note_xx "桩没被调用"
     printf '%s\n' "$OUT_B" | tail -n 8 >&2
 else
-    ARGV="$(cat "$STUB_LOG")"
+    ARGV="$(cat "$SBX_B/argv.log")"
     case "$ARGV" in
     "run --binary "*"Nova.app/Contents/MacOS/nova-desktop --report "*"native-smoke.json")
         note_ok "接口正确：run --binary <解包产物>/Nova.app/Contents/MacOS/nova-desktop --report <…>/native-smoke.json"
@@ -132,6 +154,14 @@ else
     else
         note_ok "桩存在时不再报缺脚本"
     fi
+fi
+
+echo "== 源码树没被动过 =="
+AFTER="$(repo_digest)"
+if [ "$BEFORE" = "$AFTER" ] && [ -n "$BEFORE" ]; then
+    note_ok "packaging/ + Cargo.toml 摘要在两个用例前后一致（$BEFORE）"
+else
+    note_xx "测试改了源码树：前=$BEFORE 后=$AFTER"
 fi
 
 echo "== 结果 =="
