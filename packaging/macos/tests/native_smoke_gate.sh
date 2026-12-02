@@ -17,7 +17,7 @@
 #         且桩生成非空 report 后，这一项才算 OK。
 #
 # 其他验收项（架构/版本/闭包/签名）在 Linux 上本来就不具备，会红——本测试只看
-# 第 7 项（播放证据）这一条，不看整体退出码。
+# 第 9 项（播放证据）这一条，不看整体退出码。
 #
 # 运行：bash packaging/macos/tests/native_smoke_gate.sh
 
@@ -28,6 +28,12 @@ ACCEPT="packaging/macos/accept.sh"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 FAILED=0
+
+# 本机没有 lipo/otool/codesign/shasum：用测试桩让 accept 的前置检查能真跑起来，
+# 这样门禁才会开、才能验到 native-smoke 那一段（桩只进本测试的 PATH）。
+. packaging/macos/tests/platform_stubs.sh
+make_platform_stubs "$TMP/bin"
+export PATH="$TMP/bin:$PATH"
 
 if command -v sha256sum >/dev/null 2>&1; then HASH=sha256sum; else HASH=shasum; fi
 
@@ -74,6 +80,10 @@ make_sandbox() {
     if [ -f packaging/macos/check-closure.sh ]; then
         cp packaging/macos/check-closure.sh "$s/packaging/macos/"
     fi
+    # accept.sh 会跑这个校验器（报告要过 schema 才算绿），一并放进副本。
+    if [ -f packaging/macos/check_smoke_report.py ]; then
+        cp packaging/macos/check_smoke_report.py "$s/packaging/macos/"
+    fi
     if [ -f Cargo.toml ]; then cp Cargo.toml "$s/"; fi
     cp "$dist/nova-0.0.0-macos-arm64.tar.gz" "$s/dist/"
     cp "$dist/nova-0.0.0-macos-arm64.tar.gz.sha256" "$s/dist/"
@@ -81,7 +91,16 @@ make_sandbox() {
         mkdir -p "$s/packaging/native-smoke"
         cat >"$s/packaging/native-smoke/native-smoke.sh" <<EOF
 #!/usr/bin/env bash
-printf '%s\n' "\$*" >"$s/argv.log"
+# 桩：selftest / capability 直接过；run 记下 argv，并写一份 schema 合规的 report
+# （accept.sh 会拿 check_smoke_report.py 复验 schema 与 passed）。
+cmd="\${1:-}"
+[ "\$#" -gt 0 ] && shift
+case "\$cmd" in
+selftest | capability) exit 0 ;;
+run) ;;
+*) exit 1 ;;
+esac
+printf '%s\n' "run \$*" >"$s/argv.log"
 report=""
 prev=""
 for a in "\$@"; do
@@ -89,7 +108,7 @@ for a in "\$@"; do
     prev="\$a"
 done
 [ -n "\$report" ] || exit 1
-printf '{"fake":"native-smoke-report"}\n' >"\$report"
+printf '%s\n' '{"schema":"nova-native-smoke/run/1","verdict":{"schema":"nova-native-smoke/verdict/1","passed":true,"checks":[{"id":"stub","ok":true}],"reasons":[],"summary":{}},"run":{}}' >"\$report"
 exit 0
 EOF
         chmod +x "$s/packaging/native-smoke/native-smoke.sh"
@@ -114,7 +133,7 @@ make_fake_package "$DIST_A"
 SBX_A="$(make_sandbox "$DIST_A" 0)"
 OUT_A="$(run_accept "$SBX_A")"
 if printf '%s' "$OUT_A" | grep -q "缺 packaging/native-smoke/native-smoke.sh"; then
-    note_ok "缺脚本 → 第 7 项明确红（不静默跳过）"
+    note_ok "缺脚本 → 第 9 项明确红（不静默跳过）"
 else
     note_xx "缺脚本却没有报「缺 packaging/native-smoke/native-smoke.sh」"
     printf '%s\n' "$OUT_A" | tail -n 8 >&2
@@ -144,7 +163,7 @@ else
         ;;
     esac
     if printf '%s' "$OUT_B" | grep -q "OK   native-smoke 通过"; then
-        note_ok "桩返回 0 且 report 非空 → 第 7 项记 OK"
+        note_ok "桩返回 0 且 report 非空 → 第 9 项记 OK"
     else
         note_xx "桩返回 0 却没记 OK"
         printf '%s\n' "$OUT_B" | tail -n 8 >&2

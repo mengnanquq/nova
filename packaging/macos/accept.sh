@@ -4,18 +4,23 @@
 #
 # macOS 原生包验收：先把**命名最终包**解出来，再对解包结果做检查——验的是真正要发的
 # 那份字节。所有项跑完再汇总。
-#   0. 包本身   nova-*-macos-*.tar.gz 存在、外层 .sha256 能对上
-#   1. 架构     可执行文件的切片必须包含 arm64（universal 时另有 x86_64，标注未验证）
-#   2. 版本     --version 能出、含工作区版本
-#   3. 用法错误 未知参数报 USAGE 且退出非 0
-#   4. 闭包     每条依赖要么是系统路径，要么在包里
-#   5. 签名     ad-hoc 验签通过，并**明确记录它不是 Developer ID**
-#   6. GUI 启动 起进程、确认进程在、再退出——**这只是启动验收，不是播放证据**
-#   7. 播放证据 只认 `packaging/native-smoke/native-smoke.sh run --binary <解包产物> \
-#                --report <native-smoke.json>` 的结论（另一路在修安全边界、尚未合入；
-#                脚本不存在就直接红，不静默跳过）。**窗口句柄 + `--version` 不算播放**，
-#                宿主 mpv CLI 也不算
-#   8. 校验清单 包内 SHA256SUMS 自校验 + 许可文件齐全
+#   0. 包本身    nova-*-macos-*.tar.gz 存在、外层 .sha256 能对上           [门禁]
+#   1. 架构      切片必须含 arm64（universal 时另有 x86_64，标注未验证）   [门禁]
+#   2. 闭包      每条依赖要么是系统路径，要么在包里（只读）                [门禁]
+#   3. 包内清单  SHA256SUMS 自校验（只读）                                 [门禁]
+#   4. 许可文件  LICENSE / NOTICE / SVG 齐全
+#   ─── 执行门禁：0~3 任一失败就**不执行被测二进制**（不跑 --version / 用法 /
+#       GUI / 播放冒烟）。哈希不通过不能只 fail++ 就继续往下跑。
+#   5. 版本      --version 能出、含工作区版本                              [执行]
+#   6. 用法错误  未知参数报 USAGE 且退出非 0                               [执行]
+#   7. 签名      ad-hoc 验签通过，并**明确记录它不是 Developer ID**
+#   8. GUI 启动  起进程、确认进程在、再退出——**这只是启动验收，不是播放证据**
+#   9. 播放证据  只认 packaging/native-smoke/native-smoke.sh：
+#                selftest → capability → run --binary <解包产物> --report <json>。
+#                门禁关闭时直接红（不执行）；blocked(2) 明确记录、不算通过；
+#                退出 0 **且** report 是本次运行、schema 正确、verdict.passed=true
+#                才记绿。缺脚本直接红，不静默跳过；窗口句柄 + `--version` 不算播放，
+#                宿主 mpv CLI 也不算。
 #
 # 退出码：0 全过；1 有失败项。
 
@@ -30,7 +35,8 @@ usage: accept.sh [--dist <dir>] [--package <tar.gz>] [--arch arm64|universal] [-
   --package <tar.gz>         直接指定要验的包
   --arch arm64|universal     期望架构，默认 arm64
   --require-playback-smoke   要求播放证据：调 packaging/native-smoke/native-smoke.sh
-                             （缺这个脚本就红，不静默跳过）
+                             （selftest + capability + run；缺脚本 / blocked /
+                             report 不合格都红）
   --no-gui                   跳过 GUI 启动检查（只在没有桌面会话时才允许用）
 USAGE
 }
@@ -54,10 +60,16 @@ while [ $# -gt 0 ]; do
 done
 
 FAILURES=0
+# 执行门禁：前置（哈希 / 架构 / 闭包）全过才允许跑被测二进制。
+EXEC_GATE=1
 ok() { printf 'OK   %s\n' "$*"; }
 fail() {
     printf 'xx   %s\n' "$*" >&2
     FAILURES=$((FAILURES + 1))
+}
+gate_fail() {
+    fail "$1"
+    EXEC_GATE=0
 }
 
 # 找命名最终包（只能有一个，多了就分不清在验哪份）。
@@ -87,11 +99,11 @@ PKG_BASE="$(basename "$PKG_TAR")"
 PKG_PARENT="$(cd "$(dirname "$PKG_TAR")" && pwd)"
 SHA_FILE="${PKG_TAR}.sha256"
 if [ ! -f "$SHA_FILE" ]; then
-    fail "缺 ${PKG_BASE}.sha256"
+    gate_fail "缺 ${PKG_BASE}.sha256"
 elif (cd "$PKG_PARENT" && shasum -a 256 -c "$(basename "$SHA_FILE")" >/dev/null 2>&1); then
     ok "外层 .sha256 自校验通过：${PKG_BASE}"
 else
-    fail "外层 .sha256 校验失败：${PKG_BASE}"
+    gate_fail "外层 .sha256 校验失败：${PKG_BASE}"
 fi
 
 WORK="$(mktemp -d)"
@@ -111,48 +123,26 @@ if [ ! -x "$EXE" ]; then
 fi
 APP_VERSION="$(awk -F'"' '/^version/ { print $2; exit }' Cargo.toml)"
 
-echo "== 1) 架构 =="
+echo "== 1) 架构（只读，不执行） =="
 ARCHS="$(lipo -archs "$EXE" 2>/dev/null || echo '读不出')"
 case "$ARCH" in
 arm64)
     if printf '%s' "$ARCHS" | grep -qw arm64; then
         ok "可执行文件含 arm64（实际：${ARCHS}）"
     else
-        fail "期望 arm64，实际：${ARCHS}"
+        gate_fail "期望 arm64，实际：${ARCHS}"
     fi
     ;;
 universal)
     if printf '%s' "$ARCHS" | grep -qw arm64 && printf '%s' "$ARCHS" | grep -qw x86_64; then
         ok "universal 切片齐全（${ARCHS}）——x86_64 部分**未验证**"
     else
-        fail "期望 arm64 + x86_64，实际：${ARCHS}"
+        gate_fail "期望 arm64 + x86_64，实际：${ARCHS}"
     fi
     ;;
 esac
 
-echo "== 2) 版本 =="
-VERSION_OUT="$("$EXE" --version 2>&1)"
-VERSION_RC=$?
-if [ $VERSION_RC -ne 0 ]; then
-    fail "--version 退出码 ${VERSION_RC}：${VERSION_OUT}"
-elif printf '%s' "$VERSION_OUT" | grep -qF "Nova ${APP_VERSION}"; then
-    ok "--version → ${VERSION_OUT}"
-else
-    fail "--version 输出里没有 'Nova ${APP_VERSION}'：${VERSION_OUT}"
-fi
-
-echo "== 3) 用法错误 =="
-USAGE_OUT="$("$EXE" --definitely-not-a-real-flag 2>&1)"
-USAGE_RC=$?
-if [ $USAGE_RC -eq 0 ]; then
-    fail "未知参数竟然退出 0"
-elif printf '%s' "$USAGE_OUT" | grep -q "USAGE"; then
-    ok "未知参数 → 退出 ${USAGE_RC}、输出 USAGE"
-else
-    fail "未知参数的输出里没有 USAGE：${USAGE_OUT}"
-fi
-
-echo "== 4) 动态库闭包 =="
+echo "== 2) 动态库闭包（只读） =="
 MACHOS=()
 while IFS= read -r f; do
     if file -b "$f" | grep -q 'Mach-O'; then
@@ -160,14 +150,71 @@ while IFS= read -r f; do
     fi
 done < <(find "$APP/Contents" -type f | sort)
 if [ "${#MACHOS[@]}" -eq 0 ]; then
-    fail "包里一个 Mach-O 都没找到"
+    gate_fail "包里一个 Mach-O 都没找到"
 elif bash packaging/macos/check-closure.sh --bundle "$APP/Contents" "${MACHOS[@]}" >/dev/null; then
     ok "闭包完整（${#MACHOS[@]} 个 Mach-O）"
 else
-    fail "闭包不完整（见上面的未解析行）"
+    gate_fail "闭包不完整（见上面的未解析行）"
 fi
 
-echo "== 5) 签名（只报告，不作为通过条件） =="
+echo "== 3) 包内校验清单 SHA256SUMS（只读） =="
+if [ -f "$PKG_ROOT/SHA256SUMS" ]; then
+    if (cd "$PKG_ROOT" && shasum -a 256 -c SHA256SUMS >/dev/null 2>&1); then
+        ok "包内 SHA256SUMS 自校验通过"
+    else
+        gate_fail "包内 SHA256SUMS 自校验失败"
+    fi
+else
+    gate_fail "缺包内 SHA256SUMS"
+fi
+
+echo "== 4) 许可文件 =="
+for f in LICENSE tmdb-logo.NOTICE tmdb-logo.svg; do
+    if [ -f "$APP/Contents/Resources/$f" ]; then
+        ok "有 Resources/$f"
+    else
+        fail "缺 Resources/$f"
+    fi
+done
+
+echo "== 执行门禁 =="
+if [ "$EXEC_GATE" -eq 1 ]; then
+    ok "前置（外层 sha256 / 架构 / 闭包 / 包内 SHA256SUMS）全过 → 允许执行二进制"
+else
+    echo "前置校验未过：**不执行**被测二进制（跳过 --version / 用法 / GUI / 播放冒烟）" >&2
+fi
+
+echo "== 5) 版本（执行） =="
+if [ "$EXEC_GATE" -ne 1 ]; then
+    echo "跳过（执行门禁关闭）"
+else
+    VERSION_OUT="$("$EXE" --version 2>&1)"
+    VERSION_RC=$?
+    if [ $VERSION_RC -ne 0 ]; then
+        fail "--version 退出码 ${VERSION_RC}：${VERSION_OUT}"
+    elif printf '%s' "$VERSION_OUT" | grep -qF "Nova ${APP_VERSION}"; then
+        ok "--version → ${VERSION_OUT}"
+    else
+        fail "--version 输出里没有 'Nova ${APP_VERSION}'：${VERSION_OUT}"
+    fi
+fi
+
+echo "== 6) 用法错误（执行） =="
+if [ "$EXEC_GATE" -ne 1 ]; then
+    echo "跳过（执行门禁关闭）"
+else
+    USAGE_OUT="$("$EXE" --definitely-not-a-real-flag 2>&1)"
+    USAGE_RC=$?
+    if [ $USAGE_RC -eq 0 ]; then
+        fail "未知参数竟然退出 0"
+    elif printf '%s' "$USAGE_OUT" | grep -q "USAGE"; then
+        ok "未知参数 → 退出 ${USAGE_RC}、输出 USAGE"
+    else
+        fail "未知参数的输出里没有 USAGE：${USAGE_OUT}"
+    fi
+fi
+
+echo "== 7) 签名（只报告，不作为通过条件） =="
 if codesign --verify --strict --verbose=2 "$APP" >/dev/null 2>&1; then
     ok "codesign --verify --strict 通过"
 else
@@ -183,8 +230,10 @@ else
     fail "读不出签名类型"
 fi
 
-echo "== 6) GUI 启动 =="
-if [ "$DO_GUI" -eq 0 ]; then
+echo "== 8) GUI 启动 =="
+if [ "$EXEC_GATE" -ne 1 ]; then
+    echo "跳过（执行门禁关闭）"
+elif [ "$DO_GUI" -eq 0 ]; then
     echo "跳过（--no-gui）"
 else
     open "$APP" >/dev/null 2>&1 || true
@@ -218,46 +267,68 @@ else
     fi
 fi
 
-echo "== 7) 播放证据（native-smoke） =="
+echo "== 9) 播放证据（native-smoke，对解包产物） =="
 if [ "$REQUIRE_SMOKE" -eq 0 ]; then
     echo "未要求（没传 --require-playback-smoke）——播放不在本检查范围"
 else
-    # 指定口径：对**解包后的产物**跑 native-smoke（另一路提供，尚未合入）。
-    # 两条硬规则：
-    #   1. 脚本不存在 → 红。不能因为“另一路还没合”就当这项过了；
-    #   2. 只认 native-smoke 的结论。窗口句柄（第 6 项）、--version、
-    #      metrics/capture 自述、宿主 mpv CLI 都**不是**播放证据。
-    # report 落在 RUNNER_TEMP（本地没这个变量时退到 TMPDIR）。
+  if [ ! -f "packaging/native-smoke/native-smoke.sh" ]; then
+    # 缺脚本是**前置事实**，与执行门禁无关：先报它，不能因为哈希没过就把这条吞掉。
+    fail "缺 packaging/native-smoke/native-smoke.sh——要求播放证据时必须红，不静默跳过"
+  elif [ "$EXEC_GATE" -ne 1 ]; then
+    # 哈希没过就不许跑二进制，这一项因此**不能**算过：不拿窗口句柄、不拿 --version、
+    # 不拿 metrics/capture 自述、不拿宿主 mpv CLI 顶替，直接红。
+    fail "前置校验未过，未执行 native-smoke——播放证据缺失（不拿别的顶替）"
+  else
     NATIVE_SMOKE="packaging/native-smoke/native-smoke.sh"
     SMOKE_REPORT="${RUNNER_TEMP:-${TMPDIR:-/tmp}}/native-smoke.json"
-    mkdir -p "$(dirname "$SMOKE_REPORT")" || true
-    if [ ! -f "$NATIVE_SMOKE" ]; then
-        fail "缺 ${NATIVE_SMOKE}（另一路在修安全边界、尚未合入）——要求播放证据时必须红，不静默跳过"
-    elif ! bash "$NATIVE_SMOKE" run --binary "$EXE" --report "$SMOKE_REPORT"; then
-        fail "native-smoke run 退出非 0（report 路径：${SMOKE_REPORT}）"
-    elif [ ! -s "$SMOKE_REPORT" ]; then
-        fail "native-smoke 没生成非空 report：${SMOKE_REPORT}"
-    else
-        ok "native-smoke 通过（report: ${SMOKE_REPORT}）——结论来自 native-smoke，不是窗口句柄/--version"
-    fi
-fi
+    mkdir -p "$(dirname "$SMOKE_REPORT")" 2>/dev/null || true
+        echo "-- (a) selftest（纯函数单测：无窗口、无二进制、不联网） --"
+        if bash "$NATIVE_SMOKE" selftest >"$WORK/native-smoke-selftest.log" 2>&1; then
+            ok "native-smoke selftest 通过"
+        else
+            fail "native-smoke selftest 红"
+            tail -n 20 "$WORK/native-smoke-selftest.log" >&2
+        fi
 
-echo "== 8) 许可与校验清单 =="
-for f in LICENSE tmdb-logo.NOTICE tmdb-logo.svg; do
-    if [ -f "$APP/Contents/Resources/$f" ]; then
-        ok "有 Resources/$f"
-    else
-        fail "缺 Resources/$f"
+        echo "-- (b) capability（先探测能力，再决定实际执行） --"
+        CAP_RC=0
+        CAP_OUT="$(bash "$NATIVE_SMOKE" capability --binary "$EXE" 2>&1)" || CAP_RC=$?
+        if [ "$CAP_RC" -eq 0 ]; then
+            ok "capability：这台机器能做真实验收"
+        elif [ "$CAP_RC" -eq 2 ]; then
+            # blocked 永远不算通过：把确切原因原样记下来，不吞成绿。
+            fail "capability blocked(2)：环境能力不足——明确记录，不算通过；本轮不执行 run"
+            printf '%s\n' "$CAP_OUT" | tail -n 10 >&2
+        else
+            fail "capability 退出 ${CAP_RC}（harness 装配错误）；本轮不执行 run"
+            printf '%s\n' "$CAP_OUT" | tail -n 10 >&2
+        fi
+
+        if [ "$CAP_RC" -eq 0 ]; then
+            echo "-- (c) run（实际执行被测二进制） --"
+            # 删掉旧 report，保证接下来拿到的一定是本次运行产出的那份。
+            rm -f "$SMOKE_REPORT"
+            SMOKE_STARTED_AT="$(date +%s)"
+            RUN_RC=0
+            bash "$NATIVE_SMOKE" run --binary "$EXE" --report "$SMOKE_REPORT" || RUN_RC=$?
+            case "$RUN_RC" in
+            0)
+                if python3 packaging/macos/check_smoke_report.py \
+                    --report "$SMOKE_REPORT" --started-at "$SMOKE_STARTED_AT"; then
+                    ok "native-smoke 通过：rc=0 且 report 是本次运行、schema 正确、passed=true（${SMOKE_REPORT}）"
+                else
+                    fail "native-smoke rc=0 但 report 不合格（缺失 / 过期 / schema / passed）"
+                fi
+                ;;
+            2)
+                fail "native-smoke run blocked(2)：环境能力不足——明确记录，不算通过"
+                ;;
+            *)
+                fail "native-smoke run 退出 ${RUN_RC}（report：${SMOKE_REPORT}）"
+                ;;
+            esac
+        fi
     fi
-done
-if [ -f "$PKG_ROOT/SHA256SUMS" ]; then
-    if (cd "$PKG_ROOT" && shasum -a 256 -c SHA256SUMS >/dev/null 2>&1); then
-        ok "包内 SHA256SUMS 自校验通过"
-    else
-        fail "包内 SHA256SUMS 自校验失败"
-    fi
-else
-    fail "缺包内 SHA256SUMS"
 fi
 
 echo "== 结果 =="
@@ -265,10 +336,11 @@ if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
     {
         echo "### macOS ${ARCH} 验收（${PKG_BASE} @${APP_VERSION}）"
         echo ""
-        echo "- 包 / sha256：见报告"
+        echo "- 包 / sha256 / 架构 / 闭包 / SHA256SUMS / 许可：见报告"
+        echo "- 执行门禁：$([ "$EXEC_GATE" -eq 1 ] && echo '开启（前置全过）' || echo '关闭（前置未过，未执行二进制）')"
         echo "- 架构：${ARCHS}"
         echo "- 签名：\`${SIG_LINE}\`（ad-hoc，非 Developer ID、未公证）"
-        echo "- 播放证据：$([ "$REQUIRE_SMOKE" -eq 1 ] && echo 'native-smoke（缺脚本即红）' || echo '未要求')"
+        echo "- 播放证据：$([ "$REQUIRE_SMOKE" -eq 1 ] && echo 'native-smoke（selftest + capability + run）' || echo '未要求')"
         echo "- 失败项：${FAILURES}"
     } >>"$GITHUB_STEP_SUMMARY"
 fi

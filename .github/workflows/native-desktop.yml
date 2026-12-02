@@ -73,18 +73,21 @@ jobs:
           for f in packaging/windows/build.sh packaging/windows/accept.sh \
                    packaging/windows/tests/key_and_pins_gates.sh \
                    packaging/windows/tests/pe_parser_red_green.sh \
-                   packaging/windows/tests/mpv_layout_probe.sh; do
+                   packaging/windows/tests/mpv_layout_probe.sh \
+                   packaging/windows/tests/accept_gate.sh; do
             bash -n "$f" || { echo "::error::bash -n 没过：$f"; exit 1; }
           done
+          python3 -m py_compile packaging/windows/check_smoke_report.py
 
       # 逐个跑完再汇总：`bash -e` 下第一个红灯会把后面的测试直接跳过，
       # 结果就是“只看到第一处、后面几处下轮才暴露”（2026-12-02 就是这么漏的）。
-      - name: 门禁红绿（pin 核哈希 / key 方向 / PE 解析器 / mpv 布局探测）
+      - name: 门禁红绿（pin 核哈希 / key 方向 / PE 解析器 / mpv 布局探测 / 执行门禁）
         run: |
           rc=0
           bash packaging/windows/tests/key_and_pins_gates.sh || rc=1
           bash packaging/windows/tests/pe_parser_red_green.sh || rc=1
           bash packaging/windows/tests/mpv_layout_probe.sh || rc=1
+          bash packaging/windows/tests/accept_gate.sh || rc=1
           exit $rc
 
       - name: workflow YAML 可解析
@@ -111,19 +114,23 @@ jobs:
                    packaging/macos/check-closure.sh packaging/macos/playback-smoke.sh \
                    packaging/macos/tests/key_and_pins_gates.sh \
                    packaging/macos/tests/closure_red_green.sh \
-                   packaging/macos/tests/native_smoke_gate.sh; do
+                   packaging/macos/tests/native_smoke_gate.sh \
+                   packaging/macos/tests/accept_gate.sh \
+                   packaging/macos/tests/platform_stubs.sh; do
             bash -n "$f" || { echo "::error::bash -n 没过：$f"; exit 1; }
           done
+          python3 -m py_compile packaging/macos/check_smoke_report.py
 
       # 逐个跑完再汇总：`bash -e` 下第一个红灯会把后面的测试直接跳过（2026-12-02
       # 的 CI 就是这样：key_and_pins 一红，closure_red_green 和 native_smoke_gate
       # 压根没跑，问题只能靠人翻代码发现）。
-      - name: 门禁红绿（pin 核哈希 / key 方向 / 闭包解析 / 播放入口）
+      - name: 门禁红绿（pin 核哈希 / key 方向 / 闭包解析 / 播放入口 / 执行门禁）
         run: |
           rc=0
           bash packaging/macos/tests/key_and_pins_gates.sh || rc=1
           bash packaging/macos/tests/closure_red_green.sh || rc=1
           bash packaging/macos/tests/native_smoke_gate.sh || rc=1
+          bash packaging/macos/tests/accept_gate.sh || rc=1
           exit $rc
 
       - name: workflow YAML 可解析
