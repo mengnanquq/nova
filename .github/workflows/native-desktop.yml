@@ -17,8 +17,12 @@ name: native-desktop
 #      不传 `dist/**`、不传任何日志（日志里有 dep-info 路径、上游 URL 等噪音，
 #      而且 release.yml 已经确认过 target/ 的 dep-info 会记 env-dep 明文）。
 #   3. 验收是红/绿的：pin 核哈希、依赖闭包、架构、版本、用法错误、签名状态、
-#      GUI 启动各自会真失败；播放证据只认 packaging/native-smoke/native-smoke.sh
-#      （另一路提供、尚未合入），脚本缺失或返回非 0 就红，不静默跳过。
+#      GUI 启动各自会真失败；播放证据只认真实 harness——macOS 是
+#      packaging/native-smoke/native-smoke.sh，Windows 是 packaging/windows-smoke/
+#      windows-smoke.sh，顺序固定为 selftest → capability → run --binary <解包产物>
+#      --report <json>；缺脚本 / blocked(2) / report 不合格都红，不静默跳过。
+#      另外：前置（外层 sha256、包内 SHA256SUMS、PE/Mach-O 闭包）任一不过就**不执行**
+#      被测二进制（accept.sh 里的执行门禁），哈希不通过不会只 fail++ 就继续。
 #
 # runner 标签（依据 actions/runner-images 的 README，2026-12-02 核对）：
 #   `macos-15` = arm64、`macos-15-intel` = x64、`windows-2025` = x64。
@@ -29,9 +33,10 @@ on:
     inputs:
       playback_smoke:
         description: >-
-          要求播放证据：对解包后的产物跑 packaging/native-smoke/native-smoke.sh run
-          --binary <…/nova-desktop> --report $RUNNER_TEMP/native-smoke.json（另一路
-          在修安全边界、尚未合入；脚本不存在就红）。窗口句柄/--version 不算播放
+          要求播放证据：对解包后的最终包跑真实 harness（macOS 是 packaging/native-smoke/
+          native-smoke.sh，Windows 是 packaging/windows-smoke/windows-smoke.sh，都是
+          selftest → capability → run --binary <解包产物> --report <json>）；缺脚本 /
+          blocked(2) / report 不合格都红。窗口句柄/--version 不算播放
         type: boolean
         required: false
         default: false
@@ -189,26 +194,62 @@ jobs:
           path: dist
 
       # 验收对象是**解包后的那份字节**（外层 .sha256 + 包内 SHA256SUMS 都要对上）。
-      # 播放证据：Windows 没有命名管道、调试端点也显式关闭，驱动要等 crates/ 侧的
-      # **独立交互驱动**（尚未提供）。显式传递播放请求：accept.sh 在被要求
-      # 播放证据时会明确红。**窗口句柄（GUI 启动）+ --version 只算启动验收，不算播放**，
-      # 也绝不拿宿主 mpv CLI 顶替。
-      - name: 验收（架构/版本/用法/闭包/许可/签名报告/GUI 启动）
+      # 播放证据：packaging/windows-smoke/windows-smoke.sh，顺序固定
+      # selftest → capability → run --binary <解包 exe> --report <json>；blocked(2)
+      # 明确记录、不算通过，report 还要过 schema/passed/新鲜度复验。
+      # **不创建任何调试端点**；窗口句柄（GUI 启动）+ --version 只算启动验收，
+      # 不算播放，也绝不拿宿主 mpv CLI 顶替。
+      - name: windows-smoke 单测 + 能力探测（先于实际执行）
+        if: ${{ github.event.inputs.playback_smoke == 'true' }}
         shell: bash
         run: |
-          set -o pipefail
+          set -euo pipefail
+          # (1) selftest：纯函数单测，红了就是 harness 自己坏，先红在这里。
+          bash packaging/windows-smoke/windows-smoke.sh selftest
+          # (2) capability：对**命名最终包解出来的**那份字节探测能力。
+          probe="$RUNNER_TEMP/capprobe"
+          mkdir -p "$probe"
+          7z x -y -o"$probe" dist/nova-*-windows-x64.zip >/dev/null
+          rc=0
+          out="$(bash packaging/windows-smoke/windows-smoke.sh capability \
+            --binary "$probe/nova-desktop.exe" 2>&1)" || rc=$?
+          printf '%s\n' "$out"
+          case "$rc" in
+          0) echo "capability：可以在这台机器上做真实验收" ;;
+          2) echo "::error::windows-smoke capability blocked(2)：环境能力不足——确切原因如上；accept 的播放项会明确红，blocked 永远不算通过" ;;
+          *) echo "::error::windows-smoke capability 退出 ${rc}（harness 装配错误）" ;;
+          esac
+          # 这一步不因此失败：accept.sh 是权威门禁，会再测一次并给出最终红/绿，
+          # 免得 capability 一红就把后面的架构/闭包/哈希验收全吞掉。
+          exit 0
+
+      # 验收顺序：前置只读检查（哈希/架构/闭包）→ 执行门禁 → 执行项 → 播放证据。
+      - name: 验收（前置只读 → 执行门禁 → 版本/用法/闭包/许可/签名报告/GUI/播放）
+        shell: bash
+        run: |
+          set -uo pipefail
           extra=()
           if [[ "$PLAYBACK_SMOKE" == true ]]; then extra+=(--require-playback-smoke); fi
-          bash packaging/windows/accept.sh --dist dist "${extra[@]}" 2>&1 | tee accept-report.txt
+          out="$RUNNER_TEMP/accept.out"
+          rc=0
+          bash packaging/windows/accept.sh --dist dist "${extra[@]}" >"$out" 2>&1 || rc=$?
+          cat "$out"
+          # 白名单报告：只留结构化验收行（OK / xx / == / 跳过）。原始 stdout+stderr
+          # （含 harness 控制台输出）只进 job 日志，**不进 artifact**——不传 tee 的原始日志。
+          grep -E '^(OK   |xx   |== |跳过)' "$out" >accept-summary.txt || true
+          exit "$rc"
         env:
           PLAYBACK_SMOKE: ${{ github.event.inputs.playback_smoke }}
 
-      - name: 上传验收报告（白名单）
+      # 白名单：结构化验收报告 + 播放证据 JSON。不传 dist/**、不传任何原始日志。
+      - name: 上传验收报告与证据（白名单，无原始日志）
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: accept-report-windows
-          path: accept-report.txt
+          path: |
+            accept-summary.txt
+            ${{ runner.temp }}/windows-smoke.json
           if-no-files-found: warn
 
   # ------------------------------------------------------- macOS Apple Silicon
@@ -251,31 +292,38 @@ jobs:
           name: package-macos-arm64
           path: dist
 
-      # 播放验收只在显式打开 playback_smoke 时做，入口是**另一路提供的
-      # packaging/native-smoke/native-smoke.sh**（正在修安全边界、尚未合入）：
-      #   accept.sh run --binary <解包后的 .app/Contents/MacOS/nova-desktop> \
-      #               --report "$RUNNER_TEMP/native-smoke.json"
-      # 脚本不存在 → 这一项直接红（不静默跳过）；窗口句柄/--version 不算播放证据。
-      - name: 验收（架构/版本/用法/闭包/ad-hoc 签名报告/GUI 启动/许可）
+      # 播放验收只在显式打开 playback_smoke 时做，入口是**真实的
+      # packaging/native-smoke/native-smoke.sh**，顺序固定 selftest → capability →
+      #   run --binary <解包后的 .app/Contents/MacOS/nova-desktop> \
+      #       --report "$RUNNER_TEMP/native-smoke.json"
+      # 脚本不存在 / blocked(2) / report 不合格 → 这一项直接红（不静默跳过）；
+      # 窗口句柄/--version 不算播放证据，也不创建任何额外调试端点。
+      - name: 验收（前置只读 → 执行门禁 → 版本/用法/闭包/ad-hoc 签名报告/GUI/许可/播放）
         shell: bash
         run: |
-          set -o pipefail
+          set -uo pipefail
           EXTRA=""
           if [ "${{ github.event.inputs.playback_smoke }}" = "true" ]; then
             EXTRA="--require-playback-smoke"
           fi
+          out="$RUNNER_TEMP/accept.out"
+          rc=0
           # shellcheck disable=SC2086
-          bash packaging/macos/accept.sh --dist dist --arch arm64 $EXTRA 2>&1 | tee accept-report.txt
+          bash packaging/macos/accept.sh --dist dist --arch arm64 $EXTRA >"$out" 2>&1 || rc=$?
+          cat "$out"
+          # 白名单报告：只留结构化验收行（OK / xx / == / 跳过）。原始 stdout+stderr
+          # （含 harness 控制台输出）只进 job 日志，**不进 artifact**——不传 tee 的原始日志。
+          grep -E '^(OK   |xx   |== |跳过)' "$out" >accept-summary.txt || true
+          exit "$rc"
 
-      # 白名单报告：验收文本 + native-smoke 的 JSON report（没开 playback_smoke 时
-      # 不存在，所以用 warn 不阻断）。不传 dist/**、不传日志。
-      - name: 上传验收报告（白名单）
+      # 白名单：结构化验收报告 + 播放证据 JSON。不传 dist/**、不传任何原始日志。
+      - name: 上传验收报告与证据（白名单，无原始日志）
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: accept-report-macos-arm64
           path: |
-            accept-report.txt
+            accept-summary.txt
             ${{ runner.temp }}/native-smoke.json
           if-no-files-found: warn
 
@@ -316,15 +364,21 @@ jobs:
       - name: 验收（不验 GUI，如实标注）
         shell: bash
         run: |
-          set -o pipefail
-          bash packaging/macos/accept.sh --dist dist --arch universal --no-gui 2>&1 | tee accept-report.txt
+          set -uo pipefail
+          out="$RUNNER_TEMP/accept.out"
+          rc=0
+          bash packaging/macos/accept.sh --dist dist --arch universal --no-gui >"$out" 2>&1 || rc=$?
+          cat "$out"
+          # 白名单报告：只留结构化验收行；原始 stdout+stderr 不进 artifact。
+          grep -E '^(OK   |xx   |== |跳过)' "$out" >accept-summary.txt || true
+          exit "$rc"
 
-      - name: 上传验收报告（白名单）
+      - name: 上传验收报告（白名单，无原始日志）
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: accept-report-macos-intel
-          path: accept-report.txt
+          path: accept-summary.txt
           if-no-files-found: warn
 
   # ------------------------------------------------------------------ 汇总
@@ -365,10 +419,19 @@ jobs:
             cat "$f"
             echo ""
           done
+          # 播放证据 JSON：白名单产物（harness 自己做过敏感值自检），只展示、不改写。
+          find incoming -type f -name '*.json' | sort | while IFS= read -r f; do
+            echo "----- $f -----"
+            cat "$f"
+            echo ""
+          done
           echo "== 提醒 =="
           echo "- 本 workflow 全程无密钥：包里没有内建 key（marker: tmdb_key_set:false）。"
           echo "- 生产带 key 的构建走受保护 environment 的 reusable job，不在这里。"
-          echo "- 播放证据：macOS 走 packaging/native-smoke/native-smoke.sh（另一路，未合入则红）；"
-          echo "  Windows 无命名管道、待独立交互驱动，要求时必红。"
-          echo "- 窗口句柄 + --version 只是启动验收，**不算播放**；宿主 mpv CLI 也不算。"
-          echo "- Intel 切片、Windows 播放驱动：未验证/未实现，不写进支持声明。"
+          echo "- 播放证据只认真实 harness：macOS 是 packaging/native-smoke/native-smoke.sh，"
+          echo "  Windows 是 packaging/windows-smoke/windows-smoke.sh（都是 selftest →"
+          echo "  capability → run --binary <解包产物> --report <json>）；缺脚本 / blocked(2) /"
+          echo "  report 不合格都红，blocked 永远不算通过。"
+          echo "- 前置哈希/闭包不过就不执行被测二进制；窗口句柄 + --version 只是启动验收，"
+          echo "  **不算播放**；宿主 mpv CLI 也不算。"
+          echo "- Intel 切片：未验证，不写进支持声明。"
