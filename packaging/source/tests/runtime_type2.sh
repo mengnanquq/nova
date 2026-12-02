@@ -17,29 +17,23 @@ set -euo pipefail
 
 APPIMAGE="${NOVA_APPIMAGE:-$ROOT/dist/Nova-x86_64.AppImage}"
 LOCK="$SRC_DIR/tools.lock"
-if [[ ! -f "$APPIMAGE" ]]; then
-  ok "跳过：没有 $APPIMAGE（设置 NOVA_APPIMAGE 可指定）"
-  finish
+raw_runtime=${NOVA_RAW_RUNTIME:-$ROOT/.dev/cache/type2-runtime-x86_64}
+if [[ ! -f "$APPIMAGE" || ! -f "$raw_runtime" ]]; then
+  if [[ -n "${NOVA_APPIMAGE:-}${NOVA_RAW_RUNTIME:-}" ]]; then
+    fail '显式核查需要同时提供 AppImage 和原始 runtime 文件'; finish
+  fi
+  printf 'SKIP：缺本地 AppImage 或原始 runtime（未执行）\n'; exit 0
 fi
-command -v readelf >/dev/null || { ok "跳过：缺 readelf"; finish; }
-
-"$APPIMAGE" --appimage-offset >"$TMP/offset"
-offset=$(cat "$TMP/offset")
-[[ "$offset" =~ ^[0-9]+$ ]] || { fail "AppImage --appimage-offset 输出非法"; finish; }
-
-head -c "$offset" "$APPIMAGE" >"$TMP/runtime"
+command -v readelf >/dev/null || { fail '缺 readelf'; finish; }
 want=$(awk -F '\t' '$1=="type2-runtime" {print $5}' "$LOCK")
 ref=$(awk -F '\t' '$1=="type2-runtime" {print $4}' "$LOCK")
 [[ -n "$want" && -n "$ref" ]] && ok "tools.lock 有 type2-runtime 条目" ||
   fail "tools.lock 缺 type2-runtime"
 
-# raw pin 自身（若调用方显式提供 raw 文件则顺便核对；不依赖任何缓存目录）。
-if [[ -n "${NOVA_RAW_RUNTIME:-}" ]]; then
-  [[ -f "$NOVA_RAW_RUNTIME" ]] || fail "NOVA_RAW_RUNTIME 不存在"
-  raw=$(sha256sum -- "$NOVA_RAW_RUNTIME" | awk '{print $1}')
-  [[ "$raw" == "$want" ]] && ok "raw runtime sha256 与 pin 一致" ||
-    fail "raw runtime sha256 不一致：pin $want，实际 $raw"
-fi
+# 由已核验的上游文件给出边界。AppImage 是待验数据，不能执行它来询问 offset。
+raw=$(sha256sum -- "$raw_runtime" | awk '{print $1}')
+[[ "$raw" == "$want" ]] || { fail "raw runtime sha256 与 pin 不一致"; finish; }
+head -c "$(stat -c %s -- "$raw_runtime")" -- "$APPIMAGE" >"$TMP/runtime"
 
 readelf -SW "$TMP/runtime" >"$TMP/sections"
 line=$(awk '$2 == ".digest_md5" {print; exit}' "$TMP/sections")

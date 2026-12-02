@@ -210,9 +210,9 @@ packaging/source/tests/apt_source_noble.sh       # 真实 noble：.dsc/补丁/co
 packaging/source/tests/collect_e2e.sh            # docker+cargo 端到端：归档→verify.sh→sources.json
 ```
 
-`runtime_type2.sh` 需要本机已有 AppImage（没有则跳过，不重构建）；它只读取
-`tools.lock` 的 raw pin，可用 `NOVA_RAW_RUNTIME` 额外核对 raw 文件，不依赖
-`/tmp/type2-runtime` 缓存。`apt_source_noble.sh`、`collect_e2e.sh` 需要 docker +
+`runtime_type2.sh` 读取本地 AppImage 和原始 runtime（可分别用 `NOVA_APPIMAGE`、
+`NOVA_RAW_RUNTIME` 指定）。它先按 `tools.lock` 核对原始文件，再按其长度读取成品前缀，
+不执行待验 AppImage。默认文件缺失时标为跳过；显式指定了输入却找不到文件则失败。`apt_source_noble.sh`、`collect_e2e.sh` 需要 docker +
 网络。其余离线。
 测试创建的一次性容器都显式 `--name` 并在退出时删除；不使用共享卷。
 
