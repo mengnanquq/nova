@@ -14,6 +14,8 @@
 #   6. 包内没有 libmpv → 失败；
 #   7. 清单里的 mpv 版本 0.32.0 → 报“低于下限”（libmpv >= 0.37）；
 #   8. 同名的 libmpv.so.2 实际是别的库（SONAME 不符）→ 报 SONAME。
+#      冒充用的 libc.so.6 按 ldconfig 找，再退回常见多架构路径（Arch /usr/lib，
+#      Ubuntu noble /lib/x86_64-linux-gnu）；夹具造不出来直接 FAIL，不算跳过。
 #
 # 修复前（门禁还不存在 / 还是一行 objdump | sort | tail）：
 #   - 截断 ELF 的读失败会被 sort | tail 吞掉，仍报一个“最高版本”并通过；
@@ -32,6 +34,8 @@ FAILURES=0
 fail() { printf 'FAIL: %s\n' "$*" >&2; FAILURES=$((FAILURES + 1)); }
 ok() { printf 'ok   %s\n' "$*"; }
 skip() { printf 'skip %s\n' "$*"; }
+# 夹具造不出来不是“用例通过”：直接失败退出，别让 set -e 把 cp 的错误吞成无提示退出。
+fixture_fail() { printf 'FAIL: 夹具：%s\n' "$*" >&2; exit 1; }
 
 if [[ ! -x "$GATE" ]]; then
   printf 'FAIL: %s 不存在或不可执行\n' "$GATE" >&2
@@ -117,6 +121,18 @@ if [[ -z "$LIBMPV_SRC" || ! -f "$LIBMPV_SRC" ]]; then
   LIBMPV_SRC=""
 fi
 
+# SONAME 负例的夹具：拿真的 libc.so.6 冒充 libmpv.so.2。路径随发行版/架构变
+# （Arch 是 /usr/lib/libc.so.6，Ubuntu noble 是 /lib/x86_64-linux-gnu/libc.so.6），
+# 写死会在 GitHub ubuntu-24.04 runner 上 cp 失败。按 ldconfig 查，再退回常见路径。
+LIBC_SRC=$(ldconfig -p 2>/dev/null | awk '/libc\.so\.6 /{print $NF; exit}' || true)
+if [[ -z "$LIBC_SRC" || ! -f "$LIBC_SRC" ]]; then
+  for cand in /lib/x86_64-linux-gnu/libc.so.6 /usr/lib/x86_64-linux-gnu/libc.so.6 \
+    /usr/lib/libc.so.6 /lib64/libc.so.6 /usr/lib64/libc.so.6; do
+    [[ -f "$cand" ]] && { LIBC_SRC="$cand"; break; }
+  done
+fi
+[[ -n "$LIBC_SRC" && -f "$LIBC_SRC" ]] || fixture_fail "找不到 libc.so.6，无法造 SONAME 负例"
+
 if [[ -n "$LIBMPV_SRC" ]]; then
   NOMPV="$TMP/nompv"
   mkdir -p "$NOMPV/usr/bin" "$NOMPV/usr/lib"
@@ -143,7 +159,7 @@ if [[ -n "$LIBMPV_SRC" ]]; then
   mvroot() {
     local root="$1" ver="$2" libsrc="$3"
     mkdir -p "$root/usr/bin" "$root/usr/lib" "$root/usr/share/licenses/nova"
-    cp -L "$libsrc" "$root/usr/lib/libmpv.so.2"
+    cp -L "$libsrc" "$root/usr/lib/libmpv.so.2" || fixture_fail "拷不出 $libsrc"
     local line path base
     while IFS= read -r line; do
       line="${line#"${line%%[![:space:]]*}"}"
@@ -204,7 +220,7 @@ CEOF
     skip "libmpv 符号/版本用例：缺 cc 或 libmpv-dev"
     # 没有可链接的二进制时，用 /bin/true 测 SONAME（它不引用 mpv_*）。
     SONOMA="$TMP/sonoma"
-    mvroot "$SONOMA" "0.37.0" /usr/lib/libc.so.6
+    mvroot "$SONOMA" "0.37.0" "$LIBC_SRC"
     cp /bin/true "$SONOMA/usr/bin/nova-desktop"
     run_gate "$SONOMA" --max-glibc 99 --max-glibcxx 99 --max-cxxabi 99
     expect_fail "libmpv.so.2 实为 libc" "SONAME"
@@ -212,7 +228,7 @@ CEOF
 
   # 无论能否编译，都覆盖一次 SONAME 红：用 libc 冒充 libmpv.so.2。
   SONOMA2="$TMP/sonoma2"
-  mvroot "$SONOMA2" "0.37.0" /usr/lib/libc.so.6
+  mvroot "$SONOMA2" "0.37.0" "$LIBC_SRC"
   cp /bin/true "$SONOMA2/usr/bin/nova-desktop"
   run_gate "$SONOMA2" --max-glibc 99 --max-glibcxx 99 --max-cxxabi 99
   expect_fail "冒充的 libmpv（SONAME）" "SONAME"
