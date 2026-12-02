@@ -249,6 +249,7 @@ CI 的 `tmdb-live` job 只在 master 的 push 上运行，从 GitHub environment
 | `nova-app` `images::tests::provider_rejections_are_not_reported_as_empty_bodies` | `Decode` / `InvalidResponse` / `Server` / `Tls` / `Credentials` / `Unsupported` 各自映射到对应的 `RejectKind`，只带脱敏地址，错误文本不带服务端文本与查询串 |
 | `nova-app` `images::tests::provider_failures_keep_their_status_and_retry_semantics` | 401 / 403 / 404 / 5xx / 429 保留真实状态码；`Unavailable` / `Transient` 可重试；`Rejected` 永久失败；`NoToken` 仍走“本次跳过” |
 | `nova-app` `images::tests::a_rejected_fetch_is_not_an_empty_body` | 缓存层能分开：`Rejected{Decode}` → `ImageError::Fetch(FetchError::Rejected)`，真空响应 → `ImageError::EmptyBody` |
+| `nova-app` `images::tests::provider_rejections_log_only_the_static_kind` | 捕获实际 `tracing` 事件：warn 只含脱敏 `endpoint` 与静态 `kind`，服务端原文 / `api_key` / 查询串都不进日志；错误文本同样只有静态文案 |
 
 **没有 `Primary` 时的海报兜底**（起始层级静态选定；`Thumb` 永久失败才降到 `Backdrop`，最后是首字母）：
 

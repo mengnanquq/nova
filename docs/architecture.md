@@ -224,7 +224,9 @@ TLS：`reqwest` 使用 `rustls-tls-native-roots`，默认校验证书与主机�
   provider 拒绝（`FetchError::Rejected`，带静态 `RejectKind`：`Decode` / `InvalidResponse` /
   `Server` / `Tls` / `Credentials` / `Unsupported`）。只有**真的拿到 2xx 且响应体为空**才是
   `ImageError::EmptyBody`；`Rejected` 与 `EmptyBody` 同属永久失败（不重试、有下一级图源就换源），
-  但日志、诊断与回归测试能分开（以前 provider 拒绝返回空体，与真空响应混成一类）。
+  但日志、诊断与回归测试能分开（以前 provider 拒绝返回空体，与真空响应混成一类）；
+  `Rejected` 的错误与日志只带脱敏 `endpoint` 与静态分类，**不带** provider 的原始
+  文本（可能回显请求地址与令牌）。
 
 ## 元数据补全（nova-scrape）
 

@@ -146,10 +146,12 @@
 2. ~~`nova-ui` 没有横幅/通知位~~ **已修**：`BannerData`（info/warning/danger + 可选动作），
    登录过期与未连接服务器改用横幅，hero 恢复显示真实内容。另外加了逐像素断言：
    横幅出现只平移内容、不改任何元素尺寸。
-3. **`nova-images::FetchError` 无法表达 provider 的错误分类**：`FetchError::Transport`
-   需要不可构造的 `reqwest::Error`，provider 的 `Decode` / `Server` 等只能落进
-   `other` 分支——记一条 warn 后返回**空体**（缓存按 `EmptyBody` 处理，界面保留占位）。
-   应把 `Fetcher` 的错误改成上层可自定义的泛型或 trait 对象。仍然开放。
+3. ~~`nova-images::FetchError` 无法表达 provider 的错误分类~~ **已修**：新增
+   `FetchError::Rejected { endpoint, kind: RejectKind }`（`Decode` / `InvalidResponse` /
+   `Server` / `Tls` / `Credentials` / `Unsupported`），provider 的 `other` 分支不再返回
+   空体；只有真实的 2xx 空响应才是 `ImageError::EmptyBody`。`Rejected` 按永久失败处理
+   （不重试、有下一级图源就换源），错误与日志只带脱敏 `endpoint` 与静态分类，不带
+   provider 原文。401 / 403 / 404 / 5xx 仍保留真实状态码，网络 / 超时仍走 `Transient`。
 4. ~~SQLite 没有 libraries 表~~ **已修**：见阶段 2 遗留债第 5 条。
 5. 真实窗口模式（滚动、焦点手感、窗口缩放/全屏）未在解锁屏幕下验证——与阶段 3
    清单里那一条是同一件事。

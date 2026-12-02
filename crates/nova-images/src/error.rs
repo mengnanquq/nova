@@ -123,7 +123,8 @@ pub enum FetchError {
     /// 与“请求根本没成功”是两件事。两者都按永久失败处理（不重试、换下一级
     /// 图源），但日志、诊断与回归测试必须分得清是哪一种。
     ///
-    /// 载荷只有脱敏地址与静态分类：服务端文本、原始地址、令牌都不进错误。
+    /// 载荷只有脱敏地址与静态分类：服务端文本、原始地址、令牌都不进错误，
+    /// 也不进日志（构造方只记 `endpoint` 与 `kind`）。
     #[error("图片请求无法完成（{endpoint}）：{kind}")]
     Rejected {
         /// 脱敏地址（`scheme://host/path`）。
@@ -135,10 +136,10 @@ pub enum FetchError {
 
 /// [`FetchError::Rejected`] 的分类。
 ///
-/// 只有静态标签，不承载服务端文本或地址：具体原因留在构造方的日志里
-/// （那里知道完整的 `ProviderError`）。所有分类都按**永久失败**处理——重试
-/// 同一个请求不会变样；真正的临时失败用 [`FetchError::Transient`] /
-/// [`FetchError::Unavailable`] 表达。
+/// 只有静态标签，不承载服务端文本或地址：`ProviderError` 的 `Decode` / `Server`
+/// 载荷是服务端给的文本，可能回显请求地址与 `api_key`，因此既不进错误、也不进
+/// 日志。所有分类都按**永久失败**处理——重试同一个请求不会变样；真正的临时失败
+/// 用 [`FetchError::Transient`] / [`FetchError::Unavailable`] 表达。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum RejectKind {

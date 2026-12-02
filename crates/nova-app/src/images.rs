@@ -548,6 +548,9 @@ impl ProviderFetcher {
 
 /// 把 provider 的失败映射成下载层错误。
 ///
+/// `endpoint` 必须是 [`nova_images::endpoint_of`] 的输出（`scheme://host/path`，
+/// 无查询串）：它会进错误与日志，原始地址里的 `api_key` / `tag` 不能跟着走。
+///
 /// - 401 / 403 / 404 / 5xx / 429 保留**真实状态码**（上层据此判断要不要重试）；
 /// - 没有令牌 / 网络 / 超时属于“本次跳过”，用 `Unavailable` / `Transient` 表达；
 /// - provider 的 `Decode` / `Server` / `Tls` 等不是 HTTP 状态码能表达的失败，归一为
@@ -583,28 +586,26 @@ fn fetch_error(error: ProviderError, endpoint: &str) -> FetchError {
         ProviderError::Network(_) => FetchError::Transient {
             endpoint: endpoint.to_owned(),
         },
-        ProviderError::Decode(_) => rejected(endpoint, RejectKind::Decode, &error),
-        ProviderError::InvalidResponse(_) => {
-            rejected(endpoint, RejectKind::InvalidResponse, &error)
-        }
-        error @ ProviderError::Server { .. } => rejected(endpoint, RejectKind::Server, &error),
-        error @ ProviderError::Tls(_) => rejected(endpoint, RejectKind::Tls, &error),
-        error @ ProviderError::Credentials { .. } => {
-            rejected(endpoint, RejectKind::Credentials, &error)
-        }
-        error @ ProviderError::Unsupported(_) => {
-            rejected(endpoint, RejectKind::Unsupported, &error)
-        }
+        ProviderError::Decode(_) => rejected(endpoint, RejectKind::Decode),
+        ProviderError::InvalidResponse(_) => rejected(endpoint, RejectKind::InvalidResponse),
+        ProviderError::Server { .. } => rejected(endpoint, RejectKind::Server),
+        ProviderError::Tls(_) => rejected(endpoint, RejectKind::Tls),
+        ProviderError::Credentials { .. } => rejected(endpoint, RejectKind::Credentials),
+        ProviderError::Unsupported(_) => rejected(endpoint, RejectKind::Unsupported),
         // `ProviderError` 是 `#[non_exhaustive]`：新增变体在这里先按“本层不支持”
         // 的永久失败处理（不再静默当成空响应），需要不同语义（如可重试）时在
         // 上面加显式分支。
-        other => rejected(endpoint, RejectKind::Unsupported, &other),
+        _ => rejected(endpoint, RejectKind::Unsupported),
     }
 }
 
-/// 构造 [`FetchError::Rejected`]，并把 provider 的原始消息记进日志（不进错误）。
-fn rejected(endpoint: &str, kind: RejectKind, error: &ProviderError) -> FetchError {
-    tracing::warn!(endpoint, kind = kind.as_str(), error = %error, "图片请求无法完成（不重试）");
+/// 构造 [`FetchError::Rejected`] 并记一条 warn。
+///
+/// 日志与错误**只用静态分类**：provider 的 `Decode` / `Server` 等载荷是服务端
+/// 给的文本，可能回显请求地址或令牌，既不进错误也不进日志。`endpoint` 必须是
+/// [`nova_images::endpoint_of`] 的输出（`scheme://host/path`，无查询串）。
+fn rejected(endpoint: &str, kind: RejectKind) -> FetchError {
+    tracing::warn!(endpoint, kind = kind.as_str(), "图片请求无法完成（不重试）");
     FetchError::Rejected {
         endpoint: endpoint.to_owned(),
         kind,
@@ -1806,6 +1807,57 @@ mod tests {
         fn fetch<'a>(&'a self, _url: &'a str) -> FetchFuture<'a> {
             Box::pin(async move { Ok(Vec::new()) })
         }
+    }
+
+    /// 收集本线程 `tracing` 事件的最小 Subscriber（所有字段拼成文本）。
+    ///
+    /// 只为断言“provider 拒绝的日志里只有静态分类”而存在：`Decode` / `Server`
+    /// 的载荷是服务端文本，可能回显请求地址或令牌。
+    struct CaptureSubscriber(Arc<Mutex<Vec<String>>>);
+
+    #[derive(Default)]
+    struct FieldCollector(String);
+
+    impl tracing::field::Visit for FieldCollector {
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            self.0.push_str(field.name());
+            self.0.push('=');
+            self.0.push_str(value);
+            self.0.push(';');
+        }
+
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            self.0.push_str(field.name());
+            self.0.push('=');
+            self.0.push_str(&format!("{value:?}"));
+            self.0.push(';');
+        }
+    }
+
+    impl tracing::Subscriber for CaptureSubscriber {
+        fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut collector = FieldCollector::default();
+            event.record(&mut collector);
+            if let Ok(mut log) = self.0.lock() {
+                log.push(collector.0);
+            }
+        }
+
+        fn enter(&self, _span: &tracing::span::Id) {}
+
+        fn exit(&self, _span: &tracing::span::Id) {}
     }
 
     /// 按合成 URL 的末段（`poster-thumb` / `poster-backdrop` …）决定成败的下载器。
@@ -3081,6 +3133,44 @@ mod tests {
     }
 
     /// 401 / 403 / 404 / 5xx / 429 / 网络 / 没有令牌的语义在重构后保持不变：
+    /// provider 拒绝的 warn 日志**只**允许出现脱敏 endpoint 与静态分类。
+    ///
+    /// `Server` / `Decode` 的载荷是服务端文本（可能回显请求地址与 `api_key`）：
+    /// 它既不进 `FetchError`，也不进日志。回归线盯住日志本身，别只盯错误。
+    #[test]
+    fn provider_rejections_log_only_the_static_kind() {
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let guard = tracing::subscriber::set_default(CaptureSubscriber(Arc::clone(&captured)));
+        let endpoint = "https://media.example.com/Items/m1/Images/Primary";
+
+        let leaky = "GET https://media.example.com/Items/m1?api_key=SECRET-TOKEN 失败";
+        let kind = fetch_error(ProviderError::server_message(leaky), endpoint);
+        let decode = fetch_error(ProviderError::Decode(leaky.to_owned()), endpoint);
+        drop(guard);
+
+        let logs = match captured.lock() {
+            Ok(log) => log.join("\n"),
+            Err(poisoned) => poisoned.into_inner().join("\n"),
+        };
+        assert!(
+            logs.contains("服务端报错") && logs.contains("响应无法解析"),
+            "静态分类要进日志：{logs}"
+        );
+        assert!(logs.contains(endpoint), "脱敏 endpoint 要进日志：{logs}");
+        assert!(
+            !logs.contains("SECRET-TOKEN") && !logs.contains("api_key") && !logs.contains('?'),
+            "服务端文本 / 查询串不能进日志：{logs}"
+        );
+        // 错误本身同样只有静态文案。
+        for mapped in [kind, decode] {
+            let rendered = mapped.to_string();
+            assert!(
+                !rendered.contains("SECRET-TOKEN") && !rendered.contains('?'),
+                "错误文本不能带动态内容：{rendered}"
+            );
+        }
+    }
+
     /// 状态码原样保留、临时失败才可重试、provider 拒绝是永久失败。
     #[test]
     fn provider_failures_keep_their_status_and_retry_semantics() {
