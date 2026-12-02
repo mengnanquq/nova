@@ -46,7 +46,7 @@ use crate::http::{
 use crate::mapping::{
     Flavor, RawAuthenticationResult, RawErrorBody, RawItem, RawItemsResponse, RawPlaybackInfo,
     RawPublicSystemInfo, RawUser, duration_to_ticks, kind_from_public, kind_to_api, map_item,
-    map_items, map_library, map_sources, play_method_to_api, sort_to_api,
+    map_items, map_library, map_sources, play_method_to_api,
 };
 use crate::provider::MediaProvider;
 use crate::types::{
@@ -962,7 +962,7 @@ impl MediaProvider for Provider {
             }
         }
         if let Some(sort) = query.sort {
-            params.push(("SortBy".to_owned(), sort_to_api(sort).to_owned()));
+            params.push(("SortBy".to_owned(), sort.as_api().to_owned()));
             params.push(("SortOrder".to_owned(), "Ascending".to_owned()));
         }
         params.push(("Recursive".to_owned(), "true".to_owned()));

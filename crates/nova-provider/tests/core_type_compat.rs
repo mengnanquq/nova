@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 use common::{JELLYFIN_TOKEN, USER_ID, json_fixture, mount_login, provider};
 use nova_core::MediaKind;
-use nova_provider::{Flavor, ItemQuery, MediaProvider, SortBy, SortByApi};
+use nova_provider::{Flavor, ItemQuery, MediaProvider, SortBy};
 use nova_secrets::{MemoryStore, SecretString};
 use wiremock::matchers::{method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -65,15 +65,6 @@ fn provider_reexports_are_the_core_types() {
     assert!(set.contains(&nova_core::SortBy::DatePlayed));
 }
 
-/// 旧调用写法 `SortBy::as_api()` 仍可用（trait `SortByApi` 保留同名方法），
-/// 取值与内部 `mapping::sort_to_api` 一致。
-#[test]
-fn legacy_sort_by_as_api_syntax_still_works() {
-    assert_eq!(SortBy::Random.as_api(), "Random");
-    assert_eq!(SortBy::DatePlayed.as_api(), "DatePlayed");
-    assert_eq!(SortByApi::as_api(&nova_core::SortBy::SortName), "SortName");
-}
-
 /// 空 `kinds` + 分页：默认 `IncludeItemTypes` 与 `StartIndex` / `Limit`
 /// 必须原样发出，`Page` 的 `start` / `limit` / `total` 回显也不能变。
 #[tokio::test]
@@ -97,7 +88,7 @@ async fn empty_kinds_and_paged_request_keep_wire_params() {
         ))
         .and(query_param("StartIndex", "0"))
         .and(query_param("Limit", "5"))
-        // `SortBy` 的 wire 值在类型上移后必须保持原样（`mapping::sort_to_api`）。
+        // `SortBy` 的 wire 值在类型上移后必须保持原样（core 的固有方法 `as_api`）。
         .and(query_param("SortBy", "DatePlayed"))
         .and(query_param("SortOrder", "Ascending"))
         .and(query_param("Recursive", "true"))

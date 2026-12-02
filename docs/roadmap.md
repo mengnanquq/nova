@@ -89,8 +89,8 @@
 2. ~~`Limit` 数的是服务端原始记录~~ **已修**：`items()` **总是**带 `IncludeItemTypes`
    （调用方没指定类型时用 `DEFAULT_BROWSE_KINDS` = 电影/剧集/季/集），`Folder`/`CollectionFolder`
    不再占 `Limit` 与 `TotalRecordCount`，`Page::total` 报告过滤后的总数。
-   **注意**：没有回归测试钉住"空 `kinds` 时的默认过滤"（现有 mock 只看显式 `Movie`），
-   补测试前别把这个默认值改回去。
+   回归测试：`nova-provider/tests/core_type_compat.rs::empty_kinds_and_paged_request_keep_wire_params`
+   钉住空 `kinds` 的默认过滤（`Movie,Series,Season,Episode`）与分页参数。
 3. ~~无法只发 `Stopped`~~ **已修**：`report_stopped` 是独立方法（结束会话由它独占），
    `report_progress` 不再兼职发停播——`played=true` 也只报位置。
 4. ~~`public_info()` 返回完整 `ServerInfo`~~ **已修**：改为窄结构体 `PublicServerInfo`，
@@ -104,17 +104,19 @@
    `poster_tag` / `backdrop_tag` 来自 `ImageTags`；空 tag 与没有 tag 算同一个键。
 8. ~~`ServerInfo.version` 恒为 `None`~~ **已修**：`authenticate()` 会拉一次
    `/System/Info/Public` 填上。
+9. ~~`Page<T>` / `SortBy` / `Library` 仍在 `nova-provider`~~ **已修**：三者上移到
+   `nova-core`（`crates/nova-core/src/library.rs`）单一定义，`nova-provider` 在原路径
+   re-export（`nova_provider::Library` 等不变），`SortBy::as_api()` 固有方法与历史 wire
+   值一起保留。分页语义随类型进入 core；`StoredLibrary` 仍是 `libraries` 表的独立
+   持久化投影，由 `nova-app` 显式转换（不合并）。
+10. ~~`Language` 的 ISO 639-2 归一化仍在 provider~~ **已修**：唯一实现是
+   `nova_core::normalize_language`，provider 映射与 mpv `track-list → TrackSet` 共用；
+   `Language::new` / serde 仍原样保存，旧偏好里的 `chi`/`zho` 不被静默改写。
 
 ### 阶段 2 遗留债（仍开放，不阻塞）
 
-1. **`Page<T>` / `SortBy` / `Library` 仍在 `nova-provider`**：没有 `nova-library`、也没有
-   多服务器聚合，现在搬进 `nova-core` 只是改名。等真要做聚合时一起搬，避免三处各写一份。
-   分页语义（`start` / `limit`、`total` 为过滤后总数）也随类型留在 provider。
-2. **`ServerInfo.version` 还没有界面用途**：目前只用于服务器信息变更检测
+1. **`ServerInfo.version` 还没有界面用途**：目前只用于服务器信息变更检测
    （`nova-app/src/local.rs` 比较 version），界面不展示；`--json` 之类说法已随 `nova-cli` 移除而过时。
-3. **`Language` 的 ISO 639-2 归一化仍在 provider**：`mapping::normalize_language`
-   做 `eng→en`、`chi/zho→zh`、`zho-Hant→zh-Hant` 等；映射后 `MediaStream.language`
-   已经是归一化标签，所以播放选轨暂时不需要它。等引擎侧要按语言匹配字幕时再上移 core。
 
 ## 阶段 3 — 界面（只读浏览）— 主体完成
 

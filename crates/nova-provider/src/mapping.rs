@@ -43,7 +43,7 @@ use nova_core::{
 
 use crate::error::ProviderError;
 use crate::http::build_url;
-use crate::types::{ImageKind, Library, SortBy};
+use crate::types::{ImageKind, Library};
 
 /// 每 tick 的纳秒数：服务端的时间单位是 100ns。
 const NANOS_PER_TICK: u64 = 100;
@@ -781,21 +781,6 @@ pub(crate) fn kind_to_api(kind: MediaKind) -> &'static str {
     }
 }
 
-/// [`SortBy`] → 服务端查询参数 `SortBy` 的取值。
-///
-/// `SortBy` 是共享领域类型（`nova-core`），但"这些字段在服务端叫什么"属于适配层的
-/// wire 细节，所以映射留在本 crate：core 不认识任何接口字段名。
-pub(crate) fn sort_to_api(sort: SortBy) -> &'static str {
-    match sort {
-        SortBy::SortName => "SortName",
-        SortBy::DateCreated => "DateCreated",
-        SortBy::DatePlayed => "DatePlayed",
-        SortBy::PremiereDate => "PremiereDate",
-        SortBy::CommunityRating => "CommunityRating",
-        SortBy::Random => "Random",
-    }
-}
-
 /// 综合公开信息判定服务端类型。
 ///
 /// 顺序：产品名 → Emby 独有的 `LocalAddresses` 字段 → 回退到构造时的 `Flavor`。
@@ -1508,17 +1493,6 @@ mod tests {
         ] {
             assert_eq!(map_kind(kind_to_api(kind)), Some(kind));
         }
-    }
-
-    #[test]
-    fn sort_api_names_are_stable() {
-        // wire 值就是服务端查询参数 `SortBy` 的字面值：类型上移到 core 后不得改名。
-        assert_eq!(sort_to_api(SortBy::SortName), "SortName");
-        assert_eq!(sort_to_api(SortBy::DateCreated), "DateCreated");
-        assert_eq!(sort_to_api(SortBy::DatePlayed), "DatePlayed");
-        assert_eq!(sort_to_api(SortBy::PremiereDate), "PremiereDate");
-        assert_eq!(sort_to_api(SortBy::CommunityRating), "CommunityRating");
-        assert_eq!(sort_to_api(SortBy::Random), "Random");
     }
 
     #[test]

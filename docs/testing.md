@@ -20,7 +20,7 @@
 | 用例 | 钉住什么 |
 |---|---|
 | `nova-provider` `tests/core_type_compat.rs::provider_reexports_are_the_core_types` | `nova_provider::{Library, Page, SortBy}` 与 `nova_core::{Library, Page, SortBy}` 是**同一个类型**（函数签名互换的编译期断言），旧公共路径不能靠重复定义“兼容” |
-| `core_type_compat.rs::legacy_sort_by_as_api_syntax_still_works` | 旧写法 `SortBy::as_api()` 仍可用（trait `SortByApi`），取值与 `mapping::sort_to_api` 一致 |
+| `nova-provider` `tests/sort_by_legacy_import.rs` | 只 `use nova_provider::SortBy;`（不引入任何 trait）就能调固有方法 `SortBy::as_api()`，取值仍是历史 wire 值——把源码兼容钉死 |
 | `core_type_compat.rs::empty_kinds_and_paged_request_keep_wire_params` | 空 `kinds` 的默认 `IncludeItemTypes=Movie,Series,Season,Episode`、`StartIndex` / `Limit`、`SortBy=DatePlayed` / `SortOrder=Ascending` 原样发出；`Page` 的 `start` / `limit` / `total` 回显不变 |
 | `nova-core` `tests/language_normalization.rs` | ISO 639-2 → 639-1（`eng`/`chi`/`zho-Hant`）、大小写与区域子标签、`und`/`unknown`/`mul`/`zxx` → 未标注；`Language::new` 与旧 prefs JSON（存的是 `chi`/`zho`）保持原样，不被静默改写 |
 | `nova-playback-mpv` `events::tests::mpv_language_codes_use_the_shared_normalization_rule` | mpv 的 `lang=eng` 归一成 `en` 后用 `select_audio` 能命中用户偏好的 `en`（与 provider 同一规则） |

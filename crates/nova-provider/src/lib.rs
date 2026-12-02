@@ -51,7 +51,7 @@ pub use mapping::Flavor;
 pub use provider::MediaProvider;
 pub use types::{
     ChildrenReport, ImageKind, ImageRequest, ItemQuery, Library, Page, PlaybackSources,
-    PublicServerInfo, SortBy, SortByApi, StreamTarget,
+    PublicServerInfo, SortBy, StreamTarget,
 };
 
 /// 本 crate 在认证头里声明的客户端名。

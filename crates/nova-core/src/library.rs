@@ -7,9 +7,10 @@
 //! 多服务器聚合与界面层的视图模型都要用到它们，所以上移到这里做**单一定义**；
 //! `nova-provider` 在原路径 re-export（`nova_provider::Library` 等仍可用）。
 //!
-//! 这里只放纯数据与不依赖 I/O 的判定：服务端查询参数名（`SortBy=DatePlayed`）
-//! 属于适配层的 wire 细节，留在 `nova-provider`（`mapping::sort_to_api`），
-//! core 不认识任何接口字段名，也不依赖 provider / 数据库。
+//! 这里只放纯数据与不依赖 I/O 的判定，也不依赖 provider / 数据库。
+//! [`SortBy::as_api`] 是例外：那组字符串是**历史 wire 协议**（Emby/Jellyfin 的
+//! `SortBy` 查询参数），从 provider 搬来时原样保留固有方法，任何只 `use nova_provider::SortBy;`
+//! 的旧调用方都能继续写 `SortBy::Random.as_api()`。core 不解析接口，只持有这几个常量。
 
 use crate::{ItemId, MediaKind};
 
@@ -31,6 +32,25 @@ pub enum SortBy {
     CommunityRating,
     /// 随机（"随便看看"）。
     Random,
+}
+
+impl SortBy {
+    /// 服务端查询参数 `SortBy` 的取值。
+    ///
+    /// 这是从 `nova-provider` 搬来的**历史 wire 协议**：字符串不能改，否则服务端排序
+    /// 行为会变（见 `docs/architecture.md`「统一模型在 core」）。方法留在 core 是为了让
+    /// 旧的 `use nova_provider::SortBy;` + `.as_api()` 调用点不改一行代码；固有方法无法
+    /// 在别的 crate 里实现，用 trait 反而要求调用方多 import 一次，不算兼容。
+    pub fn as_api(self) -> &'static str {
+        match self {
+            Self::SortName => "SortName",
+            Self::DateCreated => "DateCreated",
+            Self::DatePlayed => "DatePlayed",
+            Self::PremiereDate => "PremiereDate",
+            Self::CommunityRating => "CommunityRating",
+            Self::Random => "Random",
+        }
+    }
 }
 
 /// 一页结果。
@@ -125,6 +145,17 @@ mod tests {
         assert_eq!(page.start, 40);
         assert_eq!(page.limit, 20);
         assert!(!page.has_more());
+    }
+
+    #[test]
+    fn sort_api_values_are_the_historical_wire_protocol() {
+        // 这些字面值就是服务端查询参数 `SortBy` 的取值，一个都不能改。
+        assert_eq!(SortBy::SortName.as_api(), "SortName");
+        assert_eq!(SortBy::DateCreated.as_api(), "DateCreated");
+        assert_eq!(SortBy::DatePlayed.as_api(), "DatePlayed");
+        assert_eq!(SortBy::PremiereDate.as_api(), "PremiereDate");
+        assert_eq!(SortBy::CommunityRating.as_api(), "CommunityRating");
+        assert_eq!(SortBy::Random.as_api(), "Random");
     }
 
     #[test]
