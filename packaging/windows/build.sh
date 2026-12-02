@@ -8,7 +8,8 @@
 #
 # 只做构建：不签名、不公证、不发布、不上传、不改系统安全设置。
 # 真实 TMDB key 只从环境变量 NOVA_TMDB_KEY 读（只在受保护的发布步骤里注入），
-# **本脚本永不打印 key**；`builtin` 模式额外检查它没留在二进制字节里。
+# **本脚本永不打印 key**；`builtin` 模式额外确认它**已经**编进二进制字节里
+# （key 走文件描述符喂 grep，不进 argv、不回显）。
 #
 # 平台前提（x86_64 Windows 的 Git Bash，也就是 GitHub 的 windows-2025 runner）：
 #   7z、curl、sha256sum、rustc/cargo（MSVC 目标）、python3（读 PE 头）、
@@ -30,6 +31,8 @@ usage: build.sh [--key-mode builtin|env|none] [--dist <dir>] [--jobs <n>]
   --jobs <n>           cargo 并发，默认 CARGO_BUILD_JOBS，再默认 9
   --print-pins         打印 pins.lock 的 key=value 后退出（供 workflow 汇总）
   --print-marker       打印非敏感标记后退出（供 workflow 汇总）
+  --probe-extract <dir> 只跑「解压后找 libmpv.dll.a 根目录」这一段然后退出：
+                       不联网、不编译、不碰 dist/，给 tests/ 做回归（布局变了要先红）
 USAGE
 }
 
@@ -39,6 +42,22 @@ LINK_SMOKE="packaging/windows/link-smoke.rs"
 KEY_MODE="env"
 DIST_DIR="dist"
 JOBS="${CARGO_BUILD_JOBS:-9}"
+PROBE_EXTRACT=""
+
+# 在解压结果里找带 libmpv.dll.a 的根目录：先看扁平布局，再看带一层顶层目录的布局。
+# ⚠ 第一项**必须**带尾部斜杠：拼接是 "${d}libmpv.dll.a"，少一个斜杠就拼成
+# `<dir>libmpv.dll.a`，永远找不到。2026-12-02 的真实 CI（run 46883676376）就是
+# 这样红的：压缩包明明是扁平布局、libmpv.dll.a 就在解压根目录，却报“没有”。
+detect_mpv_root() {
+    local base="${1%/}" d
+    for d in "${base}/" "${base}"/*/; do
+        if [ -f "${d}libmpv.dll.a" ]; then
+            printf '%s' "$d"
+            return 0
+        fi
+    done
+    return 1
+}
 
 pin() {
     local key="$1"
@@ -96,6 +115,10 @@ while [ $# -gt 0 ]; do
         echo
         exit 0
         ;;
+    --probe-extract)
+        PROBE_EXTRACT="${2:?--probe-extract 需要一个路径}"
+        shift 2
+        ;;
     --print-version)
         echo "错误：--print-version 已去掉；版本由 accept.sh 解包后跑 --version 报" >&2
         exit 1
@@ -116,6 +139,17 @@ marker_for "$KEY_MODE" >/dev/null # 提前校验 --key-mode
 
 if [ "$KEY_MODE" = "builtin" ] && [ -z "${NOVA_TMDB_KEY:-}" ]; then
     echo "错误：--key-mode builtin 但环境里没有 NOVA_TMDB_KEY（key 只经 env 注入）" >&2
+    exit 1
+fi
+
+# 轻量自检入口：只跑布局探测就退出，必须放在下载/平台门/ dist 门**之前**，
+# 这样任何机器（含 Linux 的 lint job）都能真跑这一段真实代码。
+if [ -n "$PROBE_EXTRACT" ]; then
+    if probe_root="$(detect_mpv_root "$PROBE_EXTRACT")"; then
+        echo "MPV_ROOT=${probe_root}"
+        exit 0
+    fi
+    echo "错误：${PROBE_EXTRACT} 里没有 libmpv.dll.a（开发包布局变了？）" >&2
     exit 1
 fi
 
@@ -234,14 +268,7 @@ echo "== 解压 =="
 rm -rf "$WORK/extract"
 mkdir -p "$WORK/extract"
 7z x -y -o"$WORK/extract" "$ARCHIVE" >/dev/null
-MPV_ROOT=""
-for d in "$WORK/extract" "$WORK/extract"/*/; do
-    if [ -f "${d}libmpv.dll.a" ]; then
-        MPV_ROOT="$d"
-        break
-    fi
-done
-if [ -z "$MPV_ROOT" ]; then
+if ! MPV_ROOT="$(detect_mpv_root "$WORK/extract")"; then
     echo "错误：解压后没有 libmpv.dll.a（开发包布局变了？）" >&2
     find "$WORK/extract" -maxdepth 3 -type f | head -n 40 >&2
     exit 1

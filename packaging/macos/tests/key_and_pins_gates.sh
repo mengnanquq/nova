@@ -112,7 +112,14 @@ cp "$BUILD" "$FAKE_REPO/packaging/macos/build.sh"
 printf 'version = "9.9.9"\n' >"$FAKE_REPO/Cargo.toml"
 printf 'fake license\n' >"$FAKE_REPO/LICENSE"
 FAKE_NAME="libmpv-xcframeworks_darwin-20000101-mpv0.0.0-ff0.0-gdeadbeef_macos-universal-video-default_Mpv.zip"
-printf 'fake framework bytes\n' >"$TMP/cache/$FAKE_NAME"
+# 必须是**合法 zip**：在 macOS 上（Darwin）平台门会放行，脚本会真去 unzip；
+# 给它一个假字节串只会死在 `unzip` 的退出码 9 上，那测的是夹具不是代码。
+# 里面故意不含 Mpv.framework 的二进制，好让 macOS 停在「解压布局」那一关。
+python3 - "$TMP/cache/$FAKE_NAME" <<'PYEOF'
+import sys, zipfile
+with zipfile.ZipFile(sys.argv[1], "w") as z:
+    z.writestr("placeholder.txt", "not a real framework")
+PYEOF
 FAKE_ASSET_SHA256="$(sha256sum "$TMP/cache/$FAKE_NAME" | cut -d' ' -f1)"
 printf '%s  %s\n' "$FAKE_ASSET_SHA256" "$FAKE_NAME" >"$TMP/cache/checksums.txt"
 FAKE_CHECKSUMS_SHA256="$(sha256sum "$TMP/cache/checksums.txt" | cut -d' ' -f1)"
@@ -144,11 +151,26 @@ expect_fail "checksums.txt sha256 与 pin 不符" "checksums.txt 的 sha256" \
     env NOVA_MPVCACHE="$TMP/cache" bash "$FAKE_REPO/packaging/macos/build.sh" \
     --dist "$TMP/dist-red2"
 
-# 6c) 绿：两道哈希都对 → 本地门放行，接着撞上平台门（本机不是 macOS）。
+# 6c) 绿：两道哈希都对 → 本地门必须放行，进入下一阶段。
+#    下一阶段因平台而异：非 macOS 停在平台门（「只在 macOS 上跑」），macOS 会
+#    真走到解压布局那一关（「没找到 Mpv.framework」）。两种都算绿，但**必须**
+#    是这两者之一——既不能还卡在 pin 门，也不能停在别的地方。
 write_pins "$FAKE_CHECKSUMS_SHA256" "$FAKE_ASSET_SHA256"
-expect_fail "核哈希通过后应停在平台检查" "只在 macOS 上跑" \
-    env NOVA_MPVCACHE="$TMP/cache" bash "$FAKE_REPO/packaging/macos/build.sh" \
-    --dist "$TMP/dist-green"
+OUT_C="$(env NOVA_MPVCACHE="$TMP/cache" bash "$FAKE_REPO/packaging/macos/build.sh" \
+    --dist "$TMP/dist-green" 2>&1)"
+RC_C=$?
+if [ "$RC_C" -eq 0 ]; then
+    note_xx "核哈希通过后竟然一路成功（夹具不该编译出真包）"
+elif printf '%s' "$OUT_C" | grep -qF "不是 pin 里那份字节"; then
+    note_xx "核哈希通过却仍报「不是 pin 里那份字节」——pin 门没放行"
+elif printf '%s' "$OUT_C" | grep -qF "checksums.txt 的 sha256"; then
+    note_xx "核哈希通过却仍报 checksums.txt 不符——pin 门没放行"
+elif printf '%s' "$OUT_C" | grep -qE "只在 macOS 上跑|没找到 Mpv.framework|需要在 arm64 机器上跑"; then
+    note_ok "pin 门放行，进入下一阶段：$(printf '%s' "$OUT_C" | grep -oE '只在 macOS 上跑|没找到 Mpv.framework|需要在 arm64 机器上跑' | head -n1)"
+else
+    note_xx "pin 门放行后的失败点不是预期的下一阶段："
+    printf '%s\n' "$OUT_C" | tail -n 5 >&2
+fi
 
 echo "== 结果 =="
 if [ "$FAILED" -ne 0 ]; then

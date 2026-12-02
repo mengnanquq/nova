@@ -11,7 +11,10 @@
 # 运行：bash packaging/macos/tests/closure_red_green.sh
 
 set -uo pipefail
-cd "$(dirname "${BASH_SOURCE[0]}")/../.."
+# 到仓库根目录：本文件在 packaging/macos/tests/，要三层 `..`。
+# （之前写成两层，落在 packaging/，后面拼的 packaging/macos/check-closure.sh
+#   就不存在——2026-12-02 CI 里这个测试根本没跑到，是人查出来的。）
+cd "$(dirname "${BASH_SOURCE[0]}")/../../.."
 
 if ! command -v otool >/dev/null 2>&1 || ! command -v cc >/dev/null 2>&1; then
     echo "SKIP: 缺 otool/cc（只有 macOS 有）——本机不验证，macOS runner 上会真跑"
@@ -29,6 +32,10 @@ xx() {
     FAILED=1
 }
 
+# expect <want_rc> <needle> <name> <cmd...>
+# 注意 name 和命令**分开**：早期版本把 name 和 `bash` 写反了，于是按可执行文件直接
+# 调 check-closure.sh（它没有执行位，644）→ 权限拒绝，测的不是闭包逻辑。
+# 这里一律显式用 `bash <script>`，不依赖文件的执行位。
 expect() {
     local want_rc="$1" needle="$2" name="$3"
     shift 3
@@ -65,24 +72,25 @@ cc -o "$TMP/bundle/Contents/MacOS/app" "$TMP/main.c" \
     -Wl,-rpath,'@executable_path/../Frameworks' || { echo "编不出 exe" >&2; exit 1; }
 
 echo "== 1) 齐全 → 绿 =="
-expect 0 "闭包完整" bash "$CLOSURE" --bundle "$TMP/bundle/Contents" \
+expect 0 "闭包完整" "齐全 → 绿" bash "$CLOSURE" --bundle "$TMP/bundle/Contents" \
     "$TMP/bundle/Contents/MacOS/app" "$TMP/bundle/Contents/Frameworks/libhello.dylib"
 
 echo "== 2) 包里缺 dylib → 红 =="
 mv "$TMP/bundle/Contents/Frameworks/libhello.dylib" "$TMP/gone.dylib"
-expect 2 "未解析" bash "$CLOSURE" --bundle "$TMP/bundle/Contents" \
+expect 2 "未解析" "缺 dylib → 红" bash "$CLOSURE" --bundle "$TMP/bundle/Contents" \
     "$TMP/bundle/Contents/MacOS/app"
 mv "$TMP/gone.dylib" "$TMP/bundle/Contents/Frameworks/libhello.dylib"
 
 echo "== 3) install id 是绝对路径 → 红 =="
 cc -dynamiclib -o "$TMP/bundle/Contents/Frameworks/libbad.dylib" "$TMP/hello.c" \
     -install_name "$TMP/bundle/Contents/Frameworks/libbad.dylib"
-expect 2 "未合规" bash "$CLOSURE" --bundle "$TMP/bundle/Contents" \
+expect 2 "未合规" "绝对路径 id → 红" bash "$CLOSURE" --bundle "$TMP/bundle/Contents" \
     "$TMP/bundle/Contents/Frameworks/libbad.dylib"
 
 echo "== 4) 参数门 =="
-expect 1 "usage:" bash "$CLOSURE"
-expect 1 "至少要给一个 --bundle" bash "$CLOSURE" "$TMP/bundle/Contents/MacOS/app"
+expect 1 "usage:" "无参数 → 用法" bash "$CLOSURE"
+expect 1 "至少要给一个 --bundle" "缺 --bundle → 红" bash "$CLOSURE" \
+    "$TMP/bundle/Contents/MacOS/app"
 
 echo "== 结果 =="
 if [ "$FAILED" -ne 0 ]; then

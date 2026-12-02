@@ -86,7 +86,9 @@ while [ $# -gt 0 ]; do
         ;;
     --print-pins)
         grep -E '^[a-z_0-9]+ ' "$PIN_FILE" || true
-        grep -E '^asset ' "$PIN_FILE" | wc -l | sed 's/^/asset_count /'
+        # BSD/macOS 的 `wc -l` 会补空格（CI 上实测是 `asset_count       15`），
+        # 所以不能拿它拼 key=value；用 awk 数行，两边都是 `asset_count 15`。
+        grep -E '^asset ' "$PIN_FILE" | awk 'END { print "asset_count", NR }'
         exit 0
         ;;
     --print-marker)
