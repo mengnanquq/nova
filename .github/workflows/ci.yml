@@ -42,6 +42,8 @@ jobs:
       # AppDir 必须带 LICENSE 与 TMDB NOTICE（与 deb/rpm/arch 同口径）+ 第三方库清单。
       # 只组装 AppDir（NOVA_APPDIR_ONLY=1）：不编译、不碰 dist/ 与 target/、不下载。
       - run: packaging/appimage/tests/appdir_ships_license_and_notice.sh
+      # 查包函数：恒两列（未知也是 未知/未知）+ merged-usr 路径规范化（抽函数直测，不跑打包）。
+      - run: packaging/appimage/tests/pkg_lookup_keeps_four_columns.sh
 
   # 发行版包的 build.sh 必须在**任何文件操作 / 编译之前**拒绝缺失的 NOVA_TMDB_KEY
   # （与 packaging/appimage/tests/ 那条同源）。这里只走失败路径：不设 key、不编译、

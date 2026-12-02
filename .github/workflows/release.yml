@@ -140,8 +140,8 @@ jobs:
             echo "::error::bundled-libraries.txt 没有库条目"
             exit 1
           fi
-          if awk -F '\t' '!/^#/ && ($3 ~ / / || $4 ~ / /) {bad=1} END {exit bad ? 0 : 1}' "$manifest"; then
-            echo "::error::bundled-libraries.txt 有条目的“包/版本”列含空格（解析坏了）"
+          if awk -F '\t' '!/^#/ && (NF != 4 || $3 == "" || $4 == "" || $3 ~ / / || $4 ~ / /) {bad=1} END {exit bad ? 0 : 1}' "$manifest"; then
+            echo "::error::bundled-libraries.txt 有条目不是 4 列，或包/版本列为空、含空格"
             exit 1
           fi
 

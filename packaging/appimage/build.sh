@@ -239,24 +239,32 @@ fi
 # 每个捆绑库对应"发行版包 + 版本"（查得到的话），外加 sha256——它是找回这份二进制
 # 对应源码的钥匙（见 docs/packaging.md「第三方库与源码获取」）。**这不是完整的许可
 # 清单**：库自身的许可证文本没有逐个随包，合规状态也在文档里写成"未完成"。
-# 查包只做尽力而为（pacman / dpkg 两套），查不到就写"未知"，不让打包失败。
-pkg_ver_of() { # $1=源路径；stdout 输出 `包 版本`，查不到输出空
-  local p="$1" out pkg ver
+# 查包只做尽力而为（pacman / dpkg 两套），查不到就写 `未知`，不让打包失败；
+# 但**必须是两列**（`未知<TAB>未知`），否则后面所有列会错位（release.yml 与回归测试
+# 按固定 4 列断言）。
+PKG_UNKNOWN=$'未知\t未知'
+pkg_ver_of() { # $1=源路径；stdout 恒为 `包<TAB>版本` 两列，查不到就是 未知/未知
+  local p="$1" real out pkg ver cols
+  # merged-usr（/lib -> /usr/lib）：ldd 给的是 /lib/...，dpkg 数据库里是 /usr/lib/...，
+  # 直接查会 `no path found matching pattern`（debian:13 实测）；先取真实路径。
+  real=$(readlink -f -- "$p" 2>/dev/null) || real=""
+  if [[ -n "$real" ]]; then p="$real"; fi
   if command -v pacman >/dev/null 2>&1; then
     # LC_ALL=C：`pacman -Qo` 的文案随语言变（实测中文环境是“… 被 mpv 1:0.42.0-3 所拥有”），
     # 固定 C locale 才有 "is owned by"；再用 awk 取末两列兜底。
-    out=$(LC_ALL=C pacman -Qo -- "$p" 2>/dev/null) || return 0
-    ver=$(printf '%s\n' "$out" | awk '/ is owned by /{print $(NF-1) "\t" $NF}')
-    [[ -n "$ver" ]] && printf '%s' "$ver"
-    return 0
+    out=$(LC_ALL=C pacman -Qo -- "$p" 2>/dev/null) || out=""
+    cols=$(printf '%s\n' "$out" | awk '/ is owned by /{print $(NF-1) "\t" $NF; exit}') || cols=""
   elif command -v dpkg >/dev/null 2>&1; then
-    out=$(dpkg -S -- "$p" 2>/dev/null) || return 0
-    pkg=${out%%:*}
-    [[ -n "$pkg" ]] || return 0
-    ver=$(dpkg-query -W -f='${Version}' "$pkg" 2>/dev/null) || return 0
-    printf '%s\t%s' "$pkg" "$ver"
-    return 0
+    out=$(dpkg -S -- "$p" 2>/dev/null) || out=""
+    pkg=$(printf '%s\n' "$out" | head -n 1) || pkg=""
+    pkg=${pkg%%:*}
+    if [[ -n "$pkg" ]]; then
+      ver=$(dpkg-query -W -f='${Version}' "$pkg" 2>/dev/null) || ver=""
+      if [[ -n "$ver" ]]; then cols="$pkg"$'\t'"$ver"; fi
+    fi
   fi
+  printf '%s' "${cols:-$PKG_UNKNOWN}"
+  return 0
 }
 
 MANIFEST="$LIC_DIR/bundled-libraries.txt"
@@ -277,8 +285,9 @@ MANIFEST="$LIC_DIR/bundled-libraries.txt"
   for entry in "${BUNDLED_SRCS[@]}"; do
     base=${entry%%$'\t'*}
     src=${entry#*$'\t'}
-    ver=$(pkg_ver_of "$src")
-    printf '%s\t%s\t%s\n' "$base" "$(sha256sum "$APPDIR/usr/lib/$base" | cut -d' ' -f1)" "${ver:-未知}"
+    IFS=$'\t' read -r pkg_col ver_col <<<"$(pkg_ver_of "$src")"
+    printf '%s\t%s\t%s\t%s\n' "$base" "$(sha256sum "$APPDIR/usr/lib/$base" | cut -d' ' -f1)" \
+      "$pkg_col" "$ver_col"
   done
 } >"$MANIFEST"
 log "第三方库清单：$MANIFEST（${#BUNDLED_SRCS[@]} 条）"

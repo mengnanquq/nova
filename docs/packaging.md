@@ -146,6 +146,7 @@ packaging/appimage/
 ├── build.sh      # 打包脚本
 ├── tests/skip_build_rejects_a_binary_without_the_key.sh  # 复用二进制的 key 核对（失败路径）
 ├── tests/appdir_ships_license_and_notice.sh  # AppDir 必须带 LICENSE / TMDB NOTICE（NOVA_APPDIR_ONLY=1）
+├── tests/pkg_lookup_keeps_four_columns.sh    # 查包恒两列 + merged-usr 路径（抽函数直测）
 ├── nova.desktop  # Name=Nova / Exec=nova-desktop / Categories=AudioVideo;Video;Player; / StartupWMClass=Nova
 ├── nova.svg      # 品牌图标：深色圆角方块 + 琥珀色 "N"，纯 path/rect，不依赖字体
 └── nova.png      # nova.svg 导出的 256×256 PNG（rsvg-convert 生成）
@@ -169,7 +170,9 @@ usr/share/licenses/nova/bundled-libraries.txt   # 本次捆绑的库：文件名
 
 回归测试：`packaging/appimage/tests/appdir_ships_license_and_notice.sh`（假 key、
 假二进制、`NOVA_APPDIR_ONLY=1`，不编译、不下载、不碰 `dist/`；修复前四个文件一个都
-没有，测试失败）。
+没有，测试失败）与 `packaging/appimage/tests/pkg_lookup_keeps_four_columns.sh`
+（抽 `pkg_ver_of` 直测：查不到必须是两列 `未知\t未知`、merged-usr 的 `/lib` 与
+`/usr/lib` 同结果；修复前两项都失败）。
 
 图标用 `rsvg-convert` 生成（SVG 里刻意没有 `<text>`，`N` 是一条 `path`，避免某些工具链不出字）：
 
@@ -184,8 +187,11 @@ rsvg-convert -w 256 -h 256 -o packaging/appimage/nova.png packaging/appimage/nov
 `usr/share/licenses/nova/bundled-libraries.txt`——每行是
 `文件名<TAB>sha256<TAB>发行版包<TAB>版本`，开头记录构建时间、`/etc/os-release` 与
 构建机 glibc。查包名/版本用 `pacman -Qo`（Arch，脚本里固定 `LC_ALL=C`，免得本地化文案
-混进列）或 `dpkg -S` + `dpkg-query -W`（Debian/Ubuntu），查不到就写 `未知`，不会让打包失败。
-当前两个构建环境的 libmpv：
+混进列）或 `dpkg -S` + `dpkg-query -W`（Debian/Ubuntu，先 `readlink -f` 规范化路径：
+merged-usr 下 ldd 给 `/lib/...`、dpkg 数据库记 `/usr/lib/...`，直接查会
+`no path found matching pattern`，debian:13 实测）；查不到时写**两列** `未知\t未知`，
+每行恒为 4 列（release.yml 与 `tests/pkg_lookup_keeps_four_columns.sh` 按 `NF==4` 断言），
+也不会让打包失败。当前两个构建环境的 libmpv：
 
 | 构建环境 | libmpv | 依据 |
 |---|---|---|
@@ -199,11 +205,28 @@ FFmpeg 同理：`libavcodec`/`libavformat`/… 都是构建机发行版的版本
 
 1. 解包看清单：`./dist/Nova-x86_64.AppImage --appimage-extract`，读
    `squashfs-root/usr/share/licenses/nova/bundled-libraries.txt`；
-2. 按清单里的**包 + 版本**回发行版源码仓取源码：
-   - Debian/Ubuntu：`apt-get source <包>=<版本>`（`sources.list` 里要有 `deb-src` 行），
-     或 https://deb.debian.org / https://archive.ubuntu.com 的 pool 目录；
-   - Arch：`pacman -S --print-src <包>`、包页 https://archlinux.org/packages/ 与
-     https://gitlab.archlinux.org/archlinux/packaging/packages/<包>；
+2. 按清单里的**包 + 版本**回发行版源码仓取源码（以下命令均在容器里实测过）：
+   - **Debian/Ubuntu**：清单里记的是**二进制包**版本（含 epoch，如 `7:8.0.1-3ubuntu2`），
+     取源码要用**源码包**信息，两者不一定相等（binNMU 时二进制版本会多 `+bN` 后缀，
+     源码包名也可能与二进制包名不同，看 `Source:` 字段）：
+     1. `sources.list` 里加与二进制行**同一 suite** 的 `deb-src` 行——默认镜像只有 `deb`，
+        没有时 `apt-cache showsrc` 直接报 `You must put some 'deb-src' URIs`；suite 写错
+        （实测拿 noble 的源码索引查 26.04 的包）会得到另一个发行版的版本；
+     2. `apt-cache showsrc <包>`：看 `Version:`（源码版本）、`Binary:`（反查哪些二进制包
+        由它出）与 `Directory:`（如 `pool/universe/f/ffmpeg`）；
+     3. `apt-get source <包>=<源码版本>`；或直接下 `Directory:` 里的
+        `.orig.tar.*` + `.debian.tar.*`（Debian：`https://deb.debian.org/pool/...`，
+        Ubuntu：`https://archive.ubuntu.com/pool/...`）。
+   - **Arch**：`pacman -S --print-src` **不存在**（实测 `pacman: unrecognized option
+     '--print-src'`），`pacman -Sp` 打出来的也只是**二进制包** URL。取源码用官方 packaging
+     仓库（`pkgctl` 由 `pacman -S devtools` 提供，实测属 `devtools 1:1.5.3-1`）：
+     1. `pkgctl repo clone --protocol https <包名>`（不带 `--protocol https` 会走 SSH 而失败）；
+     2. 在克隆下来的仓库里定位清单版本对应的提交：tag 形如 `epoch-pkgver-pkgrel`
+        （实测 mpv 有 `1-0.42.0-3`），或 `git log --oneline | grep 'upgpkg: 1:0.42.0-3'`
+        （实测 `a32432b upgpkg: 1:0.42.0-3`）——清单里 `mpv 1:0.42.0-3` 就是
+        `epoch=1 / pkgver=0.42.0 / pkgrel=3`；
+     3. 上游源码 URL 在该提交的 `PKGBUILD` `source=()` 里（实测 mpv 是
+        `git+https://github.com/mpv-player/mpv.git?signed#tag=v${pkgver}` + sha256）。
 3. 上游原码（发行版补丁之外的通用参考）：FFmpeg https://ffmpeg.org/releases、
    mpv https://github.com/mpv-player/mpv、libass/libplacebo/libbluray 等各自 release 页；
 4. Rust 侧依赖不在这份清单里：以仓库 `Cargo.lock` + crates.io 对应版本为准，
