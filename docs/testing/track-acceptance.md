@@ -21,8 +21,6 @@
 - 素材生成失败的处理：本机没有 ffmpeg → 打印一行"跳过"并 return（是缺环境，不是通过）；
   ffmpeg 在但命令失败（编码器/封装器缺失、生成器写错）→ 用例**直接失败**并打印命令行与
   stderr，避免把坏夹具当通过。
-- `docs/roadmap.md` 按本次任务约束**未改**；路线图里 "PGS 位图渲染" 仍列在待补，
-  实际状态以本文件 §3 为准（需主代理回填路线图）。
 
 ## 1. 用例与位置
 
@@ -32,17 +30,16 @@
 | `tests/tracks.rs::live_pgs_subtitle_toggle_changes_rendered_pixels` | PGS 轨枚举/图形字幕标注、开/关 PGS 后**渲染纹理字幕区域**的像素比较 |
 | `tests/tracks.rs` 的 `pgs::tests::*`（4 条，平时就跑） | 生成器自检：段类型/长度、PCS 位置、PDS 无计数、RLE 解码回整块白 |
 
+在仓库根目录运行（不需要显示会话，也不用手工准备素材）：
+
 ```bash
-cd /home/qqmr/nova-wt/rm-track-live
-CARGO_TARGET_DIR=/home/qqmr/nova/target/w-rm-track-live \
-  cargo test -p nova-playback-mpv --test tracks -- --ignored --test-threads=1 --nocapture
+cargo test -p nova-playback-mpv --test tracks -- --ignored --test-threads=1 --nocapture
 ```
 
-连 `tests/live.rs` 的渲染回读用例一起跑（本次也重跑了，确认回读提取没有回归）：
+连 `tests/live.rs` 的渲染回读用例一起跑（确认共用 `target_probe` 模块没有回归）：
 
 ```bash
-CARGO_TARGET_DIR=/home/qqmr/nova/target/w-rm-track-live \
-  cargo test -p nova-playback-mpv --test live -- --ignored --test-threads=1 \
+cargo test -p nova-playback-mpv --test live -- --ignored --test-threads=1 \
   live_render_fills_whole_target_with_dirty_host_state
 ```
 
@@ -63,10 +60,11 @@ ffmpeg -v error \
 
 实测（`--nocapture` 输出，2026-08 本机）：
 
-- `TracksChanged` 枚举出 2 条音轨：id=1 `aac`/`eng`、id=2 `ac3`/`jpn`（顺序与 mpv
+- `TracksChanged` 枚举出 2 条音轨：id=1 `aac`/`en`、id=2 `ac3`/`ja`（元数据写的是
+  `eng`/`jpn`，枚举层经 `nova_core::normalize_language` 归一化成 2 字母；顺序与 mpv
   `track-list` 一致）；视频 1 条、字幕 0 条。
 - 起播默认选第一条，`EngineMetrics::audio_codec = "AAC (Advanced Audio Coding)"`。
-- `select_audio(2)` 后 **513 ms** 内 `audio_codec = "ATSC A/52A (AC-3)"`，
+- `select_audio(2)` 后 **514 ms** 内 `audio_codec = "ATSC A/52A (AC-3)"`，
   `time-pos` 333.3ms → 866.7ms。
 - 再 `select_audio(1)` 后 `audio_codec` 变回 `"AAC (Advanced Audio Coding)"`，
   `time-pos` 866.7ms → 1.4s。
@@ -96,8 +94,8 @@ ffmpeg -v error \
 ```
 
 3. `MpvEngine` 打开 mkv（`SubtitleSelection::Off`），`render()` 到 640×360，用
-   `tests/support/texture_readback.rs` 把引擎纹理读回 RGBA8；`blend-subtitles=video`
-   会把字幕烧进这一层，所以读回的就是"观众看到的字幕"。
+   `tests/support/target_probe.rs`（从 `tests/live.rs` 原样搬出的 `Probe`）把引擎纹理读回
+   RGBA8；`blend-subtitles=video` 会把字幕烧进这一层，所以读回的就是“观众看到的字幕”。
 
 实测（同一段背景，字幕区域 320×120 = 38400 像素）：
 
@@ -128,10 +126,11 @@ ffmpeg -v error \
   （`sup` 解复用器 + `pgssub` 解码器，`aac`/`ac3`/`mpeg4` 编码器）。
 - `cargo test -p nova-playback-mpv --test tracks`：4 passed（生成器自检）、2 ignored。
 - `cargo test -p nova-playback-mpv --test tracks -- --ignored --test-threads=1`：
-  **2 passed / 0 failed**，4.3–4.9 s（两次运行；两条用例都真实跑了 libmpv + EGL，不是跳过）。
+  **2 passed / 0 failed**，4.2–4.3 s（最近两次 4.24 / 4.26 s；上一轮 4.3–4.9 s。两条用例都
+  真实跑了 libmpv + EGL，不是跳过）。
 - `cargo test -p nova-playback-mpv --test live -- --ignored ... live_render_fills_whole_target_with_dirty_host_state`：
-  **1 passed**，2.54 s；1920×1080 八段亮度 127.3–130.6（把回读实现提取到
-  `support/texture_readback.rs` 之后没有回归）。
+  **1 passed**，2.45–2.48 s；1920×1080 八段亮度 127.3–130.6（`target_probe` 搬成共享文件之后
+  没有回归）。
 - `cargo clippy -p nova-playback-mpv --all-targets -- -D warnings`、`cargo fmt --all -- --check`：
   干净。
 

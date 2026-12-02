@@ -17,7 +17,8 @@
 //!
 //! 全部用 ffmpeg 在临时目录里现生成，**不碰用户媒体**：
 //!
-//! - 双音轨：`testsrc` + 两条 `sine`，`aac`/`ac3` 两种编码、`eng`/`jpn` 两种语言。
+//! - 双音轨：`testsrc` + 两条 `sine`，`aac`/`ac3` 两种编码，元数据语言 `eng`/`jpn`
+//!   （枚举层经 `nova_core::normalize_language` 归一化成 `en`/`ja`）。
 //!   两种编码不同是为了能**读回已选轨**：引擎没有暴露 `aid` 的公开读法，而
 //!   [`EngineMetrics::audio_codec`] 是 mpv `audio-codec` 的真实读数，切轨后会变。
 //! - PGS：`tests/support/pgs.rs` 手写的最小 `.sup`（320×120 白块，1s 显示到 4s），
@@ -41,10 +42,11 @@ use nova_playback_mpv::{EngineOptions, MpvEngine};
 
 #[path = "support/headless_gl.rs"]
 mod headless_gl;
+// 纹理回读 / 状态设置：原 `live.rs` 的 `target_probe` 模块整块搬来，两个测试目标共用。
 #[path = "support/pgs.rs"]
 mod pgs;
-#[path = "support/texture_readback.rs"]
-mod texture_readback;
+#[path = "support/target_probe.rs"]
+pub mod target_probe;
 
 use headless_gl::gl_functions;
 
@@ -274,7 +276,13 @@ fn live_dual_audio_tracks_enumerate_switch_and_read_back() {
         first_codec.eq_ignore_ascii_case("aac") && second_codec.eq_ignore_ascii_case("ac3"),
         "音轨编码与素材不符（顺序应当与 track-list 一致）：{audio:?}"
     );
-    assert_eq!((first_lang.as_str(), second_lang.as_str()), ("eng", "jpn"));
+    // mpv 的 `lang` 是 ISO 639-2/B（`eng`/`jpn`），引擎枚举层经
+    // `nova_core::normalize_language` 归一化成 2 字母（选轨时才与用户偏好对得上）。
+    assert_eq!(
+        (first_lang.as_str(), second_lang.as_str()),
+        ("en", "ja"),
+        "音轨语言没有归一化成 2 字母：{audio:?}"
+    );
 
     // mpv 默认选第一条；这也是"读回当前已选轨"的基线。
     assert!(
@@ -522,8 +530,7 @@ fn live_pgs_subtitle_toggle_changes_rendered_pixels() {
     let url = media.to_string_lossy().into_owned();
 
     let (functions, headless) = gl_functions();
-    let readback =
-        texture_readback::Readback::load(headless.get_proc_address).expect("装载回读入口点失败");
+    let probe = target_probe::Probe::load(headless.get_proc_address).expect("装载回读入口点失败");
     let mut engine = MpvEngine::new(EngineOptions::new().audio_output("null")).expect("建引擎失败");
     engine.attach_gl(functions).expect("attach_gl 失败");
     block_on(engine.open(OpenRequest::new(url).with_subtitle(SubtitleSelection::Off)))
@@ -566,7 +573,7 @@ fn live_pgs_subtitle_toggle_changes_rendered_pixels() {
         (RENDER_WIDTH, RENDER_HEIGHT),
         "渲染目标尺寸不对"
     );
-    let off_frame = readback.read_texture(texture, width, height);
+    let off_frame = probe.read_texture(texture, width, height);
     let off = RegionStats::of(&off_frame, width, height, BLOCK);
     eprintln!(
         "PGS 关闭：字幕区域 {off:?}（亮像素比例 {:.4}）",
@@ -590,7 +597,7 @@ fn live_pgs_subtitle_toggle_changes_rendered_pixels() {
         state.errors
     );
     let (texture, width, height) = engine.texture().expect("选中 PGS 后没有纹理");
-    let on_frame = readback.read_texture(texture, width, height);
+    let on_frame = probe.read_texture(texture, width, height);
     let on = RegionStats::of(&on_frame, width, height, BLOCK);
     eprintln!(
         "PGS 选中（id={subtitle_id}）：字幕区域 {on:?}（亮像素比例 {:.4}），位置 {:?}",
@@ -636,7 +643,7 @@ fn live_pgs_subtitle_toggle_changes_rendered_pixels() {
         state.errors
     );
     let (texture, width, height) = engine.texture().expect("关闭 PGS 后没有纹理");
-    let after_off_frame = readback.read_texture(texture, width, height);
+    let after_off_frame = probe.read_texture(texture, width, height);
     let after_off = RegionStats::of(&after_off_frame, width, height, BLOCK);
     eprintln!(
         "PGS 再次关闭：字幕区域 {after_off:?}（亮像素比例 {:.4}），位置 {:?}",

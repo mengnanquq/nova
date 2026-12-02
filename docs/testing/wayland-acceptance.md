@@ -82,7 +82,7 @@ spike `frame_drop` 为 `14/194`、`14/189`，都不是 0；软解对照 `15/187`
 | 项 | 状态 | 证据 / 说明 |
 |---|---|---|
 | 音轨枚举 + 外挂文本字幕 | **通过（真机）** | `live_first_frame_hwdec_tracks_seek`：1 passed / 0 failed / 0 skipped（11 filtered），5.28 s；含音轨枚举、SRT 加载/选中/关闭/延迟、seek 后仍可用 |
-| 无声多音轨切换 | **通过（合成素材，headless）** | `tests/tracks.rs::live_dual_audio_tracks_enumerate_switch_and_read_back`：2 条音轨（aac/eng、ac3/jpn）枚举，`aid` 1↔2 切换后 `audio-codec` 读回变成 AC-3 / 变回 AAC，位置推进；`ao=null` 不出声。详见 `docs/testing/track-acceptance.md` |
+| 无声多音轨切换 | **通过（合成素材，headless）** | `tests/tracks.rs::live_dual_audio_tracks_enumerate_switch_and_read_back`：2 条音轨（aac、ac3；元数据语言 eng/jpn 归一化成 en/ja）枚举，`aid` 1↔2 切换后 `audio-codec` 读回变成 AC-3 / 变回 AAC，位置推进；`ao=null` 不出声。详见 `docs/testing/track-acceptance.md` |
 | PGS 判定 / 标注 | **通过（单测）** | `nova-core --lib stream` 4 passed（含「音频流 codec 名带 pgs 不算字幕」）；`nova-app --lib bitmap` 1 passed |
 | PGS 位图渲染 | **通过（自造夹具，headless）** | `tests/tracks.rs::live_pgs_subtitle_toggle_changes_rendered_pixels`：自造 320×120 白块 `.sup` 内嵌进纯色背景 mkv；字幕区域亮像素 关闭 0/38400 → 选中 38400/38400 → 再关闭 0，区域外差异 0。详见 `docs/testing/track-acceptance.md` |
 | 音频输出 / 直通 / 音画同步 | **未测** | 强制 null sink（禁止出声）；自动化与 soak 同样 `ao=null` |

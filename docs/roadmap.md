@@ -190,7 +190,7 @@
 - [x] 文本字幕：延迟 ±0.5s 已接到 mpv `sub-delay`（可负）；控制层可见时字幕上移让开
   按钮行（mpv `sub-pos`，对 ASS 与纯文本都生效；用 `\pos` 写死位置的事件不受影响，
   见 `docs/ui-architecture.md`「音轨 / 字幕菜单」）。图形字幕（PGS）由引擎渲染，
-  菜单标注"引擎渲染，样式不可改"
+  菜单标注"引擎渲染，样式不可改"（合成色块夹具的像素验证见 `docs/testing/track-acceptance.md`）
 - [ ] 外挂字幕**未打通**：引擎侧支持本地路径与 `http://` 下载（`nova-playback-mpv/src/subtitles.rs`），
   但界面里「加载外挂字幕…」已下架（仓库没有文件选择对话框依赖），服务端 `External`
   字幕轨也没有转成 `SubtitleSelection::External`；`https://` 外挂地址还要求上层先下载好再传本地路径。
@@ -286,9 +286,13 @@ Jellyfin `UserDataManager.UpdatePlayState` 有三道闸门，任何一条不满�
 2. **跨平台硬解**：Linux/Arc B580 已实测通过；Windows（d3d11va）与 macOS（videotoolbox）
    等价验证未做，且不在批准范围。所以"硬件解码 极高"这一项目前**只对 Linux 成立**。
 3. **图形字幕（PGS）**：必须由引擎渲染到画面上，不能用文本字幕层代替。
-   这会把"字幕样式自定义"限制在文本字幕上。
-4. **音频输出**：所有自动化与 soak 都固定 `ao=null`；产品默认 `audio=auto`，但多音轨切换、
-   直通（passthrough）、音画同步在文档与测试里都**没有实测记录**，不能算测过。
+   这会把"字幕样式自定义"限制在文本字幕上。合成 320×120 白块 `.sup` 已在 headless 真机
+   路径做过像素级验证（`tests/tracks.rs`，见 `docs/testing/track-acceptance.md`）；
+   真实片源的多对象 / 裁剪 / 调色板更新仍未验。
+4. **音频输出**：所有自动化与 soak 都固定 `ao=null`；多音轨切换已在 `ao=null` 下实测
+   （枚举/切换/`audio-codec` 读回/位置推进，`tests/tracks.rs`，见
+   `docs/testing/track-acceptance.md`），但那是**无声**验证；真实出声、直通（passthrough）、
+   音画同步仍**没有实测记录**，不能算测过。
 5. **硬解降级提示**：断言与 watchdog 已有，但用户可见的提示在画面移除后不存在
    （Gate 1.5-D），需要决定是恢复一处提示还是接受只在日志/调试通道可见。
 6. **外挂字幕入口**：引擎能力在，界面入口与服务端外挂轨接线缺失（阶段 4 未勾项），
@@ -303,6 +307,6 @@ Jellyfin `UserDataManager.UpdatePlayState` 有三道闸门，任何一条不满�
    并给 AppImage 补 `LICENSE` / TMDB logo `NOTICE`。
 3. **需确认的冲突**：硬解降级提示要不要恢复用户可见（ADR-0001 vs Netflix 1:1 移除诊断块）；
    外挂字幕入口要不要恢复（需引入文件选择依赖，或做服务端字幕轨预下载）。
-4. **待真机/环境**：物理显示器下的 1080p60 丢帧与实际输入手感、真实 WAN 断流恢复（私有本地 HTTP 端到端已验）、音频输出/直通/音画同步、PGS 位图渲染。合成 HDR10 解码与 SDR 输出已测，不代表 HDR 上屏。
+4. **待真机/环境**：物理显示器下的 1080p60 丢帧与实际输入手感、真实 WAN 断流恢复（私有本地 HTTP 端到端已验）、真实音频输出/直通/音画同步。PGS 位图渲染已用自造色块 `.sup` 在 headless 真机路径验过（不是真实片源，见 `docs/testing/track-acceptance.md`）；合成 HDR10 解码与 SDR 输出已测，不代表 HDR 上屏。
 5. **补测试**：空 `kinds` 时默认 `IncludeItemTypes` 过滤（阶段 2 遗留债第 2 条）。
 6. **未批准不开工**：签名与 zsync、Windows/macOS、Flatpak。
