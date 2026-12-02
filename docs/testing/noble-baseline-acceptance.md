@@ -186,6 +186,11 @@ weston headless 1280×720）：
 缺陷**。它对产品的影响是「0.37 下画面可能整帧黑」，必须在带 GPU 的真机上用
 `{"cmd":"metrics"}` + `screenshot` 复核后才能真正定论——本次未测。
 
+**归因已补做**：这一条已在 `docs/testing/noble-render-attribution.md` 里用四格矩阵拆开测过，
+结论是「容器里 llvmpipe 的软渲染实现导致的，不是 libmpv 0.37 相对 0.42 的回归」——
+同一份 noble 0.37 在宿主 llvmpipe 与真 GPU（宿主和容器各一组）上全部满幅，容器内换成
+softpipe 也不再黑；容器内把 Mesa 升到 26.3.1 仍然复现，Mesa 版本号不是唯一变量。
+
 ## 2. 复现要点（容器命令）
 
 ```bash
