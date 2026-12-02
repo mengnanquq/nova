@@ -92,7 +92,9 @@ packaging/appimage/build.sh        # 产物 dist/Nova-x86_64.AppImage
 - **加载本地字幕要走系统文件对话框**：需要 `xdg-desktop-portal` 和它的一套后端
   （`xdg-desktop-portal-gtk` / `-kde` 等）。没装时点「加载外挂字幕…」只会给一句
   「无法打开文件选择对话框」，其余功能不受影响。
-- **AppImage 的兼容范围取决于构建机器**：在 Arch 这类新发行版上打的包，跑不进 Debian stable / Ubuntu LTS。
+- **AppImage 有明确的 glibc 下限**：发布包在 `ubuntu:24.04` 上构建，要求 glibc >= 2.39
+  （Ubuntu 24.04+ / Debian 13）；更老的发行版用原生包。本机 Arch 自打的包下限更高，
+  不能当成发布兼容承诺。
 - 没有 Windows / macOS 版本。
 - **播放页没有「下一集」按钮，也不会自动连播**：一集播完回到详情页，从选集面板接着点。
   投屏也没做——播放器就是本机的 mpv。

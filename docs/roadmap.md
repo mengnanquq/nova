@@ -256,30 +256,26 @@ Jellyfin `UserDataManager.UpdatePlayState` 有三道闸门，任何一条不满�
 **已批准范围**：Linux + Wayland；产物是 AppImage 与发行版原生包（`.deb` / `.rpm` /
 `.pkg.tar.zst`）。签名与 zsync、Flatpak、Windows/macOS 都不在其中。
 
-- [x] AppImage：`packaging/appimage/build.sh` → `dist/Nova-x86_64.AppImage`（97 249 784 字节
-      ≈ 92.8 MiB，173 个捆绑库，39 个宿主库按白名单排除；体积随捆绑库数量浮动）
+- [x] AppImage：`packaging/appimage/build.sh` → `dist/Nova-x86_64.AppImage`。本轮 noble
+      容器实测 **109 283 832 字节 ≈ 104.2 MiB，193 个捆绑库，34 个宿主库**按白名单排除
+      （历史 Arch 构建 97 249 784 字节 ≈ 92.8 MiB / 173 / 39；体积随基线发包变化）
 - [x] 发行版原生包：`packaging/{deb,rpm,arch}/build.sh` 在**对应发行版容器里从源码编译**，
       动态链接系统 libmpv、不捆绑；8 个目标全部完成「容器构建 → 包 → 另起干净同发行版容器
       安装 → `nova-desktop --version` 退出码 0」（矩阵与包大小见 `docs/packaging-distro.md`）
 - [x] 平台范围：**只支持 Wayland**，X11 不在支持范围（不修 X11 下 `mpv_render_context_create()` 的崩溃）
-- [ ] **AppImage 的旧 ABI 兼容（发布阻塞项）**：glibc 下限由构建机决定，且每次运行以
-      workflow 里 `objdump` 统计出的数字为准。现行：Actions 固定 `ubuntu-26.04`（glibc **2.43**），
-      本机 Arch 构建实测二进制要 `GLIBC_2.43`、捆绑库最高 `GLIBC_2.44`，还要
-      `GLIBCXX_3.4.36` / `CXXABI_1.3.15`。**2.43 不是"旧 ABI 兼容"**：Debian 13 是 2.41、
-      Ubuntu 24.04 是 2.39、Debian 12 是 2.36，低于下限的系统起不来
-      （`version 'GLIBC_2.43' not found`，机理与实测见 `docs/packaging.md`「已知限制」1）。
-      **2026-12 实测（同一份 `build.sh`，已写进 `docs/packaging.md`，未采用）**：
-      `debian:bullseye`（glibc 2.31）容器能编译出包，包内上限 `GLIBC_2.30` / `GLIBCXX_3.4.25`，
-      并在干净 bullseye 容器里 `AppRun --version` → `nova-desktop 0.1.0`（rc=0）；
-      但 ①包里是 **libmpv 0.32**（`libmpv.so.1`）/ ffmpeg 4.3.9，低于既定下限 libmpv ≥ 0.37；
-      ②Debian 11 LTS 已于 2026-08-31 结束（live security 源 pool 404，只能钉 snapshot）；
-      ③`debian:buster`（2.28）实测 `GLIBC_2.29/2.30 not found`，这条路到不了 2.28；
-      ④glibc ≤ 2.31 的发行版里没有 mpv ≥ 0.37（bullseye/focal 0.32，0.37 最早见
-      `ubuntu:24.04` / 2.39）。
-      **精确剩余（需所有者选一条，选了才开工）**：A 把下限改成受支持环境可达的 **2.39**
-      （`ubuntu:24.04`，mpv 0.37 达标）；B 保 2.30 但把下限降到 libmpv ≥ 0.32 并在
-      mpv 0.32 上补播放验收 + 接受 EOL 构建环境；C 老基线容器里从源码编 mpv+ffmpeg
-      （大量第三方编译）；D 维持现状 2.43/2.44 并改写兼容承诺。
+- [x] **AppImage ABI 上限（方案 A，已落地）**：所有者确认取 **glibc 2.39** 上限、保住
+      **libmpv >= 0.37**；AppImage 构建 job 固定 `ubuntu:24.04`（noble，libmpv 0.37.0）。
+      本轮本地 noble 容器用假 key 实跑同一份 `build.sh`：包内最高 `GLIBC_2.39` /
+      `GLIBCXX_3.4.32` / `CXXABI_1.3.13`，libmpv 0.37.0（SONAME `libmpv.so.2`），
+      并在**干净** noble 容器里 `--version` → `nova-desktop 0.1.0`（rc=0）。
+      release 流程新增 `packaging/appimage/abi-gate.sh`：**逐 ELF** 解析必需符号版本与
+      NEEDED，缺读数或超上限直接失败；核对 libmpv 版本/SONAME/`mpv_*` 符号；再用干净
+      `ubuntu:24.04` 容器跑 `--check-runtime` 与包本身的 `--version`。红/绿对照见
+      `packaging/appimage/tests/abi_gate_red_green.sh`。
+      **兼容范围（如实写）**：glibc >= 2.39（Ubuntu 24.04+、Debian 13 2.41）；
+      Debian 12（2.36）、Ubuntu 22.04（2.35）起不来。更老的 bullseye 2.30 方案因
+      libmpv 0.32 < 0.37 + Debian 11 EOL 未采用，历史实测保留在 `docs/packaging.md`
+      「已知限制」1，不再作为待选项。
 - [x] 崩溃日志本地落盘 + 用户可导出；不得自动上传或泄露凭证。**Rust panic** 已支援
       （白名单字段、目录 `0700` / 文件 `0600`、设置页导出、零上传）；Native `SIGSEGV` /
       `SIGBUS` / `SIGKILL` 不经过 panic hook，归发行版 core dump，不在本项范围。
@@ -289,7 +285,7 @@ Jellyfin `UserDataManager.UpdatePlayState` 有三道闸门，任何一条不满�
       与 deb/rpm/arch 同口径；清单逐库记 文件名/sha256/发行版包/版本，查不到写两列
       `未知/未知`（恒 4 列），release.yml 解包自检 + 两个回归测试把关
       （`tests/appdir_ships_license_and_notice.sh`、`tests/pkg_lookup_keeps_four_columns.sh`）。
-      **精确剩余**：①173 个第三方库各自的许可证文本仍未逐个随包；②"对应源码"仍没有
+      **精确剩余**：①193 个第三方库各自的许可证文本仍未逐个随包；②"对应源码"仍没有
       仓库/要约（GPLv3 §6 完整履行未完成），目前只有按清单回发行版/上游取源码的指引；
       ③发布 checklist 已建（[`docs/release-checklist.md`](release-checklist.md)），但逐项执行、证据与所有者签署尚未做。
 - [ ] AppImage 签名与 zsync 更新通道：未做，且**需要所有者先批准**（签名密钥放哪、
@@ -320,16 +316,15 @@ Jellyfin `UserDataManager.UpdatePlayState` 有三道闸门，任何一条不满�
 6. **外挂字幕**：本地文件与服务端外挂轨均已接线（阶段 4 已勾项）。仍保留的边界：
    PGS 位图外挂只走同一条下载 / 落盘 / `sub-add` 路径，未用真实片源做像素级验收；
    跨源 `DeliveryUrl` 是拒绝而不是代理（不把服务器令牌发给第三方）。
-7. **AppImage 兼容范围**：老基线已实测（`debian:bullseye` 出包、包内上限 `GLIBC_2.30`、
-   干净容器 `--version` 通过；但卡在 libmpv 0.32 < 0.37 下限与 Debian 11 EOL，2.28 实测
-   不可达——见阶段 5 阻塞项与 `docs/packaging.md`「已知限制」1），等所有者在 A/B/C/D 里
-   选一条。不投老基线就只能把 AppImage 定位成"新发行版专用"，跨发行版分发的承诺要相应改写。
+7. **AppImage 兼容范围（已决）**：所有者选方案 A——发布基线 `ubuntu:24.04` / glibc 2.39 /
+   libmpv 0.37，ABI 门禁与干净容器验证已进 release 流程（见阶段 5）。承诺范围是
+   glibc >= 2.39 的发行版；Debian 12 / Ubuntu 22.04 不在支持范围。要再降下限需重新批准
+   并解决 libmpv >= 0.37 的来源（历史 bullseye 实测见 `docs/packaging.md`「已知限制」1）。
 
 ## 下一步（对账后剩下的真缺口）
 
-1. **发布阻塞**：老基线已实测（2.30 可达、2.28 不可达；卡在 libmpv ≥ 0.37 下限与
-   Debian 11 EOL），等所有者在 A/B/C/D 里选一条（阶段 5 阻塞项）；不选就维持 2.43/2.44
-   并改写兼容承诺。
+1. **AppImage 兼容**：方案 A 已落地（noble / glibc 2.39 / libmpv 0.37 + 逐 ELF 门禁与
+   干净容器 `--version`）。剩下的是随发布 checklist 把“只支持 glibc >= 2.39”写进发布说明。
 2. **发布合规**：AppImage 的 `LICENSE` / TMDB logo `NOTICE` 与第三方库清单已随包（已修）；
    逐库许可证文本与 libmpv / FFmpeg 的"对应源码获取方式"（GPLv3 §6）已写进发布 checklist
    [`docs/release-checklist.md`](release-checklist.md)，剩下按它归档源码与许可证、留证并

@@ -27,13 +27,22 @@ BIN_NAME="nova-desktop"
 ARCH="${ARCH:-x86_64}"
 OUT_NAME="${NOVA_OUT_NAME:-${APP_NAME}-${ARCH}.AppImage}"
 
+# 与 packaging/common.sh 同口径：二进制位置跟随 CARGO_TARGET_DIR（相对路径按 cargo
+# 的口径相对仓库根）。不认这个变量的话，设了 CARGO_TARGET_DIR 的构建会在编译成功之后
+# 仍去 $ROOT/target/release 找二进制，然后 die「找不到可执行文件」。
+TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
+case "$TARGET_DIR" in
+  /*) ;;
+  *) TARGET_DIR="$ROOT/$TARGET_DIR" ;;
+esac
+
 WORK_DIR="$ROOT/.dev/appimage"
 APPDIR="$WORK_DIR/AppDir"
 CACHE_DIR="$ROOT/.dev/cache"
 DIST_DIR="$ROOT/dist"
 # `NOVA_BIN` 只给 `packaging/appimage/tests/` 里的回归测试用（指向一个假二进制，
 # 验证「复用的二进制不含 key」会 die）；正常打包不要设它。
-BIN="${NOVA_BIN:-$ROOT/target/release/$BIN_NAME}"
+BIN="${NOVA_BIN:-$TARGET_DIR/release/$BIN_NAME}"
 APPIMAGETOOL_APPIMAGE="$CACHE_DIR/appimagetool-$ARCH.AppImage"
 APPIMAGETOOL_DIR="$CACHE_DIR/appimagetool-$ARCH"
 APPIMAGETOOL="$APPIMAGETOOL_DIR/squashfs-root/AppRun"
@@ -66,47 +75,18 @@ fi
 # ---------------------------------------------------------------------------
 # “必须由宿主提供”的库：显卡驱动 / 显示服务器 / 字体栈 / 音频服务 / libc ABI。
 # 捆绑它们会在别的发行版上撞上驱动与 ABI 不匹配，症状从“黑屏”到“段错误”都有。
-# 这里用 ERE 匹配库文件名（basename）。
+# 清单在 host-libs.txt（ERE，匹配 basename）；abi-gate.sh 读同一份，避免两边漂移。
 # ---------------------------------------------------------------------------
-HOST_LIBS_ERE='
-^ld-linux|
-^libc\.so|
-^libm\.so|
-^libpthread|
-^libdl\.so|
-^librt\.so|
-^libgcc_s|
-^libstdc\+\+|
-^libGL|
-^libEGL|
-^libGLX|
-^libGLdispatch|
-^libOpenGL\.so|
-^libOpenCL|
-^libdrm|
-^libgbm|
-^libvulkan|
-^libX11|
-^libxcb|
-^libwayland-|
-^libxkbcommon|
-^libfontconfig|
-^libfreetype|
-^libdbus-1|
-^libsystemd|
-^libudev|
-^libasound|
-^libpulse|
-^libpipewire|
-'
-
-# 去掉空行与行尾的 `|`（否则模式里含空分支，会匹配所有库）
+HOST_LIBS_FILE="$SCRIPT_DIR/host-libs.txt"
+[[ -r "$HOST_LIBS_FILE" ]] || die "缺 $HOST_LIBS_FILE（必须由宿主提供的库清单）"
 HOST_LIBS_RE=()
 while IFS= read -r _pat; do
-  _pat="${_pat%|}"
-  [[ -n "$_pat" ]] && HOST_LIBS_RE+=("$_pat")
-done <<<"$HOST_LIBS_ERE"
+  _pat="${_pat%$'\r'}"
+  [[ -z "$_pat" || "$_pat" == \#* ]] && continue
+  HOST_LIBS_RE+=("$_pat")
+done <"$HOST_LIBS_FILE"
 unset _pat
+[[ ${#HOST_LIBS_RE[@]} -gt 0 ]] || die "$HOST_LIBS_FILE 里没有任何模式"
 
 is_host_lib() {
   local base="$1" pat

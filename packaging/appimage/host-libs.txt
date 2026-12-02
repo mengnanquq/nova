@@ -1,0 +1,37 @@
+# 必须由宿主提供的库（扩展正则 ERE，匹配库的 basename）。
+#
+# packaging/appimage/build.sh 用这份清单决定“哪些 ldd 依赖不捆绑”；
+# packaging/appimage/abi-gate.sh 用同一份清单判断包内每个 ELF 的 NEEDED 是否
+# “要么在包里、要么允许由宿主提供”。两边共用一份，避免白名单漂移。
+#
+# 显卡驱动 / 显示服务器 / 字体栈 / 音频服务 / libc ABI：捆绑它们会在别的发行版上
+# 撞上驱动与 ABI 不匹配，症状从“黑屏”到“段错误”都有。
+^ld-linux
+^libc\.so
+^libm\.so
+^libpthread
+^libdl\.so
+^librt\.so
+^libgcc_s
+^libstdc\+\+
+^libGL
+^libEGL
+^libGLX
+^libGLdispatch
+^libOpenGL\.so
+^libOpenCL
+^libdrm
+^libgbm
+^libvulkan
+^libX11
+^libxcb
+^libwayland-
+^libxkbcommon
+^libfontconfig
+^libfreetype
+^libdbus-1
+^libsystemd
+^libudev
+^libasound
+^libpulse
+^libpipewire

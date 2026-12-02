@@ -12,6 +12,10 @@ AppImage 之外的原生包：`.deb`（Debian/Ubuntu）、`.rpm`（Fedora/openSU
 每个目标都在**对应发行版的容器里从源码编译**（`cargo build --release --locked -p nova-app`），
 所以二进制的 glibc 与 libmpv ABI 天然对应该发行版；**动态链接系统 libmpv，不捆绑**。
 
+AppImage 是**另一条线**：它捆绑 libmpv/ffmpeg，发布基线固定为 `ubuntu:24.04`（glibc 上限
+2.39、libmpv 0.37.0），由 `packaging/appimage/abi-gate.sh` 与 release 的干净 noble 容器
+验证；本文件的 8 个原生包矩阵不受影响。
+
 | 目标 | 镜像 | 格式 | 包名 | 该发行版的 libmpv | glibc |
 |---|---|---|---|---|---|
 | Debian 13 | `debian:13` | `.deb` | `nova` | `libmpv2` 0.40.0 | 2.41 |
@@ -63,7 +67,8 @@ Nova 在 `crates/nova-playback-mpv/src/options.rs` 里默认设置 `tone-mapping
 同一脚本里 `--totally-bogus-option` 与 `--dither-depth=banana` 都会立刻报错退出
 （说明 mpv 的选项解析确实是严格校验的）。也就是说 0.37 这条下限来自既定支持矩阵
 （只在 0.37+ 上验证过播放行为），**不是**被实测证伪的选项兼容性问题。Debian 12 不在
-支持矩阵里：发布前没有在 mpv 0.35 上跑过播放验收，目前也没有可用的替代（AppImage 需要 glibc ≥ 2.43，Debian 12 是 2.36）。
+支持矩阵里：发布前没有在 mpv 0.35 上跑过播放验收，目前也没有可用的替代（AppImage 发布基线是
+`ubuntu:24.04` / glibc 2.39，Debian 12 是 2.36）。
 
 ## 选型理由
 
