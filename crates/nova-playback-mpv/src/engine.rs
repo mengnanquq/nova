@@ -262,7 +262,11 @@ impl MpvEngine {
             );
         }
         let render = RenderContext::create(&handle, render_fd).map_err(PlaybackError::engine)?;
-        let renderer = gl.renderer();
+        // 诊断串里带上 GL 版本：跨平台排查"硬解/零拷贝没生效"时，第一条要看的就是它是
+        // GLES 2 还是 3.x/4.x 的 core——macOS 的 legacy 2.1 上下文与 Windows 的 GLES 2.0 都会
+        // 让帧缓冲对象与原生 interop 静默失效（见 `docs/playback-platforms.md`）。
+        // 写进 `shared.renderer`：worker 每次轮询属性时用这个串重建 render_backend。
+        let renderer = format!("{}, {}", gl.renderer(), gl.version());
         tracing::debug!(target: "nova_playback_mpv", "GL 实现: {renderer}");
         {
             let mut shared = self.lock_shared();
@@ -585,30 +589,41 @@ impl Drop for MpvEngine {
 /// 打开 DRM render node（VAAPI 零拷贝要把它交给 mpv）。
 ///
 /// 拿不到不是致命错误：软解、`vaapi-copy` 都不需要它，但 `hwdec=vaapi` 会退回软解。
-fn open_render_node(options: &EngineOptions) -> Option<std::os::fd::OwnedFd> {
-    if !cfg!(target_os = "linux") {
-        return None;
-    }
-    for path in options.render_node_candidates() {
-        match std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&path)
-        {
-            Ok(file) => {
-                tracing::debug!(target: "nova_playback_mpv", "VAAPI interop render node: {}", path.display());
-                return Some(std::os::fd::OwnedFd::from(file));
-            }
-            Err(error) => {
-                tracing::debug!(
-                    target: "nova_playback_mpv",
-                    "打不开 render node {}: {error}",
-                    path.display()
-                );
+/// 这是 Linux 专属概念：macOS/Windows 的零拷贝由平台原生 interop 做（videotoolbox /
+/// d3d11va），不需要我们传任何原生资源。
+fn open_render_node(options: &EngineOptions) -> Option<crate::ffi::RenderNodeFd> {
+    #[cfg(unix)]
+    {
+        if !cfg!(target_os = "linux") {
+            return None;
+        }
+        for path in options.render_node_candidates() {
+            match std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&path)
+            {
+                Ok(file) => {
+                    tracing::debug!(target: "nova_playback_mpv", "VAAPI interop render node: {}", path.display());
+                    return Some(std::os::fd::OwnedFd::from(file));
+                }
+                Err(error) => {
+                    tracing::debug!(
+                        target: "nova_playback_mpv",
+                        "打不开 render node {}: {error}",
+                        path.display()
+                    );
+                }
             }
         }
+        None
     }
-    None
+    // 非 unix：`RenderNodeFd` 是 `Infallible`，除 None 之外构造不出别的值。
+    #[cfg(not(unix))]
+    {
+        let _ = options;
+        None
+    }
 }
 
 #[async_trait]

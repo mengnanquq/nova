@@ -21,7 +21,10 @@
 //!   以及把 [`MpvEngine::texture`] 换成 Slint 的 `Image`。
 //!
 //! 这个 crate **不建窗口**，也不链接 `libGL`/`libEGL`：GL 入口点全部来自宿主
-//! （Slint 的 `GraphicsAPI::NativeOpenGL::get_proc_address`）。
+//! （Slint 的 `GraphicsAPI::NativeOpenGL::get_proc_address`）。离开宿主 loader 作用域之后，
+//! mpv 要的符号按平台兜底：Linux `eglGetProcAddress`、Windows `wglGetProcAddress` +
+//! 预热的 GL 1.x 核心表、macOS 直接把 `dlsym` 交给 mpv。三平台的差异、选项与原生链接
+//! 要求见 `docs/playback-platforms.md`。
 //!
 //! # 最小用法
 //!
@@ -67,6 +70,10 @@ mod error;
 mod events;
 mod ffi;
 mod gl;
+// GL 1.x 核心入口点名表：只有 Windows 需要（`wglGetProcAddress` 拿不到核心函数），
+// 单元测试里也要能验证这张表，所以 Linux 的 release 产物里不编译它。
+#[cfg(any(target_os = "windows", test))]
+mod gl_symbols;
 mod options;
 mod subtitles;
 mod worker;

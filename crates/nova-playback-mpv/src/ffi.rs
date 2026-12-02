@@ -9,7 +9,9 @@
 //! 2. [`RenderContext`]：`mpv_render_context`（OpenGL render API）的封装与生命周期。
 //! 3. GL 函数指针的装载（[`load_gl_functions`]）与 mpv 要的 `get_proc_address` 回调
 //!    （[`mpv_get_proc_address`]）。**不链接** `libGL`/`libEGL`：所有入口点都从宿主给的
-//!    loader（Slint 的 `GraphicsAPI::NativeOpenGL::get_proc_address`）解析。
+//!    loader（Slint 的 `GraphicsAPI::NativeOpenGL::get_proc_address`）解析，离开 loader
+//!    作用域之后的兜底入口点按平台取：Linux `eglGetProcAddress`、Windows
+//!    `wglGetProcAddress`、macOS `dlsym`（见表 `docs/playback-platforms.md`）。
 //!
 //! 为什么不直接用 safe 封装 `libmpv2 = "7.0.1"`：它的 `RenderParamApiType` 只有 `OpenGl`、
 //! `RenderParam` 里没有 `OPENGL_INIT_PARAMS`，且 `render()` 把目标参数硬编码成 FBO+FlipY，
@@ -745,6 +747,16 @@ unsafe extern "C" fn update_callback(data: *mut c_void) {
     signal.raise();
 }
 
+/// VAAPI 零拷贝要交给 mpv 的 DRM render node 句柄。
+///
+/// 只有 unix 有这种 fd。Windows 没有对应概念（硬解走 d3d11va，mpv 的 d3d11va interop 从
+/// 上下文里的 D3D 设备拿句柄，不需要我们传原生资源），所以那里用 `Infallible` 让
+/// `Option::None` 成为唯一可能值——编译期就没有第二条路径，不靠运行时判断。
+#[cfg(unix)]
+pub(crate) type RenderNodeFd = std::os::fd::OwnedFd;
+#[cfg(not(unix))]
+pub(crate) type RenderNodeFd = std::convert::Infallible;
+
 /// OpenGL 渲染（`MPV_RENDER_API_TYPE_OPENGL`）上下文。
 pub(crate) struct RenderContext {
     ctx: *mut raw::mpv_render_context,
@@ -752,7 +764,7 @@ pub(crate) struct RenderContext {
     /// 的顺序在代码里看得见，而不是依赖字段声明顺序。
     signal: Option<Arc<FrameSignal>>,
     /// 传给 mpv 的 DRM render node fd（VAAPI interop 用）。context 释放后再关。
-    render_fd: Option<std::os::fd::OwnedFd>,
+    render_fd: Option<RenderNodeFd>,
 }
 
 // SAFETY: render context 必须只在持有 GL 上下文的那个线程上使用；engine 侧只在 `render()`
@@ -763,17 +775,9 @@ unsafe impl Send for RenderContext {}
 impl RenderContext {
     /// 创建 GL 渲染上下文。必须在第一个 VO 被创建之前调用（render.h），
     /// 且调用时 GL 上下文必须 current。
-    pub(crate) fn create(
-        handle: &Handle,
-        render_fd: Option<std::os::fd::OwnedFd>,
-    ) -> Result<Self, String> {
+    pub(crate) fn create(handle: &Handle, render_fd: Option<RenderNodeFd>) -> Result<Self, String> {
         let signal = Arc::new(FrameSignal::new());
-        let mut init = raw::mpv_opengl_init_params {
-            // mpv 会把这个回调保存下来，之后在 mpv_render_* 调用期间随时用它取函数指针。
-            // 实现见本模块的 mpv_get_proc_address：缓存 + 宿主 loader 里取到的 eglGetProcAddress。
-            get_proc_address: Some(mpv_get_proc_address),
-            get_proc_address_ctx: ptr::null_mut(),
-        };
+        let mut init = opengl_init_params();
         let mut ctx: *mut raw::mpv_render_context = ptr::null_mut();
         // MPV_RENDER_API_TYPE_OPENGL 是静态的 NUL 结尾字节串 b"opengl\0"。
         let api_type = raw::MPV_RENDER_API_TYPE_OPENGL.as_ptr() as *mut c_void;
@@ -781,6 +785,7 @@ impl RenderContext {
         // 句柄交给 mpv：mpv 的 hwdec_vaapi 通过 ra_get_native_resource("drm_params_v2") 找
         // VA display，而 libmpv_gpu.c 只在收到 MPV_RENDER_PARAM_DRM_DISPLAY_V2 时才注册它。
         // 不给 → "Could not create a VA display." + 静默退回软解（ADR-0001 坑 1）。
+        #[cfg(unix)]
         let mut drm = raw::mpv_opengl_drm_params_v2 {
             fd: -1,
             crtc_id: -1,
@@ -798,6 +803,7 @@ impl RenderContext {
                 data: (&mut init as *mut raw::mpv_opengl_init_params).cast(),
             },
         ];
+        #[cfg(unix)]
         if let Some(fd) = &render_fd {
             use std::os::fd::AsRawFd;
             drm.render_fd = fd.as_raw_fd();
@@ -933,6 +939,40 @@ fn handle_ctx(handle: &Handle) -> *mut raw::mpv_handle {
     handle.ctx
 }
 
+/// 交给 mpv 的 `MPV_RENDER_PARAM_OPENGL_INIT_PARAMS`（各平台的符号来源不同）。
+///
+/// - **Linux**：我们自己的回调（[`mpv_get_proc_address`]），符号来自缓存 + 宿主 loader 里
+///   取到的 `eglGetProcAddress`。
+/// - **Windows**：同一个回调，符号来自缓存（[`warm_core_symbols`] 灌好的 GL 1.x 核心）+
+///   宿主 loader 里取到的 `wglGetProcAddress`。
+/// - **macOS**：直接把 `dlsym` 交出去（见下面的注释），不经过我们的缓存。
+fn opengl_init_params() -> raw::mpv_opengl_init_params {
+    /// `mpv_opengl_init_params.get_proc_address` 的字段类型（先写出来才能让 `libc::dlsym`
+    /// 与我们的回调落到同一个签名上）。
+    type GetProcAddress = unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void;
+    // macOS：`dlsym` 的签名 `void *(void *handle, const char *name)` 与 mpv 的
+    // `mpv_opengl_get_proc_address` 字段**逐字一致**，所以可以把 `libc::dlsym` 本身当作
+    // 回调交给 mpv（`ctx` 传 `RTLD_DEFAULT`），不需要我们这层 C 回调，也不需要 transmute
+    // 之类的 unsafe（类型本来就对得上）。
+    //
+    // 为什么 `dlsym(RTLD_DEFAULT, …)` 在 macOS 上够用：Apple 的 OpenGL.framework 导出全部
+    // GL 符号（含 3.2 core 的 glGenFramebuffers/glBindVertexArray…），而 glutin 在 macOS 上
+    // 就是链接 `-framework OpenGL` 并用框架/符号查找实现的（`glutin::api::cgl::display`
+    // 的 `get_proc_address` 走 CFBundle 符号查找），所以进程启动时框架已在全局作用域里。
+    // 这也是为什么 Slint 的 femtovg 后端在 macOS 上能拿到 4.1 core 上下文。
+    #[cfg(target_os = "macos")]
+    let (get_proc_address, get_proc_address_ctx): (Option<GetProcAddress>, *mut c_void) =
+        (Some(libc::dlsym), libc::RTLD_DEFAULT);
+    // 其它平台：mpv 会把这个回调保存下来，之后在 mpv_render_* 调用期间随时用它取函数指针。
+    #[cfg(not(target_os = "macos"))]
+    let (get_proc_address, get_proc_address_ctx): (Option<GetProcAddress>, *mut c_void) =
+        (Some(mpv_get_proc_address), ptr::null_mut());
+    raw::mpv_opengl_init_params {
+        get_proc_address,
+        get_proc_address_ctx,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // GL 函数指针：装载 + 给 mpv 的 get_proc_address
 // ---------------------------------------------------------------------------
@@ -957,17 +997,29 @@ fn proc_cache() -> &'static Mutex<HashMap<Vec<u8>, usize>> {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// 宿主 loader 里取到的 `eglGetProcAddress`（不链接 libEGL）。
-static EGL_RESOLVER: AtomicUsize = AtomicUsize::new(0);
-/// 靠 `eglGetProcAddress` 兜底解析的次数（正常路径全部命中缓存）。
+/// 宿主 loader 里取到的平台"取符号"入口点：Linux 是 `eglGetProcAddress`，Windows 是
+/// `wglGetProcAddress`（都不直接链接）。
+static PROC_RESOLVER: AtomicUsize = AtomicUsize::new(0);
+/// 靠平台入口点兜底解析的次数（正常路径全部命中缓存）。
 static RESOLVER_FALLBACKS: AtomicUsize = AtomicUsize::new(0);
 
-/// 记录宿主 loader 能给出的 `eglGetProcAddress`，供 mpv 之后（离开 loader 作用域）取符号。
-pub(crate) fn install_egl_resolver(ptr: *const c_void) {
-    EGL_RESOLVER.store(ptr as usize, Ordering::Release);
+/// 平台"取符号"入口点的候选名（按顺序取第一个能解析到的）。
+///
+/// Windows 上先要 `wglGetProcAddress`（桌面 GL 的主路），拿不到再要 `eglGetProcAddress`：
+/// 宿主若走 ANGLE/EGL 就只会有后者，而两者的调用约定在 Windows 上都是 `WINAPI`，同一个
+/// `ProcResolverFn` 能同时用。**不能反过来**：ANGLE 的 `eglGetProcAddress` 给的是 GLES
+/// 入口表，拿它给 WGL 上下文解符号会解出错的东西。
+#[cfg(windows)]
+const PROC_RESOLVER_SYMBOLS: &[&CStr] = &[c"wglGetProcAddress", c"eglGetProcAddress"];
+#[cfg(not(windows))]
+const PROC_RESOLVER_SYMBOLS: &[&CStr] = &[c"eglGetProcAddress"];
+
+/// 记录宿主 loader 能给出的平台入口点，供 mpv 之后（离开 loader 作用域）取符号。
+pub(crate) fn install_proc_resolver(ptr: *const c_void) {
+    PROC_RESOLVER.store(ptr as usize, Ordering::Release);
 }
 
-/// 解析一个 GL 符号：缓存 → `eglGetProcAddress`。返回 NULL 表示解析失败。
+/// 解析一个 GL 符号：缓存 → 平台入口点。返回 NULL 表示解析失败。
 pub(crate) fn resolve(name: &CStr) -> *const c_void {
     let key = name.to_bytes();
     if let Some(&ptr) = proc_cache()
@@ -977,15 +1029,16 @@ pub(crate) fn resolve(name: &CStr) -> *const c_void {
     {
         return ptr as *const c_void;
     }
-    let resolver = EGL_RESOLVER.load(Ordering::Acquire);
+    let resolver = PROC_RESOLVER.load(Ordering::Acquire);
     if resolver == 0 {
         return ptr::null();
     }
     RESOLVER_FALLBACKS.fetch_add(1, Ordering::Relaxed);
-    // SAFETY: resolver 是宿主 loader 交给我们的 eglGetProcAddress（EGL 1.5 签名：
-    // `void* (*)(const char*)`，EGLAPIENTRY = default calling convention on Unix）。
+    // SAFETY: resolver 是宿主 loader 交给我们的平台入口点：`eglGetProcAddress`（EGL 1.5
+    // 签名 `void*(*)(const char*)`，EGLAPIENTRY = 平台默认调用约定）或 `wglGetProcAddress`
+    // （`PROC WINAPI (*)(LPCSTR)`）。`ProcResolverFn` 按平台声明的调用约定与它们一致；
     // name 是有效的 NUL 结尾字符串；返回指针属于已加载的驱动库，与上下文同寿命。
-    let resolved = unsafe { call_egl_resolver(resolver, name.as_ptr()) };
+    let resolved = unsafe { call_proc_resolver(resolver, name.as_ptr()) };
     if resolved.is_null() {
         return ptr::null();
     }
@@ -996,21 +1049,48 @@ pub(crate) fn resolve(name: &CStr) -> *const c_void {
     resolved
 }
 
-type EglGetProcAddress = unsafe extern "C" fn(*const c_char) -> *mut c_void;
+/// 平台"取符号"入口点的调用约定。
+///
+/// Windows 的 `wglGetProcAddress` 是 `WINAPI`：x86_64 / aarch64 上与 `extern "C"` 相同，
+/// 32 位 x86 上是 `stdcall`（本 crate 不支持 32 位 Windows：`GlFunctions` 里的 GL 入口点
+/// 按 `extern "C"` 声明，而 GL 在 32 位 Windows 上是 `stdcall`）。
+#[cfg(windows)]
+type ProcResolverFn = unsafe extern "system" fn(*const c_char) -> *mut c_void;
+#[cfg(not(windows))]
+type ProcResolverFn = unsafe extern "C" fn(*const c_char) -> *mut c_void;
 
 /// # Safety
-/// `resolver` 必须来自 `eglGetProcAddress` 的地址，`name` 必须非空且 NUL 结尾。
-unsafe fn call_egl_resolver(resolver: usize, name: *const c_char) -> *const c_void {
-    // SAFETY: 见函数文档；签名的正确性由调用方（install_egl_resolver 的宿主）保证。
-    let f: EglGetProcAddress = unsafe { std::mem::transmute::<usize, EglGetProcAddress>(resolver) };
+/// `resolver` 必须来自 `eglGetProcAddress` / `wglGetProcAddress` 的地址，`name` 必须非空且
+/// NUL 结尾。
+unsafe fn call_proc_resolver(resolver: usize, name: *const c_char) -> *const c_void {
+    // SAFETY: 见函数文档；签名的正确性由调用方（install_proc_resolver 的宿主）保证。
+    let f: ProcResolverFn = unsafe { std::mem::transmute::<usize, ProcResolverFn>(resolver) };
     // SAFETY: 同上。
     unsafe { f(name) as *const c_void }
 }
 
+/// Windows：把 GL 1.x 核心入口点全部灌进符号缓存（[`crate::gl_symbols`] 里有为什么）。
+///
+/// `wglGetProcAddress` 拿不到 GL 1.0/1.1 的标准函数，而离开 `RenderingSetup` 之后 mpv
+/// 仍会成批来要符号——那时宿主 loader 已经不可用，只能靠这份提前灌好的缓存。
+#[cfg(windows)]
+fn warm_core_symbols(loader: &dyn Fn(&CStr) -> *const c_void) -> (usize, usize) {
+    crate::gl_symbols::warm_all(&|name: &CStr| loader(name), |name, ptr| {
+        proc_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(name.to_bytes().to_vec(), ptr as usize);
+    })
+}
+
 /// 交给 mpv 的 `get_proc_address`（`mpv_opengl_init_params` 的字段类型）。
+///
+/// macOS 不用这个回调（那里直接交 `dlsym`，见 [`opengl_init_params`]），所以不编译它，
+/// 免得在 macOS 上成为死代码。
 ///
 /// # Safety
 /// 由 libmpv 调用：`name` 必须是有效的 NUL 结尾字符串（或 NULL）。
+#[cfg(not(target_os = "macos"))]
 unsafe extern "C" fn mpv_get_proc_address(_ctx: *mut c_void, name: *const c_char) -> *mut c_void {
     if name.is_null() {
         return ptr::null_mut();
@@ -1031,11 +1111,11 @@ unsafe fn load_required(
 ) -> Result<usize, String> {
     let ptr = loader(name);
     if ptr.is_null() {
-        // loader 拿不到时退回 eglGetProcAddress（宿主可能只实现了一半）。
+        // loader 拿不到时退回平台的取符号入口点（宿主可能只实现了一半）。
         let fallback = resolve(name);
         if fallback.is_null() {
             return Err(format!(
-                "GL 入口点 {} 解析失败（宿主 loader 与 eglGetProcAddress 都拿不到）",
+                "GL 入口点 {} 解析失败（宿主 loader 与平台取符号入口点都拿不到）",
                 name.to_string_lossy()
             ));
         }
@@ -1053,11 +1133,27 @@ unsafe fn load_required(
 pub(crate) fn load_gl_functions(
     loader: &dyn Fn(&CStr) -> *const c_void,
 ) -> Result<crate::gl::GlFunctions, String> {
-    // 先记下 eglGetProcAddress：mpv 在 `mpv_render_context_create` 之后还会来要符号，
+    // 先记下平台的"取符号"入口点：mpv 在 `mpv_render_context_create` 之后还会来要符号，
     // 而那时宿主的 loader 已经出作用域了。
-    let egl = loader(c"eglGetProcAddress");
-    if !egl.is_null() {
-        install_egl_resolver(egl);
+    for name in PROC_RESOLVER_SYMBOLS {
+        let ptr = loader(name);
+        if !ptr.is_null() {
+            install_proc_resolver(ptr);
+            break;
+        }
+    }
+    // Windows：`wglGetProcAddress` 拿不到 GL 1.x 的核心函数，趁 loader 还在先把它们灌进
+    // 缓存（见 crate::gl_symbols 的模块文档）。Linux/macOS 不需要：那里的平台入口点能拿到
+    // 核心函数，多做这一步只是多花几百次符号查找。
+    #[cfg(windows)]
+    {
+        let (resolved, total) = warm_core_symbols(loader);
+        if resolved != total {
+            tracing::debug!(
+                target: "nova_playback_mpv",
+                "WGL 核心入口点预热：{resolved}/{total}（拿不到的名字只能等 mpv 真用到时再试）"
+            );
+        }
     }
     let mut raw = RawGlTable::default();
     macro_rules! load {
@@ -1088,7 +1184,7 @@ pub(crate) fn load_gl_functions(
     load!(active_texture, c"glActiveTexture");
     load!(get_string, c"glGetString");
     // SAFETY: 每个字段的签名都由 crate::gl::GlFunctions 的字段类型与 GL 规范一一对应，
-    // load_required 只返回宿主 loader / eglGetProcAddress 给出的该符号的真实地址。
+    // load_required 只返回宿主 loader / 平台入口点给出的该符号的真实地址。
     Ok(unsafe { build_gl_functions(raw) })
 }
 
@@ -1184,6 +1280,20 @@ pub(crate) unsafe fn build_gl_functions(raw: RawGlTable) -> crate::gl::GlFunctio
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 平台取符号入口点的选择顺序：非 Windows 只能是 `eglGetProcAddress`（Linux 路径
+    /// 不许变），Windows 必须 WGL 优先、EGL 只做 ANGLE 的兜底。
+    #[test]
+    fn proc_resolver_symbols_prefer_the_native_entry_point() {
+        if cfg!(windows) {
+            assert_eq!(
+                *PROC_RESOLVER_SYMBOLS,
+                [c"wglGetProcAddress", c"eglGetProcAddress"]
+            );
+        } else {
+            assert_eq!(*PROC_RESOLVER_SYMBOLS, [c"eglGetProcAddress"]);
+        }
+    }
 
     /// mpv 0.42 `get_property_string("demuxer-cache-state")` 的**原文**（本地 HTTP 服务，
     /// 现生成的 20s 测试片；来源见 `Handle::node_map` 的文档）。

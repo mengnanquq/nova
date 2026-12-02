@@ -31,14 +31,45 @@ pub const NETWORK_TIMEOUT_SECS: u64 = 12;
 /// 注意 `*-copy` 一律不用：ADR-0001 实测 4K HEVC 10bit 下 `vaapi-copy` 比软解还慢 67%，
 /// 硬解省下的时间全被 GPU→CPU 回读吃掉。
 pub fn default_hwdec() -> &'static str {
-    if cfg!(target_os = "linux") {
-        "vaapi"
-    } else if cfg!(target_os = "windows") {
-        "d3d11va"
-    } else if cfg!(target_os = "macos") {
-        "videotoolbox"
-    } else {
-        "auto-safe"
+    default_hwdec_for(TargetOs::current())
+}
+
+/// 目标平台。默认值选型是按平台定的，抽成枚举是为了让三个平台的映射在 Linux 上也能测。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TargetOs {
+    Linux,
+    Windows,
+    MacOs,
+    Other,
+}
+
+impl TargetOs {
+    pub(crate) fn current() -> Self {
+        if cfg!(target_os = "linux") {
+            Self::Linux
+        } else if cfg!(target_os = "windows") {
+            Self::Windows
+        } else if cfg!(target_os = "macos") {
+            Self::MacOs
+        } else {
+            Self::Other
+        }
+    }
+}
+
+/// 各平台的零拷贝硬解后端：
+///
+/// - Linux：`vaapi`（`MPV_RENDER_PARAM_DRM_DISPLAY_V2` 传 render node 之后才是真零拷贝）；
+/// - Windows：`d3d11va`（是否真零拷贝取决于 GL 与 D3D11 的 interop，见
+///   `docs/playback-platforms.md`）；
+/// - macOS：`videotoolbox`（CVPixelBuffer → GL 纹理，不需要我们传原生资源）。
+pub(crate) fn default_hwdec_for(target: TargetOs) -> &'static str {
+    match target {
+        TargetOs::Linux => "vaapi",
+        TargetOs::Windows => "d3d11va",
+        TargetOs::MacOs => "videotoolbox",
+        // 其它平台交给 mpv 自己挑安全的那个（目前不发布）。
+        TargetOs::Other => "auto-safe",
     }
 }
 
@@ -420,5 +451,39 @@ mod tests {
         if cfg!(target_os = "linux") {
             assert_eq!(default_hwdec(), "vaapi");
         }
+    }
+
+    /// 三平台的硬解选型必须拿到各自的原生零拷贝后端（不是 `auto`、也不是 `*-copy`）。
+    ///
+    /// 在 Linux 上也要能把 Windows/macOS 的映射断言一遍：这两条路径没有真实机器可跑，
+    /// 至少保证选项层不会把 `d3d11va` 写成 `vaapi`（历史上默认值分支被写错过）。
+    #[test]
+    fn hwdec_mapping_covers_every_target() {
+        assert_eq!(default_hwdec_for(TargetOs::Linux), "vaapi");
+        assert_eq!(default_hwdec_for(TargetOs::Windows), "d3d11va");
+        assert_eq!(default_hwdec_for(TargetOs::MacOs), "videotoolbox");
+        assert_eq!(default_hwdec_for(TargetOs::Other), "auto-safe");
+        for target in [
+            TargetOs::Linux,
+            TargetOs::Windows,
+            TargetOs::MacOs,
+            TargetOs::Other,
+        ] {
+            assert!(
+                !default_hwdec_for(target).contains("copy"),
+                "{target:?} 默认选了 copy 类硬解"
+            );
+        }
+        // 当前平台取的就是映射表里的值（两者不能是两套逻辑）。
+        assert_eq!(default_hwdec(), default_hwdec_for(TargetOs::current()));
+    }
+
+    /// `gpu-api=opengl` 是三平台共用的硬约束：mpv 的 render context 必须与宿主（Slint 的
+    /// femtovg）同一条图形 API，否则 `mpv_render_context_create` 直接失败。
+    #[test]
+    fn host_paired_render_api_is_opengl_on_every_platform() {
+        let options = EngineOptions::new().mpv_options();
+        assert_eq!(value_of(&options, "gpu-api"), Some("opengl"));
+        assert_eq!(value_of(&options, "vo"), Some("libmpv"));
     }
 }

@@ -145,12 +145,25 @@ impl EngineDiagnostics {
     }
 
     /// 需要展示给用户的提示；`None` 表示一切正常。
+    ///
+    /// 分两种降级（两者对用户的意义不同，不能给同一句话）：
+    ///
+    /// - `hwdec-current=no`：真的是软解。
+    /// - `hwdec-current=*-copy`（如 Windows 上的 `d3d11va-copy`、Linux 的 `vaapi-copy`）：
+    ///   解码仍在硬解上，但每帧要 GPU→CPU 回读。ADR-0001 实测 4K 下这比纯软解**还慢 67%**，
+    ///   但对用户来说"硬解在、只是白忙"与"完全没硬解"是两件事，所以文案必须分开
+    ///   ——否则 Windows 上常见的一次 `d3d11va-copy` 回落会被说成"正在使用软件解码"。
     pub fn hwdec_notice(&self) -> Option<String> {
         if !self.is_hwdec_degraded() {
             return None;
         }
         let requested = self.requested_hwdec.as_deref().unwrap_or("自动");
         let active = self.active_hwdec.as_deref().unwrap_or("未知");
+        if active.ends_with("-copy") {
+            return Some(format!(
+                "硬件解码走了回读路径（请求 {requested}，实际 {active}）：帧要从 GPU 拷回 CPU，4K 片源可能比软解还慢"
+            ));
+        }
         Some(format!(
             "硬件解码未生效（请求 {requested}，实际 {active}），正在使用软件解码，4K 片源可能卡顿"
         ))
@@ -328,5 +341,37 @@ mod tests {
             ..EngineDiagnostics::default()
         };
         assert!(!soft_by_choice.is_hwdec_degraded());
+    }
+
+    /// `*-copy` 回落不是软解：文案不能说成"正在使用软件解码"。
+    ///
+    /// Windows 的 GL 渲染路径上 mpv 常把 `d3d11va` 降成 `d3d11va-copy`（WGL↔D3D11
+    /// interop 只在部分驱动上有），Linux 的 `vaapi-copy` 同理。两者都仍然是硬解，
+    /// 只是每帧多一次 GPU→CPU 回读，对用户的意义与"没硬解"不同。
+    #[test]
+    fn copy_fallback_is_not_reported_as_software_decoding() {
+        for (requested, active) in [
+            ("d3d11va", "d3d11va-copy"),
+            ("vaapi", "vaapi-copy"),
+            ("videotoolbox", "videotoolbox-copy"),
+        ] {
+            let diagnostics = EngineDiagnostics {
+                requested_hwdec: Some(requested.into()),
+                active_hwdec: Some(active.into()),
+                hw_decode_active: true,
+                ..EngineDiagnostics::default()
+            };
+            assert!(diagnostics.is_hwdec_degraded(), "{active} 应判为降级");
+            let notice = diagnostics.hwdec_notice().unwrap_or_default();
+            assert!(!notice.is_empty(), "{active} 必须给界面文案");
+            assert!(
+                !notice.contains("软件解码"),
+                "{active} 是硬解回读，不能说成软解：{notice}"
+            );
+            assert!(notice.contains(active), "文案要带实际值：{notice}");
+            assert!(notice.contains(requested), "文案要带请求值：{notice}");
+            // "回读" 是这条路的关键信息（4K 下比软解还慢）。
+            assert!(notice.contains("回读"), "{notice}");
+        }
     }
 }

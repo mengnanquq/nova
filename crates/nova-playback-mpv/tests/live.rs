@@ -27,6 +27,11 @@
 //!
 //! 整个测试的音轨输出固定为 `ao=null`：**绝不发出声音**。
 
+// EGL surfaceless 夹具（tests/support/headless_gl.rs）只在 Linux 上存在：它 dlopen
+// "libEGL.so.1"。macOS 没有 EGL、Windows 的 EGL 是 ANGLE 的可选组件，两边的真机验证由
+// runner 那一侧按 `docs/playback-platforms.md` 的清单做，这里不假装能跑。
+#![cfg(target_os = "linux")]
+
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::pin::Pin;

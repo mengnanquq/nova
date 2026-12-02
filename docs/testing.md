@@ -71,6 +71,12 @@ URL、凭证、媒体路径都不行），并同时改 `docs/privacy.md` 与这�
 
 全部 `#[ignore]`，默认不跑（CI 没有 libmpv / GPU）：
 
+> 整个测试目标是 `#![cfg(target_os = "linux")]`：GL 上下文用 `libEGL` 的 surfaceless
+> 平台建（`tests/support/headless_gl.rs` 里 `dlopen("libEGL.so.1")`）。macOS 没有 EGL、
+> Windows 的 EGL 是 ANGLE 的可选组件，所以 `live.rs` / `tracks.rs` / `soak.rs` 在那边
+> 编译成空目标，**不会假装跑过**；两平台的验收清单与未验证项见
+> `docs/playback-platforms.md`。
+
 | 用例 | 需要 |
 |---|---|
 | `live_first_frame_hwdec_tracks_seek` | Jellyfin + GPU |

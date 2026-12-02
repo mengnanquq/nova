@@ -44,7 +44,6 @@ tempfile = { workspace = true }
 # 不编译那个目标，所以 `cargo test --workspace` 与 `cargo test --test live -- --ignored`
 # 都不会多花两小时。它不 gate 任何生产代码，只 gate 测试目标（见 `[[test]]`）。
 soak = []
-
 # 长跑是独立目标 + 必须显式 opt-in：`required-features` 让 cargo 在没开 feature 时
 # 直接跳过 build/run，连编译都不做。运行方式见 `docs/testing.md`「2 小时播放长跑」。
 [[test]]
@@ -55,4 +54,12 @@ required-features = ["soak"]
 [dev-dependencies]
 # 集成测试要在没有显示会话的机器上拿到一个真实的 GL 上下文：用 dlopen("libEGL.so.1")
 # 建 surfaceless 上下文。**不链接** libEGL/libGL（只用 dlsym），所以 libc 只在测试里出现。
+libc = "0.2"
+
+# macOS 上 mpv 的 `mpv_opengl_init_params.get_proc_address` 直接用 `libc::dlsym`：它的签名
+# `void *(void *, const char *)` 与 mpv 的 `mpv_opengl_get_proc_address` 逐字一致，
+# 把函数地址交给 mpv + `RTLD_DEFAULT` 就够了，省掉我们自己的一层 C 回调（也不需要任何
+# transmute）。只在 macOS 引入：Linux 继续走 `eglGetProcAddress`，Windows 走
+# `wglGetProcAddress` + GL 1.x 核心表预热。理由见 `docs/playback-platforms.md`。
+[target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"

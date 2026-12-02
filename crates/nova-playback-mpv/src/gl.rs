@@ -55,6 +55,8 @@ const GL_COLOR_CLEAR_VALUE: u32 = 0x0C22;
 const GL_ACTIVE_TEXTURE: u32 = 0x84E0;
 const GL_TEXTURE_BINDING_2D: u32 = 0x8069;
 const GL_RENDERER: u32 = 0x1F01;
+/// `GL_VERSION`（例如 `4.6 (Compatibility Profile) Mesa 26.3`、`OpenGL ES 3.2 Mesa …`）。
+const GL_VERSION: u32 = 0x1F02;
 
 /// mpv 要求调用方在进入 `mpv_render_context_render` 前保持默认值（关闭）的能力位。
 ///
@@ -118,10 +120,10 @@ impl std::fmt::Debug for GlFunctions {
 impl GlFunctions {
     /// 从宿主 loader 装载入口点（必须是 Slint 的
     /// `GraphicsAPI::NativeOpenGL::get_proc_address`，或任何语义等价的
-    /// `eglGetProcAddress` 包装）。
+    /// `eglGetProcAddress` / `wglGetProcAddress` 包装）。
     ///
     /// **必须在 GL 上下文 current 时调用**：loader 的有效期只到 `RenderingSetup` 回调结束，
-    /// 所以这里一次性把需要的入口点全部解析出来，并把 `eglGetProcAddress` 记下来供 mpv
+    /// 所以这里一次性把需要的入口点全部解析出来，并把平台的取符号入口点记下来供 mpv
     /// 之后（`mpv_render_context_create` 及其后的渲染）继续取符号。
     ///
     /// # Errors
@@ -165,6 +167,28 @@ impl GlFunctions {
         } else {
             text
         }
+    }
+
+    /// GL_VERSION 字符串（诊断用，不含任何 URL / 令牌）。
+    ///
+    /// 跨平台排查的第一条线索：
+    ///
+    /// - `OpenGL ES 2.0`：没有帧缓冲对象（`glGenFramebuffers` 是 GLES 3.0 才进核心），
+    ///   Windows 上 Slint 的 femtovg 默认请求的就是这条，宿主需要显式要 core 上下文。
+    /// - macOS 的 `2.1`（legacy profile）：同样是 FBO 不完整 / interop 失效的源头。
+    pub(crate) fn version(&self) -> String {
+        let ptr = (self.get_string)(GL_VERSION);
+        let text = gl_string(ptr);
+        if text.is_empty() {
+            "GL 版本未知".to_string()
+        } else {
+            text
+        }
+    }
+
+    /// 错诳文案里的"当前 GL 是什么"，带版本与实现（否则用户只看到 `FBO 不完整: 0x8cdd`）。
+    fn describe(&self) -> String {
+        format!("{} / {}", self.version(), self.renderer())
     }
 
     /// 建一张 `GL_RGBA8` 纹理，并把视图挂到新建的 FBO 上。
@@ -213,7 +237,10 @@ impl GlFunctions {
         if status != GL_FRAMEBUFFER_COMPLETE {
             (self.delete_framebuffers)(1, &fbo);
             (self.delete_textures)(1, &texture);
-            return Err(format!("FBO 不完整: 0x{status:04x}"));
+            return Err(format!(
+                "FBO 不完整: 0x{status:04x}（{} 下 {width}x{height} RGBA8）—需要 GL 3.0+/GLES 3.0+ 的 core 上下文",
+                self.describe()
+            ));
         }
         Ok(VideoTarget {
             texture,
