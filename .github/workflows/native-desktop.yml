@@ -24,10 +24,7 @@ name: native-desktop
 #   `macos-15` = arm64、`macos-15-intel` = x64、`windows-2025` = x64。
 #   ⚠ 没有 `macos-15-arm64` 这个标签，别写。
 on:
-  # 注意：这里**不写 workflow_call**，也不在任何地方引用 `inputs` 上下文——
-  # GitHub 的 `inputs` 上下文只在 workflow_dispatch / 被当 reusable 调用时存在，
-  # push 触发的 run 里引用它会直接报 "Unrecognized named-value: 'inputs'"。
-  # 所以输入统一用 `github.event.inputs.*`（push 时该属性不存在 → null → 按 false 处理）。
+  # 手动参数来自 dispatch 事件；普通 push 只执行不带播放验证的打包预检。
   workflow_dispatch:
     inputs:
       playback_smoke:
@@ -177,14 +174,18 @@ jobs:
 
       # 验收对象是**解包后的那份字节**（外层 .sha256 + 包内 SHA256SUMS 都要对上）。
       # 播放证据：Windows 没有命名管道、调试端点也显式关闭，驱动要等 crates/ 侧的
-      # **独立交互驱动**（尚未提供）。所以这里不传 playback_smoke；accept.sh 在被要求
+      # **独立交互驱动**（尚未提供）。显式传递播放请求：accept.sh 在被要求
       # 播放证据时会明确红。**窗口句柄（GUI 启动）+ --version 只算启动验收，不算播放**，
       # 也绝不拿宿主 mpv CLI 顶替。
       - name: 验收（架构/版本/用法/闭包/许可/签名报告/GUI 启动）
         shell: bash
         run: |
           set -o pipefail
-          bash packaging/windows/accept.sh --dist dist 2>&1 | tee accept-report.txt
+          extra=()
+          if [[ "$PLAYBACK_SMOKE" == true ]]; then extra+=(--require-playback-smoke); fi
+          bash packaging/windows/accept.sh --dist dist "${extra[@]}" 2>&1 | tee accept-report.txt
+        env:
+          PLAYBACK_SMOKE: ${{ github.event.inputs.playback_smoke }}
 
       - name: 上传验收报告（白名单）
         if: always()
