@@ -53,14 +53,29 @@ squashfs-tools 也能打包。
 **不需要 sudo**：appimagetool 从 GitHub `AppImage/appimagetool` 的 continuous 构建下载后
 `--appimage-extract` 解包，用 `squashfs-root/AppRun` 调用，避免依赖 FUSE。
 
-两个只给 `packaging/appimage/tests/` 用的钩子（正常打包不要设）：`NOVA_BIN` 覆盖
-复用的二进制路径；`NOVA_APPDIR_ONLY=1` 让脚本在 AppDir 组装完（含许可文件与第三方库
-清单）就退出——不跑 appimagetool、不下载、不碰 `dist/`，回归测试因此不需要网络与完整
-编译。
+**工具 pin 与 type2 runtime（打包前强制核对）**：`build.sh` 在真正打包前读
+`packaging/source/tools.lock`，核对（1）appimagetool 下载文件/本地缓存的 sha256 等于
+pin；（2）随 AppImage 分发的 type2-runtime ELF 的 sha256 等于 pin。不匹配直接失败
+（上游 `continuous` 会移动，甚至同一个 commit 重新出包也会换 sha256；必须用
+`git ls-remote` 复核 commit、用 `sha256sum` 复核实际文件后再更新 `tools.lock`，不能跳过）。
+appimagetool **每次都从已核对的文件重新解包**，不信任 `.dev/cache/appimagetool-<arch>/` 里的旧
+`squashfs-root/`；runtime 固定用 `--runtime-file` 交给 appimagetool，不让它自行下载。
+产物写完后再用 `--appimage-offset` 切出头部字节核对一次 runtime hash——旧缓存不会
+冒充这次构建的输入。对应回归：
+`tests/tools_lock_pins_and_runtime_file.sh`（假工具/假 runtime，pin 不匹配、旧解包缓存、
+缺 `--runtime-file` 都会红）。
 
-中间目录 `.dev/appimage/`（AppDir）与 `.dev/cache/`（appimagetool）都在 `.gitignore` 里，
-仓库只提交 `packaging/appimage/{build.sh,nova.desktop,nova.svg,nova.png}`；
-`dist/`、`/squashfs-root/` 也已忽略。
+只给 `packaging/appimage/tests/` 用的隔离钩子（正常打包不要设）：`NOVA_BIN` 覆盖复用
+的二进制路径；`NOVA_APPDIR_ONLY=1` 让脚本在 AppDir 组装完（含许可文件与第三方库清单）
+就退出——不跑 appimagetool、不下载、不碰 `dist/`；`NOVA_TOOLS_LOCK`、
+`NOVA_APPIMAGETOOL_APPIMAGE`、`NOVA_RUNTIME_FILE`、`NOVA_WORK_DIR`、`NOVA_CACHE_DIR`、
+`NOVA_DIST_DIR` 把工具锁/工具文件/中间目录/产物目录指到临时位置（**不能绕过 sha256
+核对**）；`NOVA_PKG_TOOL=dpkg|pacman|none` 覆盖包管理器探测；
+`NOVA_REQUIRE_LICENSE_FILES=1` 是发布模式：任何捆绑库缺版权/许可文本都失败。
+
+中间目录 `.dev/appimage/`（AppDir）与 `.dev/cache/`（appimagetool / type2-runtime）都在
+`.gitignore` 里，仓库只提交 `packaging/appimage/{build.sh,abi-gate.sh,host-libs.txt,
+nova.desktop,nova.svg,nova.png,tests/}`；`dist/`、`/squashfs-root/` 也已忽略。
 
 ## 内置 key 与 `target/`
 
@@ -91,8 +106,37 @@ squashfs-tools 也能打包。
 **产物在哪**
 
 - workflow artifact `Nova-x86_64`：`dist/*.AppImage` + `dist/*.sha256`（只传这两个模式，
-  绝不传 `target/`、`.dev/`）；
-- 打 `v*` tag 时，同一份文件同时挂到该 tag 的草稿 Release 上。
+  绝不传 `target/`、`.dev/`）；`Nova-source-inputs` 只传 build 实际用过的
+  appimagetool 文件与 checksum，给无 secret 的源码归档 job 核对 `tools.lock`；
+- workflow artifact `Nova-x86_64-source`：`dist/source/` 的分卷、`SHA256SUMS`、
+  `verify.sh`、`PACK-INFO.json`（严格白名单，见下一节）；
+- 打 `v*` tag 时，同一份文件（AppImage、发行版包、源码归档及其 checksums）同时挂到该
+  tag 的草稿 Release 上，建 Release 前先校验 AppImage/发行版包的 `.sha256` 与源码
+  归档的 `SHA256SUMS`（整包 hash 由 `verify.sh` 重组后再校验）。
+  草稿不自动发布；三端齐全门禁由 lead 后续接。
+
+**无 secret 的源码/许可归档 job（`source-archive`）**
+
+AppImage 构建完成后，独立的 `ubuntu-24.04` job 只下载上面两个 artifact，**不写
+`environment: TMDB key`、不引用任何 `secrets`**：
+
+1. 先 `sha256sum -c` 校验下载到的 AppImage 与 appimagetool；
+2. 从**最终 AppImage**（同一个 `GITHUB_SHA`）`--appimage-extract` 取
+   `usr/share/licenses/nova/bundled-libraries.txt` 与 `usr/bin/nova-desktop`，并用
+   `--appimage-offset` 切出实际随包的 type2 runtime；先核对 runtime sha256 等于
+   `tools.lock`，再在最终产物上复核 `third-party-licenses.tsv` 的逐库许可文件与 hash；
+3. 调 `packaging/source/collect.sh --commit "$GITHUB_SHA" --manifest … --binary …
+   --runtime-file … --tool-binary appimagetool=…`，归档逐库 dpkg 源码/copyright/
+   公共许可证正文、Cargo vendor 与工具来源；`collect.sh` 会再次严格校验清单、runtime
+   pin 与工具 sha256；`--apt-mode docker` 用干净的 `ubuntu:24.04` 容器（runner 镜像里的
+   `azure.archive.ubuntu.com`/第三方 apt 源不在 allowlist，不能静默使用），
+   `--apt-mirror http://archive.ubuntu.com/ubuntu` 固定到 allowlist 里的源；
+4. 校验 `SHA256SUMS` 与 `PACK-INFO.json` 的 commit 等于 `GITHUB_SHA` 后上传 artifact；
+5. job 结束前删掉自己解包出来的二进制（内嵌发布 key，归档不需要）与私有 work 目录。
+
+两个 job 都先 `df` 核对空闲磁盘（build ≥ 10 GiB、source-archive ≥ 12 GiB），构建完
+先删 `target/`（含明文 `env-dep:NOVA_TMDB_KEY`）、AppDir、解包树与已用完的 AppImage，
+避免 GitHub runner 根盘在编译或归档中途 ENOSPC。
 
 **key 从哪来**
 
@@ -138,11 +182,20 @@ SONAME 与 `nova-desktop` 引用的每个 `mpv_*` 符号。本轮 noble 容器�
 4. 用 `grep -qF -f <(printf %s …)` 复核解包后的二进制里含当前 key（沿用 `build.sh` 的
    做法：key 走文件描述符，不进 argv、不回显）；
 5. 解包后 `squashfs-root/usr/share/licenses/nova/` 必须有 `LICENSE`、`tmdb-logo.NOTICE`、
-   `tmdb-logo.svg`、`bundled-libraries.txt`，缺一个就失败（见「第三方库与源码获取」一节）；
-6. **干净 `ubuntu:24.04` 容器**：只装声明的宿主运行时依赖（不装构建依赖），解包后跑
+   `tmdb-logo.svg`、`bundled-libraries.txt`、`third-party-licenses.tsv` 与 `third-party/`，
+   缺一个就失败（见「第三方库与源码获取」一节）；
+6. **逐库许可复核**：`bundled-libraries.txt` 每个 4 列数据行必须在
+   `third-party-licenses.tsv` 里有同包同版本、状态 `ok` 的 5 列记录，且
+   `third-party/` 下文件存在、sha256 对得上（在**解包后的最终产物**上算，不只信
+   build.sh 的 AppDir）；
+7. **干净 `ubuntu:24.04` 容器**：只装声明的宿主运行时依赖（不装构建依赖），解包后跑
    `abi-gate.sh --check-runtime`（逐 ELF `ldd` 不得缺库），再跑包本身的
    `--version`（退出码 0，输出含 Cargo 版本号）。构建机装了开发包，`ldd` 在构建机上通过
    不代表用户机器能跑，所以这一步不能用构建机代替。
+
+上面这 7 条只证明「包能解、ABI 不超限、依赖齐、许可文本随包、`--version` 能跑」；
+**源码归档 job 另行证明**每个捆绑库都能从清单里的包+版本回到对应源码（见
+「第三方库与源码获取」与 `docs/release-sources.md`）。
 
 宿主运行时依赖（noble 包名）本轮实测为：`libc6 libgcc-s1 libstdc++6 libwayland-client0
 libwayland-cursor0 libwayland-egl1 libxkbcommon0 libx11-6 libx11-xcb1 libxcb1
@@ -152,13 +205,15 @@ libdbus-1-3 libasound2t64 libpulse0 libpipewire-0.3-0 libudev1`，外加 `binuti
 readelf/nm）。缺其中任何一个都会在干净容器里报 `cannot open shared object file` 或
 `ldd` 的 `not found`。
 
-上面这 6 条只证明「包能解、ABI 不超限、依赖齐、`--version` 能跑」。**0.37 下的真实播放与
+**0.37 下的真实播放与
 窗口**是另一件事，已单独实测：解码/出帧、选项与属性覆盖、解包后 `AppRun` 在干净 noble +
 weston headless 下起窗口再 `{"cmd":"quit"}` 退出（含实测数字与未测边界）见
 [`docs/testing/noble-baseline-acceptance.md`](testing/noble-baseline-acceptance.md)。
 
 **权限**：workflow 顶层 `permissions: contents: read`；只有建 Release 的那个 job 给
-`contents: write`，它只下载 artifact，不接触 key、不跑构建。`actions/checkout` 设
+`contents: write`，它只下载 artifact，不接触 key、不跑构建。`source-archive` 是**无
+secret job**：没有 `environment`、不引用 `secrets`，只拿 build 上传的 AppImage/tool
+artifact，并从**最终 AppImage** 重算 manifest/runtime 与逐库许可。`actions/checkout` 设
 `persist-credentials: false`，`concurrency` 按 ref 分组防止重复打包。
 
 系统依赖与 `ci.yml` 同一份（去掉 `libgstreamer*`：那是 `spikes/playback-proto` 的依赖，
@@ -178,6 +233,8 @@ packaging/appimage/
 ├── tests/pkg_lookup_keeps_four_columns.sh    # 查包恒两列 + merged-usr 路径（抽函数直测）
 ├── tests/abi_gate_red_green.sh               # 门禁红/绿对照（截断 ELF、上限、libmpv）
 ├── tests/cargo_target_dir_binary_is_used.sh  # build.sh 必须跟随 CARGO_TARGET_DIR
+├── tests/tools_lock_pins_and_runtime_file.sh  # tools.lock 的 sha256 核对 + 固定 --runtime-file
+├── tests/third_party_licenses_ship_and_fail_closed.sh  # 逐库许可随包 + 发布模式 fail closed
 ├── nova.desktop  # Name=Nova / Exec=nova-desktop / Categories=AudioVideo;Video;Player; / StartupWMClass=Nova
 ├── nova.svg      # 品牌图标：深色圆角方块 + 琥珀色 "N"，纯 path/rect，不依赖字体
 └── nova.png      # nova.svg 导出的 256×256 PNG（rsvg-convert 生成）
@@ -187,7 +244,8 @@ AppDir/
 ├── nova.desktop / nova.svg / nova.png / .DirIcon
 └── usr/{bin/nova-desktop, lib/*（193 个库）,
          share/{applications,icons},
-         share/licenses/nova/{LICENSE, tmdb-logo.NOTICE, tmdb-logo.svg, bundled-libraries.txt}}
+         share/licenses/nova/{LICENSE, tmdb-logo.NOTICE, tmdb-logo.svg, bundled-libraries.txt,
+                              third-party-licenses.tsv, third-party/*}}
 ```
 
 许可文件（与 deb/rpm/arch 同口径，只是路径按 Linux 惯例放 `usr/share/licenses/nova/`）：
@@ -197,7 +255,17 @@ usr/share/licenses/nova/LICENSE                 # GPL-3.0-or-later 正文（仓�
 usr/share/licenses/nova/tmdb-logo.NOTICE        # TMDB logo 不在 GPL 授权范围内
 usr/share/licenses/nova/tmdb-logo.svg           # 原样 logo（与 NOTICE 配套）
 usr/share/licenses/nova/bundled-libraries.txt   # 本次捆绑的库：文件名 + sha256 + 包 + 版本
+usr/share/licenses/nova/third-party-licenses.tsv # 逐库：包/版本/许可文件/hash/状态（恒 5 列）
+usr/share/licenses/nova/third-party/<pkg>/…     # 构建机发行版提供的 copyright/license 原文
+usr/share/licenses/nova/third-party/common/*.txt # Debian copyright 引用的公共许可证正文
 ```
+
+`third-party/` 按包名分目录。Ubuntu/Debian 取 `/usr/share/doc/<pkg>/copyright`（`.gz`
+会解压）；Arch 取 `/usr/share/licenses/<pkg>/` 下的文件。Debian copyright 里用
+`/usr/share/common-licenses/<name>` 引用的公共许可证，把**正文**复制进 `common/`，
+不只留路径。发布模式（`NOVA_REQUIRE_LICENSE_FILES=1`，`release.yml` 的 Build AppImage
+步骤）下任何捆绑库缺可随包文本都直接失败；本地开发构建只告警，并在
+`third-party-licenses.tsv` 里把该行写成 `missing`，不伪装成 `ok`。
 
 回归测试：`packaging/appimage/tests/appdir_ships_license_and_notice.sh`（假 key、
 假二进制、`NOVA_APPDIR_ONLY=1`，不编译、不下载、不碰 `dist/`；修复前四个文件一个都
@@ -211,6 +279,10 @@ glibc 上限 2.0 必须失败、libmpv 0.32 清单必须失败、SONAME 冒充�
 `/lib/x86_64-linux-gnu/libc.so.6`，本机 Arch 是 `/usr/lib/libc.so.6`），夹具造不出来
 直接判失败而不是略过；`tests/cargo_target_dir_binary_is_used.sh`
 钉住 `build.sh` 跟随 `CARGO_TARGET_DIR`（修复前会去 `$ROOT/target/release` 找死文件）。
+逐库许可与工具 pin 的回归：`tests/tools_lock_pins_and_runtime_file.sh`（pin 不匹配、
+缺 tools.lock、旧解包缓存、缺 `--runtime-file`）与
+`tests/third_party_licenses_ship_and_fail_closed.sh`（假 dpkg/假 ldd：许可文本落盘、
+5 列索引、发布模式缺文本/缺公共许可证正文 fail closed、本地模式只标 missing）。
 
 图标用 `rsvg-convert` 生成（SVG 里刻意没有 `<text>`，`N` 是一条 `path`，避免某些工具链不出字）：
 
@@ -229,7 +301,12 @@ rsvg-convert -w 256 -h 256 -o packaging/appimage/nova.png packaging/appimage/nov
 merged-usr 下 ldd 给 `/lib/...`、dpkg 数据库记 `/usr/lib/...`，直接查会
 `no path found matching pattern`，debian:13 实测）；查不到时写**两列** `未知\t未知`，
 每行恒为 4 列（release.yml 与 `tests/pkg_lookup_keeps_four_columns.sh` 按 `NF==4` 断言），
-也不会让打包失败。当前两个构建环境的 libmpv：
+也不会让打包失败。**清单只给线索，不代替许可文本**：与它同包的
+`third-party-licenses.tsv`（5 列）和 `third-party/` 才是本次实际随包的逐库
+copyright/license 原文；发布 job 在**解包后的最终 AppImage** 上重新核对两边映射与
+文件 hash，`source-archive` job 再把同一份清单交给 `collect.sh` 归档 dpkg 源码。
+
+当前两个构建环境的 libmpv：
 
 | 构建环境 | libmpv | 依据 |
 |---|---|---|
@@ -271,12 +348,15 @@ FFmpeg 同理：`libavcodec`/`libavformat`/… 都是构建机发行版的版本
 4. Rust 侧依赖不在这份清单里：以仓库 `Cargo.lock` + crates.io 对应版本为准，
    `cargo vendor` 可一次性导出全部源码。
 
-**这不是完整的法律合规**：包里只带了 Nova 自己的 LICENSE、TMDB 的 NOTICE/logo 和这份
-清单；**没有**逐个附上 193 个第三方库各自的许可证全文，也没有在仓库或任何服务器上架设
-对应源码的镜像/要约（GPL 第 6 节对下游的完整履行仍未完成）。`bundled-libraries.txt`
-只提供“哪个包、哪个版本、hash 是什么”的可核查线索，**不能**当作合规声明；
-完整合规要做的事列在「待办」，逐项执行与签署见
-[`docs/release-checklist.md`](release-checklist.md)。
+**这仍不是一次法律审核/签署**：包里带了 Nova 自己的 LICENSE、TMDB 的 NOTICE/logo、
+`bundled-libraries.txt`、逐库 `third-party/` 版权/许可文本与索引；`source-archive` job
+还会把同一份清单对应的 dpkg 源码/copyright/公共许可证正文、Cargo vendor 与工具来源
+打成 `dist/source/` 分卷，随草稿 Release 一起附上（`collect.sh` 严格校验，缺项即失败）。
+但这些只证明“本次产物里的每个捆绑库都有可随包的许可文本，且能按清单回到明确白名单的
+源码”；是否已对某一轮正式 Release 实际跑过、卷 hash 与审核签字，仍以当次
+`dist/source/` 产物与 [`docs/release-checklist.md`](release-checklist.md) 的记录为准。
+不覆盖原生包（deb/rpm/arch）的逐库源码映射，也不把草稿附件当成永久源码镜像/要约
+（GPL 第 6 节对下游的完整履行仍需发布执行人确认）。
 
 ## 自证（无显示环境）
 
@@ -437,7 +517,8 @@ exec "$APPDIR/usr/bin/nova-desktop" "$@"
   2.39、libmpv 0.37.0；`release.yml` 有逐 ELF ABI 门禁 + 干净 noble 容器 `--version`。
   历史备选（bullseye 2.30 + mpv 0.32、老容器源码编 mpv、维持 Arch 2.43/2.44）不再执行；
   要再降必须重新批准、补 mpv 0.32 播放验收并接受 EOL 构建环境。
-- 许可合规未完成：第三方库的许可证全文与对应源码供给（GPL 第 6 节）目前只到
-  `bundled-libraries.txt` 的线索级别；要补齐得逐库收集许可证文本、并提供可访问的源码
-  获取渠道（见「第三方库与源码获取」一节，已如实标注不是完整合规）。逐项核对、留证
-  与签署的动作见 [`docs/release-checklist.md`](release-checklist.md)。
+- 许可合规：AppImage 已逐库随包版权/许可文本（含 Debian 公共许可证正文），并有
+  `source-archive` job 用同一份最终产物清单归档 dpkg 源码与 Cargo vendor；仍待做的是
+  **对每一轮正式 Release 实际跑通并留证/签字**（`dist/source/` 卷 hash、核验日期、
+  维护人），以及原生包（deb/rpm/arch）的逐库源码映射。逐项核对与签署见
+  [`docs/release-checklist.md`](release-checklist.md)。

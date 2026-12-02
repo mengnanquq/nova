@@ -11,11 +11,19 @@
 #   NOVA_BIN=/path/to/nova-desktop ...              # 只给 tests/ 用：覆盖复用的二进制路径
 #   NOVA_APPDIR_ONLY=1 ...                          # 只组装 AppDir 就退出（只给 tests/ 用：
 #                                                   # 不跑 appimagetool、不下载、不碰 dist/）
+#   NOVA_TOOLS_LOCK=/path   NOVA_APPIMAGETOOL_APPIMAGE=/path   NOVA_RUNTIME_FILE=/path
+#   NOVA_WORK_DIR=/path  NOVA_CACHE_DIR=/path  NOVA_DIST_DIR=/path
+#       # 只给 tests/ 用：把工具锁/工具文件/中间目录/产物目录指到隔离位置；
+#       # 正常打包不要设。无论是否覆盖，工具仍要按 tools.lock 核对 sha256。
+#   NOVA_REQUIRE_LICENSE_FILES=1  # 发布构建：第三方库缺版权/许可文本时直接失败。
+#   NOVA_PKG_TOOL=dpkg|pacman|none  # 只给 tests/ 用：覆盖包管理器探测。
 #
 # 环境变量 NOVA_TMDB_KEY 是**必需的**：发布包内置 TMDB key，未设置（或只有空白）
 # 时脚本在任何文件操作 / 编译之前就报错退出。开发构建不需要它。
 #
-# 中间产物落在 .dev/appimage/（AppDir）与 .dev/cache/（appimagetool），都不进版本库。
+# 中间产物落在 .dev/appimage/（AppDir）与 .dev/cache/（appimagetool / type2-runtime），
+# 都不进版本库。真正打包前先按 packaging/source/tools.lock 核对 appimagetool 与
+# type2-runtime 的 sha256，并且每次都重新解包 appimagetool（不信任旧解包缓存）。
 
 set -euo pipefail
 
@@ -36,16 +44,32 @@ case "$TARGET_DIR" in
   *) TARGET_DIR="$ROOT/$TARGET_DIR" ;;
 esac
 
-WORK_DIR="$ROOT/.dev/appimage"
+WORK_DIR="${NOVA_WORK_DIR:-$ROOT/.dev/appimage}"
 APPDIR="$WORK_DIR/AppDir"
-CACHE_DIR="$ROOT/.dev/cache"
-DIST_DIR="$ROOT/dist"
+CACHE_DIR="${NOVA_CACHE_DIR:-$ROOT/.dev/cache}"
+DIST_DIR="${NOVA_DIST_DIR:-$ROOT/dist}"
 # `NOVA_BIN` 只给 `packaging/appimage/tests/` 里的回归测试用（指向一个假二进制，
 # 验证「复用的二进制不含 key」会 die）；正常打包不要设它。
 BIN="${NOVA_BIN:-$TARGET_DIR/release/$BIN_NAME}"
-APPIMAGETOOL_APPIMAGE="$CACHE_DIR/appimagetool-$ARCH.AppImage"
+# 工具来源锁与下载/缓存位置。真正打包前由下面的 tool_pin/ensure_* 强制核对 sha256；
+# NOVA_* 覆盖只给测试隔离用，不能绕过核对。
+TOOLS_LOCK="${NOVA_TOOLS_LOCK:-$ROOT/packaging/source/tools.lock}"
+APPIMAGETOOL_APPIMAGE="${NOVA_APPIMAGETOOL_APPIMAGE:-$CACHE_DIR/appimagetool-$ARCH.AppImage}"
 APPIMAGETOOL_DIR="$CACHE_DIR/appimagetool-$ARCH"
 APPIMAGETOOL="$APPIMAGETOOL_DIR/squashfs-root/AppRun"
+RUNTIME_FILE="${NOVA_RUNTIME_FILE:-$CACHE_DIR/type2-runtime-$ARCH}"
+APPIMAGETOOL_URL="https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-$ARCH.AppImage"
+RUNTIME_URL="https://github.com/AppImage/type2-runtime/releases/download/continuous/runtime-$ARCH"
+
+# 包管理器探测（deb 系用 dpkg，Arch 用 pacman）。NOVA_PKG_TOOL 只给测试模拟包数据库。
+PKG_TOOL="${NOVA_PKG_TOOL:-}"
+if [[ -z "$PKG_TOOL" ]]; then
+  if command -v pacman >/dev/null 2>&1; then
+    PKG_TOOL=pacman
+  elif command -v dpkg >/dev/null 2>&1; then
+    PKG_TOOL=dpkg
+  fi
+fi
 
 log() { printf '==> %s\n' "$*" >&2; }
 warn() { printf '!!  %s\n' "$*" >&2; }
@@ -217,24 +241,34 @@ fi
 # 3b) 第三方库清单：本次捆绑了哪些库、来自构建机的哪个包
 # ---------------------------------------------------------------------------
 # 每个捆绑库对应"发行版包 + 版本"（查得到的话），外加 sha256——它是找回这份二进制
-# 对应源码的钥匙（见 docs/packaging.md「第三方库与源码获取」）。**这不是完整的许可
-# 清单**：库自身的许可证文本没有逐个随包，合规状态也在文档里写成"未完成"。
+# 对应源码的钥匙（见 docs/packaging.md「第三方库与源码获取」）。库自身的版权/许可
+# 文本另存于 third-party/，索引是 third-party-licenses.tsv（见 3c）。
 # 查包只做尽力而为（pacman / dpkg 两套），查不到就写 `未知`，不让打包失败；
 # 但**必须是两列**（`未知<TAB>未知`），否则后面所有列会错位（release.yml 与回归测试
 # 按固定 4 列断言）。
 PKG_UNKNOWN=$'未知\t未知'
 pkg_ver_of() { # $1=源路径；stdout 恒为 `包<TAB>版本` 两列，查不到就是 未知/未知
-  local p="$1" real out pkg ver cols
+  local p="$1" real out pkg ver cols tool
+  # 单独 eval 本函数（tests/pkg_lookup_keeps_four_columns.sh）时没有顶层探测，
+  # 这里再探测一次；NOVA_PKG_TOOL 仍可覆盖。
+  tool="${PKG_TOOL:-}"
+  if [[ -z "$tool" ]]; then
+    if command -v pacman >/dev/null 2>&1; then
+      tool=pacman
+    elif command -v dpkg >/dev/null 2>&1; then
+      tool=dpkg
+    fi
+  fi
   # merged-usr（/lib -> /usr/lib）：ldd 给的是 /lib/...，dpkg 数据库里是 /usr/lib/...，
   # 直接查会 `no path found matching pattern`（debian:13 实测）；先取真实路径。
   real=$(readlink -f -- "$p" 2>/dev/null) || real=""
   if [[ -n "$real" ]]; then p="$real"; fi
-  if command -v pacman >/dev/null 2>&1; then
+  if [[ "$tool" == "pacman" ]]; then
     # LC_ALL=C：`pacman -Qo` 的文案随语言变（实测中文环境是“… 被 mpv 1:0.42.0-3 所拥有”），
     # 固定 C locale 才有 "is owned by"；再用 awk 取末两列兜底。
     out=$(LC_ALL=C pacman -Qo -- "$p" 2>/dev/null) || out=""
     cols=$(printf '%s\n' "$out" | awk '/ is owned by /{print $(NF-1) "\t" $NF; exit}') || cols=""
-  elif command -v dpkg >/dev/null 2>&1; then
+  elif [[ "$tool" == "dpkg" ]]; then
     out=$(dpkg -S -- "$p" 2>/dev/null) || out=""
     pkg=$(printf '%s\n' "$out" | head -n 1) || pkg=""
     pkg=${pkg%%:*}
@@ -256,7 +290,7 @@ MANIFEST="$LIC_DIR/bundled-libraries.txt"
   fi
   printf '# 构建机 glibc：%s\n' "$(ldd --version 2>/dev/null | head -n 1)"
   printf '# 源码获取方式见 docs/packaging.md「第三方库与源码获取」。\n'
-  printf '# 注意：这不是完整的许可清单，第三方库自身的许可证文本未逐个随包。\n'
+  printf '# 第三方库的版权/许可文本见 third-party/，索引为 third-party-licenses.tsv。\n'
   printf '#\n'
   printf '# <文件名>\t<sha256>\t<发行版包>\t<版本>（查不到则包与版本都为 未知）\n'
   if [[ ${#BUNDLED_SRCS[@]} -eq 0 ]]; then
@@ -271,6 +305,121 @@ MANIFEST="$LIC_DIR/bundled-libraries.txt"
   done
 } >"$MANIFEST"
 log "第三方库清单：$MANIFEST（${#BUNDLED_SRCS[@]} 条）"
+
+# ---------------------------------------------------------------------------
+# 3c) 逐库版权/许可文本随包
+# ---------------------------------------------------------------------------
+# AppImage 是“一个文件发出去”的形态：除 Nova 自己的 LICENSE 与 TMDB NOTICE 外，
+# 捆绑的每个第三方库也要带上构建机发行版提供的 copyright/license 文本
+# （Debian/Ubuntu：/usr/share/doc/<pkg>/copyright；Arch：/usr/share/licenses/<pkg>/*）。
+# Debian copyright 里用 /usr/share/common-licenses/<name> 引用的公共许可证，把
+# **正文**一并放进 third-party/common/——只留路径等于没给正文。
+# 查不到时在索引里写 missing（本地开发构建不阻断）；发布构建设
+# NOVA_REQUIRE_LICENSE_FILES=1，缺任何一个都直接失败。
+THIRD_PARTY_DIR="$LIC_DIR/third-party"
+COMMON_LIC_DIR="$THIRD_PARTY_DIR/common"
+LICENSE_TABLE="$LIC_DIR/third-party-licenses.tsv"
+mkdir -p "$THIRD_PARTY_DIR" "$COMMON_LIC_DIR"
+{
+  printf '本目录是从构建机发行版包里取出的第三方库版权/许可证文本，按包名分目录。\n'
+  printf 'common/ 是 Debian copyright 引用的公共许可证正文；索引见 ../third-party-licenses.tsv。\n'
+  printf '这不是一份新的授权声明：授权仍是各包自己的版权文件。\n'
+} >"$THIRD_PARTY_DIR/README.txt"
+
+license_files_of() { # $1=包名；stdout 一行一个实际存在的版权/许可文件
+  local pkg="$1"
+  if [[ "$PKG_TOOL" == "dpkg" ]]; then
+    # 只取一个：有些包同时有 copyright 与 copyright.gz，两个都拷会落到同一个目标名。
+    if [[ -f "/usr/share/doc/$pkg/copyright" ]]; then
+      printf '%s\n' "/usr/share/doc/$pkg/copyright"
+    elif [[ -f "/usr/share/doc/$pkg/copyright.gz" ]]; then
+      printf '%s\n' "/usr/share/doc/$pkg/copyright.gz"
+    else
+      dpkg -L "$pkg" 2>/dev/null | grep -E '/copyright(\.gz)?$' | head -n 1 || true
+    fi
+  elif [[ "$PKG_TOOL" == "pacman" ]]; then
+    LC_ALL=C pacman -Ql "$pkg" 2>/dev/null |
+      awk -v p="$pkg" '$1 == p && $2 ~ /^\/usr\/share\/licenses\// {print $2}' || true
+  fi
+}
+
+copy_common_license_refs() { # $1=已落地的版权文本；stdout=相对 third-party/ 的新文件
+  local text="$1" ref name target rc=0
+  while IFS= read -r ref; do
+    [[ -n "$ref" ]] || continue
+    name=${ref##*/}
+    while [[ "$name" == *[.,\;\:\)] ]]; do name=${name%?}; done
+    if [[ ! -f "/usr/share/common-licenses/$name" ]]; then
+      printf '%s\n' "$name" >>"$THIRD_PARTY_DIR/missing-common-licenses.txt"
+      rc=1
+      continue
+    fi
+    target="$COMMON_LIC_DIR/$name.txt"
+    install -m 0644 "/usr/share/common-licenses/$name" "$target"
+    printf 'common/%s.txt\n' "$name"
+  done < <(grep -oE '/usr/share/common-licenses/[A-Za-z0-9._+-]+' "$text" 2>/dev/null | sort -u || true)
+  return $rc
+}
+
+{
+  printf '# 第三方库版权/许可文本索引（数据行恒为 5 列）\n'
+  printf '# <包>\t<版本>\t<文件（相对 third-party/，逗号分隔）>\t<每个文件的 sha256（同序）>\t<状态 ok|missing>\n'
+} >"$LICENSE_TABLE"
+declare -A LICENSE_SEEN=()
+LICENSE_MISSING=0
+for entry in "${BUNDLED_SRCS[@]}"; do
+  src=${entry#*$'\t'}
+  IFS=$'\t' read -r pkg ver <<<"$(pkg_ver_of "$src")"
+  key="$pkg"$'\t'"$ver"
+  [[ -n "${LICENSE_SEEN[$key]:-}" ]] && continue
+  LICENSE_SEEN[$key]=1
+  lic_files=()
+  lic_sums=()
+  lic_status=ok
+  if [[ "$pkg" != "未知" ]]; then
+    while IFS= read -r lic_src; do
+      [[ -n "$lic_src" && -f "$lic_src" ]] || continue
+      mkdir -p "$THIRD_PARTY_DIR/$pkg"
+      case "$(basename -- "$lic_src")" in
+        *.gz)
+          lic_dest="$THIRD_PARTY_DIR/$pkg/$(basename -- "${lic_src%.gz}")"
+          zcat -- "$lic_src" >"$lic_dest"
+          ;;
+        *)
+          lic_dest="$THIRD_PARTY_DIR/$pkg/$(basename -- "$lic_src")"
+          cp -p -- "$lic_src" "$lic_dest"
+          ;;
+      esac
+      lic_files+=("${lic_dest#"$THIRD_PARTY_DIR/"}")
+      lic_sums+=("$(sha256sum -- "$lic_dest" | awk '{print $1}')")
+      if ! common_out=$(copy_common_license_refs "$lic_dest"); then
+        lic_status=missing
+      fi
+      while IFS= read -r cref; do
+        [[ -n "$cref" ]] || continue
+        lic_files+=("$cref")
+        lic_sums+=("$(sha256sum -- "$THIRD_PARTY_DIR/$cref" | awk '{print $1}')")
+      done <<<"$common_out"
+    done < <(license_files_of "$pkg" | sort -u)
+  fi
+  if [[ ${#lic_files[@]} -eq 0 ]]; then
+    lic_status=missing
+    lic_files=(-)
+    lic_sums=(-)
+  fi
+  [[ "$lic_status" == "missing" ]] && LICENSE_MISSING=$((LICENSE_MISSING + 1))
+  (IFS=,; printf '%s\t%s\t%s\t%s\t%s\n' "$pkg" "$ver" "${lic_files[*]}" "${lic_sums[*]}" "$lic_status") >>"$LICENSE_TABLE"
+done
+if [[ ${#BUNDLED_SRCS[@]} -eq 0 ]]; then
+  printf '# 本次打包没有捆绑任何第三方库。\n' >>"$LICENSE_TABLE"
+fi
+if [[ "$LICENSE_MISSING" -gt 0 ]]; then
+  if [[ "${NOVA_REQUIRE_LICENSE_FILES:-0}" == "1" ]]; then
+    die "有 $LICENSE_MISSING 个第三方库没有可随包的版权/许可文本（见 $LICENSE_TABLE）；发布构建要求逐库许可随包"
+  fi
+  warn "有 $LICENSE_MISSING 个第三方库没有可随包的版权/许可文本（见 $LICENSE_TABLE；本地构建不阻断）"
+fi
+log "第三方库版权/许可文本：$LICENSE_TABLE（missing $LICENSE_MISSING）"
 
 # ---------------------------------------------------------------------------
 # 4) AppRun
@@ -294,24 +443,102 @@ if [[ "${NOVA_APPDIR_ONLY:-0}" == "1" ]]; then
 fi
 
 # ---------------------------------------------------------------------------
-# 5) appimagetool（下载 + 解包，避免运行期依赖 FUSE）
+# 5) 工具 pin 核对：appimagetool / type2-runtime
 # ---------------------------------------------------------------------------
-if [[ ! -x "$APPIMAGETOOL" ]]; then
-  mkdir -p "$CACHE_DIR"
-  if [[ ! -f "$APPIMAGETOOL_APPIMAGE" ]]; then
-    log "下载 appimagetool（GitHub releases/continuous）"
-    curl -fL --retry 3 --connect-timeout 20 \
-      -o "$APPIMAGETOOL_APPIMAGE.part" \
-      "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-$ARCH.AppImage"
-    mv "$APPIMAGETOOL_APPIMAGE.part" "$APPIMAGETOOL_APPIMAGE"
-    chmod 0755 "$APPIMAGETOOL_APPIMAGE"
+# packaging/source/tools.lock 是仓库唯一的工具/运行时来源锁。真正打包前必须先核：
+#   - appimagetool：下载文件（或本地缓存）的 sha256 必须等于 pin；每次都从已核对
+#     的文件重新解包，不信任 .dev/cache/ 里的旧解包目录；
+#   - type2-runtime：随 AppImage 分发的 ELF，sha256 必须等于 pin，并用固定的
+#     --runtime-file 显式交给 appimagetool，不让它自行去 continuous 下载。
+# pin 不匹配时 fail closed：上游 continuous 会移动，必须复核后更新 tools.lock。
+file_sha256() { sha256sum -- "$1" | awk '{print $1}'; }
+
+tool_pin() { # $1=名字；设置 TOOL_REF / TOOL_SHA
+  local name="$1" line kind src_url note
+  [[ -r "$TOOLS_LOCK" ]] ||
+    die "缺工具来源锁 $TOOLS_LOCK（打包前必须核对 appimagetool/type2-runtime 的 sha256）"
+  line=$(awk -F '\t' -v n="$name" '$1 == n {print; c++} END {if (c > 1) exit 2}' "$TOOLS_LOCK") ||
+    die "tools.lock 里 $name 的条目重复"
+  [[ -n "$line" ]] || die "tools.lock 缺 $name 条目"
+  IFS=$'\t' read -r _ kind src_url TOOL_REF TOOL_SHA note <<<"$line"
+  [[ "$kind" == "git" ]] || die "tools.lock 里 $name 的 kind 必须是 git（实际 $kind）"
+  [[ "$TOOL_REF" =~ ^[0-9a-f]{40}$ ]] || die "tools.lock 里 $name 的 ref 不是 40 位 commit"
+  [[ "$TOOL_SHA" =~ ^[0-9a-f]{64}$ ]] || die "tools.lock 里 $name 的 binary_sha256 不是 64 位 sha256"
+}
+
+verify_pin() { # $1=文件 $2=pin $3=标签
+  local file="$1" want="$2" label="$3" got
+  [[ -f "$file" ]] || die "找不到 $label：$file"
+  got=$(file_sha256 "$file")
+  if [[ "$got" != "$want" ]]; then
+    die "$label 的 sha256 与 tools.lock 不一致（pin $want，实际 $got）。上游 continuous 可能已移动：复核来源后更新 tools.lock，不能跳过。"
   fi
+}
+
+download_pinned() { # $1=标签 $2=URL $3=目标 $4=pin
+  local label="$1" url="$2" dest="$3" want="$4" got
+  mkdir -p "$(dirname -- "$dest")"
+  log "下载 $label（按 tools.lock 核对 sha256）"
+  curl -fL --retry 3 --connect-timeout 20 -o "$dest.part" "$url" ||
+    die "$label 下载失败：$url"
+  got=$(file_sha256 "$dest.part")
+  if [[ "$got" != "$want" ]]; then
+    rm -f -- "$dest.part"
+    die "$label 下载文件的 sha256 与 tools.lock 不一致（pin $want，实际 $got）：复核后更新 tools.lock，不能跳过。"
+  fi
+  mv -- "$dest.part" "$dest"
+  chmod 0755 "$dest"
+}
+
+ensure_appimagetool() {
+  tool_pin appimagetool
+  local want="$TOOL_SHA" got
+  if [[ -f "$APPIMAGETOOL_APPIMAGE" ]]; then
+    got=$(file_sha256 "$APPIMAGETOOL_APPIMAGE")
+    if [[ "$got" != "$want" ]]; then
+      if [[ -n "${NOVA_APPIMAGETOOL_APPIMAGE:-}" ]]; then
+        die "NOVA_APPIMAGETOOL_APPIMAGE 指向的文件 sha256 与 tools.lock 不一致（pin $want，实际 $got）"
+      fi
+      warn "本地 appimagetool 缓存与 tools.lock 不符，删除后按 pin 重新下载"
+      rm -f -- "$APPIMAGETOOL_APPIMAGE"
+    fi
+  fi
+  if [[ ! -f "$APPIMAGETOOL_APPIMAGE" ]]; then
+    download_pinned appimagetool "$APPIMAGETOOL_URL" "$APPIMAGETOOL_APPIMAGE" "$want"
+  fi
+  verify_pin "$APPIMAGETOOL_APPIMAGE" "$want" "appimagetool"
+  # 不信任旧解包缓存：每次都从刚核对过的文件重新解包。
   log "解包 appimagetool 到 $APPIMAGETOOL_DIR"
-  rm -rf "$APPIMAGETOOL_DIR"
+  rm -rf -- "$APPIMAGETOOL_DIR"
   mkdir -p "$APPIMAGETOOL_DIR"
   ( cd "$APPIMAGETOOL_DIR" && "$APPIMAGETOOL_APPIMAGE" --appimage-extract >/dev/null )
   [[ -x "$APPIMAGETOOL" ]] || die "appimagetool 解包失败：$APPIMAGETOOL 不存在"
-fi
+}
+
+ensure_runtime() {
+  tool_pin type2-runtime
+  local want="$TOOL_SHA" got
+  if [[ -n "${NOVA_RUNTIME_FILE:-}" ]]; then
+    verify_pin "$RUNTIME_FILE" "$want" "NOVA_RUNTIME_FILE 指向的 type2-runtime"
+  else
+    if [[ -f "$RUNTIME_FILE" ]]; then
+      got=$(file_sha256 "$RUNTIME_FILE")
+      if [[ "$got" != "$want" ]]; then
+        warn "本地 type2-runtime 缓存与 tools.lock 不符，删除后按 pin 重新下载"
+        rm -f -- "$RUNTIME_FILE"
+      fi
+    fi
+    if [[ ! -f "$RUNTIME_FILE" ]]; then
+      download_pinned type2-runtime "$RUNTIME_URL" "$RUNTIME_FILE" "$want"
+    fi
+    verify_pin "$RUNTIME_FILE" "$want" "type2-runtime"
+  fi
+  RUNTIME_ELF="$RUNTIME_FILE"
+}
+
+ensure_appimagetool
+ensure_runtime
+log "本次 type2-runtime：$RUNTIME_ELF（tools.lock commit $TOOL_REF，sha256 $(file_sha256 "$RUNTIME_ELF")）"
 
 # ---------------------------------------------------------------------------
 # 6) 产出 AppImage
@@ -321,12 +548,26 @@ rm -f "$DIST_DIR/$OUT_NAME"
 log "打包：$DIST_DIR/$OUT_NAME"
 
 # appimagetool 在 AppDir 里跑 strip；--no-appstream 跳过需要 appstreamcli 的元数据校验。
-# APPIMAGE_EXTRACT_AND_RUN=1 让它内部调用的工具也不需要 FUSE。
+# --runtime-file 固定传本次按 tools.lock 核对过的 runtime；APPIMAGE_EXTRACT_AND_RUN=1
+# 让它内部调用的工具也不需要 FUSE。
 (
   cd "$WORK_DIR"
   ARCH="$ARCH" APPIMAGE_EXTRACT_AND_RUN=1 \
-    "$APPIMAGETOOL" --no-appstream --comp zstd "$APPDIR" "$DIST_DIR/$OUT_NAME"
+    "$APPIMAGETOOL" --no-appstream --comp zstd \
+    --runtime-file "$RUNTIME_ELF" \
+    "$APPDIR" "$DIST_DIR/$OUT_NAME"
 )
 
 chmod 0755 "$DIST_DIR/$OUT_NAME"
-log "完成：$DIST_DIR/$OUT_NAME ($(du -h "$DIST_DIR/$OUT_NAME" | cut -f1))"
+
+# 产物头部就是实际分发的 type2 runtime：用产物自己的 --appimage-offset 切出运行时
+# 字节再核对一次 sha256，证明“交付的 runtime”就是刚按 pin 核对的那份。
+offset=$("$DIST_DIR/$OUT_NAME" --appimage-offset 2>/dev/null) ||
+  die "产物不支持 --appimage-offset，无法证明分发的 type2 runtime 与 tools.lock 一致"
+[[ "$offset" =~ ^[0-9]+$ ]] || die "产物 --appimage-offset 输出非法：$offset"
+shipped_runtime_sha=$(head -c "$offset" -- "$DIST_DIR/$OUT_NAME" | sha256sum | awk '{print $1}')
+expected_runtime_sha=$(file_sha256 "$RUNTIME_ELF")
+if [[ "$shipped_runtime_sha" != "$expected_runtime_sha" ]]; then
+  die "产物头部 runtime 与本次核对的 type2-runtime 不一致（期望 $expected_runtime_sha，实际 $shipped_runtime_sha）"
+fi
+log "完成：$DIST_DIR/$OUT_NAME ($(du -h "$DIST_DIR/$OUT_NAME" | cut -f1))，runtime sha256 $shipped_runtime_sha"

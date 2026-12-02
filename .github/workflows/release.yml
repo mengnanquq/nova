@@ -3,6 +3,11 @@ name: Release
 # 用仓库 secret 里的真 TMDB key 打 AppImage + 各发行版原生包
 # （.deb / .rpm / .pkg.tar.zst，见 docs/packaging-distro.md）。
 #
+# 发布链：build（AppImage，接触 key）→ source-archive（**不接触 key**：从同一份
+# AppImage 取 bundled-libraries.txt / nova-desktop / type2 runtime，跑
+# packaging/source/collect.sh 归档逐库许可与对应源码，同一个 GITHUB_SHA）→
+# release（草稿，只挂白名单里的产物与 checksums）。
+#
 # 触发：
 #   - workflow_dispatch：手动跑，只上传 artifact；
 #   - push `v*` tag：上传 artifact，并用 runner 自带的 `gh` 建**草稿** Release
@@ -12,9 +17,12 @@ name: Release
 #   1. **不缓存 target/**：`Swatinem/rust-cache`、`actions/cache` 一律不用。`target/` 里的
 #      fingerprint/dep-info 记着 `env-dep:NOVA_TMDB_KEY=<明文>`，而公开仓库的 PR（含 fork
 #      PR）工作流能恢复基线分支的缓存——等于把 key 交给任何人。慢一点换 key 不外泄。
-#   2. artifact 只传 `dist/` 下的包与 `.sha256`，绝不传 `target/` 或 `.dev/`。
+#   2. artifact 只传 `dist/` 下的包与 `.sha256`（源码归档只传 `dist/source/` 的
+#      分卷/校验文件），绝不传 `target/`、`.dev/` 或任何含 key 的中间文件。
 #   3. key 只在需要它的那几步用 `env:` 逐级传入（不放 job / workflow 级别），不 echo、
 #      不 `set -x`、不打印长度或前缀；缺失时先一步 `::error::` 失败。
+#   4. source-archive 是**无 secret job**：不写 environment、不引用 secrets；它只拿
+#      build 上传的 AppImage/tool artifact。
 
 on:
   workflow_dispatch:
@@ -64,6 +72,19 @@ jobs:
         with:
           persist-credentials: false
 
+      # AppImage 全量编译 + 打包对 runner 的根盘要求不低（target/ 与 AppDir 都不是小数目）。
+      # 先 fail fast，避免构建到一半才 ENOSPC；实际数字写进日志。
+      - name: Check disk space
+        shell: bash
+        run: |
+          avail_kb="$(df -Pk . | awk 'NR==2 {print $4}')"
+          need_kb=$((10 * 1024 * 1024))
+          df -h .
+          if [ "$avail_kb" -lt "$need_kb" ]; then
+            echo "::error::AppImage 构建至少需要 10 GiB 空闲磁盘，当前 ${avail_kb} KiB"
+            exit 1
+          fi
+
       # 与 ci.yml 同一份系统依赖（去掉 libgstreamer*：那是 spikes/playback-proto 的依赖，
       # `cargo build -p nova-app` 用不到）。另加的三个都查过：
       #   - `file`：appimagetool 自己会检查「file command is missing but required」；
@@ -101,9 +122,12 @@ jobs:
           unset key
 
       # key 只在这一步经 env 传给 build.sh（它自己也会再检查一次，不回显）。
+      # NOVA_REQUIRE_LICENSE_FILES=1：发布构建要求每个捆绑库都有可随包的版权/许可文本，
+      # 缺一个就失败（本地开发构建默认只告警）。
       - name: Build AppImage
         env:
           NOVA_TMDB_KEY: ${{ secrets.TMDB_KEY }}
+          NOVA_REQUIRE_LICENSE_FILES: "1"
         shell: bash
         run: packaging/appimage/build.sh
 
@@ -166,6 +190,38 @@ jobs:
             echo "::error::bundled-libraries.txt 有条目不是 4 列，或包/版本列为空、含空格"
             exit 1
           fi
+
+          # (c2) 逐库版权/许可文本：每个捆绑库都必须在 third-party-licenses.tsv 里有
+          # 同包同版本的 ok 行，且 third-party/ 下文件 hash 对得上（在**最终产物**上复核，
+          # 不只信 build.sh 的 AppDir）。
+          python3 - "squashfs-root/usr/share/licenses/nova" <<'PY'
+          import hashlib, pathlib, sys
+          base = pathlib.Path(sys.argv[1])
+          def rows(path):
+              return [l for l in path.read_text(encoding="utf-8").splitlines() if l and not l.startswith("#")]
+          manifest = rows(base / "bundled-libraries.txt")
+          index = rows(base / "third-party-licenses.tsv")
+          lic = {}
+          for row in index:
+              cols = row.split("\t")
+              assert len(cols) == 5, f"third-party-licenses.tsv 不是 5 列：{row!r}"
+              pkg, ver, files, sums, status = cols
+              assert status == "ok", f"第三方库 {pkg} {ver} 的许可文本状态是 {status}：{row!r}"
+              names, wants = files.split(","), sums.split(",")
+              assert len(names) == len(wants), f"{pkg} {ver} 的许可文件与 hash 数量不一致"
+              for rel, want in zip(names, wants):
+                  p = base / "third-party" / rel
+                  assert p.is_file(), f"缺许可文本：{p}"
+                  got = hashlib.sha256(p.read_bytes()).hexdigest()
+                  assert got == want, f"许可文本 hash 不对：{p}"
+              lic[(pkg, ver)] = True
+          for row in manifest:
+              cols = row.split("\t")
+              assert len(cols) == 4, f"bundled-libraries.txt 不是 4 列：{row!r}"
+              pkg, ver = cols[2], cols[3]
+              assert (pkg, ver) in lic, f"捆绑库 {pkg} {ver} 没有逐库许可记录"
+          print(f"==> 最终产物许可复核：{len(manifest)} 个捆绑库，{len(lic)} 条许可记录")
+          PY
 
       # 解包后的二进制里必须含当前 key：沿用 build.sh 的做法，key 只经进程替换喂给
       # grep（文件描述符），不进 argv、不回显。
@@ -262,13 +318,243 @@ jobs:
             echo "- sha256: $hash"
           } >> "$GITHUB_STEP_SUMMARY"
 
-      # 只传这两个模式：target/（含明文 key）与 .dev/ 绝不进 artifact。
+      # 打包/自检完成后释放构建目录：target/ 里有明文 env-dep:NOVA_TMDB_KEY，
+      # 后续不再需要；AppDir 与解包树也不是 artifact。CI runner 盘小，必须给后面腾地方。
+      - name: Free build-only directories
+        shell: bash
+        run: |
+          rm -rf target .dev/appimage .dev/cache/appimagetool-x86_64 squashfs-root
+          df -h .
+
+      # source-archive 是独立 runner、无 secret；把 build 实际用过的 appimagetool
+      # 文件传过去，让它按 tools.lock 核对 sha256 后归档工具源码（不用重新下载到
+      # 可能已经移动的 continuous）。
+      - name: Stage source-collection tool
+        shell: bash
+        run: |
+          mkdir -p source-inputs
+          cp -p .dev/cache/appimagetool-x86_64.AppImage source-inputs/
+          (cd source-inputs && sha256sum appimagetool-x86_64.AppImage > appimagetool-x86_64.AppImage.sha256)
+          want="$(awk -F '\t' '$1 == "appimagetool" {print $5; exit}' packaging/source/tools.lock)"
+          got="$(awk '{print $1}' source-inputs/appimagetool-x86_64.AppImage.sha256)"
+          if [ "$got" != "$want" ]; then
+            echo "::error::要传给 source-archive 的 appimagetool sha256 与 tools.lock 不一致"
+            exit 1
+          fi
+
+      # 严格白名单：只传 AppImage 与它的 .sha256；target/（含明文 key）与 .dev/ 绝不进 artifact。
       - uses: actions/upload-artifact@v4
         with:
           name: Nova-x86_64
           path: |
             dist/*.AppImage
             dist/*.sha256
+          if-no-files-found: error
+
+      # 只传工具文件与 checksum（不含 key）；source-archive 用它核对 tools.lock。
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Nova-source-inputs
+          path: |
+            source-inputs/appimagetool-x86_64.AppImage
+            source-inputs/appimagetool-x86_64.AppImage.sha256
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------------------
+  # 许可/源码归档：**无 secret job**（不写 environment、不引用 secrets）。
+  # 从 build 的同一份 AppImage（同一个 GITHUB_SHA）里取出最终产物自带的
+  # bundled-libraries.txt、nova-desktop 与 type2 runtime，再跑 collect.sh 归档
+  # 逐库 copyright/公共许可证正文 + 对应 dpkg 源码 + Cargo vendor + 工具来源。
+  # collect.sh 会重新严格校验清单、runtime pin 与工具 sha256；失败就不产出归档。
+  # ---------------------------------------------------------------------------
+  source-archive:
+    name: source archive (licenses + corresponding sources)
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      # 源码归档要装清单里的 193 个包、解包 dpkg 源码、vendor crates、再生成分卷；
+      # runner 根盘不宽裕，先核对再跑，避免几十 GiB 任务跑到一半 ENOSPC。
+      - name: Check disk space
+        shell: bash
+        run: |
+          avail_kb="$(df -Pk . | awk 'NR==2 {print $4}')"
+          need_kb=$((12 * 1024 * 1024))
+          df -h .
+          if [ "$avail_kb" -lt "$need_kb" ]; then
+            echo "::error::源码归档至少需要 12 GiB 空闲磁盘，当前 ${avail_kb} KiB"
+            exit 1
+          fi
+
+      - name: Download AppImage
+        uses: actions/download-artifact@v4
+        with:
+          name: Nova-x86_64
+          path: dist
+
+      - name: Download source-collection tool
+        uses: actions/download-artifact@v4
+        with:
+          name: Nova-source-inputs
+          path: source-inputs
+
+      - name: Verify downloaded checksums
+        shell: bash
+        run: |
+          (cd dist && sha256sum -c Nova-x86_64.AppImage.sha256)
+          (cd source-inputs && sha256sum -c appimagetool-x86_64.AppImage.sha256)
+          # artifact 下载会丢掉可执行位；后面要从最终 AppImage 解包/切 runtime。
+          chmod +x dist/Nova-x86_64.AppImage source-inputs/appimagetool-x86_64.AppImage
+
+      # 只从**最终 AppImage** 取输入：清单/二进制/runtime 都是实际发出去的那一份，
+      # 不另编、不读 target/。顺便在最终产物上复核逐库许可文本与清单映射。
+      - name: Extract manifest, binary and runtime from the AppImage
+        shell: bash
+        run: |
+          set -euo pipefail
+          appimage="$PWD/dist/Nova-x86_64.AppImage"
+          rm -rf squashfs-root
+          "$appimage" --appimage-extract >/dev/null
+          lic="squashfs-root/usr/share/licenses/nova"
+          for f in LICENSE tmdb-logo.NOTICE tmdb-logo.svg bundled-libraries.txt third-party-licenses.tsv; do
+            if [ ! -f "$lic/$f" ]; then
+              echo "::error::最终 AppImage 缺 usr/share/licenses/nova/$f"
+              exit 1
+            fi
+          done
+          [ -d "$lic/third-party" ] || { echo "::error::最终 AppImage 缺 third-party/ 许可文本"; exit 1; }
+          python3 - "$lic" <<'PY'
+          import hashlib, pathlib, sys
+          base = pathlib.Path(sys.argv[1])
+          def rows(path):
+              return [l for l in path.read_text(encoding="utf-8").splitlines() if l and not l.startswith("#")]
+          manifest = rows(base / "bundled-libraries.txt")
+          index = rows(base / "third-party-licenses.tsv")
+          lic = {}
+          for row in index:
+              cols = row.split("\t")
+              assert len(cols) == 5, f"third-party-licenses.tsv 不是 5 列：{row!r}"
+              pkg, ver, files, sums, status = cols
+              assert status == "ok", f"第三方库 {pkg} {ver} 的许可文本状态是 {status}：{row!r}"
+              names, wants = files.split(","), sums.split(",")
+              assert len(names) == len(wants), f"{pkg} {ver} 的许可文件与 hash 数量不一致"
+              for rel, want in zip(names, wants):
+                  p = base / "third-party" / rel
+                  assert p.is_file(), f"缺许可文本：{p}"
+                  assert hashlib.sha256(p.read_bytes()).hexdigest() == want, f"许可文本 hash 不对：{p}"
+              lic[(pkg, ver)] = True
+          for row in manifest:
+              cols = row.split("\t")
+              assert len(cols) == 4, f"bundled-libraries.txt 不是 4 列：{row!r}"
+              pkg, ver = cols[2], cols[3]
+              assert (pkg, ver) in lic, f"捆绑库 {pkg} {ver} 没有逐库许可记录"
+          print(f"==> 最终产物许可复核：{len(manifest)} 个捆绑库，{len(lic)} 条许可记录")
+          PY
+          mkdir -p "$RUNNER_TEMP/nova-source-inputs"
+          cp -p "$lic/bundled-libraries.txt" "$RUNNER_TEMP/nova-source-inputs/"
+          cp -p "squashfs-root/usr/bin/nova-desktop" "$RUNNER_TEMP/nova-source-inputs/"
+          offset="$("$appimage" --appimage-offset)"
+          case "$offset" in
+            ''|*[!0-9]*)
+              echo "::error::AppImage --appimage-offset 输出非法：$offset"
+              exit 1
+              ;;
+          esac
+          head -c "$offset" "$appimage" >"$RUNNER_TEMP/nova-source-inputs/type2-runtime-x86_64"
+          want_runtime="$(awk -F '\t' '$1 == "type2-runtime" {print $5; exit}' packaging/source/tools.lock)"
+          got_runtime="$(sha256sum "$RUNNER_TEMP/nova-source-inputs/type2-runtime-x86_64" | awk '{print $1}')"
+          if [ "$got_runtime" != "$want_runtime" ]; then
+            echo "::error::最终产物 runtime sha256 与 tools.lock 不一致（$got_runtime != $want_runtime）"
+            exit 1
+          fi
+          (cd "$RUNNER_TEMP/nova-source-inputs" && sha256sum bundled-libraries.txt nova-desktop type2-runtime-x86_64 > SHA256SUMS)
+          # 最终 AppImage 与解包树已用完：删掉自己刚创建的东西给归档腾磁盘。
+          rm -rf squashfs-root "$appimage"
+          df -h .
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install archive tools
+        shell: bash
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends zstd
+
+      # 无 key：collect.sh 启动时会 unset 常见凭证；--apt-mirror 固定到 allowlist 里的
+      # archive.ubuntu.com（runner 镜像可能用 azure.archive.ubuntu.com，不在白名单，
+      # 不允许静默使用未知源）。--commit 与 build job 是同一个 GITHUB_SHA。
+      - name: Collect licenses and corresponding sources (no TMDB key)
+        shell: bash
+        run: |
+          version="$(awk -F'"' '/^\[workspace\.package\]$/{f=1} f && /^version = /{print $2; exit}' Cargo.toml)"
+          if [ -z "$version" ]; then
+            echo "::error::读不到 Cargo.toml 的 workspace.package.version"
+            exit 1
+          fi
+          packaging/source/collect.sh \
+            --version "$version" \
+            --commit "$GITHUB_SHA" \
+            --manifest "$RUNNER_TEMP/nova-source-inputs/bundled-libraries.txt" \
+            --binary "$RUNNER_TEMP/nova-source-inputs/nova-desktop" \
+            --runtime-file "$RUNNER_TEMP/nova-source-inputs/type2-runtime-x86_64" \
+            --tool-binary "appimagetool=$PWD/source-inputs/appimagetool-x86_64.AppImage" \
+            --apt-mode docker \
+            --apt-mirror http://archive.ubuntu.com/ubuntu \
+            --work "$RUNNER_TEMP/nova-source-work" \
+            --out dist/source \
+            --volume-size 1900M
+
+      - name: Verify source archive checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -x dist/source/verify.sh
+          (cd dist/source && sha256sum -c SHA256SUMS)
+          python3 - <<'PY'
+          import json, os, pathlib
+          info = json.loads(pathlib.Path("dist/source/PACK-INFO.json").read_text(encoding="utf-8"))
+          assert info["commit"] == os.environ["GITHUB_SHA"], info["commit"]
+          assert info["parts"], "没有分卷"
+          print(f"==> 源码归档：{len(info['parts'])} 卷，整包 {info['whole_size_bytes']} 字节，commit {info['commit']}")
+          PY
+
+      - name: Report source archive
+        shell: bash
+        run: |
+          inputs="$RUNNER_TEMP/nova-source-inputs"
+          {
+            echo "### 许可/源码归档（无 TMDB key job）"
+            echo ""
+            echo "- 来源 AppImage sha256: \`$(awk '{print $1}' dist/Nova-x86_64.AppImage.sha256)\`"
+            echo "- type2 runtime sha256: \`$(awk '$2 == "type2-runtime-x86_64" {print $1}' "$inputs/SHA256SUMS")\`"
+            echo "- bundled-libraries.txt sha256: \`$(awk '$2 == "bundled-libraries.txt" {print $1}' "$inputs/SHA256SUMS")\`"
+            echo "- 归档 commit: \`$GITHUB_SHA\`"
+            echo "- 分卷/校验：\`dist/source/SHA256SUMS\`、\`dist/source/*.tar.zst.sha256\`、\`verify.sh\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # 解包出来的二进制里内嵌了发布 key；归档不需要它，删掉自己的临时目录。
+      - name: Remove extracted binary and source work dirs
+        shell: bash
+        run: |
+          rm -rf "$RUNNER_TEMP/nova-source-inputs" "$RUNNER_TEMP/nova-source-work"
+          df -h .
+
+      # 严格白名单：只传归档分卷与校验文件；不含解包树、target/、临时目录。
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Nova-x86_64-source
+          path: |
+            dist/source/*.tar.zst.part-*
+            dist/source/*.tar.zst.sha256
+            dist/source/SHA256SUMS
+            dist/source/verify.sh
+            dist/source/PACK-INFO.json
           if-no-files-found: error
 
   # ---------------------------------------------------------------------------
@@ -513,7 +799,9 @@ jobs:
   # 不拿 environment、不接触 key；单独给 write 权限。
   release:
     name: draft GitHub Release
-    needs: [build, build-pkg, verify-pkg]
+    # source-archive 是发布阻塞项（逐库许可/对应源码），与 AppImage、原生包一起进草稿。
+    # 三端齐全门禁由 lead 后续接；这里保持 draft，不自动发布。
+    needs: [build, build-pkg, verify-pkg, source-archive]
     if: github.ref_type == 'tag'
     runs-on: ubuntu-26.04
     timeout-minutes: 15
@@ -526,6 +814,12 @@ jobs:
           name: Nova-x86_64
           path: dist
 
+      - name: Download source archive
+        uses: actions/download-artifact@v4
+        with:
+          name: Nova-x86_64-source
+          path: dist/source
+
       - name: Download distribution packages
         uses: actions/download-artifact@v4
         with:
@@ -533,17 +827,32 @@ jobs:
           path: dist
           merge-multiple: true
 
+      - name: Verify release asset checksums
+        shell: bash
+        run: |
+          shopt -s nullglob
+          for f in dist/*.sha256; do
+            (cd dist && sha256sum -c "$(basename "$f")")
+          done
+          (cd dist/source && sha256sum -c SHA256SUMS)
+
       - name: Create draft release
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           shopt -s nullglob
-          # 包 + 各自的 .sha256；AppImage 也在这里。target/ 与 .dev/ 永远进不来。
+          # 严格白名单：AppImage、发行版包、源码归档分卷与各自 checksum。
+          # target/、.dev/、解包树、临时目录永远进不来。
           assets=(
             dist/*.AppImage
             dist/*.deb dist/*.rpm dist/*.pkg.tar.zst
             dist/*.sha256
+            dist/source/*.tar.zst.part-*
+            dist/source/*.tar.zst.sha256
+            dist/source/SHA256SUMS
+            dist/source/verify.sh
+            dist/source/PACK-INFO.json
           )
           if [ "${#assets[@]}" -eq 0 ]; then
             echo "::error::没有可附到 Release 的产物"
