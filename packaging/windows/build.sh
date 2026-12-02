@@ -31,7 +31,11 @@ set +a
 NOVA_TMDB_KEY_PRIVATE="${NOVA_TMDB_KEY-}"
 unset NOVA_TMDB_KEY
 
-cd "$(dirname "${BASH_SOURCE[0]}")/../.."
+# 仓库根用 BASH_SOURCE 推成**绝对路径**：后面所有仓库内源文件（pins.lock、pe.py、
+# LICENSE、tmdb-logo.* …）都拼在 $ROOT 下，不靠「脚本开头 cd 过一次」这种隐式 cwd。
+# 2026-12-02 的 run 46933681168 就是拿 cwd 猜源文件猜错的（tmdb-logo.* 根本不在根目录）。
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+cd "$ROOT"
 
 usage() {
     cat <<'USAGE'
@@ -51,9 +55,9 @@ usage: build.sh [--key-mode builtin|env|none] [--dist <dir>] [--jobs <n>]
 USAGE
 }
 
-PIN_FILE="packaging/windows/pins.lock"
-PE_TOOL="packaging/windows/pe.py"
-LINK_SMOKE_C="packaging/windows/link-smoke.c"
+PIN_FILE="$ROOT/packaging/windows/pins.lock"
+PE_TOOL="$ROOT/packaging/windows/pe.py"
+LINK_SMOKE_C="$ROOT/packaging/windows/link-smoke.c"
 KEY_MODE="env"
 DIST_DIR="dist"
 JOBS="${CARGO_BUILD_JOBS:-9}"
@@ -185,7 +189,7 @@ for tool in sha256sum curl; do
 done
 
 echo "== 版本 =="
-APP_VERSION="$(awk -F'"' '/^version/ { print $2; exit }' Cargo.toml)"
+APP_VERSION="$(awk -F'"' '/^version/ { print $2; exit }' "$ROOT/Cargo.toml")"
 if [ -z "$APP_VERSION" ]; then
     echo "错误：读不出 Cargo.toml 的版本" >&2
     exit 1
@@ -485,9 +489,9 @@ STAGE="$WORK/stage"
 mkdir -p "$STAGE"
 install -m 0755 "$EXE" "$STAGE/nova-desktop.exe"
 install -m 0644 "$MPV_DIR/libmpv-2.dll" "$STAGE/libmpv-2.dll"
-install -m 0644 LICENSE "$STAGE/LICENSE"
-install -m 0644 tmdb-logo.NOTICE "$STAGE/tmdb-logo.NOTICE"
-install -m 0644 tmdb-logo.svg "$STAGE/tmdb-logo.svg"
+install -m 0644 "$ROOT/LICENSE" "$STAGE/LICENSE"
+install -m 0644 "$ROOT/crates/nova-ui/ui/assets/tmdb-logo.NOTICE" "$STAGE/tmdb-logo.NOTICE"
+install -m 0644 "$ROOT/crates/nova-ui/ui/assets/tmdb-logo.svg" "$STAGE/tmdb-logo.svg"
 (cd "$STAGE" && sha256sum nova-desktop.exe libmpv-2.dll LICENSE tmdb-logo.NOTICE tmdb-logo.svg \
     >SHA256SUMS)
 

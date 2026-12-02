@@ -30,7 +30,12 @@ set +a
 NOVA_TMDB_KEY_PRIVATE="${NOVA_TMDB_KEY-}"
 unset NOVA_TMDB_KEY
 
-cd "$(dirname "${BASH_SOURCE[0]}")/../.."
+# 仓库根用 BASH_SOURCE 推成**绝对路径**：后面所有仓库内源文件（pins.lock、
+# check-closure.sh、LICENSE、tmdb-logo.* …）都拼在 $ROOT 下，不靠「脚本开头 cd 过一次」
+# 这种隐式 cwd。2026-12-02 的 run 46933681168 就是拿 cwd 猜源文件猜错的
+# （tmdb-logo.* 根本不在仓库根目录），Windows 侧先红，macOS 同一写法必红。
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+cd "$ROOT"
 
 usage() {
     cat <<'USAGE'
@@ -47,8 +52,8 @@ usage: build.sh [--key-mode builtin|env|none] [--dist <dir>] [--arch arm64|unive
 USAGE
 }
 
-PIN_FILE="packaging/macos/pins.lock"
-CHECK_CLOSURE="packaging/macos/check-closure.sh"
+PIN_FILE="$ROOT/packaging/macos/pins.lock"
+CHECK_CLOSURE="$ROOT/packaging/macos/check-closure.sh"
 KEY_MODE="env"
 DIST_DIR="dist"
 ARCH="arm64"
@@ -161,7 +166,7 @@ elif [ -n "$(ls -A "$DIST_DIR" 2>/dev/null)" ]; then
 fi
 
 echo "== 版本 =="
-APP_VERSION="$(awk -F'"' '/^version/ { print $2; exit }' Cargo.toml)"
+APP_VERSION="$(awk -F'"' '/^version/ { print $2; exit }' "$ROOT/Cargo.toml")"
 [ -n "$APP_VERSION" ] || { echo "错误：读不出 Cargo.toml 的版本" >&2; exit 1; }
 echo "APP_VERSION=${APP_VERSION}"
 
@@ -325,9 +330,11 @@ else
     install -m 0755 "$TARGET_DIR/$RUST_TARGET/release/nova-desktop" \
         "$APP/Contents/MacOS/nova-desktop"
 fi
-install -m 0644 LICENSE "$APP/Contents/Resources/LICENSE"
-install -m 0644 tmdb-logo.NOTICE "$APP/Contents/Resources/tmdb-logo.NOTICE"
-install -m 0644 tmdb-logo.svg "$APP/Contents/Resources/tmdb-logo.svg"
+install -m 0644 "$ROOT/LICENSE" "$APP/Contents/Resources/LICENSE"
+install -m 0644 "$ROOT/crates/nova-ui/ui/assets/tmdb-logo.NOTICE" \
+    "$APP/Contents/Resources/tmdb-logo.NOTICE"
+install -m 0644 "$ROOT/crates/nova-ui/ui/assets/tmdb-logo.svg" \
+    "$APP/Contents/Resources/tmdb-logo.svg"
 
 FRAMEWORK_COUNT=0
 while IFS= read -r fw; do
