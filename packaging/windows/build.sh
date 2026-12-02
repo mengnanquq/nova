@@ -17,6 +17,20 @@
 #   用真实 mpv/client.h 编译）——缺哪个都明确报错，不静默降级。
 
 set -euo pipefail
+
+# --- key 作用域收口（必须在**第一条外部命令**之前，且只用 shell 内建） ---
+# 外层可能带着 NOVA_TMDB_KEY（只在受保护的发布步骤里注入）。它不能留在环境里：
+# 后面 curl / 7z / cargo / rustc / python3 / grep … 每一个子进程都会继承。做法：
+#   1. 先关掉 allexport——防调用方用 `bash -a` 跑本脚本，把私有变量自动导出；
+#   2. 用**未导出的 shell 私有变量**接住它，再把环境里那份 unset 掉；
+#   3. 之后只在两处明确交出去：builtin 校验的**文件描述符**对比（不进 argv）、
+#      预取依赖之后的 `cargo build --locked --offline`（只给那一条命令的前缀赋值）；
+#   4. 用完立刻 unset 销毁。
+# 全程不用 export -p / printenv（会把 key 打进日志），grep 也绝不从 argv 拿 key。
+set +a
+NOVA_TMDB_KEY_PRIVATE="${NOVA_TMDB_KEY-}"
+unset NOVA_TMDB_KEY
+
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 
 usage() {
@@ -74,12 +88,12 @@ pin() {
 marker_for() {
     # 非敏感标记：只说 key 从哪来，绝不含 key 本身、长度或前缀。
     # 读法：`tmdb_key_mode` 才是「包里有没有 key」的依据——只有 builtin 会把 key
-    # 编进二进制；`env` 模式下 `tmdb_key_set` 只表示环境里有这个变量（build.sh 在
-    # 编译前会 unset 它），不表示它进了包。
+    # 编进二进制；`env` 模式下 `tmdb_key_set` 只表示**调用方给过**这个变量
+    # （capture 在脚本开头就发生了，环境里那份已经 unset），不表示它进了包。
     case "$1" in
     builtin) printf '{"tmdb_key_mode":"builtin","tmdb_key_set":true}' ;;
     env)
-        if [ -n "${NOVA_TMDB_KEY:-}" ]; then
+        if [ -n "${NOVA_TMDB_KEY_PRIVATE:-}" ]; then
             printf '{"tmdb_key_mode":"env","tmdb_key_set":true}'
         else
             printf '{"tmdb_key_mode":"env","tmdb_key_set":false}'
@@ -138,7 +152,7 @@ done
 
 marker_for "$KEY_MODE" >/dev/null # 提前校验 --key-mode
 
-if [ "$KEY_MODE" = "builtin" ] && [ -z "${NOVA_TMDB_KEY:-}" ]; then
+if [ "$KEY_MODE" = "builtin" ] && [ -z "${NOVA_TMDB_KEY_PRIVATE:-}" ]; then
     echo "错误：--key-mode builtin 但环境里没有 NOVA_TMDB_KEY（key 只经 env 注入）" >&2
     exit 1
 fi
@@ -439,14 +453,27 @@ case "$SMOKE_OUT" in
     ;;
 esac
 
-echo "== 编译 nova-app（--release） =="
-if [ "$KEY_MODE" != "builtin" ]; then
-    unset NOVA_TMDB_KEY || true
-fi
+echo "== 预取依赖（不带 key：联网只发生在这一步） =="
+# 预取放在编译前、且此时环境里已经没有 key：后面 `--offline` 的编译不再碰网络，
+# key 也只在那一条命令的前缀里出现一次。
+cargo fetch --locked --target x86_64-pc-windows-msvc
+
+echo "== 编译 nova-app（--release，--locked --offline） =="
 export NOVA_MPV_LIB_DIR="$MPV_DIR"
 export RUSTFLAGS="${RUSTFLAGS:-} -C target-feature=+crt-static -L native=$MPV_DIR"
 TARGET_DIR="${CARGO_TARGET_DIR:-target}"
-cargo build --release --locked -p nova-app --target x86_64-pc-windows-msvc -j "$JOBS"
+if [ "$KEY_MODE" = "builtin" ]; then
+    # key 只以**命令前缀赋值**交给这一条 cargo：cargo 及其子进程拿得到，命令一结束
+    # 就从环境里消失；不 export 到脚本作用域，不写进 argv。
+    NOVA_TMDB_KEY="$NOVA_TMDB_KEY_PRIVATE" \
+        cargo build --release --locked --offline -p nova-app \
+        --target x86_64-pc-windows-msvc -j "$JOBS"
+else
+    cargo build --release --locked --offline -p nova-app \
+        --target x86_64-pc-windows-msvc -j "$JOBS"
+fi
+# 编译结束**不**在这里销毁私有副本：后面的 key 落点检查（builtin 的文件描述符
+# 对比）与 build-report 的非敏感 marker 还要用它；用完在脚本末尾统一销毁。
 EXE="$TARGET_DIR/x86_64-pc-windows-msvc/release/nova-desktop.exe"
 if [ ! -f "$EXE" ]; then
     echo "错误：找不到 $EXE" >&2
@@ -484,7 +511,7 @@ echo "== key 落点检查（内建 key 必须在二进制里） =="
 # 对齐 release.yml 的「Verify key in AppImage」：key 只经进程替换喂给 grep（文件描述符），
 # 不进 argv、不回显。builtin 之外的模式不查二进制（那两个模式本来就不注入）。
 if [ "$KEY_MODE" = "builtin" ]; then
-    key="${NOVA_TMDB_KEY:-}"
+    key="${NOVA_TMDB_KEY_PRIVATE:-}"
     key="${key#"${key%%[![:space:]]*}"}"
     key="${key%"${key##*[![:space:]]}"}"
     if [ -z "$key" ]; then
@@ -549,3 +576,6 @@ if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
 fi
 
 echo "完成：$DIST_DIR/$PKG_NAME + ${PKG_NAME}.sha256 + build-report.txt"
+
+# 最后一处使用已经结束：销毁私有副本（它全程未导出，子进程从来都看不到）。
+unset NOVA_TMDB_KEY_PRIVATE
