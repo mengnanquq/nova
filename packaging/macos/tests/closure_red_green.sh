@@ -1,0 +1,92 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (c) 2026 Nova contributors
+#
+# 红/绿：check-closure.sh 必须真的会拦——包里缺框架要红、dylib 的 install id 是
+# 构建机绝对路径也要红；齐全时才绿。
+#
+# 需要 macOS（otool + clang）。在非 macOS 上明确打 `SKIP` 并退出 0，
+# **那不是通过**，只是本机验不了；真正的执行在 macOS runner 的 lint job 里。
+#
+# 运行：bash packaging/macos/tests/closure_red_green.sh
+
+set -uo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")/../.."
+
+if ! command -v otool >/dev/null 2>&1 || ! command -v cc >/dev/null 2>&1; then
+    echo "SKIP: 缺 otool/cc（只有 macOS 有）——本机不验证，macOS runner 上会真跑"
+    exit 0
+fi
+
+CLOSURE="packaging/macos/check-closure.sh"
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+FAILED=0
+
+ok() { printf '绿   %s\n' "$*"; }
+xx() {
+    printf '红   %s\n' "$*" >&2
+    FAILED=1
+}
+
+expect() {
+    local want_rc="$1" needle="$2" name="$3"
+    shift 3
+    local out rc
+    out="$("$@" 2>&1)"
+    rc=$?
+    if [ "$rc" -ne "$want_rc" ]; then
+        xx "${name}：期望退出 ${want_rc}，实际 ${rc}"
+        printf '%s\n' "$out" | tail -n 5 >&2
+        return
+    fi
+    if [ -n "$needle" ] && ! printf '%s' "$out" | grep -qF "$needle"; then
+        xx "${name}：退出 ${rc}，但输出里没有「${needle}」"
+        printf '%s\n' "$out" | tail -n 5 >&2
+        return
+    fi
+    ok "${name}"
+}
+
+echo "== 夹具（现场编译，不依赖任何外部产物） =="
+mkdir -p "$TMP/bundle/Contents/MacOS" "$TMP/bundle/Contents/Frameworks"
+cat >"$TMP/hello.c" <<'EOF'
+int hello(void) { return 42; }
+EOF
+cat >"$TMP/main.c" <<'EOF'
+int hello(void);
+int main(void) { return hello() == 42 ? 0 : 1; }
+EOF
+# 正确的 dylib：install id 用 @rpath，依赖只有系统库。
+cc -dynamiclib -o "$TMP/bundle/Contents/Frameworks/libhello.dylib" "$TMP/hello.c" \
+    -install_name '@rpath/libhello.dylib' || { echo "编不出 dylib" >&2; exit 1; }
+cc -o "$TMP/bundle/Contents/MacOS/app" "$TMP/main.c" \
+    -L "$TMP/bundle/Contents/Frameworks" -lhello \
+    -Wl,-rpath,'@executable_path/../Frameworks' || { echo "编不出 exe" >&2; exit 1; }
+
+echo "== 1) 齐全 → 绿 =="
+expect 0 "闭包完整" bash "$CLOSURE" --bundle "$TMP/bundle/Contents" \
+    "$TMP/bundle/Contents/MacOS/app" "$TMP/bundle/Contents/Frameworks/libhello.dylib"
+
+echo "== 2) 包里缺 dylib → 红 =="
+mv "$TMP/bundle/Contents/Frameworks/libhello.dylib" "$TMP/gone.dylib"
+expect 2 "未解析" bash "$CLOSURE" --bundle "$TMP/bundle/Contents" \
+    "$TMP/bundle/Contents/MacOS/app"
+mv "$TMP/gone.dylib" "$TMP/bundle/Contents/Frameworks/libhello.dylib"
+
+echo "== 3) install id 是绝对路径 → 红 =="
+cc -dynamiclib -o "$TMP/bundle/Contents/Frameworks/libbad.dylib" "$TMP/hello.c" \
+    -install_name "$TMP/bundle/Contents/Frameworks/libbad.dylib"
+expect 2 "未合规" bash "$CLOSURE" --bundle "$TMP/bundle/Contents" \
+    "$TMP/bundle/Contents/Frameworks/libbad.dylib"
+
+echo "== 4) 参数门 =="
+expect 1 "usage:" bash "$CLOSURE"
+expect 1 "至少要给一个 --bundle" bash "$CLOSURE" "$TMP/bundle/Contents/MacOS/app"
+
+echo "== 结果 =="
+if [ "$FAILED" -ne 0 ]; then
+    echo "有红灯" >&2
+    exit 1
+fi
+echo "全部绿灯"

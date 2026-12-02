@@ -1,0 +1,467 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (c) 2026 Nova contributors
+#
+# Windows x64 原生包构建：下载固定的 libmpv → 造 MSVC 能用的链接候选 → 编译
+# nova-desktop.exe → 收集随包动态库 → 校验依赖闭包 → 链接/加载冒烟 → 出 dist/ 与
+# .sha256。
+#
+# 只做构建：不签名、不公证、不发布、不上传、不改系统安全设置。
+# 真实 TMDB key 只从环境变量 NOVA_TMDB_KEY 读（只在受保护的发布步骤里注入），
+# **本脚本永不打印 key**；`builtin` 模式额外检查它没留在二进制字节里。
+#
+# 平台前提（x86_64 Windows 的 Git Bash，也就是 GitHub 的 windows-2025 runner）：
+#   7z、curl、sha256sum、rustc/cargo（MSVC 目标）、python3（读 PE 头）、
+#   lib.exe 或 llvm-dlltool 至少一个——都没有就明确报错，不静默降级。
+
+set -euo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")/../.."
+
+usage() {
+    cat <<'USAGE'
+usage: build.sh [--key-mode builtin|env|none] [--dist <dir>] [--jobs <n>]
+                [--print-pins] [--print-marker]
+
+  --key-mode builtin   编译期注入 NOVA_TMDB_KEY（发布用；只在受保护的发布步骤里给）
+  --key-mode env       编译期不注入 key，运行期由用户设置（默认，也是无密钥预检用的）
+  --key-mode none      不注入，并明确报告「没有内建 key」
+  --dist <dir>         输出目录（必须不存在或为空），默认 dist；里面只放命名最终包
+                       与它的 .sha256、build-report.txt
+  --jobs <n>           cargo 并发，默认 CARGO_BUILD_JOBS，再默认 9
+  --print-pins         打印 pins.lock 的 key=value 后退出（供 workflow 汇总）
+  --print-marker       打印非敏感标记后退出（供 workflow 汇总）
+USAGE
+}
+
+PIN_FILE="packaging/windows/pins.lock"
+PE_TOOL="packaging/windows/pe.py"
+LINK_SMOKE="packaging/windows/link-smoke.rs"
+KEY_MODE="env"
+DIST_DIR="dist"
+JOBS="${CARGO_BUILD_JOBS:-9}"
+
+pin() {
+    local key="$1"
+    local value
+    value="$(grep -E "^${key} " "$PIN_FILE" | cut -d' ' -f2-)"
+    if [ -z "$value" ]; then
+        echo "错误：pins.lock 里没有 ${key}" >&2
+        exit 1
+    fi
+    printf '%s' "$value"
+}
+
+marker_for() {
+    # 非敏感标记：只说 key 从哪来，绝不含 key 本身、长度或前缀。
+    # 读法：`tmdb_key_mode` 才是「包里有没有 key」的依据——只有 builtin 会把 key
+    # 编进二进制；`env` 模式下 `tmdb_key_set` 只表示环境里有这个变量（build.sh 在
+    # 编译前会 unset 它），不表示它进了包。
+    case "$1" in
+    builtin) printf '{"tmdb_key_mode":"builtin","tmdb_key_set":true}' ;;
+    env)
+        if [ -n "${NOVA_TMDB_KEY:-}" ]; then
+            printf '{"tmdb_key_mode":"env","tmdb_key_set":true}'
+        else
+            printf '{"tmdb_key_mode":"env","tmdb_key_set":false}'
+        fi
+        ;;
+    none) printf '{"tmdb_key_mode":"none","tmdb_key_set":false}' ;;
+    *)
+        echo "错误：--key-mode 只接受 builtin|env|none，收到 $1" >&2
+        return 1
+        ;;
+    esac
+}
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+    --key-mode)
+        KEY_MODE="${2:?--key-mode 需要一个值}"
+        shift 2
+        ;;
+    --dist)
+        DIST_DIR="${2:?--dist 需要一个路径}"
+        shift 2
+        ;;
+    --jobs)
+        JOBS="${2:?--jobs 需要一个数字}"
+        shift 2
+        ;;
+    --print-pins)
+        grep -E '^[a-z_0-9]+ ' "$PIN_FILE" || true
+        exit 0
+        ;;
+    --print-marker)
+        marker_for "$KEY_MODE"
+        echo
+        exit 0
+        ;;
+    --print-version)
+        echo "错误：--print-version 已去掉；版本由 accept.sh 解包后跑 --version 报" >&2
+        exit 1
+        ;;
+    -h | --help)
+        usage
+        exit 0
+        ;;
+    *)
+        echo "错误：未知参数 $1" >&2
+        usage >&2
+        exit 1
+        ;;
+    esac
+done
+
+marker_for "$KEY_MODE" >/dev/null # 提前校验 --key-mode
+
+if [ "$KEY_MODE" = "builtin" ] && [ -z "${NOVA_TMDB_KEY:-}" ]; then
+    echo "错误：--key-mode builtin 但环境里没有 NOVA_TMDB_KEY（key 只经 env 注入）" >&2
+    exit 1
+fi
+
+if [ ! -d "$DIST_DIR" ]; then
+    mkdir -p "$DIST_DIR"
+elif [ -n "$(ls -A "$DIST_DIR" 2>/dev/null)" ]; then
+    echo "错误：${DIST_DIR} 不为空——先清掉，避免旧产物和新产物混成一份" >&2
+    exit 1
+fi
+
+# 先只验下载要用的两个工具：下面的 pin 核哈希是**纯本地门**，放在平台检查之前，
+# 这样在非 Windows 的机器上也能红/绿测到它（不会去下载、更不会编译）。
+for tool in sha256sum curl; do
+    if ! command -v "$tool" >/dev/null 2>&1; then
+        echo "错误：缺工具 ${tool}" >&2
+        exit 1
+    fi
+done
+
+echo "== 版本 =="
+APP_VERSION="$(awk -F'"' '/^version/ { print $2; exit }' Cargo.toml)"
+if [ -z "$APP_VERSION" ]; then
+    echo "错误：读不出 Cargo.toml 的版本" >&2
+    exit 1
+fi
+echo "APP_VERSION=${APP_VERSION}"
+
+MPV_VERSION="$(pin mpv_version)"
+MPV_TAG="$(pin mpv_tag)"
+MPV_DEV_URL="$(pin mpv_dev_url)"
+MPV_DEV_SHA256="$(pin mpv_dev_sha256)"
+MPV_SHA256_TXT="$(pin mpv_dev_sha256_txt)"
+echo "LIBMPV=${MPV_VERSION}（tag ${MPV_TAG}）"
+
+WORK="$(mktemp -d)"
+cleanup() { rm -rf "$WORK"; }
+trap cleanup EXIT
+MPV_DIR="$WORK/mpv"
+mkdir -p "$MPV_DIR"
+CACHE_DIR="${NOVA_MPVCACHE:-$HOME/.cache/nova-mpv}"
+mkdir -p "$CACHE_DIR"
+ARCHIVE="$CACHE_DIR/$(basename "$MPV_DEV_URL")"
+
+echo "== 取 libmpv（pin 核哈希） =="
+if [ ! -f "$ARCHIVE" ]; then
+    echo "下载 ${MPV_DEV_URL}"
+    curl -sSfL --retry 3 --retry-delay 2 -o "$ARCHIVE" "$MPV_DEV_URL"
+fi
+ACTUAL_SHA256="$(sha256sum "$ARCHIVE" | cut -d' ' -f1)"
+if [ "$ACTUAL_SHA256" != "$MPV_DEV_SHA256" ]; then
+    echo "错误：${ARCHIVE} 的 sha256=${ACTUAL_SHA256}，pin 要求 ${MPV_DEV_SHA256}——" \
+        "不是 pin 里那份字节，拒绝继续（pin 过期或下载被改过）" >&2
+    exit 1
+fi
+echo "sha256 与 pins.lock 一致"
+
+# 到这里为止全是本地检查（没有网络、没有编译）；从这里开始才需要 Git Bash / MSVC。
+case "$(uname -s)" in
+MINGW64_NT-* | MINGW32_NT-* | MSYS_NT-*) ;;
+*)
+    echo "错误：本脚本只在 x86_64 Windows 的 Git Bash 上跑（uname: $(uname -s)）" >&2
+    exit 1
+    ;;
+esac
+for tool in 7z cargo rustc python3; do
+    if ! command -v "$tool" >/dev/null 2>&1; then
+        echo "错误：缺工具 ${tool}" >&2
+        exit 1
+    fi
+done
+
+# 来源二：同一发布里的 sha256.txt（地址本身也在 pin 里）。
+TMP_TXT="$WORK/sha256.txt"
+curl -sSfL --retry 3 -o "$TMP_TXT" "$MPV_SHA256_TXT"
+UPSTREAM_SHA256="$(grep -F "$(basename "$ARCHIVE")" "$TMP_TXT" | awk '{ print $1 }' | head -n1 || true)"
+if [ "$UPSTREAM_SHA256" != "$MPV_DEV_SHA256" ]; then
+    echo "错误：上游 sha256.txt 对 $(basename "$ARCHIVE") 给的是" \
+        "'${UPSTREAM_SHA256:-（没有这一行）}'，pin 要求 ${MPV_DEV_SHA256}" >&2
+    exit 1
+fi
+echo "sha256.txt 与 pins.lock 一致"
+
+# 来源三（尽力而为）：GitHub Releases API 的 digest。runner IP 可能被限流，
+# 拿不到就只警告并在汇总写明，不把限流当成伪造。
+API_DIGEST=""
+API_RESP="$WORK/api.json"
+if curl -sSfL --retry 2 -o "$API_RESP" \
+    -H "Accept: application/vnd.github+json" \
+    "https://api.github.com/repos/zhongfly/mpv-winbuild/releases/tags/${MPV_TAG}"; then
+    API_DIGEST="$(python3 - "$API_RESP" "$(basename "$ARCHIVE")" <<'PY'
+import json
+import sys
+
+payload = json.load(open(sys.argv[1], encoding="utf-8"))
+want = sys.argv[2]
+for asset in payload.get("assets", []):
+    if asset.get("name") != want:
+        continue
+    digest = asset.get("digest") or ""
+    print(digest.split(":", 1)[1] if ":" in digest else "")
+    break
+PY
+)"
+fi
+if [ -n "$API_DIGEST" ]; then
+    if [ "$API_DIGEST" != "$MPV_DEV_SHA256" ]; then
+        echo "错误：Releases API 的 digest=${API_DIGEST}，pin 要求 ${MPV_DEV_SHA256}" >&2
+        exit 1
+    fi
+    echo "Releases API digest 与 pins.lock 一致"
+else
+    echo "::warning::拿不到 Releases API digest（可能限流），本次只做 pins.lock + sha256.txt 两方核对"
+fi
+
+echo "== 解压 =="
+rm -rf "$WORK/extract"
+mkdir -p "$WORK/extract"
+7z x -y -o"$WORK/extract" "$ARCHIVE" >/dev/null
+MPV_ROOT=""
+for d in "$WORK/extract" "$WORK/extract"/*/; do
+    if [ -f "${d}libmpv.dll.a" ]; then
+        MPV_ROOT="$d"
+        break
+    fi
+done
+if [ -z "$MPV_ROOT" ]; then
+    echo "错误：解压后没有 libmpv.dll.a（开发包布局变了？）" >&2
+    find "$WORK/extract" -maxdepth 3 -type f | head -n 40 >&2
+    exit 1
+fi
+# 头文件与链接用同一个目录：NOVA_MPV_LIB_DIR/{include,libmpv.dll.a,libmpv-2.dll}
+mkdir -p "$MPV_DIR"
+cp -r "$MPV_ROOT/include" "$MPV_DIR/include"
+cp "$MPV_ROOT/libmpv.dll.a" "$MPV_DIR/libmpv.dll.a"
+cp "$MPV_ROOT/libmpv-2.dll" "$MPV_DIR/libmpv-2.dll"
+if [ -f "$MPV_ROOT/LICENSE" ]; then
+    cp "$MPV_ROOT/LICENSE" "$MPV_DIR/LICENSE"
+fi
+echo "MPV_DIR=$MPV_DIR（include/ + libmpv.dll.a + libmpv-2.dll）"
+
+echo "== 找 MSVC 工具 =="
+find_msvc_tool() {
+    local want="$1" root="" p=""
+    if [ -n "${VCINSTALLDIR:-}" ] && [ -f "$VCINSTALLDIR/bin/Hostx64/x64/$want" ]; then
+        printf '%s' "$VCINSTALLDIR/bin/Hostx64/x64/$want"
+        return 0
+    fi
+    local vswhere="/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe"
+    if [ -x "$vswhere" ]; then
+        root="$("$vswhere" -latest -products '*' \
+            -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 \
+            -property installationPath 2>/dev/null | head -n1 || true)"
+        if [ -n "$root" ]; then
+            p="$(ls -d "$root"/VC/Tools/MSVC/*/bin/Hostx64/x64 2>/dev/null | sort | tail -n1)/$want"
+            if [ -f "$p" ]; then
+                printf '%s' "$p"
+                return 0
+            fi
+        fi
+    fi
+    for p in \
+        "/c/Program Files/Microsoft Visual Studio"/*/VC/Tools/MSVC/*/bin/Hostx64/x64/$want \
+        "/c/Program Files (x86)/Microsoft Visual Studio"/*/VC/Tools/MSVC/*/bin/Hostx64/x64/$want; do
+        if [ -f "$p" ]; then
+            printf '%s' "$p"
+            return 0
+        fi
+    done
+    return 0
+}
+LIB_EXE="$(find_msvc_tool lib.exe)"
+DLLTOOL="$(find_msvc_tool llvm-dlltool.exe)"
+if [ -z "$DLLTOOL" ] && [ -x "/c/Program Files/LLVM/bin/llvm-dlltool.exe" ]; then
+    DLLTOOL="/c/Program Files/LLVM/bin/llvm-dlltool.exe"
+fi
+echo "lib.exe=${LIB_EXE:-（没有）}"
+echo "llvm-dlltool=${DLLTOOL:-（没有）}"
+
+echo "== 造 MSVC 能用的链接候选 =="
+# 依次试四条路，第一条成功就停；最后一条（直接拿 GNU 的 .dll.a 当 mpv.lib）在链接期
+# 才会暴露问题，所以无论走哪条，后面都有「链接 + 加载冒烟」兜底判定。
+LIB_CANDIDATE=""
+MACHINE_DEF=""
+if python3 "$PE_TOOL" def "$MPV_DIR/libmpv-2.dll" >"$WORK/mpv.def" 2>/dev/null; then
+    MACHINE_DEF="$WORK/mpv.def"
+else
+    echo "警告：读不出 libmpv-2.dll 的导出表" >&2
+fi
+
+if [ -n "$LIB_EXE" ] && [ -n "$MACHINE_DEF" ]; then
+    if "$LIB_EXE" -nologo -def:"$MACHINE_DEF" -machine:x64 -out:"$MPV_DIR/mpv.lib" \
+        >/dev/null 2>&1 && [ -s "$MPV_DIR/mpv.lib" ]; then
+        LIB_CANDIDATE="MSVC lib.exe（.def → mpv.lib）"
+    fi
+fi
+if [ -z "$LIB_CANDIDATE" ] && [ -n "$DLLTOOL" ] && [ -n "$MACHINE_DEF" ]; then
+    rm -f "$MPV_DIR/mpv.lib"
+    if "$DLLTOOL" -d "$MACHINE_DEF" -l "$MPV_DIR/mpv.lib" -m i386:x86-64 >/dev/null 2>&1 \
+        && [ -s "$MPV_DIR/mpv.lib" ]; then
+        LIB_CANDIDATE="llvm-dlltool（.def → mpv.lib）"
+    fi
+fi
+if [ -z "$LIB_CANDIDATE" ]; then
+    rm -f "$MPV_DIR/mpv.lib"
+    cp "$MPV_DIR/libmpv.dll.a" "$MPV_DIR/mpv.lib"
+    LIB_CANDIDATE="上游 libmpv.dll.a 改名 mpv.lib（MSVC 是否接受由冒烟判定）"
+fi
+
+if [ ! -s "$MPV_DIR/mpv.lib" ]; then
+    echo "错误：没有造出 mpv.lib（lib.exe=${LIB_EXE:-无}，llvm-dlltool=${DLLTOOL:-无}）" >&2
+    exit 1
+fi
+echo "链接候选：${LIB_CANDIDATE}（$(wc -c <"$MPV_DIR/mpv.lib") 字节）"
+
+echo "== 链接 + 加载冒烟（先于整仓编译） =="
+SMOKE_LIBS="$WORK/smoke"
+mkdir -p "$SMOKE_LIBS"
+# 冒烟 exe 与 libmpv-2.dll 放同一个目录：Windows 找 DLL 的第一顺位就是 exe 同目录，
+# 不用碰 PATH，也不会和 runner 上别的 mpv 混淆。
+cp "$MPV_DIR/libmpv-2.dll" "$SMOKE_LIBS/libmpv-2.dll"
+if ! rustc --edition 2021 -O -o "$SMOKE_LIBS/link-smoke.exe" "$LINK_SMOKE" \
+    -L "native=$MPV_DIR" -l mpv >"$WORK/smoke-link.log" 2>&1; then
+    echo "错误：链接冒烟失败——Windows 包在链接这一步就出不去，别出包。最后 30 行：" >&2
+    tail -n 30 "$WORK/smoke-link.log" >&2
+    exit 1
+fi
+if ! SMOKE_OUT="$("$SMOKE_LIBS/link-smoke.exe")"; then
+    echo "错误：冒烟程序退出非 0（libmpv-2.dll 加载或符号解析失败）" >&2
+    exit 1
+fi
+echo "$SMOKE_OUT"
+case "$SMOKE_OUT" in
+*"link-smoke ok: libmpv "*) ;;
+*)
+    echo "错误：冒烟输出不符合预期：${SMOKE_OUT}" >&2
+    exit 1
+    ;;
+esac
+
+echo "== 编译 nova-app（--release） =="
+if [ "$KEY_MODE" != "builtin" ]; then
+    unset NOVA_TMDB_KEY || true
+fi
+export NOVA_MPV_LIB_DIR="$MPV_DIR"
+export RUSTFLAGS="${RUSTFLAGS:-} -C target-feature=+crt-static -L native=$MPV_DIR"
+TARGET_DIR="${CARGO_TARGET_DIR:-target}"
+cargo build --release --locked -p nova-app --target x86_64-pc-windows-msvc -j "$JOBS"
+EXE="$TARGET_DIR/x86_64-pc-windows-msvc/release/nova-desktop.exe"
+if [ ! -f "$EXE" ]; then
+    echo "错误：找不到 $EXE" >&2
+    exit 1
+fi
+
+echo "== 收集产物（先落暂存目录，最后只出命名包） =="
+STAGE="$WORK/stage"
+mkdir -p "$STAGE"
+install -m 0755 "$EXE" "$STAGE/nova-desktop.exe"
+install -m 0644 "$MPV_DIR/libmpv-2.dll" "$STAGE/libmpv-2.dll"
+install -m 0644 LICENSE "$STAGE/LICENSE"
+install -m 0644 tmdb-logo.NOTICE "$STAGE/tmdb-logo.NOTICE"
+install -m 0644 tmdb-logo.svg "$STAGE/tmdb-logo.svg"
+(cd "$STAGE" && sha256sum nova-desktop.exe libmpv-2.dll LICENSE tmdb-logo.NOTICE tmdb-logo.svg \
+    >SHA256SUMS)
+
+echo "== 依赖闭包（随包 DLL + System32） =="
+SYS32="$(cygpath -u "${SystemRoot:-C:\\Windows}")/System32"
+if [ ! -d "$SYS32" ]; then
+    echo "错误：找不到 System32（${SYS32}）" >&2
+    exit 1
+fi
+if ! python3 "$PE_TOOL" closure "$STAGE/nova-desktop.exe" "$STAGE/libmpv-2.dll" \
+    --bundle "$STAGE" --system "$SYS32"; then
+    echo "错误：依赖闭包有未解析的 DLL——包里缺文件或系统依赖名不对，拒绝出包" >&2
+    exit 1
+fi
+
+echo "== key 落点检查（内建 key 必须在二进制里） =="
+# 注入方式（已核对 crates/nova-app）：build.rs 读 NOVA_TMDB_KEY、按 tmdb_key_shape 校验
+# 形状（**不回显值/长度/前缀**），`src/tmdb_key.rs` 用 `option_env!("NOVA_TMDB_KEY")`
+# 取值并 `str::trim()`；空白 = 不内置。所以 builtin 模式下 key **必须**能在二进制里
+# 找到——找不到就说明注入根本没发生，包是错的。
+# 对齐 release.yml 的「Verify key in AppImage」：key 只经进程替换喂给 grep（文件描述符），
+# 不进 argv、不回显。builtin 之外的模式不查二进制（那两个模式本来就不注入）。
+if [ "$KEY_MODE" = "builtin" ]; then
+    key="${NOVA_TMDB_KEY:-}"
+    key="${key#"${key%%[![:space:]]*}"}"
+    key="${key%"${key##*[![:space:]]}"}"
+    if [ -z "$key" ]; then
+        echo "::error::--key-mode builtin 但 NOVA_TMDB_KEY 是空白" >&2
+        exit 1
+    fi
+    if ! grep -qF -f <(printf '%s' "$key") "$STAGE/nova-desktop.exe"; then
+        echo "::error::二进制里没有当前的 TMDB_KEY——内建 key 必须在包里，这正是内建的含义" >&2
+        exit 1
+    fi
+    echo "内建 key 已在二进制里（不回显值、不回显长度）"
+    unset key
+fi
+
+echo "== 打命名包 =="
+PKG_NAME="nova-${APP_VERSION}-windows-x64.zip"
+DIST_ABS="$(cd "$DIST_DIR" && pwd)"
+if (cd "$STAGE" && 7z a -tzip -y "$(cygpath -w "${DIST_ABS}/${PKG_NAME}")" \
+    nova-desktop.exe libmpv-2.dll LICENSE tmdb-logo.NOTICE tmdb-logo.svg SHA256SUMS >/dev/null); then
+    :
+else
+    echo "错误：打 zip 失败" >&2
+    exit 1
+fi
+if [ ! -f "$DIST_DIR/$PKG_NAME" ]; then
+    echo "错误：$DIST_DIR/$PKG_NAME 没生成" >&2
+    exit 1
+fi
+(cd "$DIST_DIR" && sha256sum "$PKG_NAME" >"${PKG_NAME}.sha256")
+
+echo "== 非敏感标记与报告 =="
+MARKER="$(marker_for "$KEY_MODE")"
+echo "$MARKER"
+REPORT="$DIST_DIR/build-report.txt"
+{
+    echo "nova-windows-x64 构建报告（非敏感：不含 key 的值/长度/前缀）"
+    echo "version=${APP_VERSION}"
+    echo "target=x86_64-pc-windows-msvc"
+    echo "package=${PKG_NAME}"
+    echo "libmpv=${MPV_VERSION}"
+    echo "libmpv_builder=$(pin mpv_builder_repo)@$(pin mpv_tag)"
+    echo "libmpv_source=$(pin mpv_source_repo)@$(pin mpv_source_rev)"
+    echo "link_candidate=${LIB_CANDIDATE}"
+    echo "closure=pe.py: bundle 递归 + System32 只验存在"
+    echo "key_marker=${MARKER}"
+    echo "signature=none（无 Authenticode、无公证，不绕过系统防护）"
+    echo "runner_label=windows-2025"
+} >"$REPORT"
+if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+    {
+        echo "### Windows x64 原生包（未发布，仅 artifact）"
+        echo ""
+        echo "- 包：\`${PKG_NAME}\` + \`${PKG_NAME}.sha256\`"
+        echo "- 版本：${APP_VERSION}"
+        echo "- libmpv：${MPV_VERSION}（$(pin mpv_builder_repo)@$(pin mpv_tag)）"
+        echo "- 链接候选：${LIB_CANDIDATE}"
+        echo "- key 标记（非敏感）：\`${MARKER}\`（本次无密钥预检，不接 secrets）"
+        echo "- 架构：x86_64（windows-2025 / x86_64-pc-windows-msvc）"
+        echo ""
+        echo "本产物**没有** Authenticode 发行者签名，也没有公证；不绕过任何系统安全防护。"
+    } >>"$GITHUB_STEP_SUMMARY"
+fi
+
+echo "完成：$DIST_DIR/$PKG_NAME + ${PKG_NAME}.sha256 + build-report.txt"

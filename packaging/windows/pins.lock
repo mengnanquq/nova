@@ -1,0 +1,39 @@
+# 固定可信依赖核哈希（Windows x64）
+#
+# 格式：`键 值`（值不含空白），`#` 开头是注释。build.sh 用 `pin <键>` 读取。
+# 改动这里必须人工复核并在提交里写清来源与核验方式——它是「下载哪一份 libmpv、
+# 什么字节算对」的唯一事实来源，脚本只比对、绝不放宽。
+#
+# 依赖：libmpv（mpv 的 Windows x86_64 开发包，含 libmpv.dll.a + libmpv-2.dll）
+#   上游构建：zhongfly/mpv-winbuild（基于 shinchiro/mpv-winbuild-cmake 的 GitHub Actions
+#   构建，也就是 mpv 官方 Windows 下载常年使用的那套产物命名 mpv-dev-x86_64-*.7z）。
+#   本 pin 的三个独立来源互相印证（2026-12-02 核验）：
+#     1. 本地 `sha256sum` 下载件；
+#     2. GitHub Releases API 的 `digest` 字段；
+#     3. 同一次发布的 `sha256.txt`（build.sh 每次都会再比一遍）。
+#   变体说明：`mpv-dev-lgpl-x86_64-*` 是 LGPL 版（体积更小、关掉了与 LGPLv2.1+ 不兼容的
+#   组件）；本项目是 GPL-3.0-or-later，用常规 GPL 版与既有 Linux 包口径一致，暂不换。
+#   `-v3` 变体要求 x86-64-v3 指令集，**不能**用（会把老 CPU 挡在门外）。
+#
+# ⚠ 上游只保留最近 30 天的构建（见其 README「Release Retention Policy」）：
+#   过期后下载会 404，build.sh 会明确报「pin 已过期」。重新固定（re-pin）步骤：
+#     1. 取 https://github.com/zhongfly/mpv-winbuild/releases/latest 的 mpv-dev-x86_64-*.7z；
+#     2. 下载后 `sha256sum`，与 Releases API 的 `digest`、发布页里的 `sha256.txt` 三方核对；
+#     3. 更新下面的 mpv_tag / mpv_dev_url / mpv_dev_sha256 / mpv_dev_sha256_txt，
+#        并在提交信息里写明核验日期与三个来源的比对结果。
+#   重新固定 = 换了一份第三方二进制，必须走人工复核，不能由脚本自动改写。
+
+# 源码可追溯：每一行都要能回答「这份二进制对应哪份源码、从哪取得、怎么验证」。
+#   builder = 谁把它编出来的（按 tag 取，字节由下面的 sha256 锁死）
+#   source  = mpv 自己的源码仓库与提交；`mpv_source_rev` 是 release 标签里给的**短哈希**，
+#             重新固定时要去 mpv 上游解析成完整 40 位提交并写进这里。
+mpv_builder_repo zhongfly/mpv-winbuild
+mpv_source_repo mpv-player/mpv
+mpv_source_rev 6a98198312
+
+mpv_version 0.42.0
+mpv_git 6a98198312
+mpv_tag 2026-12-01-6a98198312
+mpv_dev_url https://github.com/zhongfly/mpv-winbuild/releases/download/2026-12-01-6a98198312/mpv-dev-x86_64-20261201-git-6a98198312.7z
+mpv_dev_sha256 2d34512097c473685d5fc7d0188a1eaaffbef27a33320bf2b59d64e75dba6152
+mpv_dev_sha256_txt https://github.com/zhongfly/mpv-winbuild/releases/download/2026-12-01-6a98198312/sha256.txt

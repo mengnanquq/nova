@@ -1,0 +1,57 @@
+# 固定可信依赖核哈希（macOS Apple Silicon）
+#
+# 格式：`键 值`（值不含空白），`#` 是注释；`asset <文件名> <sha256>` 逐个固定随包框架。
+# build.sh 用 `pin <键>` / `pin_assets` 读取，只比对、绝不放宽。
+#
+# 依赖：libmpv 0.42.0 的 macOS xcframework 集合（mpv + 它需要的 14 个依赖框架）
+#   来源：labyrinth-apps/libmpv-builds 的 darwin release（Nix 构建，仓库里用
+#   `darwin/packages.lock.nix` 固定上游源码与补丁）。
+#   该 release 的说明（2026-12-02 读到）：
+#     - LGPL-only：mpv `-Dgpl=false`，FFmpeg `--disable-gpl --disable-nonfree
+#       --enable-version3`（video-default flavour）；本项目是 GPL-3.0-or-later，
+#       动态链接 LGPL 库没有问题，但**这条是上游自述，未独立复核**。
+#     - macOS 13.5+，arm64 + x86_64（universal）；iOS 的 xcframework 不用。
+#   三方核验（2026-12-02）：
+#     1. 本地 `sha256sum` 下载件（Mpv.zip、Ass.zip 已实测）；
+#     2. GitHub Releases API 的 `digest` 字段；
+#     3. 同一次发布的 `checksums.txt`（build.sh 每次都会逐个比对）。
+#
+# 为什么不用 Homebrew bottle：bottle 里的 dylib 指向 `/opt/homebrew/opt/<依赖>/…`
+# 的绝对路径，要用户机器上装齐几十个 formula 才能跑；这里的框架一律用 `@rpath/`，
+# 随包分发即可。
+#
+# ⚠ 换版本 = 换一份第三方二进制，必须人工复核并更新下面全部 `asset` 行：
+#   取新 release 的 `checksums.txt`，与 Releases API 的 digest、本地下载三方核对后
+#   整体替换；不能只改 tag 不改哈希。
+
+# 源码可追溯：
+#   builder = labyrinth-apps/libmpv-builds（按 tag 取，字节由下面 15 行 sha256 锁死）；
+#             `mpv_source_rev` 是该 release 说明里给的 darwin/ 树提交（Nix 构建输入）
+#   source  = mpv 上游源码仓库与 tag
+mpv_source_repo mpv-player/mpv
+mpv_source_tag v0.42.0
+
+mpv_version 0.42.0
+mpv_ffmpeg_version 9.1
+mpv_tag darwin-20261124-mpv0.42.0-ff9.1-g3fd3031
+mpv_repo labyrinth-apps/libmpv-builds
+mpv_source_rev 3fd303172fd55a874232dd9bf4ff992f21afad51
+mpv_min_macos 13.5
+mpv_flavour video-default
+checksums_url https://github.com/labyrinth-apps/libmpv-builds/releases/download/darwin-20261124-mpv0.42.0-ff9.1-g3fd3031/checksums.txt
+checksums_sha256 de7dd0203c3ab19d15cd16233150caa603fe5286c312200a6f532779b572838e
+asset libmpv-xcframeworks_darwin-20261124-mpv0.42.0-ff9.1-g3fd3031_macos-universal-video-default_Mpv.zip 028ddf21a47ef3fb7919fa8a87d50e8a38a3592c197d6d32974b55a0d3c054f9
+asset libmpv-xcframeworks_darwin-20261124-mpv0.42.0-ff9.1-g3fd3031_macos-universal-video-default_Ass.zip f307ffc62cbf412ff43a142846269486df68b9a8fce8337c94fb06efb2806bd2
+asset libmpv-xcframeworks_darwin-20261124-mpv0.42.0-ff9.1-g3fd3031_macos-universal-video-default_Avcodec.zip f56cb3f3e36759b7583fc350674945f3d920e3052b264dbbf764d69b1ed883c1
+asset libmpv-xcframeworks_darwin-20261124-mpv0.42.0-ff9.1-g3fd3031_macos-universal-video-default_Avfilter.zip 0f8cc18e8149fd5e95db25f770bf9f38d4fe4b3d12a8e081f0163692cc5b98cd
+asset libmpv-xcframeworks_darwin-20261124-mpv0.42.0-ff9.1-g3fd3031_macos-universal-video-default_Avformat.zip 231681a5b484078f627f45abf7881c31b28f9c0487dc04ed9c43c60a82458f80
+asset libmpv-xcframeworks_darwin-20261124-mpv0.42.0-ff9.1-g3fd3031_macos-universal-video-default_Avutil.zip f1d2de4b7f4fbd9d92d9b15015842b754456c7c42a02e6f12459c08fc17b7158
+asset libmpv-xcframeworks_darwin-20261124-mpv0.42.0-ff9.1-g3fd3031_macos-universal-video-default_Dav1d.zip 6f28bdedd31f09aa65a994501de20f96106bc36608484cf6779cec87dbc5cea6
+asset libmpv-xcframeworks_darwin-20261124-mpv0.42.0-ff9.1-g3fd3031_macos-universal-video-default_Freetype.zip a874cb159cb9be33bbe38c2dc6e77774f31667ce4eef4c9c8aca88e73d577c68
+asset libmpv-xcframeworks_darwin-20261124-mpv0.42.0-ff9.1-g3fd3031_macos-universal-video-default_Fribidi.zip 64a89f75d456b60f870a11561c9fc159af06e11ecb14e6013f29bb7a9c616bb7
+asset libmpv-xcframeworks_darwin-20261124-mpv0.42.0-ff9.1-g3fd3031_macos-universal-video-default_Harfbuzz.zip 6542bc67035306b4de7b81d60e15350ebaa668b50d5e5982a4e176e3b8159a3f
+asset libmpv-xcframeworks_darwin-20261124-mpv0.42.0-ff9.1-g3fd3031_macos-universal-video-default_Png16.zip bc92b288685d22908073435041eb1bb306f268204a443c4dbd6a6c613133eacc
+asset libmpv-xcframeworks_darwin-20261124-mpv0.42.0-ff9.1-g3fd3031_macos-universal-video-default_Swresample.zip 025eec5401ec27be3f23fe22b3d22197657914a6281bf6ee8fe4182c2734861c
+asset libmpv-xcframeworks_darwin-20261124-mpv0.42.0-ff9.1-g3fd3031_macos-universal-video-default_Swscale.zip 117789e66c089ec67bfcd13d052bc0a0beebd7ef09aea991c533eb3dff1dc2ba
+asset libmpv-xcframeworks_darwin-20261124-mpv0.42.0-ff9.1-g3fd3031_macos-universal-video-default_Uchardet.zip 1edf37576767765d30a9818d880c1de60106cc8f58d0260ea080dc8d1505f5b6
+asset libmpv-xcframeworks_darwin-20261124-mpv0.42.0-ff9.1-g3fd3031_macos-universal-video-default_Xml2.zip 437cc3896e2bef44a98c89f6db39cf14d5e0dc79ba764938ed0678932b927b80

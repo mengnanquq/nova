@@ -1,0 +1,357 @@
+name: native-desktop
+
+# 作用：把**原生 runner 上的打包与验收**跑在推到 release/integration 的提交上，
+# 也供维护者手动 dispatch 做预检。
+#
+# 三条口径（2026-12-02）：
+#   1. 这是**无密钥验证**：本文件不接任何 `secrets:` 参数、不挂 environment、
+#      不把 key 放进 job/step env。两端 build.sh 固定用 `--key-mode env`（编译期
+#      不注入，脚本里还会 `unset NOVA_TMDB_KEY`），包里没有内建 key，marker 报
+#      `tmdb_key_set:false`。**带 key 的生产构建**由受保护 environment 的 reusable
+#      job 负责（参照 release.yml 的 `environment: TMDB key`）——那是另一份受保护
+#      的工作流，本文件不提供、也不冒充。
+#      注入方式（已核对 crates/nova-app）：build.rs 读 NOVA_TMDB_KEY 并按形状校验、
+#      `src/tmdb_key.rs` 用 `option_env!("NOVA_TMDB_KEY")` + `str::trim()`；
+#      空白 = 不内置。
+#   2. 只传**白名单**产物：命名最终包、它的 .sha256、构建报告、验收报告。
+#      不传 `dist/**`、不传任何日志（日志里有 dep-info 路径、上游 URL 等噪音，
+#      而且 release.yml 已经确认过 target/ 的 dep-info 会记 env-dep 明文）。
+#   3. 验收是红/绿的：pin 核哈希、依赖闭包、架构、版本、用法错误、签名状态、
+#      GUI 启动各自会真失败；播放证据只认 packaging/native-smoke/native-smoke.sh
+#      （另一路提供、尚未合入），脚本缺失或返回非 0 就红，不静默跳过。
+#
+# runner 标签（依据 actions/runner-images 的 README，2026-12-02 核对）：
+#   `macos-15` = arm64、`macos-15-intel` = x64、`windows-2025` = x64。
+#   ⚠ 没有 `macos-15-arm64` 这个标签，别写。
+on:
+  # 注意：这里**不写 workflow_call**，也不在任何地方引用 `inputs` 上下文——
+  # GitHub 的 `inputs` 上下文只在 workflow_dispatch / 被当 reusable 调用时存在，
+  # push 触发的 run 里引用它会直接报 "Unrecognized named-value: 'inputs'"。
+  # 所以输入统一用 `github.event.inputs.*`（push 时该属性不存在 → null → 按 false 处理）。
+  workflow_dispatch:
+    inputs:
+      playback_smoke:
+        description: >-
+          要求播放证据：对解包后的产物跑 packaging/native-smoke/native-smoke.sh run
+          --binary <…/nova-desktop> --report $RUNNER_TEMP/native-smoke.json（另一路
+          在修安全边界、尚未合入；脚本不存在就红）。窗口句柄/--version 不算播放
+        type: boolean
+        required: false
+        default: false
+      macos_intel:
+        description: >-
+          额外在 macOS 15 Intel（macos-15-intel）上构建 universal 并验收 x86_64 切片；
+          默认关闭，只在显式评估 Intel 时打开，未验证前不写进支持声明
+        type: boolean
+        required: false
+        default: false
+  # 推到 release/integration 时自动做无密钥的原生打包/验收预检。
+  # 只列出会真正影响打包结果的路径，纯文档改动不烧 macOS 分钟。
+  push:
+    branches:
+      - release/integration
+    paths:
+      - "packaging/**"
+      - ".github/workflows/native-desktop.yml"
+      - "crates/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+
+permissions:
+  contents: read
+
+env:
+  # 只控制并发；**不放任何 key/secret**。
+  CARGO_BUILD_JOBS: "9"
+
+jobs:
+  # ---------------------------------------------------------------- lint / 红绿
+  windows-lint:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 语法检查（bash -n）
+        run: |
+          for f in packaging/windows/build.sh packaging/windows/accept.sh \
+                   packaging/windows/tests/key_and_pins_gates.sh \
+                   packaging/windows/tests/pe_parser_red_green.sh; do
+            bash -n "$f" || { echo "::error::bash -n 没过：$f"; exit 1; }
+          done
+
+      - name: 门禁红绿（pin 核哈希 / key 方向 / PE 解析器）
+        run: |
+          set -o pipefail
+          bash packaging/windows/tests/key_and_pins_gates.sh
+          bash packaging/windows/tests/pe_parser_red_green.sh
+
+      - name: workflow YAML 可解析
+        run: |
+          if python3 -c 'import yaml' 2>/dev/null; then
+            python3 -c 'import yaml,sys; yaml.safe_load(open(sys.argv[1],encoding="utf-8")); print("yaml ok")' \
+              .github/workflows/native-desktop.yml
+          elif command -v ruby >/dev/null 2>&1; then
+            ruby -ryaml -e 'YAML.load_file(ARGV[0]); puts "yaml ok"' \
+              .github/workflows/native-desktop.yml
+          else
+            echo "::error::本机既没有 PyYAML 也没有 ruby，无法解析 workflow"
+            exit 1
+          fi
+
+  macos-lint:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 语法检查（bash -n）
+        run: |
+          for f in packaging/macos/build.sh packaging/macos/accept.sh \
+                   packaging/macos/check-closure.sh packaging/macos/playback-smoke.sh \
+                   packaging/macos/tests/key_and_pins_gates.sh \
+                   packaging/macos/tests/closure_red_green.sh \
+                   packaging/macos/tests/native_smoke_gate.sh; do
+            bash -n "$f" || { echo "::error::bash -n 没过：$f"; exit 1; }
+          done
+
+      - name: 门禁红绿（pin 核哈希 / key 方向 / 闭包解析 / 播放入口）
+        run: |
+          set -o pipefail
+          bash packaging/macos/tests/key_and_pins_gates.sh
+          bash packaging/macos/tests/closure_red_green.sh
+          bash packaging/macos/tests/native_smoke_gate.sh
+
+      - name: workflow YAML 可解析
+        run: |
+          if python3 -c 'import yaml' 2>/dev/null; then
+            python3 -c 'import yaml,sys; yaml.safe_load(open(sys.argv[1],encoding="utf-8")); print("yaml ok")' \
+              .github/workflows/native-desktop.yml
+          elif command -v ruby >/dev/null 2>&1; then
+            ruby -ryaml -e 'YAML.load_file(ARGV[0]); puts "yaml ok"' \
+              .github/workflows/native-desktop.yml
+          else
+            echo "::error::本机既没有 PyYAML 也没有 ruby，无法解析 workflow"
+            exit 1
+          fi
+
+  # ------------------------------------------------------------ Windows x64
+  windows-build:
+    needs: windows-lint
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v4
+
+      # 固定 `--key-mode env`：本 workflow 不接 secrets，编译期不注入 key。
+      # build.sh 里对非 builtin 模式还会 `unset NOVA_TMDB_KEY`，双保险。
+      - name: 打包（无密钥预检）
+        shell: bash
+        run: bash packaging/windows/build.sh --key-mode env --dist dist
+
+      # 白名单：命名最终包 + 它的 .sha256。**不传 dist/**、不传日志。
+      - name: 上传命名最终包
+        uses: actions/upload-artifact@v4
+        with:
+          name: package-windows
+          path: |
+            dist/nova-*-windows-x64.zip
+            dist/nova-*-windows-x64.zip.sha256
+          if-no-files-found: error
+
+      - name: 上传构建报告（非敏感）
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-report-windows
+          path: dist/build-report.txt
+          if-no-files-found: error
+
+  windows-accept:
+    needs: windows-build
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 取回命名最终包
+        uses: actions/download-artifact@v4
+        with:
+          name: package-windows
+          path: dist
+
+      # 验收对象是**解包后的那份字节**（外层 .sha256 + 包内 SHA256SUMS 都要对上）。
+      # 播放证据：Windows 没有命名管道、调试端点也显式关闭，驱动要等 crates/ 侧的
+      # **独立交互驱动**（尚未提供）。所以这里不传 playback_smoke；accept.sh 在被要求
+      # 播放证据时会明确红。**窗口句柄（GUI 启动）+ --version 只算启动验收，不算播放**，
+      # 也绝不拿宿主 mpv CLI 顶替。
+      - name: 验收（架构/版本/用法/闭包/许可/签名报告/GUI 启动）
+        shell: bash
+        run: |
+          set -o pipefail
+          bash packaging/windows/accept.sh --dist dist 2>&1 | tee accept-report.txt
+
+      - name: 上传验收报告（白名单）
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: accept-report-windows
+          path: accept-report.txt
+          if-no-files-found: warn
+
+  # ------------------------------------------------------- macOS Apple Silicon
+  macos-build:
+    needs: macos-lint
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 打包（无密钥预检，ad-hoc 签名）
+        shell: bash
+        run: bash packaging/macos/build.sh --key-mode env --arch arm64 --dist dist
+
+      # 白名单：命名最终包 + 它的 .sha256。**不传 dist/**、不传日志。
+      - name: 上传命名最终包
+        uses: actions/upload-artifact@v4
+        with:
+          name: package-macos-arm64
+          path: |
+            dist/nova-*-macos-*.tar.gz
+            dist/nova-*-macos-*.tar.gz.sha256
+          if-no-files-found: error
+
+      - name: 上传构建报告（非敏感）
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-report-macos-arm64
+          path: dist/build-report.txt
+          if-no-files-found: error
+
+  macos-accept:
+    needs: macos-build
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 取回命名最终包
+        uses: actions/download-artifact@v4
+        with:
+          name: package-macos-arm64
+          path: dist
+
+      # 播放验收只在显式打开 playback_smoke 时做，入口是**另一路提供的
+      # packaging/native-smoke/native-smoke.sh**（正在修安全边界、尚未合入）：
+      #   accept.sh run --binary <解包后的 .app/Contents/MacOS/nova-desktop> \
+      #               --report "$RUNNER_TEMP/native-smoke.json"
+      # 脚本不存在 → 这一项直接红（不静默跳过）；窗口句柄/--version 不算播放证据。
+      - name: 验收（架构/版本/用法/闭包/ad-hoc 签名报告/GUI 启动/许可）
+        shell: bash
+        run: |
+          set -o pipefail
+          EXTRA=""
+          if [ "${{ github.event.inputs.playback_smoke }}" = "true" ]; then
+            EXTRA="--require-playback-smoke"
+          fi
+          # shellcheck disable=SC2086
+          bash packaging/macos/accept.sh --dist dist --arch arm64 $EXTRA 2>&1 | tee accept-report.txt
+
+      # 白名单报告：验收文本 + native-smoke 的 JSON report（没开 playback_smoke 时
+      # 不存在，所以用 warn 不阻断）。不传 dist/**、不传日志。
+      - name: 上传验收报告（白名单）
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: accept-report-macos-arm64
+          path: |
+            accept-report.txt
+            ${{ runner.temp }}/native-smoke.json
+          if-no-files-found: warn
+
+  # ------------------------------------------------------------- macOS Intel
+  # 默认关闭（`macos_intel`）：Intel 切片**尚未验证**，不在支持声明里。
+  # 打开时构建 universal：x86_64 切片在这台 Intel 机器上原生执行（--version/用法），
+  # arm64 切片只是被交叉编进包里，本机跑不了——报告里如实标注，不假装验过。
+  macos-intel:
+    if: ${{ github.event.inputs.macos_intel == 'true' }}
+    needs: macos-lint
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 打包（universal，无密钥预检）
+        shell: bash
+        run: bash packaging/macos/build.sh --key-mode env --arch universal --dist dist
+
+      - name: 上传命名最终包
+        uses: actions/upload-artifact@v4
+        with:
+          name: package-macos-intel
+          path: |
+            dist/nova-*-macos-*.tar.gz
+            dist/nova-*-macos-*.tar.gz.sha256
+          if-no-files-found: error
+
+      - name: 上传构建报告（非敏感）
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-report-macos-intel
+          path: dist/build-report.txt
+          if-no-files-found: error
+
+      # Intel runner 没有稳定的 GUI 会话，这里只做**能在这台机器上验**的部分：
+      # 架构切片、--version、用法错误、闭包、签名、许可。GUI 启动在 macos-15
+      # （arm64）那条链上验；x86_64 的 GUI 启动本分支**没有**验过，报告里写明。
+      - name: 验收（不验 GUI，如实标注）
+        shell: bash
+        run: |
+          set -o pipefail
+          bash packaging/macos/accept.sh --dist dist --arch universal --no-gui 2>&1 | tee accept-report.txt
+
+      - name: 上传验收报告（白名单）
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: accept-report-macos-intel
+          path: accept-report.txt
+          if-no-files-found: warn
+
+  # ------------------------------------------------------------------ 汇总
+  # 只取**报告类** artifact（不下载几十 MB 的包），只打印文件清单、报告正文与
+  # sha256 文本；不上传任何额外文件。
+  report:
+    if: ${{ always() && !cancelled() }}
+    needs:
+      - windows-build
+      - windows-accept
+      - macos-build
+      - macos-accept
+      - macos-intel
+    runs-on: ubuntu-24.04
+    steps:
+      - name: 取回报告
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          pattern: "*report*"
+          path: incoming
+          merge-multiple: false
+
+      - name: 汇总
+        shell: bash
+        run: |
+          set -uo pipefail
+          if [ ! -d incoming ]; then
+            echo "没有取到任何报告（上游 job 全部被跳过或在上传前就失败了）"
+            exit 0
+          fi
+          echo "== 取回的文件（都是白名单报告） =="
+          find incoming -type f | sort
+          echo ""
+          echo "== 各报告正文 =="
+          find incoming -type f -name '*.txt' | sort | while IFS= read -r f; do
+            echo "----- $f -----"
+            cat "$f"
+            echo ""
+          done
+          echo "== 提醒 =="
+          echo "- 本 workflow 全程无密钥：包里没有内建 key（marker: tmdb_key_set:false）。"
+          echo "- 生产带 key 的构建走受保护 environment 的 reusable job，不在这里。"
+          echo "- 播放证据：macOS 走 packaging/native-smoke/native-smoke.sh（另一路，未合入则红）；"
+          echo "  Windows 无命名管道、待独立交互驱动，要求时必红。"
+          echo "- 窗口句柄 + --version 只是启动验收，**不算播放**；宿主 mpv CLI 也不算。"
+          echo "- Intel 切片、Windows 播放驱动：未验证/未实现，不写进支持声明。"
