@@ -16,6 +16,11 @@
 //!    `cargo:warning` 说清缺什么、该设哪个环境变量（链接失败会紧接在后面发生，这条
 //!    警告是给维护者的第一条线索）。
 //!
+//! `-L` 能传到最终消费方（`nova-app` 的二进制与各集成测试）的前提是 `-l mpv` 是**动态**
+//! 库、由 rustc 在最终链接时解析——`libmpv2-sys` 正好是这么发的；静态 libmpv 会在
+//! `libmpv2-sys` 自己那一步就解析失败，依赖方的 `-L` 帮不上（实测见
+//! `docs/playback-platforms.md` §4）。
+//!
 //! 不做的事（每一条都会让"能不能播"变成不可解释的黑盒）：
 //!
 //! - 不打印 `cargo:rustc-link-lib=mpv`（那是 `libmpv2-sys` 的职责，重复加会放大链接错误）；
@@ -27,11 +32,12 @@ use std::path::PathBuf;
 /// 环境变量名：libmpv 的库目录（含 `mpv.lib` / `libmpv.dll.a` / `libmpv.dylib`）。
 const LIB_DIR_ENV: &str = "NOVA_MPV_LIB_DIR";
 
-/// 各平台上"能链接的 libmpv 文件名"。MSVC 用 `mpv.lib`，GNU 工具链用 `libmpv.dll.a`
-/// （或直接的 `libmpv.a`），macOS 用 `libmpv.dylib`（静态分发时是 `libmpv.a`）。
+/// 各平台上"能链接的 libmpv 文件名"。MSVC 用 `mpv.lib`（部分发行包叫 `libmpv.lib`），
+/// GNU 工具链用 `libmpv.dll.a`（或直接的 `libmpv.a`），macOS 用 `libmpv.dylib`（静态分发
+/// 时是 `libmpv.a`）。这里只用来判定"目录里到底有没有东西"，不影响怎么链。
 fn candidates(target_os: &str) -> &'static [&'static str] {
     match target_os {
-        "windows" => &["mpv.lib", "libmpv.dll.a", "libmpv.a"],
+        "windows" => &["mpv.lib", "libmpv.lib", "libmpv.dll.a", "libmpv.a"],
         "macos" => &["libmpv.dylib", "libmpv.a"],
         _ => &["libmpv.so"],
     }
@@ -51,6 +57,8 @@ fn main() {
                  从官方包分发 libmpv 时需要把它设成含 mpv.lib（MSVC）或 libmpv.dll.a（GNU）的目录"
             );
         }
+        // macOS 不提示：Homebrew 的 `/opt/homebrew/lib`、`/usr/local/lib` 本来就在 clang 默认
+        // 搜索路径里，每次构建都刷一条警告只会变噪音（运行期 rpath 由 runner 负责）。
         return;
     };
 

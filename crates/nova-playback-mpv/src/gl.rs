@@ -174,7 +174,9 @@ impl GlFunctions {
     /// 跨平台排查的第一条线索：
     ///
     /// - `OpenGL ES 2.0`：没有帧缓冲对象（`glGenFramebuffers` 是 GLES 3.0 才进核心），
-    ///   Windows 上 Slint 的 femtovg 默认请求的就是这条，宿主需要显式要 core 上下文。
+    ///   Slint 的 femtovg 默认请求的就是这条。应用侧用
+    ///   `require_opengl_with_version(3, 2)` 挡掉它（注意那不等于要 core profile：
+    ///   Windows 上 glutin 对 3.2 选的是 **Compatibility**，见 `docs/playback-platforms.md` §2）。
     /// - macOS 的 `2.1`（legacy profile）：同样是 FBO 不完整 / interop 失效的源头。
     pub(crate) fn version(&self) -> String {
         let ptr = (self.get_string)(GL_VERSION);
@@ -238,7 +240,7 @@ impl GlFunctions {
             (self.delete_framebuffers)(1, &fbo);
             (self.delete_textures)(1, &texture);
             return Err(format!(
-                "FBO 不完整: 0x{status:04x}（{} 下 {width}x{height} RGBA8）—需要 GL 3.0+/GLES 3.0+ 的 core 上下文",
+                "FBO 不完整: 0x{status:04x}（{} 下 {width}x{height} RGBA8）—需要支持 FBO 的 GL 3.0+ / GLES 3.0+（core 或 compatibility 均可）",
                 self.describe()
             ));
         }

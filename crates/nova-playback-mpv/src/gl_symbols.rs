@@ -142,9 +142,10 @@ pub(crate) fn symbol_names() -> impl Iterator<Item = &'static str> {
 ///
 /// 抽成这个形状是为了能在没有 GL 上下文的单元测试里跑：宿主 loader 用假闭包替身，
 /// `cache` 用一个 `Vec` 替身。
+/// 回调返回 `true` 才算"真正收下了"（宿主侧可能要过滤哨兵值，见 `ffi::remember_proc`）。
 pub(crate) fn warm_all(
     loader: &dyn Fn(&std::ffi::CStr) -> *const std::ffi::c_void,
-    mut cache: impl FnMut(&std::ffi::CStr, *const std::ffi::c_void),
+    mut cache: impl FnMut(&std::ffi::CStr, *const std::ffi::c_void) -> bool,
 ) -> (usize, usize) {
     use std::ffi::CString;
 
@@ -161,7 +162,9 @@ pub(crate) fn warm_all(
         if ptr.is_null() {
             continue;
         }
-        cache(name.as_c_str(), ptr);
+        if !cache(name.as_c_str(), ptr) {
+            continue;
+        }
         resolved += 1;
     }
     (resolved, total)
@@ -253,6 +256,7 @@ mod tests {
             resolved
                 .borrow_mut()
                 .push(name.to_string_lossy().into_owned());
+            true
         });
         assert_eq!(total, symbol_names().count(), "总数必须等于表长");
         assert!(ok > 0 && ok < total, "假 loader 应当只解析出其中一部分");

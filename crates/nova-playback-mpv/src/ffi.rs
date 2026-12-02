@@ -30,7 +30,7 @@
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 pub(crate) use libmpv2_sys as raw;
@@ -956,10 +956,11 @@ fn opengl_init_params() -> raw::mpv_opengl_init_params {
     // 之类的 unsafe（类型本来就对得上）。
     //
     // 为什么 `dlsym(RTLD_DEFAULT, …)` 在 macOS 上够用：Apple 的 OpenGL.framework 导出全部
-    // GL 符号（含 3.2 core 的 glGenFramebuffers/glBindVertexArray…），而 glutin 在 macOS 上
-    // 就是链接 `-framework OpenGL` 并用框架/符号查找实现的（`glutin::api::cgl::display`
-    // 的 `get_proc_address` 走 CFBundle 符号查找），所以进程启动时框架已在全局作用域里。
-    // 这也是为什么 Slint 的 femtovg 后端在 macOS 上能拿到 4.1 core 上下文。
+    // GL 符号（含 3.2 core profile 用到的那些），而 glutin 在 macOS 上就是链接
+    // `-framework OpenGL` 并用框架/符号查找实现的（`glutin::api::cgl::display` 的
+    // `get_proc_address` 走 CFBundle 符号查找），所以进程启动时框架已在全局作用域里。
+    // （CGL 后端按 4.1 core → 3.2 core → legacy 挑 pixel format，见
+    // `glutin-0.32.3/src/api/cgl/config.rs:106`；具体拿到哪个未在真机验证。）
     #[cfg(target_os = "macos")]
     let (get_proc_address, get_proc_address_ctx): (Option<GetProcAddress>, *mut c_void) =
         (Some(libc::dlsym), libc::RTLD_DEFAULT);
@@ -1002,6 +1003,60 @@ fn proc_cache() -> &'static Mutex<HashMap<Vec<u8>, usize>> {
 static PROC_RESOLVER: AtomicUsize = AtomicUsize::new(0);
 /// 靠平台入口点兜底解析的次数（正常路径全部命中缓存）。
 static RESOLVER_FALLBACKS: AtomicUsize = AtomicUsize::new(0);
+/// 符号表代号：每次装载（= 每次 `RenderingSetup`）加一，见 [`begin_proc_epoch`]。
+static PROC_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// `wglGetProcAddress` 的非 NULL 失败返回值：1、2、3、-1（`usize::MAX`）。
+///
+/// MS 的 `wglGetProcAddress` 文档只说"失败返回 NULL"，但 WGL 的 ICD 转发层实际用这几个
+/// 值表示"这个名字在当前 pixel format 下没有入口点"。本文件没有 Windows 真机，这里是
+/// **不依赖驱动行为**的防守：凡不是 NULL 的返回值，先过滤哨兵、再要求落在可执行的地址
+/// 范围内，才允许进缓存 / 交给调用方。
+const WGL_FAILURE_SENTINELS: [usize; 4] = [1, 2, 3, usize::MAX];
+
+/// 零页（`0..0x1000`）在任何受支持平台上都不可执行：函数指针不可能落在这里。
+const FIRST_CALLABLE_ADDRESS: usize = 0x1000;
+
+/// 这个指针能不能当函数地址用（纯函数，单测覆盖）。
+fn is_callable_proc(ptr: *const c_void) -> bool {
+    let addr = ptr as usize;
+    if WGL_FAILURE_SENTINELS.contains(&addr) {
+        return false;
+    }
+    addr >= FIRST_CALLABLE_ADDRESS
+}
+
+/// 把"刚解析到的指针"收进缓存，返回调用方应当使用的值：不可调用时返回 NULL 且**不入缓存**。
+///
+/// 所有进入缓存的写入都必须走这里——缓存是进程级的，一旦把 1/2/3/-1 当成入口点存下来，
+/// 之后任何一次命中都会拿去调用。
+fn remember_proc(name: &CStr, ptr: *const c_void) -> *const c_void {
+    if !is_callable_proc(ptr) {
+        return ptr::null();
+    }
+    proc_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(name.to_bytes().to_vec(), ptr as usize);
+    ptr
+}
+
+/// 开始新的一代符号表：清掉进程级缓存与旧 resolver，返回新代号（从 1 开始）。
+///
+/// **为什么必须清，不能"命中就复用"**：`wglGetProcAddress` 的返回值只在**当前 pixel
+/// format** 的上下文里保证可用（glutin 每建一个窗口/上下文都会 `SetPixelFormat`，见
+/// `glutin-0.32.3/src/api/wgl/config.rs:295`、`mod.rs:119`；它自己从不缓存取符号结果，
+/// 每次都现取，见 `api/wgl/display.rs:183`），`eglGetProcAddress` 同样依赖上下文。窗口
+/// 重建 / 渲染器重建时 Slint 会再走一遍 `RenderingSetup`，此时旧缓存和旧 resolver 都属于
+/// 上一个上下文，留着只会让新上下文拿到可能不可用的地址。
+pub(crate) fn begin_proc_epoch() -> u64 {
+    proc_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    PROC_RESOLVER.store(0, Ordering::Release);
+    PROC_EPOCH.fetch_add(1, Ordering::AcqRel) + 1
+}
 
 /// 平台"取符号"入口点的候选名（按顺序取第一个能解析到的）。
 ///
@@ -1015,7 +1070,13 @@ const PROC_RESOLVER_SYMBOLS: &[&CStr] = &[c"wglGetProcAddress", c"eglGetProcAddr
 const PROC_RESOLVER_SYMBOLS: &[&CStr] = &[c"eglGetProcAddress"];
 
 /// 记录宿主 loader 能给出的平台入口点，供 mpv 之后（离开 loader 作用域）取符号。
+///
+/// 不是可调用地址的指针（NULL / 哨兵 / 零页）直接忽略：留着只会让 [`resolve`] 拿 1/2/3/-1
+/// 当入口点去调用。
 pub(crate) fn install_proc_resolver(ptr: *const c_void) {
+    if !is_callable_proc(ptr) {
+        return;
+    }
     PROC_RESOLVER.store(ptr as usize, Ordering::Release);
 }
 
@@ -1039,14 +1100,10 @@ pub(crate) fn resolve(name: &CStr) -> *const c_void {
     // （`PROC WINAPI (*)(LPCSTR)`）。`ProcResolverFn` 按平台声明的调用约定与它们一致；
     // name 是有效的 NUL 结尾字符串；返回指针属于已加载的驱动库，与上下文同寿命。
     let resolved = unsafe { call_proc_resolver(resolver, name.as_ptr()) };
-    if resolved.is_null() {
-        return ptr::null();
-    }
-    proc_cache()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(key.to_vec(), resolved as usize);
-    resolved
+    // 原生 WGL/EGL 的返回值自己挡：1/2/3/-1 是"失败"，不是入口点（见
+    // [`WGL_FAILURE_SENTINELS`]）。上游 glutin 只判 `is_null()`
+    // （`glutin-0.32.3/src/api/wgl/display.rs:183`），过滤这一层必须由我们做。
+    remember_proc(name, resolved)
 }
 
 /// 平台"取符号"入口点的调用约定。
@@ -1076,10 +1133,8 @@ unsafe fn call_proc_resolver(resolver: usize, name: *const c_char) -> *const c_v
 #[cfg(windows)]
 fn warm_core_symbols(loader: &dyn Fn(&CStr) -> *const c_void) -> (usize, usize) {
     crate::gl_symbols::warm_all(&|name: &CStr| loader(name), |name, ptr| {
-        proc_cache()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(name.to_bytes().to_vec(), ptr as usize);
+        // 只统计真正进缓存的（哨兵会被 remember_proc 挡掉）。
+        !remember_proc(name, ptr).is_null()
     })
 }
 
@@ -1109,35 +1164,36 @@ unsafe fn load_required(
     loader: &dyn Fn(&CStr) -> *const c_void,
     name: &CStr,
 ) -> Result<usize, String> {
-    let ptr = loader(name);
-    if ptr.is_null() {
-        // loader 拿不到时退回平台的取符号入口点（宿主可能只实现了一半）。
-        let fallback = resolve(name);
-        if fallback.is_null() {
-            return Err(format!(
-                "GL 入口点 {} 解析失败（宿主 loader 与平台取符号入口点都拿不到）",
-                name.to_string_lossy()
-            ));
-        }
-        return Ok(fallback as usize);
+    // 宿主 loader 给的地址同样要过滤：glutin 的 WGL loader 只判 `is_null()`，会把
+    // 1/2/3/-1 原样返回（见 `WGL_FAILURE_SENTINELS` 的说明）。不可调用就当没解析到。
+    let primary = remember_proc(name, loader(name));
+    if !primary.is_null() {
+        return Ok(primary as usize);
     }
-    let key = name.to_bytes();
-    proc_cache()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(key.to_vec(), ptr as usize);
-    Ok(ptr as usize)
+    // loader 拿不到时退回平台的取符号入口点（宿主可能只实现了一半）。
+    let fallback = resolve(name);
+    if fallback.is_null() {
+        return Err(format!(
+            "GL 入口点 {} 解析失败（宿主 loader 与平台取符号入口点都拿不到）",
+            name.to_string_lossy()
+        ));
+    }
+    Ok(fallback as usize)
 }
 
 /// 装载 [`crate::gl::GlFunctions`] 需要的全部入口点，并装好给 mpv 的兜底解析器。
 pub(crate) fn load_gl_functions(
     loader: &dyn Fn(&CStr) -> *const c_void,
 ) -> Result<crate::gl::GlFunctions, String> {
+    // 换一代：上一个 GL 上下文 / pixel format 的缓存与 resolver 一律作废（见
+    // `begin_proc_epoch` 的文档）。冷启动时这只是清一个空表。
+    let epoch = begin_proc_epoch();
+    tracing::debug!(target: "nova_playback_mpv", "GL 符号表第 {epoch} 代");
     // 先记下平台的"取符号"入口点：mpv 在 `mpv_render_context_create` 之后还会来要符号，
     // 而那时宿主的 loader 已经出作用域了。
     for name in PROC_RESOLVER_SYMBOLS {
         let ptr = loader(name);
-        if !ptr.is_null() {
+        if is_callable_proc(ptr) {
             install_proc_resolver(ptr);
             break;
         }
@@ -1280,6 +1336,129 @@ pub(crate) unsafe fn build_gl_functions(raw: RawGlTable) -> crate::gl::GlFunctio
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 符号缓存 / resolver / epoch 都是进程级全局状态，碰它们的测试必须串行（并行跑会
+    /// 互相清掉对方的缓存）。
+    static SYMBOLS_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    /// 测试用的假地址：落在"可调用"范围内，但不是真的入口点——只在纯逻辑路径里比大小。
+    const FAKE_GOOD_ADDRESS: usize = 0x7f00_dead_0000;
+
+    /// 把整数变成裸指针：WGL 的失败哨兵本来就是几个整数（1/2/3/-1）。走
+    /// `with_exposed_provenance_mut` 而不是 `n as *mut c_void`，免得 clippy 的
+    /// `manual_dangling_ptr` 把它当成笔误（这里的意图恰恰就是"不可调用的地址"）。
+    fn addr(value: usize) -> *const c_void {
+        std::ptr::with_exposed_provenance_mut::<c_void>(value).cast_const()
+    }
+
+    /// 缓存里当前的项（测试用：缓存是私有静态，这里直接读）。
+    fn cached(name: &CStr) -> Option<usize> {
+        proc_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(name.to_bytes())
+            .copied()
+    }
+
+    /// 假的原生取符号入口点：对任何名字都返回哨兵 1。签名与 `wglGetProcAddress` /
+    /// `eglGetProcAddress` 逐字一致，所以它走的就是 `resolve() → call_proc_resolver()`
+    /// 这条**既有**路径，测试里没有新增任何 unsafe 操作。
+    extern "C" fn resolver_returning_sentinel(_name: *const c_char) -> *mut c_void {
+        addr(1).cast_mut()
+    }
+
+    /// 同上的假入口点，但返回一个"像样的"地址。
+    extern "C" fn resolver_returning_address(_name: *const c_char) -> *mut c_void {
+        addr(FAKE_GOOD_ADDRESS).cast_mut()
+    }
+
+    fn install_fake_resolver(f: extern "C" fn(*const c_char) -> *mut c_void) {
+        install_proc_resolver(f as *const () as *const c_void);
+    }
+
+    /// 哨兵值不能当函数地址：0 / 1 / 2 / 3 / -1 全部不可调用，零页里的地址也不可调用。
+    ///
+    /// 这是纯函数测试：不碰 GL、不碰缓存、不碰平台 API。
+    #[test]
+    fn wgl_failure_sentinels_are_not_callable() {
+        for sentinel in [0usize, 1, 2, 3, usize::MAX] {
+            assert!(
+                !is_callable_proc(addr(sentinel)),
+                "{sentinel:#x} 不是入口点"
+            );
+        }
+        assert!(!is_callable_proc(addr(0xfff)), "零页不可执行");
+        assert!(is_callable_proc(addr(FIRST_CALLABLE_ADDRESS)));
+        assert!(is_callable_proc(addr(FAKE_GOOD_ADDRESS)));
+    }
+
+    /// 哨兵既不进缓存也不返回；真地址既返回也进缓存。
+    #[test]
+    fn remember_proc_rejects_sentinels_and_keeps_real_addresses() {
+        let _guard = SYMBOLS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        begin_proc_epoch();
+        let name = c"glNovaProbeProc";
+        for sentinel in [1usize, 2, 3, usize::MAX] {
+            assert!(
+                remember_proc(name, addr(sentinel)).is_null(),
+                "{sentinel:#x} 不能当成入口点返回"
+            );
+        }
+        assert_eq!(cached(name), None, "哨兵不能被缓存");
+        let real = addr(FAKE_GOOD_ADDRESS);
+        assert_eq!(remember_proc(name, real), real);
+        assert_eq!(cached(name), Some(FAKE_GOOD_ADDRESS));
+    }
+
+    /// 原生取符号入口点返回哨兵时，`resolve` 必须当解析失败（返回 NULL 且不缓存）；
+    /// 返回真地址时必须缓存下来且第二次直接命中缓存。
+    #[test]
+    fn resolve_filters_sentinel_from_native_entry_point() {
+        let _guard = SYMBOLS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        begin_proc_epoch();
+
+        install_fake_resolver(resolver_returning_sentinel);
+        assert!(resolve(c"glNovaSentinelOnly").is_null(), "1 不是入口点");
+        assert_eq!(cached(c"glNovaSentinelOnly"), None);
+
+        install_fake_resolver(resolver_returning_address);
+        assert_eq!(resolve(c"glNovaGoodProc") as usize, FAKE_GOOD_ADDRESS);
+        assert_eq!(cached(c"glNovaGoodProc"), Some(FAKE_GOOD_ADDRESS));
+        // 第二次不再经过 resolver（缓存命中）：换成一个只会返回哨兵的 resolver 也不影响。
+        install_fake_resolver(resolver_returning_sentinel);
+        assert_eq!(resolve(c"glNovaGoodProc") as usize, FAKE_GOOD_ADDRESS);
+
+        begin_proc_epoch(); // 收尾：不给其它测试留假 resolver / 假缓存
+    }
+
+    /// 换一代（= 冷启动 / 上下文重建后的新一次装载）必须丢掉旧 resolver 与旧缓存。
+    #[test]
+    fn begin_proc_epoch_drops_stale_cache_and_resolver() {
+        let _guard = SYMBOLS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let first = begin_proc_epoch();
+        // 模拟上一个 GL 上下文留下的状态：一个缓存项 + 一个 resolver。
+        assert_eq!(
+            remember_proc(c"glNovaEpochProbe", addr(FAKE_GOOD_ADDRESS)) as usize,
+            FAKE_GOOD_ADDRESS
+        );
+        install_fake_resolver(resolver_returning_address);
+        assert_ne!(
+            PROC_RESOLVER.load(Ordering::Acquire),
+            0,
+            "resolver 得先装上"
+        );
+
+        let second = begin_proc_epoch();
+        assert!(second > first, "代号必须递增（{first} → {second}）");
+        assert_eq!(
+            PROC_RESOLVER.load(Ordering::Acquire),
+            0,
+            "旧 resolver 必须丢弃"
+        );
+        assert_eq!(cached(c"glNovaEpochProbe"), None, "旧缓存必须清空");
+        // 清空之后 resolve 只能拿到 NULL（没有 resolver 可用），不能拿到旧地址。
+        assert!(resolve(c"glNovaEpochProbe").is_null());
+    }
 
     /// 平台取符号入口点的选择顺序：非 Windows 只能是 `eglGetProcAddress`（Linux 路径
     /// 不许变），Windows 必须 WGL 优先、EGL 只做 ANGLE 的兜底。

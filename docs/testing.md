@@ -77,6 +77,10 @@ URL、凭证、媒体路径都不行），并同时改 `docs/privacy.md` 与这�
 > 编译成空目标，**不会假装跑过**；两平台的验收清单与未验证项见
 > `docs/playback-platforms.md`。
 
+跨平台符号层的那部分不靠真机：哨兵过滤、缓存世代、平台入口点顺序都是 `--lib` 里的纯逻辑
+用例（`ffi::wgl_failure_sentinels_are_not_callable`、`ffi::begin_proc_epoch_drops_stale_
+cache_and_resolver` 等，见 `docs/playback-platforms.md` §6），Linux 上就能跑，不需要 GPU。
+
 | 用例 | 需要 |
 |---|---|
 | `live_first_frame_hwdec_tracks_seek` | Jellyfin + GPU |

@@ -29,8 +29,29 @@ mpv 的 `MPV_RENDER_PARAM_OPENGL_INIT_PARAMS` 要求调用方提供 `get_proc_ad
 | 平台 | mpv 的 `get_proc_address` | 平台入口点 | 为什么这样够用 |
 |---|---|---|---|
 | Linux | 我们自己的 C 回调（`ffi::mpv_get_proc_address`） | `eglGetProcAddress`（从宿主 loader 里取到并记住） | Mesa 的 `eglGetProcAddress` 连 GL/GLES 核心函数一起返回；现有真机路径是 GLES 3.2 |
-| Windows | 同一个回调 | `wglGetProcAddress`（从宿主 loader 里取到；宿主走 ANGLE 时退到 `eglGetProcAddress`）**+ 预热的 GL 1.x 核心表** | `wglGetProcAddress` **不返回 GL 1.0/1.1 的函数**，这批只能从 `opengl32.dll` 导出表拿，而那是宿主 loader 干的活（glutin `api/wgl/display.rs`：先 `wglGetProcAddress`，拿不到再 `GetProcAddress(opengl32)`）。必须在离开 loader 作用域前把核心表灌进缓存（`src/gl_symbols.rs`） |
-| macOS | **直接把 `libc::dlsym` 交给 mpv**（`ctx = RTLD_DEFAULT`） | `dlsym` | `dlsym` 的签名 `void *(void *, const char *)` 与 `mpv_opengl_get_proc_address` 逐字一致，不需要我们这层回调；Apple 的 `OpenGL.framework` 导出全部 GL 符号（含 3.2 core），而 glutin 在 macOS 上链接 `-framework OpenGL`，进程启动时框架已在全局作用域里 |
+| Windows | 同一个回调 | `wglGetProcAddress`（从宿主 loader 里取到；宿主走 ANGLE 时退到 `eglGetProcAddress`）**+ 预热的 GL 1.x 核心表** | `wglGetProcAddress` **不返回 GL 1.0/1.1 的函数**，这批只能从 `opengl32.dll` 导出表拿，而那是宿主 loader 干的活（glutin `api/wgl/display.rs:182`：先 `wglGetProcAddress`，拿不到再 `GetProcAddress(opengl32)`）。必须在离开 loader 作用域前把核心表灌进缓存（`src/gl_symbols.rs`） |
+| macOS | **直接把 `libc::dlsym` 交给 mpv**（`ctx = RTLD_DEFAULT`） | `dlsym` | `dlsym` 的签名 `void *(void *, const char *)` 与 `mpv_opengl_get_proc_address` 逐字一致，不需要我们这层回调；Apple 的 `OpenGL.framework` 导出全部 GL 符号（含 3.2 core profile 用到的入口点），而 glutin 在 macOS 上链接 `-framework OpenGL`，进程启动时框架已在全局作用域里 |
+
+### 1.1 缓存的两个硬条件：只收可调用地址、每代必清
+
+`wglGetProcAddress` 的返回值**不能只看是否 NULL**：
+
+1. **非 NULL 的失败哨兵**。WGL 的 ICD 转发层出现过用 `1` / `2` / `3` / `-1` 表示"这个名字在当前
+   pixel format 下没有入口点"。本机没有 Windows 真机，无法在这里复现，所以写法是**不依赖驱动
+   行为**：`ffi::is_callable_proc` 先挡掉这四个哨兵与零页（`< 0x1000`），过不了就当解析失败返回
+   NULL，且**不写缓存**（`ffi::remember_proc` 是所有写入的唯一入口）。
+   - 宿主那一侧**不能指望**：glutin 0.32.3 的 WGL loader 只判 `is_null()`
+     （`glutin-0.32.3/src/api/wgl/display.rs:183`），会把哨兵原样返回，所以
+     `ffi::load_required` 对 loader 给的值同样过滤一遍。
+2. **指针的生命周期跟着 pixel format / 上下文走**。`wglGetProcAddress` 的地址只保证对**当前
+   pixel format** 的上下文可用；glutin 每建一次窗口/上下文都会重新 `SetPixelFormat`
+   （`api/wgl/config.rs:295`、探测版本时用另一个 dummy pixel format，`api/wgl/mod.rs:119`），
+   而它自己从不缓存取符号结果（`display.rs:183` 每次现取）。`eglGetProcAddress` 同理依赖上下文。
+   因此符号缓存是**进程级但有世代**的：每次装载（= 每次 `RenderingSetup`）调
+   `ffi::begin_proc_epoch()`，先清空缓存并清掉旧 resolver，再装新的——冷启动只是清一个空表，
+   上下文重建则保证不会把上一个上下文的地址喂给新上下文。
+
+这两条都是纯安全代码，**没有新增任何 `unsafe`**：过滤是整数比较，清缓存是 `HashMap::clear`。
 
 mpv 自己的头文件就把这件事写明了（绑定注释原文）：
 
@@ -49,14 +70,36 @@ mpv 自己的头文件就把这件事写明了（绑定注释原文）：
 > 32 位 Windows 不支持：`GlFunctions` 的入口点按 `extern "C"` 声明，而 GL 在 32 位 Windows
 > 上是 `stdcall`。发布目标是 x86_64 / aarch64。
 
-## 2. 宿主（runner）必须做的事
+## 2. 宿主（runner / 应用侧）必须做的事
 
-1. **要 core 上下文**：`slint::BackendSelector::new().require_opengl_with_version(3, 2)`
-   （Windows 上还顺带缩短启动；见 `i-slint-backend-selector` 的 `require_opengl*`）。
-   - macOS：glutin 的 CGL 后端会自己挑最新 profile（4.1 core → 3.2 core → legacy），
-     默认请求 GLES 2.0 会先失败再退到默认属性，结果通常是 4.1 core；显式要 3.2 更确定。
-   - Windows：Slint 默认请求 GLES 2.0，没有 ANGLE 时退到桌面 GL；GLES 2.0 上
-     `glGenFramebuffers` 不存在，`GlFunctions::from_slint_api` 会直接报"入口点解析失败"。
+1. **避免 GLES 2.0 / 低于 3.0 的上下文**（**不是**"要 core 上下文"）。应用侧已经在做：
+   `crates/nova-app/src/ui.rs` 的 `select_graphics_backend()`，`DESKTOP_OPENGL_VERSION = (3, 2)`
+   → `BackendSelector::new().require_opengl_with_version(3, 2)`（在 `release/port-app` /
+   `release/integration` 上已接入；本分支的 `nova-app` 还没这个调用，合入后以那边的为准）。
+   它到底换来了什么，要按源码看：
+   - 传递链：`require_opengl_with_version(3, 2)` → `RequestedOpenGLVersion::OpenGL(Some((3, 2)))`
+     （`i-slint-backend-selector-1.19.1/api.rs:94`）；femtovg 的 winit 后端把它变成
+     `ContextAttributesBuilder::new().with_context_api(ContextApi::OpenGl(Some(Version { 3, 2 })))`
+     （`i-slint-backend-winit-1.19.1/renderer/femtovg/glcontext.rs:117`）——**没有**
+     `.with_profile(...)`，即 profile 保持 glutin 的"未指定"（`glutin-0.32.3/src/context.rs:194`）。
+   - **Windows 因此拿到的是 Compatibility profile，不是 core**：glutin 的 WGL 后端对
+     "未指定 profile"走 `pick_profile(None, Some(3.2))`，而只有 `>= 3.3` 才自动选 Core，
+     3.2 落到 **Compatibility**（`context.rs:672-686`）；随后把
+     `WGL_CONTEXT_PROFILE_MASK_ARB = CONTEXT_COMPATIBILITY_PROFILE_BIT_ARB` 交给
+     `wglCreateContextAttribsARB`（`glutin-0.32.3/src/api/wgl/context.rs:84-97,120-123`）。
+     所以别在文档 / 提示文案里说"Windows 上是 core 上下文"，也别指望 3.2 就自动变 core。
+   - macOS：这个请求基本不决定 profile。CGL 后端自己按 **4.1 core → 3.2 core → legacy** 的
+     顺序挑第一个能用的 pixel format（`glutin-0.32.3/src/api/cgl/config.rs:106-121`），
+     所以 macOS 上大概率是 core（哪个 profile、什么 GPU 上——未真机验证）。
+   - Linux：EGL 下用同一套 `pick_profile`，3.2 → Compatibility；现有真机路径是 GLES 3.2。
+   - **为什么 Compatibility 就可以了**：我们只需要 FBO 与 `glBlend*Separate`、`glGetString`
+     这类 GL 2.0–3.0 时代的入口点，它们在 3.2 Compatibility 里全都在；mpv 的 render API
+     最低也就是 GL 2.1。真正不能接受的是 **GLES 2.0**（没有 `glGenFramebuffers`）与低于
+     3.0 的上下文——那才是 `require_opengl_with_version(3, 2)` 要挡的东西。
+   - **它也不是硬保证**：femtovg 在首选属性创上下文失败时会拿默认属性重试
+     （`glcontext.rs:137-143`），重试出来的版本/ profile 由驱动决定。那种情况下不会"以为什么都能用"：
+     `GlFunctions::from_slint_api` 会报入口点解析失败，FBO 不完整时 `gl.rs` 会把版本串与
+     需要的上下文写进错误。
 2. **在 `RenderingSetup` 里** `MpvEngine::new` + `attach_gl`（GL 上下文 current），
    **在 `BeforeRendering` 里** `render(fbo, w, h)`，`AfterRendering` 之后再让 Slint 呈现。
 3. **同一个线程**：render context 只在持有 GL 上下文的那个线程用（`PlaybackEngine: Send`
@@ -72,7 +115,7 @@ mpv 自己的头文件就把这件事写明了（绑定注释原文）：
 | 平台 | 默认 `hwdec` | 零拷贝的前提 |
 |---|---|---|
 | Linux | `vaapi` | 必须把 DRM render node（`/dev/dri/renderD*`）通过 `MPV_RENDER_PARAM_DRM_DISPLAY_V2` 交给 mpv，否则 `Could not create a VA display.` 并静默退软解（ADR-0001 坑 1） |
-| Windows | `d3d11va` | GL 上下文与 D3D11 的 interop 只有 **WGL_NV_DX_interop2**（NVIDIA）能真零拷贝；Intel/AMD 驱动通常落到 `d3d11va-copy`（硬解 + 每帧回读），此时界面必须明说"走了回读路径"，见 §5 |
+| Windows | `d3d11va` | GL 上下文与 D3D11 的 interop 只有 **WGL_NV_DX_interop2**（NVIDIA）这条路能真零拷贝；其它驱动是否支持**未实测**，若不支持 mpv 会自己落到 `d3d11va-copy`（硬解 + 每帧回读），此时界面必须明说"走了回读路径"（见 §5）。不要把它写成"Intel/AMD 必然回读"——那是推测 |
 | macOS | `videotoolbox` | CVPixelBuffer → GL 纹理由 mpv 自己完成，不需要我们传原生资源 |
 
 - **不用 `gpu-context`**：render API 用的是调用方给的上下文，`gpu-context` 只影响 mpv 自己
@@ -93,7 +136,21 @@ mpv 自己的头文件就把这件事写明了（绑定注释原文）：
 |---|---|---|
 | Linux | `libmpv.so`（发行版/`packaging/` 负责） | 默认搜索路径即可 |
 | Windows | `mpv.lib`（MSVC）或 `libmpv.dll.a`（GNU）；运行期是 `libmpv-2.dll` | DLL 必须与 exe 同目录或落在 `PATH`（打包那一步负责） |
-| macOS | `libmpv.dylib` | 需要 rpath：本 crate 的测试用 `cargo:rustc-link-arg-tests` 指向同一目录；**产品二进制的 rpath 由 runner 加**（`@loader_path/../Frameworks` 或绝对路径），公证按 `docs/packaging.md` |
+| macOS | `libmpv.dylib` | 需要 rpath：本 crate 的测试/示例用 `cargo:rustc-link-arg-tests/-benches/-examples` 指到同一目录；**产品二进制的 rpath、签名与分发都在 runner/打包那一步**，本文不代为规定做法 |
+
+**`-L` 到底能不能到最终消费方？能，但只对动态库成立**（本机实测，两个独立实验）：
+
+- 玩具工程：`sys` 的 build.rs 发 `rustc-link-lib=dylib=probelib`（模拟 `libmpv2-sys`），`mid` 的
+  build.rs 发 `rustc-link-search=native=<dir>`（模拟本 crate），`bin` 依赖 `mid`。结果：`bin` 的
+  rustc 命令行里**带上了** `-L native=<dir>`，产物出现 `NEEDED libprobelib.so`——依赖的 build
+  script 里的搜索路径会随 rlib 元数据传到最终链接。
+- 本仓库：`NOVA_MPV_LIB_DIR=/tmp/nova-mpv-libdir cargo build -p nova-app --bin nova-desktop -v`
+  的三条 rustc 命令行里都有 `-L native=/tmp/nova-mpv-libdir`（含 `nova-desktop` 那条）；
+  `cargo test -p nova-playback-mpv --no-run -v` 的 `live`/`tracks` 目标同样带。
+- **静态 libmpv 不成立**：同一玩具工程把 `-l` 换成 `static` 后，`sys` 自己就失败
+  （`could not find native static library`）——rustc 在**发 `-l` 的那个 crate** 里就要解析静态库，
+  依赖方的 `-L` 帮不上。`libmpv2-sys 4.0.1` 固定发的是动态 `-l mpv`，所以本项目的路径成立；
+  若将来改成静态链，得用 `RUSTFLAGS=-Lnative=<dir>` 或把库装进工具链默认目录。
 
 ## 5. 硬解降级的文案
 
@@ -116,15 +173,30 @@ mpv 自己的头文件就把这件事写明了（绑定注释原文）：
 - 单测：`gl_symbols`（核心表完整性、预热只缓存非空）、`options`（三平台硬解映射）、
   `nova-playback`（`*-copy` 文案）全绿。
 
+**纯逻辑回归（Linux 上可跑，`cargo test -p nova-playback-mpv --lib`）**
+
+- `ffi::wgl_failure_sentinels_are_not_callable`：0/1/2/3/-1 与零页地址都不可调用。
+- `ffi::remember_proc_rejects_sentinels_and_keeps_real_addresses`：哨兵不入缓存，真地址入缓存。
+- `ffi::resolve_filters_sentinel_from_native_entry_point`：原生入口点返回哨兵 → `resolve` 返回
+  NULL 且不缓存；返回真地址 → 缓存、第二次命中缓存。
+- `ffi::begin_proc_epoch_drops_stale_cache_and_resolver`：换代后旧 resolver 归零、旧缓存清空，
+  `resolve` 拿不回旧地址（冷启动 / 上下文重建都不能复用旧指针）。
+- `ffi::proc_resolver_symbols_prefer_the_native_entry_point`、`gl_symbols::*`、`options::*`。
+
+**`build.rs` 各平台 cfg 的分支**也直接验过：把 build.rs 单独编成可执行文件，用
+`CARGO_CFG_TARGET_OS` 分别喂 `linux` / `windows` / `macos` 观察输出——Linux 只发 `-L`（不设
+变量时什么都不发）、Windows 不设变量时给一条提示、缺产物时给一条列出候选文件名的警告、
+macOS 额外发三条 `rustc-link-arg-*` 的 `-rpath`。
+
 **未验证（无真机，且本机无法交叉编译：没有 rustup target，`rust-src`/std 里没有
 `x86_64-pc-windows-msvc`、`aarch64-apple-darwin`）**
 
 | 项 | 阻塞原因 | 需要什么证据 |
 |---|---|---|
-| Windows 端到端播放 | 无 Windows 机器；`wglGetProcAddress` + 核心表预热只做了逻辑单测 | `hwdec-current=d3d11va`、`video-params/pixelformat=d3d11`、`render` 成本与分辨率无关 |
-| Windows 真零拷贝 | 取决于 WGL_NV_DX_interop2（NVIDIA）；Intel/AMD 预期落 `d3d11va-copy` | 驱动 + 显卡型号记录，以及是否出现"回读路径"提示 |
-| macOS 端到端播放 | 无 Mac 机器；`dlsym` 作为 mpv 回调只做了签名一致性论证 | `hwdec-current=videotoolbox`、GL 版本串为 4.1 core、无逐帧回读 |
-| macOS 公证/分发 | 属于打包范畴 | 见 `docs/packaging.md` 与 runner |
+| Windows 端到端播放 | 无 Windows 机器；`wglGetProcAddress` + 核心表预热 + 哨兵过滤只做了逻辑单测 | `hwdec-current=d3d11va`、`video-params/pixelformat=d3d11`、`render` 成本与分辨率无关 |
+| Windows 真零拷贝 | 取决于 WGL_NV_DX_interop2；其它驱动的行为**未实测**（不写成必然） | 驱动 + 显卡型号记录，以及是否出现"回读路径"提示 |
+| macOS 端到端播放 | 无 Mac 机器；`dlsym` 作为 mpv 回调只做了签名一致性论证 | `hwdec-current=videotoolbox`、GL 版本串、无逐帧回读 |
+| macOS 分发（rpath / 签名等） | 属于打包范畴 | 见 `docs/packaging.md` 与 runner |
 | Windows/macOS 集成测试 | `tests/support/headless_gl.rs` 是 Linux EGL 夹具（`dlopen("libEGL.so.1")`），因此 `tests/tracks.rs`、`tests/live.rs`、`tests/soak.rs` 整个目标用 `#![cfg(target_os = "linux")]` 关掉——**不假装它们在那两个平台上跑过** | 需要平台自己的无窗口 GL 夹具（Windows: WGL + 隐藏窗口；macOS: CGL） |
 
 平台适配本身仍有已知限制：
