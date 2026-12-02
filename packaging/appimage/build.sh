@@ -30,6 +30,16 @@
 
 set -euo pipefail
 
+# 把 key 从**导出环境**里摘出来，必须发生在第一个外部子进程（下面的 dirname）
+# 之前：curl/git/cargo fetch 等都可能继承环境。之后只保留非导出的 shell 变量；
+# `set +a` 抵消调用方可能开的 allexport，避免后续赋值又把 key 标成 exported。
+TMDB_KEY_RAW="${NOVA_TMDB_KEY-}"
+unset NOVA_TMDB_KEY
+set +a
+TMDB_KEY_TRIMMED="$TMDB_KEY_RAW"
+unset TMDB_KEY_RAW
+export -n TMDB_KEY_TRIMMED 2>/dev/null || true
+
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 ROOT=$(cd -- "$SCRIPT_DIR/../.." && pwd)
 
@@ -88,8 +98,8 @@ die() { printf 'xx  %s\n' "$*" >&2; exit 1; }
 # 只去**首尾**空白，和 Rust 的 `str::trim()` 同口径（`build.rs` 的 `is_valid`、
 # `tmdb_key::builtin_tmdb_key` 都会 trim）。中间的空格必须留着：带内部空白的值会被
 # `build.rs` 判成形状不合法而编译失败，不能在这里被擦干净骗过「非空」检查。
-# `TMDB_KEY_TRIMMED` 后面还要用（第 1 步之后核对复用的二进制里有没有它）。
-TMDB_KEY_TRIMMED="${NOVA_TMDB_KEY:-}"
+# `TMDB_KEY_TRIMMED` 已在脚本最开头从导出环境摘出（只保留非导出变量），
+# 后面还要用（第 1 步之后核对复用的二进制里有没有它）。
 TMDB_KEY_TRIMMED="${TMDB_KEY_TRIMMED#"${TMDB_KEY_TRIMMED%%[![:space:]]*}"}"
 TMDB_KEY_TRIMMED="${TMDB_KEY_TRIMMED%"${TMDB_KEY_TRIMMED##*[![:space:]]}"}"
 if [[ -z "$TMDB_KEY_TRIMMED" ]]; then
@@ -129,17 +139,24 @@ is_host_lib() {
 if [[ "${NOVA_SKIP_BUILD:-0}" == "1" ]]; then
   log "跳过编译（NOVA_SKIP_BUILD=1）"
 else
-  log "编译 release 二进制：cargo build --release --locked -p nova-app"
-  # 显式把（已去首尾空白的）key 交给这次编译：`build.rs` 校验形状、`option_env!` 读取。
-  # 不留痕到文件；传给 cargo 的值与下面核对二进制用的值必须一模一样。
-  (cd "$ROOT" && NOVA_TMDB_KEY="$TMDB_KEY_TRIMMED" cargo build --release --locked -p nova-app)
+  # 先在没有 key 的环境里 fetch：cargo 的 git/curl 子进程不会继承 key。
+  log "拉取依赖：cargo fetch --locked（不注入 key）"
+  (cd "$ROOT" && cargo fetch --locked) ||
+    die "cargo fetch --locked 失败；请检查网络（key 从未传给这一步）"
+  log "编译 release 二进制：cargo build --release --offline --locked -p nova-app"
+  # 只给这次离线编译显式注入（已去首尾空白的）key：`build.rs` 校验形状、
+  # `option_env!` 读取。不留痕到文件；传给 cargo 的值与下面核对二进制用的值
+  # 必须一模一样。--offline 保证编译阶段不再有网络子进程。
+  (cd "$ROOT" && NOVA_TMDB_KEY="$TMDB_KEY_TRIMMED" \
+    cargo build --release --offline --locked -p nova-app)
 fi
 [[ -x "$BIN" ]] || die "找不到可执行文件 $BIN（先跑 cargo build --release -p nova-app）"
 
 # 复用的二进制里必须真的含**当前这个** key。`NOVA_SKIP_BUILD=1` 最容易踩到：target/release
 # 里躺着的还是上一次（或没设 key 时）编出来的产物，包打出来看着成功、装到用户机器上却没 key。
 # key 只经进程替换交给 `grep -f`（文件描述符），**不进 argv**，也不回显。
-if ! grep -qF -f <(printf '%s' "$TMDB_KEY_TRIMMED") "$BIN"; then
+# 用 FD 3 把 key 交给 grep，而不是用 argv/临时文件；grep 子进程的导出环境里没有 key。
+if ! grep -qF -f /dev/fd/3 "$BIN" 3< <(printf '%s' "$TMDB_KEY_TRIMMED"); then
   die "复用的二进制里没有当前的 NOVA_TMDB_KEY：先重新编译（unset NOVA_SKIP_BUILD 再跑一次，或带同样的环境变量自己跑 cargo build --release -p nova-app）。这里不会显示 key。"
 fi
 unset TMDB_KEY_TRIMMED
