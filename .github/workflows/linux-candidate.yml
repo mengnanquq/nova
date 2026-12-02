@@ -225,6 +225,5 @@ jobs:
             ${{ runner.temp }}/linux-candidate-accept/appimage-abi.tsv
             ${{ runner.temp }}/linux-candidate-accept/native-smoke.json
             ${{ runner.temp }}/linux-candidate-accept/runtime-prefix.json
-            ${{ runner.temp }}/linux-candidate-accept/accept-console.txt
             ${{ runner.temp }}/linux-candidate-accept/environment.txt
-          if-no-files-found: warn
+          if-no-files-found: ignore
