@@ -1,0 +1,54 @@
+{
+  "schema": "nova-native-smoke/clip/1",
+  "note": "签入的素材是权威；sha256 用于证明 fixture 真的把这份字节发出去了。",
+  "path": "clip.mp4",
+  "sha256": "3b23f9e570b3fb457c124fd2a4f5944d9bd7a41736ce51fdb034e97d1caf952e",
+  "bytes": 21958,
+  "width": 640,
+  "height": 360,
+  "fps": 30,
+  "duration_ms": 10000,
+  "phase_ms": 2000,
+  "palette": [
+    {
+      "name": "R",
+      "rgb": [
+        220,
+        40,
+        40
+      ]
+    },
+    {
+      "name": "G",
+      "rgb": [
+        40,
+        190,
+        70
+      ]
+    },
+    {
+      "name": "B",
+      "rgb": [
+        50,
+        70,
+        215
+      ]
+    },
+    {
+      "name": "W",
+      "rgb": [
+        235,
+        235,
+        235
+      ]
+    }
+  ],
+  "quadrants": [
+    "TL",
+    "TR",
+    "BL",
+    "BR"
+  ],
+  "phase_schedule": "phase p: TL=p, TR=p+1, BL=p+2, BR=p+3 (mod 4)",
+  "generator": "tools/make_clip.py"
+}
