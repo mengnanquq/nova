@@ -13,8 +13,7 @@
   Jellyfin、凭证或窗口输入**。
 
 ```bash
-CARGO_TARGET_DIR=/home/qqmr/nova/target/w-rm-reconnect-live \
-  cargo test -p nova-app --lib -- --ignored --nocapture --test-threads=1 \
+cargo test -p nova-app --lib -- --ignored --nocapture --test-threads=1 \
   live_disconnect_is_recovered_by_product_auto_reconnect
 ```
 

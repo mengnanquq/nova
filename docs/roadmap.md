@@ -303,6 +303,6 @@ Jellyfin `UserDataManager.UpdatePlayState` 有三道闸门，任何一条不满�
    并给 AppImage 补 `LICENSE` / TMDB logo `NOTICE`。
 3. **需确认的冲突**：硬解降级提示要不要恢复用户可见（ADR-0001 vs Netflix 1:1 移除诊断块）；
    外挂字幕入口要不要恢复（需引入文件选择依赖，或做服务端字幕轨预下载）。
-4. **待真机/环境**：物理显示器下的 1080p60 丢帧与实际输入手感、真实断流下的端到端重连、音频输出/直通/音画同步、PGS 位图渲染。合成 HDR10 解码与 SDR 输出已测，不代表 HDR 上屏。
+4. **待真机/环境**：物理显示器下的 1080p60 丢帧与实际输入手感、真实 WAN 断流恢复（私有本地 HTTP 端到端已验）、音频输出/直通/音画同步、PGS 位图渲染。合成 HDR10 解码与 SDR 输出已测，不代表 HDR 上屏。
 5. **补测试**：空 `kinds` 时默认 `IncludeItemTypes` 过滤（阶段 2 遗留债第 2 条）。
 6. **未批准不开工**：签名与 zsync、Windows/macOS、Flatpak。

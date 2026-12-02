@@ -22,8 +22,7 @@
 //! 运行（需要 libmpv、GPU/EGL、ffmpeg；不需要显示会话）：
 //!
 //! ```bash
-//! CARGO_TARGET_DIR=/home/qqmr/nova/target/w-rm-reconnect-live \
-//!   cargo test -p nova-app --lib -- --ignored --nocapture --test-threads=1 \
+//! cargo test -p nova-app --lib -- --ignored --nocapture --test-threads=1 \
 //!   live_disconnect_is_recovered_by_product_auto_reconnect
 //! ```
 
