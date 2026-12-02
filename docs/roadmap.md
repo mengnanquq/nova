@@ -279,8 +279,8 @@ Jellyfin `UserDataManager.UpdatePlayState` 有三道闸门，任何一条不满�
       方案 A 的播放风险面已单独验收：0.37 上的解码/出帧、选项与属性覆盖、解包 AppDir 起
       GUI 都有实测数字（[`docs/testing/noble-baseline-acceptance.md`](testing/noble-baseline-acceptance.md)）；
       硬件解码、零拷贝上屏、出声、HDR 仍是真机未测项，那篇文档里列了边界与一处像素异常；
-      该异常已归因为容器内 llvmpipe 的软渲染实现（同一份 0.37 在宿主 llvmpipe 与真 GPU 上
-      全部满幅），不是 0.37 回归，见
+      黑帧集中在 Noble 容器的 llvmpipe 路径；同份 0.37 在容器真 GPU 与宿主 llvmpipe 上均满幅。
+      未排除版本与驱动的交互，见
       [`docs/testing/noble-render-attribution.md`](testing/noble-render-attribution.md)。
 - [x] 崩溃日志本地落盘 + 用户可导出；不得自动上传或泄露凭证。**Rust panic** 已支援
       （白名单字段、目录 `0700` / 文件 `0600`、设置页导出、零上传）；Native `SIGSEGV` /

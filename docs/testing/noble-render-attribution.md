@@ -27,7 +27,7 @@
 每帧回读的非黑比例，并可注入 hwdec / DRM node / mpv 选项 / 洋红预填充）与一个 C 探针
 （直连 libmpv render API 打 mpv 的 v 级日志）。探针、临时库目录、临时容器在收尾时全部删除。
 
-## 1. 四格矩阵（同一二进制、同一素材、`--test-threads 1`）
+## 1. 四格矩阵（同一测试程序与素材生成参数、`--test-threads 1`）
 
 | 格 | 环境 | libmpv | 后端 | 满幅/总数 | 备注 |
 |---|---|---|---|---|---|
@@ -36,14 +36,13 @@
 | **C** | 宿主 Arch | 0.42 | llvmpipe（Mesa 26.3.1，LLVM 23.1.5，`LIBGL_ALWAYS_SOFTWARE=1`） | **6 / 6** | 探针另跑 8 次 `avg_nonblack=1.0000` |
 | **D** | 宿主 Arch（noble 的 0.37 用 `LD_LIBRARY_PATH` 加载，含 `libplacebo.so.338`+FFmpeg 6.1 库；glibc/Mesa 仍是宿主的） | 0.37 | 宿主 llvmpipe | **6 / 6** | 探针 8 次 `avg_nonblack=1.0000`；`/proc/self/maps` 确认 `libmpv.so.2.2.0`、`libplacebo.so.338` 来自临时目录 |
 
-结论已可看出方向：**同一份 0.37 二进制在宿主 llvmpipe 与两块真 GPU 上都满幅，只在容器的
-llvmpipe 上黑**——libmpv 版本不是这条失败的必要条件。
+同一份 Noble 0.37 在宿主 llvmpipe 和容器 Arc B580 上均有满幅结果，故仅凭库版本不能解释失败。宿主真 GPU 对照 I 使用的是 0.42，不是第二块 GPU。
 
 ## 2. 再加的对照组（用来钉死「哪个变量」）
 
 | 组 | 环境 | 结果 |
 |---|---|---|
-| E | noble 容器 + kisak PPA 的 **Mesa 26.3.1**（LLVM 21.1.8，与宿主同版本）llvmpipe | **3 / 8** 满幅（5 黑） → 不是「Mesa 版本低」这么简单 |
+| E | noble 容器 + kisak PPA 的 **Mesa 26.3.1**（LLVM 21.1.8；Mesa 而非 LLVM 版本与宿主相同）llvmpipe | **3 / 8** 满幅（5 黑） → 不是「Mesa 版本低」这么简单 |
 | F | E 的配置 + `LP_NUM_THREADS=1` / `=0` | **0 / 6**、**1 / 6** → 线程数不是开关 |
 | G | E 的配置 + `GALLIUM_DRIVER=softpipe`（同一容器、同一 libmpv，换纯 C 光栅器） | **6 / 6** 满幅 → 同一容器里换掉 llvmpipe 就好了 |
 | H | E 的配置 + `dither-depth=no`（mpv 选项，绕开 rgba16f→8bit 抖动 pass） | 1 / 6 满幅 → 与抖动 pass 无关 |
@@ -54,7 +53,7 @@ llvmpipe 上黑**——libmpv 版本不是这条失败的必要条件。
 
 ## 3. 是「回读/同步逻辑」还是「mpv 真的画了黑」
 
-三条证据都指向 **mpv 真的把黑画进去了**，我们的回读与 FBO 同步没问题：
+下列观测支持**离屏纹理在渲染后变黑**，而不是单纯读回了原先的纹理：
 
 1. **洋红预填充**：每帧渲染前用自建 FBO 把引擎纹理 `glClear` 成洋红（填充自检读到
    `magenta=1.0000`），渲染后回读是 `magenta=0.0000`、`nonblack=0.0000`——纹理被 mpv
@@ -73,29 +72,18 @@ llvmpipe 上黑**——libmpv 版本不是这条失败的必要条件。
    `true`（25 帧/2.4s，实测 10fps 实时），`MPV_RENDER_UPDATE_FRAME` 没有丢；`texture()`
    尺寸恒为 1920×1080。没有看到「我们把 update 回调读错」的迹象。
 5. 现象不止「全黑」：探针里也出现过 `avg_nonblack=0.9946`、`0.0036` 这类**部分**内容，
-   与验收里「时有时无、有时只有部分」一致——是 llvmpipe 漏画，不是尺寸/裁剪算错。
+   与验收里「时有时无、有时只有部分」一致。这些读数本身不足以定位到某个光栅化步骤。
 
 ## 4. 结论
 
-- **这条失败是容器里 llvmpipe（软渲染实现）导致的，不是 libmpv 0.37 相对 0.42 的回归。**
-  - 0.37 这个变量被三个独立环境排除：宿主 llvmpipe（D 6/6 + 8/8）、宿主真 GPU（I 6/6）、
-    容器真 GPU（B 8/8）用的都是同一份 noble `libmpv.so.2.2.0`。
-  - 同一容器里把 llvmpipe 换成 softpipe（G 6/6）就好，说明锅在 llvmpipe 这一次光栅化/
-    JIT 执行，而不在我们的 GL 状态复位、FBO 读取或 mpv 选项。
-  - 容器里把 Mesa 从 25.2.8 升到 26.3.1（与宿主同版本，但 Ubuntu 构建、LLVM 21.1.8）
-    **仍然复现**（E 3/8），所以「Mesa 版本号」不是唯一变量；剩下的差异落在 Ubuntu 构建的
-    llvmpipe + LLVM 20.1.2/21.1.8 与宿主 Arch 的 LLVM 23.1.5 之间（未进一步二分）。
-- 对方案 A 的含义：**不需要因为这条重新评估 0.37**；但要记住这是一条**真实上屏**的问题
-  （mpv 画黑，不只是回读用例），只出现在「没有可用 GPU / 走 llvmpipe 的环境」里，且是
-  环境侧（llvmpipe）性质，与包内 libmpv 版本无关。
-- 定位到这里就停：没有改任何产品代码，也没有为它加规避（例如强制 `GALLIUM_DRIVER=softpipe`
-  属于运行环境决定的事，不进产品）。
+- **黑帧集中出现在 Noble 容器的 llvmpipe 路径；没有证据表明是 0.37 在所有后端上的回归。** 同一份 0.37 在该容器使用 Arc B580 时 8/8 满幅，在宿主 llvmpipe 上 6/6 满幅；容器内换 softpipe 也 6/6 满幅。仅改变 Mesa 版本号没有消除问题（E）。
+- 保留方案 A，不改播放器。这里测的是离屏纹理，不是显示器上的画面；Noble 无 GPU 环境仍有黑帧风险。缺少同一 Noble llvmpipe 上的 0.42 对照，不能排除 0.37 与该驱动组合特有的问题。
 
 ## 5. 未测边界
 
 - **没能在容器里跑 mpv 0.42**（noble 仓库只有 0.37；`ubuntu:26.04` 容器里 libmpv 是 0.41，
   但那里 rustup 反复超时/装不上工具链，放弃）。所以「同一 llvmpipe 下 0.42 是否也黑」
-  没有直接反证；反向证据（同一 0.37 在宿主 llvmpipe 上 14/14 满幅）已足以排除 0.37 回归。
+  未测；宿主通过的结果不能补上这一格。
 - **LLVM 版本没有二分**（容器 20.1.2 / 21.1.8，宿主 23.1.5）；也没试 `MESA_SHADER_CACHE`
   目录为空/只读等组合，因此「llvmpipe 具体哪一步漏画」本文不给定论。
 - 没在**其他** llvmpipe 机器上复测（只有本机 12 核 / Arc B580 一台）；
@@ -104,20 +92,15 @@ llvmpipe 上黑**——libmpv 版本不是这条失败的必要条件。
 
 ## 6. 复现要点
 
-```bash
-# A：容器 + 0.37 + llvmpipe（仓库只读挂载，容器内另拷一份编译）
-docker run -d --name nova-render-attrib --cpus=9 --memory=24g -v "$PWD:/src:ro" -w /work ubuntu:24.04 sleep infinity
-docker exec nova-render-attrib bash -c 'mkdir -p /work && cd /src && tar -cf - --exclude=./target --exclude=./.git . | (cd /work && tar -xf -)'
-docker exec nova-render-attrib bash -c 'apt-get update -qq && apt-get install -y --no-install-recommends \
-  pkg-config libmpv-dev libclang-dev libdbus-1-dev libfontconfig1-dev libxkbcommon-dev libwayland-dev \
-  build-essential curl ca-certificates xz-utils ffmpeg libegl1 libegl-mesa0 libgl1-mesa-dri libgles2'
-docker exec -w /work nova-render-attrib bash -lc 'export PATH=$HOME/.cargo/bin:$PATH; CARGO_BUILD_JOBS=9 cargo test -p nova-playback-mpv --test live --no-run'
-# 6 次重复，看 rc 与 [target] 分段亮度
-docker exec -w /work -e LIBGL_ALWAYS_SOFTWARE=1 nova-render-attrib bash -lc 'for i in 1 2 3 4 5 6; do \
-  target/debug/build/nova-playback-mpv/*/out/live-* run --ignored --exact \
-  live_render_fills_whole_target_with_dirty_host_state --test-threads=1 --nocapture 2>&1 | grep -E "分段亮度|test result"; done'
+容器使用 `ubuntu:24.04`、`docker run --rm`、9 核 / 24 GiB 限额，安装 Noble 的 libmpv、Mesa EGL/GLES、FFmpeg 和项目构建依赖，准备好仓库指定的 Rust 工具链。宿主与容器均使用以下用例（每轮重新生成合成片）：
 
-# B：同上加 --device /dev/dri（Mesa 25.2.8 的 iris 已能驱动 Arc B580）
-# C/D：宿主上 LIBGL_ALWAYS_SOFTWARE=1；D 再叠 LD_LIBRARY_PATH=<noble libmpv 及其依赖>
-# G：容器里加 GALLIUM_DRIVER=softpipe（对照：应满幅）
+```bash
+export CARGO_BUILD_JOBS=9
+for i in 1 2 3 4 5 6; do
+  LIBGL_ALWAYS_SOFTWARE=1 cargo test -p nova-playback-mpv --test live -- \
+    --ignored --exact live_render_fills_whole_target_with_dirty_host_state \
+    --test-threads=1 --nocapture || printf "第 %s 轮失败\n" "$i"
+done
 ```
+
+B 格额外传入 `--device /dev/dri` 并取消强制软件渲染；D 格仅对测试进程设置指向 Noble libmpv 及其依赖的 `LD_LIBRARY_PATH`。G 格指定 `GALLIUM_DRIVER=softpipe`。
