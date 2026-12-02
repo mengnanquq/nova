@@ -4,7 +4,7 @@
 """纯函数：窗口目标选择、窗口内像素统计、色块相位判定。
 
 这里**没有任何 Win32 调用**，所以可以在 Linux / macOS 上单测。真正的
-`EnumWindows` / `PrintWindow` / `SendInput` 在 `driver/win32.py`；本模块只回答
+`EnumWindows` / `PrintWindow` / `PostMessageW` 在 `driver/win32.py`；本模块只回答
 三个问题：
 
 1. 枚举出来的一堆窗口里，哪一个才是「我们刚启动的那个 PID 的主窗口」；
@@ -369,3 +369,89 @@ def pick_anchor(events: list[dict], now_s: float,
     anchor["position_ms"] = estimate_position(anchor, now_s, duration_ms)
     anchor["t_mono"] = float(now_s)
     return anchor
+
+
+# ---- 连接按钮定位（只用于向目标窗口发送定向点击） ----
+# 空态主按钮使用 `Theme.accent: #E50914`。这里不依赖截图落盘，只在内存里找
+# 红色大色块，再把中心坐标交给 `PostMessage(WM_LBUTTON*)`。坐标永远在目标
+# 窗口客户区内，不会变成全局鼠标。
+ACCENT_MIN_WIDTH = 48
+ACCENT_MIN_HEIGHT = 20
+ACCENT_MIN_RATIO = 1.4
+ACCENT_R = (180, 255)
+ACCENT_G = (0, 90)
+ACCENT_B = (0, 90)
+
+
+def _accent(r: int, g: int, b: int) -> bool:
+    return (ACCENT_R[0] <= r <= ACCENT_R[1]
+            and ACCENT_G[0] <= g <= ACCENT_G[1]
+            and ACCENT_B[0] <= b <= ACCENT_B[1]
+            and r - g >= 100 and r - b >= 100)
+
+
+def find_accent_button(image: dict, step: int = 2,
+                       min_width: int = ACCENT_MIN_WIDTH,
+                       min_height: int = ACCENT_MIN_HEIGHT,
+                       min_ratio: float = ACCENT_MIN_RATIO) -> dict | None:
+    """在目标窗口画面里找最大的红色按钮区域。
+
+    只看客户区下半部分，避开顶栏 / 横幅上的红色动作；返回 `{"box": [x,y,w,h],
+    "center": [x,y], "pixels": n}`。找不到就返回 `None`，调用方 blocked，绝不
+    退回全局鼠标或盲点。
+    """
+    width = int(image["width"])
+    height = int(image["height"])
+    step = max(1, int(step))
+    start_y = int(height * 0.40)
+    points: set[tuple[int, int]] = set()
+    for py in range(start_y, height, step):
+        for px in range(0, width, step):
+            r, g, b = rgb_at(image, px, py)
+            if _accent(r, g, b):
+                points.add((px // step, py // step))
+    if not points:
+        return None
+
+    boxes: list[tuple[int, int, int, int]] = []
+    while points:
+        seed = points.pop()
+        stack = [seed]
+        min_x = max_x = seed[0]
+        min_y = max_y = seed[1]
+        count = 1
+        while stack:
+            gx, gy = stack.pop()
+            for dx in (-1, 0, 1):
+                for dy in (-1, 0, 1):
+                    if dx == 0 and dy == 0:
+                        continue
+                    neighbour = (gx + dx, gy + dy)
+                    if neighbour in points:
+                        points.remove(neighbour)
+                        stack.append(neighbour)
+                        count += 1
+                        min_x = min(min_x, neighbour[0])
+                        max_x = max(max_x, neighbour[0])
+                        min_y = min(min_y, neighbour[1])
+                        max_y = max(max_y, neighbour[1])
+        boxes.append((min_x, min_y, max_x, max_y))
+    candidates = []
+    for min_x, min_y, max_x, max_y in boxes:
+        x0 = min_x * step
+        y0 = min_y * step
+        box_w = (max_x - min_x + 1) * step
+        box_h = (max_y - min_y + 1) * step
+        if box_w < min_width or box_h < min_height:
+            continue
+        if box_w / max(1, box_h) < min_ratio:
+            continue
+        candidates.append((box_w * box_h, x0, y0, box_w, box_h))
+    if not candidates:
+        return None
+    _, x0, y0, box_w, box_h = max(candidates)
+    return {
+        "box": [x0, y0, box_w, box_h],
+        "center": [x0 + box_w // 2, y0 + box_h // 2],
+        "pixels": box_w * box_h,
+    }

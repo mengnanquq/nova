@@ -112,6 +112,22 @@ class EvidenceRedTest(unittest.TestCase):
         run["platform"]["opengl_dll"] = False
         self.assert_failed(self.evaluate(run=run), "platform_evidence")
 
+    def test_global_input_method_fails(self) -> None:
+        run = support.good_run()
+        run["platform"]["input_method"] = "sendinput"
+        self.assert_failed(self.evaluate(run=run), "platform_evidence")
+
+    def test_incomplete_leak_scan_fails(self) -> None:
+        run = support.good_run()
+        run["leaks"]["complete"] = False
+        run["leaks"]["unreadable"] = ["app.log"]
+        self.assert_failed(self.evaluate(run=run), "no_secret_leak")
+
+    def test_zero_scanned_files_fails(self) -> None:
+        run = support.good_run()
+        run["leaks"]["scanned_files"] = 0
+        self.assert_failed(self.evaluate(run=run), "no_secret_leak")
+
     def test_missing_catalog_request_fails(self) -> None:
         fixture = support.good_fixture()
         fixture["catalog"]["views"] = 0

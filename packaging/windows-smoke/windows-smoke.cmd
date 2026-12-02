@@ -5,7 +5,7 @@ rem
 rem Nova Windows 桌面验收入口（cmd 包装，只转发到 Python）。
 rem
 rem   packaging\windows-smoke\windows-smoke.cmd capability [--binary PATH]
-rem   packaging\windows-smoke\windows-smoke.cmd run --binary PATH [--keep] [--report FILE]
+rem   packaging\windows-smoke\windows-smoke.cmd run --binary PATH [--report FILE] [--work-dir DIR]
 rem   packaging\windows-smoke\windows-smoke.cmd selftest [-v]
 rem
 rem 退出码：0 通过 / 1 证据不通过 / 2 环境能力不足（blocked） / 3 装配错误。
@@ -47,7 +47,7 @@ exit /b %ERRORLEVEL%
 :usage
 echo Nova Windows 桌面验收入口
 echo   windows-smoke.cmd capability [--binary PATH]
-echo   windows-smoke.cmd run --binary PATH [--keep] [--report FILE]
+echo   windows-smoke.cmd run --binary PATH [--report FILE] [--work-dir DIR]
 echo   windows-smoke.cmd selftest [-v]
 echo 退出码：0 通过 / 1 证据不通过 / 2 blocked / 3 装配错误。
 exit /b 64

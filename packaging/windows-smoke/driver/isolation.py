@@ -9,7 +9,7 @@
 - 被测进程的 `HOME` / `USERPROFILE` / `LOCALAPPDATA` / `APPDATA` / `TEMP` /
   `NOVA_DATA_DIR` 全部落在本次临时根目录里；
 - `NOVA_CREDENTIALS=memory`，不读写真实系统密钥环；
-- 夹具密码 / 令牌只在内存；扫到落盘痕迹就整目录删除（`--keep` 也不例外），
+- 夹具密码 / 令牌只在内存；扫到落盘痕迹就整目录删除（没有保留选项），
   证据里只留相对文件名与命中标签，不留原值。
 """
 
@@ -139,49 +139,83 @@ def mask(text: str, workroot: pathlib.Path | None, secrets_: list[str]) -> str:
     return text
 
 
-def scan_tree(root: pathlib.Path, secrets_: list[tuple[str, str]],
-              limit: int = 32 * 1024 * 1024) -> dict:
-    """扫整个临时根目录；只报相对文件名与命中标签，绝不报内容 / 原值。
+SCAN_CHUNK = 1024 * 1024
+SCAN_OVERLAP = 4096
 
-    超过 `limit` 的文件跳过（计数），避免把大文件读进内存。
+
+def _needles(secrets_: list[tuple[str, str]]) -> list[tuple[str, bytes]]:
+    values = [(label, value.encode("utf-8"))
+              for label, value in secrets_ if value]
+    values += [(f"marker:{marker}", marker.encode("utf-8"))
+               for marker in LEAK_MARKERS]
+    return values
+
+
+def scan_tree(root: pathlib.Path,
+              secrets_: list[tuple[str, str]]) -> dict:
+    """流式扫整个临时根目录；只报相对文件名与命中标签。
+
+    - 不按大小跳过：1 MiB 分块 + 重叠，大文件也扫完；
+    - 读不了的条目记进 `unreadable`；扫描不完整时调用方不得判「无泄漏」；
+    - 符号链接 / FIFO / socket / 设备没有已存盘内容，跳过；
+    - 不报内容、不报绝对路径。
     """
+    import stat
+
     root = pathlib.Path(root)
+    needles = _needles(secrets_)
+    keep = max((len(needle) for _, needle in needles), default=1)
     hits: set[str] = set()
     files: list[str] = []
-    skipped = 0
+    unreadable: list[str] = []
+    traversal_errors: list[str] = []
+
+    def on_walk_error(error: OSError) -> None:
+        traversal_errors.append(type(error).__name__)
+
     if not root.exists():
-        return {"files": [], "scanned_files": 0, "skipped_files": 0,
+        return {"files": [], "scanned_files": 0, "unreadable": [],
                 "hits": [], "artifacts_removed": []}
-    for path in sorted(root.rglob("*")):
-        if path.is_symlink() or not path.is_file():
-            continue
-        try:
-            if path.stat().st_size > limit:
-                skipped += 1
+
+    for dirpath, _dirnames, filenames in os.walk(root, onerror=on_walk_error):
+        for filename in sorted(filenames):
+            path = pathlib.Path(dirpath) / filename
+            relative = path.relative_to(root).as_posix()
+            try:
+                mode = path.lstat().st_mode
+            except OSError:
+                unreadable.append(relative)
                 continue
-            data = path.read_bytes()
-        except OSError:
-            continue
-        relative = path.relative_to(root).as_posix()
-        files.append(relative)
-        text = data.decode("utf-8", "replace")
-        for label, value in secrets_:
-            if value and value in text:
-                hits.add(f"{relative}:{label}")
-        for marker in LEAK_MARKERS:
-            if marker in text:
-                hits.add(f"{relative}:marker:{marker}")
+            if stat.S_ISLNK(mode) or not stat.S_ISREG(mode):
+                continue
+            files.append(relative)
+            carry = b""
+            try:
+                with open(path, "rb") as handle:
+                    while True:
+                        chunk = handle.read(SCAN_CHUNK)
+                        if not chunk:
+                            break
+                        blob = carry + chunk
+                        for label, needle in needles:
+                            if needle in blob:
+                                hits.add(f"{relative}:{label}")
+                        carry = blob[-(keep - 1):] if keep > 1 else b""
+            except (FileNotFoundError, IsADirectoryError):
+                files.pop()
+                continue
+            except OSError:
+                unreadable.append(relative)
+    if traversal_errors:
+        unreadable.extend(f"<walk:{name}>" for name in traversal_errors)
     return {"files": files[:12], "scanned_files": len(files),
-            "skipped_files": skipped, "hits": sorted(hits),
+            "unreadable": sorted(unreadable), "hits": sorted(hits),
             "artifacts_removed": []}
 
 
-def scrub_artifacts(root: pathlib.Path, secrets_: list[tuple[str, str]]) -> dict:
-    """扫落盘产物；命中就删除整个临时根目录（`--keep` 也不例外）。
-
-    删除原因只写「目录里出现过凭据痕迹」，不写原值；报告里保留相对文件名与
-    标签，方便定位是哪一类东西写出来的。
-    """
+def scrub_artifacts(root: pathlib.Path,
+                    secrets_: list[tuple[str, str]]) -> dict:
+    """扫到痕迹就删掉整个私有临时根目录；不在命中文件上做局部删除。"""
     report = scan_tree(root, secrets_)
     if report["hits"]:
         import shutil

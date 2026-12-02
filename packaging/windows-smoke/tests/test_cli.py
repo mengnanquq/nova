@@ -51,50 +51,50 @@ class WorkrootTests(unittest.TestCase):
             with self.assertRaises(windows_smoke.SetupError):
                 windows_smoke.make_workroot(str(path))
 
-    def test_empty_work_dir_gets_a_child_run_dir(self) -> None:
+    def test_empty_work_dir_gets_a_private_child_dir(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = windows_smoke.make_workroot(temp)
             self.assertTrue(root.is_dir())
             self.assertNotEqual(root, pathlib.Path(temp))
-            self.assertTrue(root.name.startswith("run-"))
+            self.assertTrue(root.name.startswith("nova-windows-smoke-"))
 
 
 class SessionCleanupTests(unittest.TestCase):
-    def test_close_removes_workroot(self) -> None:
+    def test_close_removes_only_private_workroot(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
-            root = pathlib.Path(temp) / "run"
+            parent = pathlib.Path(temp)
+            root = parent / "run"
             root.mkdir()
-            session = windows_smoke.Session(pathlib.Path("missing.exe"), root,
-                                            keep=False)
+            (root / "app.log").write_text("x", encoding="utf-8")
+            session = windows_smoke.Session(pathlib.Path("missing.exe"), root)
             session.close()
             self.assertFalse(root.exists())
+            self.assertTrue(parent.exists())
 
-    def test_close_keeps_workroot_when_report_is_inside(self) -> None:
+    def test_work_dir_keeps_parent_and_removes_child(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
-            root = pathlib.Path(temp) / "run"
-            root.mkdir()
-            report_path = root / "evidence.json"
-            report_path.write_text("{}", encoding="utf-8")
-            session = windows_smoke.Session(pathlib.Path("missing.exe"), root,
-                                            keep=False)
-            session.close(preserve=report_path)
-            self.assertTrue(report_path.exists())
+            parent = pathlib.Path(temp)
+            root = windows_smoke.make_workroot(temp)
+            self.assertTrue(root.is_relative_to(parent))
+            session = windows_smoke.Session(pathlib.Path("missing.exe"), root)
+            session.close()
+            self.assertTrue(parent.exists())
+            self.assertFalse(root.exists())
 
+    def test_keep_is_not_an_option(self) -> None:
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            code = windows_smoke.main(["run", "--binary", "x", "--keep"])
+        self.assertEqual(code, windows_smoke.EXIT_SETUP)
+        self.assertIn("--keep", stderr.getvalue())
 
-class Win32GuardTests(unittest.TestCase):
-    def test_win32_backend_refuses_on_non_windows(self) -> None:
-        if win32.IS_WINDOWS:
-            self.skipTest("Windows 上后端可实例化")
-        with self.assertRaises(win32.Win32Error):
-            win32.Win32()
-
-    def test_bgra_content_probe(self) -> None:
-        self.assertFalse(win32._bgra_has_content(None))
-        self.assertFalse(win32._bgra_has_content(bytes(4096)))
-        colored = bytearray(4096)
-        for index in range(0, len(colored), 4):
-            colored[index:index + 4] = bytes([0, 0, 200, 0])
-        self.assertTrue(win32._bgra_has_content(bytes(colored)))
+    def test_bad_arguments_use_setup_exit_code(self) -> None:
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(windows_smoke.main([]),
+                             windows_smoke.EXIT_SETUP)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(windows_smoke.main(["--help"]),
+                             windows_smoke.EXIT_PASS)
 
 
 if __name__ == "__main__":

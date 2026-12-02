@@ -127,6 +127,7 @@ def evaluate(run: dict, fixture: dict, samples: list[dict], expect: dict) -> dic
         and platform.get("session_id_nonzero") is True
         and platform.get("interactive_desktop") is True
         and platform.get("opengl_dll") is True
+        and platform.get("input_method") == "postmessage"
         and platform.get("desktop_capture_used") is False
         and platform.get("capture_method") in WINDOW_CAPTURE_METHODS
         and platform.get("foreground_verified") is True
@@ -145,6 +146,8 @@ def evaluate(run: dict, fixture: dict, samples: list[dict], expect: dict) -> dic
         fail("没有可访问的交互式输入桌面")
     if platform.get("opengl_dll") is not True:
         fail("没有可用的桌面 OpenGL：产品窗口无法按预期渲染")
+    if platform.get("input_method") != "postmessage":
+        fail("输入不是 PostMessage 定向投递（禁止全局键盘 / 剪贴板）")
 
     window_ok = (
         window.get("pid_owned") is True
@@ -324,11 +327,17 @@ def evaluate(run: dict, fixture: dict, samples: list[dict], expect: dict) -> dic
 
     # ---- 14. 凭据泄漏 ----
     leaks = run.get("leaks") or {}
-    leak_ok = not leaks.get("hits")
+    scan_complete = (bool(leaks.get("complete"))
+                     and int(leaks.get("scanned_files") or 0) > 0)
+    leak_ok = not leaks.get("hits") and scan_complete
     check(checks, "no_secret_leak", leak_ok,
-          f"hits={len(leaks.get('hits') or [])}")
-    if not leak_ok:
+          f"scanned={leaks.get('scanned_files')} complete={scan_complete} "
+          f"unreadable={leaks.get('unreadable') or []} "
+          f"hit_count={len(leaks.get('hits') or [])}")
+    if leaks.get("hits"):
         fail("临时目录里出现了密码 / 令牌 / 认证 URL 的痕迹（目录已删除）")
+    if not scan_complete:
+        fail("泄漏扫描不完整（有不可读文件 / 没扫到任何文件）：不能判通过")
 
     passed = all(item["ok"] for item in checks) and not reasons
     return {

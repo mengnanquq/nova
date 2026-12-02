@@ -1,18 +1,20 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 Nova contributors
-"""Windows 真窗口后端：枚举 / 前台校验 / 只抓目标窗口 / 只向目标窗口发键鼠。
+"""Windows 真窗口后端：枚举 / 前台校验 / 只抓目标窗口 / **定向**键鼠消息。
 
-边界（与 README 的硬约束一一对应）：
+安全边界（与 README 的硬约束一一对应）：
 
-- **只抓目标窗口**：`PrintWindow(hwnd, ...)`，失败才回退到 `GetDC(hwnd)` +
-  `BitBlt`。代码里没有 `GetDC(NULL)` / `GetDesktopWindow()` 截图路径；目标 HWND
-  是桌面 / Shell 时直接拒绝。
-- **只向目标窗口发输入**：`SendInput` 是全局的，所以每一次按键 / 点击之前都
-  校验 `GetForegroundWindow()` 与 `GetGUIThreadInfo().hwndFocus` 都属于被测
-  PID，失败就抛 `FocusBlocked`，**不降级、不向别的窗口发送**。
-- **不注入、不读进程内存**：只用公开 Win32 API；不 `OpenProcess` 写内存，不
-  `SetWindowsHookEx`。
+- **不用全局输入队列**：没有 `SendInput` / `keybd_event` / `SetCursorPos` /
+  剪贴板。键鼠通过 `PostMessageW` 直接投递到被测 HWND（`WM_KEYDOWN` /
+  `WM_CHAR` / `WM_KEYUP` / `WM_LBUTTONDOWN` / `WM_LBUTTONUP`），消息目标在
+  内核里就是那一个 HWND，不会进入前台窗口的输入队列。
+- **只抓目标窗口**：`PrintWindow(hwnd, ...)`；失败才回退到
+  `GetDC(hwnd)+BitBlt`。代码里没有全桌面 DC 或桌面窗口截图路径。抓之前还
+  要求目标窗口在前台、且它客户区中心点下的根窗口就是目标窗口，
+  否则 blocked，避免抓到一个被别的窗口盖住的画面。
+- **每条消息都先核验目标归属**：HWND 属于被测 PID、不是桌面 / Shell、窗口仍
+  存在；点击坐标还必须命中本 PID 的同一个根窗口。
 - 所有句柄都在本模块用完即释放（DC / DIB / 桌面句柄）。
 
 本模块只在 Windows 上实例化；纯逻辑在 `window_probe.py`，Linux 上可单测。
@@ -22,7 +24,6 @@ from __future__ import annotations
 
 import ctypes
 import os
-import sys
 import time
 
 IS_WINDOWS = os.name == "nt"
@@ -43,9 +44,9 @@ class Win32Error(RuntimeError):
 
 
 class FocusBlocked(RuntimeError):
-    """无法把目标窗口置为前台并取得焦点。
+    """目标窗口不在前台 / 不能确认它是目标：此时不发送任何输入。
 
-    这是**安全边界**：此时不能发送任何键鼠事件，否则可能打进别的窗口。
+    这是安全边界，不是「换一个窗口再试」的提示。
     """
 
 
@@ -61,13 +62,7 @@ PW_RENDERFULLCONTENT = 2
 DIB_RGB_COLORS = 0
 BI_RGB = 0
 SRCCOPY = 0x00CC0020
-KEYEVENTF_KEYUP = 0x0002
-KEYEVENTF_UNICODE = 0x0004
-INPUT_KEYBOARD = 1
-INPUT_MOUSE = 0
-MOUSEEVENTF_LEFTDOWN = 0x0002
-MOUSEEVENTF_LEFTUP = 0x0004
-VK_CONTROL = 0x11
+VK_PACKET = 0xE7
 VK_TAB = 0x09
 VK_RETURN = 0x0D
 VK_ESCAPE = 0x1B
@@ -76,13 +71,31 @@ VK_DOWN = 0x28
 VK_UP = 0x26
 VK_LEFT = 0x25
 VK_RIGHT = 0x27
-SM_CXSCREEN = 0
-SM_CYSCREEN = 1
+WM_KEYDOWN = 0x0100
+WM_KEYUP = 0x0101
+WM_CHAR = 0x0102
+WM_LBUTTONDOWN = 0x0201
+WM_LBUTTONUP = 0x0202
 WM_CLOSE = 0x0010
+WM_NULL = 0x0000
+
+# 常用键的物理扫描码；winit 用 lParam 里的扫描码构造 physical key。
+KEY_SCANCODES = {
+    VK_TAB: (0x0F, False),
+    VK_RETURN: (0x1C, False),
+    VK_ESCAPE: (0x01, False),
+    VK_SPACE: (0x39, False),
+    VK_DOWN: (0x50, True),
+    VK_UP: (0x48, True),
+    VK_LEFT: (0x4B, True),
+    VK_RIGHT: (0x4D, True),
+}
 
 
 if IS_WINDOWS:
-    ULONG_PTR = wintypes.WPARAM
+    # 64 位 Windows 上 HWND / HDC / HGDIOBJ / HANDLE 都是指针宽度；wintypes 已按
+    # 平台声明（c_void_p），这里直接沿用，不手写 c_uint32 之类会在 x64 上截断。
+    LPARAM = wintypes.LPARAM
 
     class RECT(ctypes.Structure):
         _fields_ = [("left", wintypes.LONG), ("top", wintypes.LONG),
@@ -126,36 +139,6 @@ if IS_WINDOWS:
     class BITMAPINFO(ctypes.Structure):
         _fields_ = [("bmiHeader", BITMAPINFOHEADER),
                     ("bmiColors", RGBQUAD * 1)]
-
-    class KEYBDINPUT(ctypes.Structure):
-        _fields_ = [
-            ("wVk", wintypes.WORD),
-            ("wScan", wintypes.WORD),
-            ("dwFlags", wintypes.DWORD),
-            ("time", wintypes.DWORD),
-            ("dwExtraInfo", ULONG_PTR),
-        ]
-
-    class MOUSEINPUT(ctypes.Structure):
-        _fields_ = [
-            ("dx", wintypes.LONG),
-            ("dy", wintypes.LONG),
-            ("mouseData", wintypes.DWORD),
-            ("dwFlags", wintypes.DWORD),
-            ("time", wintypes.DWORD),
-            ("dwExtraInfo", ULONG_PTR),
-        ]
-
-    class HARDWAREINPUT(ctypes.Structure):
-        _fields_ = [("uMsg", wintypes.DWORD),
-                    ("wParamL", wintypes.WORD),
-                    ("wParamH", wintypes.WORD)]
-
-    class INPUT_UNION(ctypes.Union):
-        _fields_ = [("ki", KEYBDINPUT), ("mi", MOUSEINPUT), ("hi", HARDWAREINPUT)]
-
-    class INPUT(ctypes.Structure):
-        _fields_ = [("type", wintypes.DWORD), ("u", INPUT_UNION)]
 
     WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND,
                                      wintypes.LPARAM)
@@ -220,13 +203,11 @@ if IS_WINDOWS:
     user32.OpenInputDesktop.restype = wintypes.HANDLE
     user32.CloseDesktop.argtypes = [wintypes.HANDLE]
     user32.CloseDesktop.restype = wintypes.BOOL
-    user32.GetSystemMetrics.argtypes = [ctypes.c_int]
-    user32.GetSystemMetrics.restype = ctypes.c_int
-    user32.SetCursorPos.argtypes = [ctypes.c_int, ctypes.c_int]
-    user32.SetCursorPos.restype = wintypes.BOOL
-    user32.SendInput.argtypes = [wintypes.UINT, ctypes.POINTER(INPUT),
-                                 ctypes.c_int]
-    user32.SendInput.restype = wintypes.UINT
+    user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT,
+                                    wintypes.WPARAM, wintypes.LPARAM]
+    user32.PostMessageW.restype = wintypes.BOOL
+    user32.MapVirtualKeyW.argtypes = [wintypes.UINT, wintypes.UINT]
+    user32.MapVirtualKeyW.restype = wintypes.UINT
 
     gdi32.CreateCompatibleDC.argtypes = [wintypes.HDC]
     gdi32.CreateCompatibleDC.restype = wintypes.HDC
@@ -269,6 +250,53 @@ def _hwnd_value(hwnd) -> int:
     return int(hwnd or 0)
 
 
+def build_key_lparam(scancode: int, extended: bool, previous_down: bool,
+                     transition_up: bool) -> int:
+    """按 Windows `WM_KEYUP/DOWN` 的 lParam 位域构造参数。"""
+    # WM_KEY* 的 lParam：bit0-15 重复次数，bit16-23 扫描码，bit24 扩展位。
+    word = 0x0001 | ((int(scancode) & 0xFF) << 16)
+    if extended:
+        word |= 0x01000000
+    if previous_down:
+        word |= 0x40000000
+    if transition_up:
+        word |= 0x80000000
+        word |= 0x40000000
+    # LPARAM 在 32/64 位 Windows 上都是有符号的；显式转成 int32，避免
+    # ctypes 在 32 位 Python 上把 0xC0000001 当溢出。
+    return word - (1 << 32) if word & 0x80000000 else word
+
+
+def focus_allowed(state: dict, hwnd: int, pid: int) -> bool:
+    """纯函数：当前前台 / 焦点是否允许把消息投给这个窗口。"""
+    target = int(hwnd)
+    target_pid = int(pid)
+    return (int(state.get("foreground_hwnd") or 0) == target
+            and int(state.get("foreground_pid") or 0) == target_pid
+            and int(state.get("focus_pid") or 0) in (0, target_pid))
+
+
+def click_allowed(hit_pid: int, hit_root: int, hwnd: int, pid: int) -> bool:
+    """纯函数：鼠标坐标下方的根窗口是否就是目标窗口。"""
+    return int(hit_pid) == int(pid) and int(hit_root) == int(hwnd)
+
+
+def search_icon_point(client: tuple[int, int]) -> tuple[int, int]:
+    """顶栏搜索图标的估算客户区坐标（仅用于点击自己的窗口）。
+
+    `navbar.slint`：搜索控件 36px、右侧与「设置」之间 `space-5=24px`；设置文本
+    约 40px；`gutter` 在非 1920 视口为宽度的 4%。顶栏固定 72px、搜索控件垂直
+    居中，所以 y 取 36px，而不是按窗口高度百分比。即使有 1~2 个字宽偏差也仍
+    落在 36px 的搜索控件内。点击只发给目标 HWND，坐标错了也只会落在目标窗口里，
+    不会变成全局输入。
+    """
+    width, height = int(client[0]), int(client[1])
+    gutter = 60 if width >= 1920 else max(1, int(round(width * 0.04)))
+    x = max(0, width - gutter - 82)
+    y = max(0, min(height - 1, 36))
+    return x, y
+
+
 class Win32:
     """对 `user32` / `gdi32` / `kernel32` 的最小封装。"""
 
@@ -290,8 +318,8 @@ class Win32:
     def input_desktop_available(self) -> bool:
         """`OpenInputDesktop` 成功 = 当前进程能访问交互式输入桌面。
 
-        session 0 / 服务会话 / 没有桌面的 runner 会失败；这里不尝试创建桌面。
-        """
+    session 0 / 服务会话 / 没有桌面的 runner 会失败；这里不尝试创建桌面。
+    """
         _check_windows()
         handle = user32.OpenInputDesktop(0, False, 0x0001)  # DESKTOP_READOBJECTS
         if not handle:
@@ -304,9 +332,9 @@ class Win32:
     def opengl_available(self) -> bool:
         """只检查 `opengl32.dll` 与 `wglCreateContext` 是否可加载。
 
-        真正的 GL 3.2 上下文由产品自己建；这里只把「机器上根本没有 OpenGL」
-        提前判成 blocked，避免把缺库误报成「产品不播放」。
-        """
+    真正的 GL 3.2 上下文由产品自己建；这里只把「机器上根本没有 OpenGL」
+    提前判成 blocked，避免把缺库误报成「产品不播放」。
+    """
         _check_windows()
         try:
             library = ctypes.WinDLL("opengl32.dll")
@@ -374,11 +402,18 @@ class Win32:
         client = RECT()
         if not user32.GetClientRect(wintypes.HWND(hwnd), ctypes.byref(client)):
             raise WindowGone(f"GetClientRect 失败（{_last_error()}）")
-        return max(1, int(client.right - client.left)), max(1, int(client.bottom - client.top))
+        return (max(1, int(client.right - client.left)),
+                max(1, int(client.bottom - client.top)))
 
-    # ---- 前台 / 焦点 ----
+    # ---- 目标归属 / 前台 / 焦点 ----
+    def _target_pid(self, hwnd: int) -> int:
+        value = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(wintypes.HWND(hwnd),
+                                        ctypes.byref(value))
+        return int(value.value)
+
     def focus_state(self, hwnd: int, pid: int) -> dict:
-        """当前前台 / 焦点归属。用于发送输入前的硬校验。"""
+        """当前前台 / 焦点归属。用于消息投递前的核验。"""
         _check_windows()
         foreground = _hwnd_value(user32.GetForegroundWindow())
         foreground_pid = 0
@@ -396,10 +431,7 @@ class Win32:
             if user32.GetGUIThreadInfo(foreground_thread, ctypes.byref(info)):
                 focus = _hwnd_value(info.hwndFocus)
                 if focus:
-                    value = wintypes.DWORD()
-                    user32.GetWindowThreadProcessId(wintypes.HWND(focus),
-                                                    ctypes.byref(value))
-                    focus_pid = int(value.value)
+                    focus_pid = self._target_pid(focus)
         target = int(hwnd)
         target_pid = int(pid)
         return {
@@ -409,8 +441,8 @@ class Win32:
             "focus_pid": focus_pid,
             "foreground_owned": foreground == target and foreground_pid == target_pid,
             # 有些单 HWND 的 GUI 应用（winit / Slint 就是这种）没有子控件焦点：
-            # `hwndFocus == 0`，键盘事件仍然发给前台顶层窗口。此时只有顶层
-            # 确实是目标窗口才接受；否则一律拒绝。
+            # `hwndFocus == 0`，消息仍然发给前台顶层窗口。此时只有顶层确实是
+            # 目标窗口才接受；否则一律拒绝。
             "focus_owned": (focus_pid == target_pid and focus != 0)
             or (focus == 0 and foreground == target and foreground_pid == target_pid),
         }
@@ -429,8 +461,10 @@ class Win32:
             raise FocusBlocked("目标 HWND 是桌面 / Shell 窗口，拒绝向它发送输入")
         if not self.is_window(hwnd):
             raise WindowGone("目标窗口已不存在")
+        if self._target_pid(hwnd) != pid:
+            raise FocusBlocked("目标 HWND 不属于被测 PID，拒绝发送输入")
         state = self.focus_state(hwnd, pid)
-        if state["foreground_owned"] and state["focus_owned"]:
+        if focus_allowed(state, hwnd, pid):
             return state
         current_thread = int(kernel32.GetCurrentThreadId())
         for _ in range(max(1, attempts)):
@@ -454,21 +488,34 @@ class Win32:
                 user32.SetFocus(wintypes.HWND(hwnd))
             finally:
                 if attached:
-                    user32.AttachThreadInput(current_thread, foreground_thread, False)
+                    user32.AttachThreadInput(current_thread, foreground_thread,
+                                             False)
             self._sleep(0.12)
             state = self.focus_state(hwnd, pid)
-            if state["foreground_owned"] and state["focus_owned"]:
+            if focus_allowed(state, hwnd, pid):
                 return state
         state = self.focus_state(hwnd, pid)
         if not state["foreground_owned"]:
             raise FocusBlocked(
                 "无法把被测窗口置为前台：当前前台窗口不属于被测 PID。"
-                "为避免把键鼠打进别的窗口，已停止发送输入。")
+                "为避免把消息投给错误目标，已停止。")
         raise FocusBlocked(
-            "被测窗口在前台，但键盘焦点不在它上面（GetGUIThreadInfo 的 "
-            "hwndFocus 不属于被测 PID）。为避免误输入，已停止。")
+            "被测窗口在前台，但键盘焦点不属于它（GetGUIThreadInfo）。")
 
     # ---- 抓取（只抓目标窗口） ----
+    def _assert_target_at_client_center(self, hwnd: int, pid: int) -> None:
+        width, height = self.client_rect(hwnd)
+        point = POINT(width // 2, height // 2)
+        if not user32.ClientToScreen(wintypes.HWND(hwnd), ctypes.byref(point)):
+            raise WindowGone(f"ClientToScreen 失败（{_last_error()}）")
+        hit = _hwnd_value(user32.WindowFromPoint(point))
+        if not hit:
+            raise FocusBlocked("目标窗口客户区中心点下没有窗口；拒绝抓取")
+        root = _hwnd_value(user32.GetAncestor(wintypes.HWND(hit), GA_ROOT))
+        if not click_allowed(self._target_pid(hit), root, hwnd, pid):
+            raise FocusBlocked(
+                "目标窗口客户区被其他窗口覆盖；拒绝抓取，避免把别人的画面当证据")
+
     def capture_window(self, hwnd: int, pid: int) -> dict:
         """抓目标窗口的客户区。
 
@@ -477,12 +524,17 @@ class Win32:
         """
         _check_windows()
         hwnd = int(hwnd)
+        pid = int(pid)
         if self.is_desktop(hwnd):
             raise Win32Error("拒绝抓取桌面 / Shell 窗口")
-        value = wintypes.DWORD()
-        user32.GetWindowThreadProcessId(wintypes.HWND(hwnd), ctypes.byref(value))
-        if int(value.value) != int(pid):
+        if not self.is_window(hwnd):
+            raise WindowGone("目标窗口不存在")
+        if self._target_pid(hwnd) != pid:
             raise Win32Error("目标 HWND 不属于被测 PID，拒绝抓取")
+        state = self.focus_state(hwnd, pid)
+        if not focus_allowed(state, hwnd, pid):
+            raise FocusBlocked("目标窗口不在前台 / 焦点不属于它；拒绝抓取")
+        self._assert_target_at_client_center(hwnd, pid)
 
         window_rect = RECT()
         if not user32.GetWindowRect(wintypes.HWND(hwnd), ctypes.byref(window_rect)):
@@ -576,119 +628,93 @@ class Win32:
                 gdi32.DeleteObject(dib)
             gdi32.DeleteDC(memory_dc)
 
-    # ---- 输入（SendInput，逐事件校验前台） ----
-    def _send_inputs(self, inputs: list[INPUT]) -> None:
-        if not inputs:
-            return
-        array = (INPUT * len(inputs))(*inputs)
-        sent = user32.SendInput(len(inputs), array, ctypes.sizeof(INPUT))
-        if sent != len(inputs):
-            raise Win32Error(f"SendInput 只发送了 {sent}/{len(inputs)} 个事件（{_last_error()}）")
+    # ---- 定向消息（PostMessage，只到目标 HWND） ----
+    def _message_target(self, hwnd: int, pid: int) -> None:
+        if self.is_desktop(hwnd):
+            raise FocusBlocked("目标 HWND 是桌面 / Shell 窗口，拒绝投递消息")
+        if not self.is_window(hwnd):
+            raise WindowGone("目标窗口已销毁")
+        if self._target_pid(hwnd) != int(pid):
+            raise FocusBlocked("目标 HWND 不属于被测 PID，拒绝投递消息")
 
-    def _guard(self, hwnd: int, pid: int) -> dict:
-        """发送前硬校验；返回 `focus_state` 供调用方记录。"""
+    def _require_foreground(self, hwnd: int, pid: int) -> dict:
+        self._message_target(hwnd, pid)
         state = self.focus_state(hwnd, pid)
-        if not state["foreground_owned"]:
+        if not focus_allowed(state, hwnd, pid):
             raise FocusBlocked(
-                "按键前检查失败：前台窗口不属于被测 PID；拒绝向其他窗口发送输入。")
-        if not state["focus_owned"]:
-            raise FocusBlocked(
-                "按键前检查失败：键盘焦点不属于被测 PID；拒绝发送输入。")
+                "目标窗口不在前台 / 焦点不属于被测 PID；拒绝投递输入消息")
         return state
 
-    def send_vk(self, hwnd: int, pid: int, vk: int) -> None:
-        self._guard(hwnd, pid)
-        down = INPUT(type=INPUT_KEYBOARD,
-                     u=INPUT_UNION(ki=KEYBDINPUT(wVk=vk, wScan=0, dwFlags=0,
-                                                 time=0, dwExtraInfo=0)))
-        up = INPUT(type=INPUT_KEYBOARD,
-                   u=INPUT_UNION(ki=KEYBDINPUT(wVk=vk, wScan=0,
-                                               dwFlags=KEYEVENTF_KEYUP,
-                                               time=0, dwExtraInfo=0)))
-        self._send_inputs([down, up])
-        self._guard(hwnd, pid)
+    def _post(self, hwnd: int, pid: int, message: int, wparam: int,
+              lparam: int) -> None:
+        self._message_target(hwnd, pid)
+        if not user32.PostMessageW(wintypes.HWND(hwnd), message,
+                                   wparam, lparam):
+            # UIPI / 目标线程拒绝消息：无法证明输入只到目标窗口，按 blocked 处理。
+            raise FocusBlocked(
+                f"PostMessageW(0x{message:04x}) 被拒绝（{_last_error()}）；"
+                "无法定向投递输入")
 
-    def send_ctrl(self, hwnd: int, pid: int, vk: int) -> None:
-        self._guard(hwnd, pid)
-        events = [
-            INPUT(type=INPUT_KEYBOARD,
-                  u=INPUT_UNION(ki=KEYBDINPUT(wVk=VK_CONTROL, wScan=0, dwFlags=0,
-                                              time=0, dwExtraInfo=0))),
-            INPUT(type=INPUT_KEYBOARD,
-                  u=INPUT_UNION(ki=KEYBDINPUT(wVk=vk, wScan=0, dwFlags=0,
-                                              time=0, dwExtraInfo=0))),
-            INPUT(type=INPUT_KEYBOARD,
-                  u=INPUT_UNION(ki=KEYBDINPUT(wVk=vk, wScan=0,
-                                              dwFlags=KEYEVENTF_KEYUP,
-                                              time=0, dwExtraInfo=0))),
-            INPUT(type=INPUT_KEYBOARD,
-                  u=INPUT_UNION(ki=KEYBDINPUT(wVk=VK_CONTROL, wScan=0,
-                                              dwFlags=KEYEVENTF_KEYUP,
-                                              time=0, dwExtraInfo=0))),
-        ]
-        self._send_inputs(events)
-        self._guard(hwnd, pid)
+    def post_key(self, hwnd: int, pid: int, vk: int,
+                 scancode: int | None = None,
+                 extended: bool | None = None) -> None:
+        """把一次 key down/up 定向投递到目标 HWND；不使用全局输入队列。"""
+        self._require_foreground(hwnd, pid)
+        if scancode is None:
+            scancode, mapped_extended = KEY_SCANCODES.get(int(vk), (int(vk), False))
+        else:
+            mapped_extended = bool(extended)
+        if extended is not None:
+            mapped_extended = bool(extended)
+        code = int(scancode)
+        down = build_key_lparam(code, mapped_extended, False, False)
+        up = build_key_lparam(code, mapped_extended, True, True)
+        self._post(hwnd, pid, WM_KEYDOWN, int(vk), down)
+        self._post(hwnd, pid, WM_KEYUP, int(vk), up)
 
-    def send_text(self, hwnd: int, pid: int, text: str) -> None:
-        """逐字符发送 Unicode `WM_CHAR`；每个字符前都校验前台 / 焦点。"""
+    def post_text(self, hwnd: int, pid: int, text: str) -> None:
+        """逐字符定向发送 `WM_KEYDOWN(VK_PACKET)` + `WM_CHAR` + `WM_KEYUP`。
+
+        不用 `SendInput`、不碰剪贴板；字符消息只进入目标 HWND 的消息队列。
+        """
         for character in text:
-            self._guard(hwnd, pid)
             code = ord(character)
             if code > 0xFFFF:
-                raise Win32Error("send_text 只接受 BMP 字符（本冒烟的地址 / 账号 / 口令都是 ASCII）")
-            down = INPUT(type=INPUT_KEYBOARD,
-                         u=INPUT_UNION(ki=KEYBDINPUT(
-                             wVk=0, wScan=code, dwFlags=KEYEVENTF_UNICODE,
-                             time=0, dwExtraInfo=0)))
-            up = INPUT(type=INPUT_KEYBOARD,
-                       u=INPUT_UNION(ki=KEYBDINPUT(
-                           wVk=0, wScan=code,
-                           dwFlags=KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
-                           time=0, dwExtraInfo=0)))
-            self._send_inputs([down, up])
-            self._guard(hwnd, pid)
+                raise Win32Error("post_text 只接受 BMP 字符")
+            self._require_foreground(hwnd, pid)
+            down = build_key_lparam(0, False, False, False)
+            up = build_key_lparam(0, False, True, True)
+            self._post(hwnd, pid, WM_KEYDOWN, VK_PACKET, down)
+            self._post(hwnd, pid, WM_CHAR, code, 1)
+            self._post(hwnd, pid, WM_KEYUP, VK_PACKET, up)
 
     def click_client(self, hwnd: int, pid: int, x: int, y: int) -> dict:
-        """点击目标窗口客户区内的一个点（先确认该点下确实是本 PID 的窗口）。"""
-        self._guard(hwnd, pid)
-        point = POINT(int(x), int(y))
+        """定向点击目标客户区内的点；坐标下的根窗口必须是同一目标。"""
+        self._require_foreground(hwnd, pid)
+        width, height = self.client_rect(hwnd)
+        x = max(0, min(int(x), width - 1))
+        y = max(0, min(int(y), height - 1))
+        point = POINT(x, y)
         if not user32.ClientToScreen(wintypes.HWND(hwnd), ctypes.byref(point)):
             raise WindowGone(f"ClientToScreen 失败（{_last_error()}）")
         hit = _hwnd_value(user32.WindowFromPoint(point))
-        if hit:
-            value = wintypes.DWORD()
-            user32.GetWindowThreadProcessId(wintypes.HWND(hit), ctypes.byref(value))
-            root = _hwnd_value(user32.GetAncestor(wintypes.HWND(hit), GA_ROOT))
-            if int(value.value) != int(pid) or root != int(hwnd):
-                raise FocusBlocked(
-                    "点击位置下方的窗口不属于被测 PID / 不是目标窗口；拒绝发送点击。")
-        else:
-            raise FocusBlocked("点击位置下方没有窗口；拒绝发送点击。")
-        user32.SetCursorPos(int(point.x), int(point.y))
-        down = INPUT(type=INPUT_MOUSE,
-                     u=INPUT_UNION(mi=MOUSEINPUT(dx=0, dy=0, mouseData=0,
-                                                 dwFlags=MOUSEEVENTF_LEFTDOWN,
-                                                 time=0, dwExtraInfo=0)))
-        up = INPUT(type=INPUT_MOUSE,
-                   u=INPUT_UNION(mi=MOUSEINPUT(dx=0, dy=0, mouseData=0,
-                                               dwFlags=MOUSEEVENTF_LEFTUP,
-                                               time=0, dwExtraInfo=0)))
-        self._send_inputs([down, up])
-        return self._guard(hwnd, pid)
+        if not hit:
+            raise FocusBlocked("点击位置下方没有窗口；拒绝投递点击")
+        root = _hwnd_value(user32.GetAncestor(wintypes.HWND(hit), GA_ROOT))
+        if not click_allowed(self._target_pid(hit), root, hwnd, pid):
+            raise FocusBlocked(
+                "点击位置下方的窗口不属于被测 PID / 不是目标窗口；拒绝投递点击")
+        lparam = (y << 16) | (x & 0xFFFF)
+        self._post(hwnd, pid, WM_LBUTTONDOWN, 0x0001, lparam)
+        self._post(hwnd, pid, WM_LBUTTONUP, 0, lparam)
+        return self._require_foreground(hwnd, pid)
 
     # ---- 收尾 ----
     def close_window(self, hwnd: int, pid: int) -> None:
-        """只向目标窗口发 `WM_CLOSE`；不杀进程（进程由 Session.terminate 收尾）。"""
+        """只向目标窗口发 `WM_CLOSE`；不杀进程（进程由 Session 收尾）。"""
         _check_windows()
-        if self.is_desktop(int(hwnd)):
-            raise Win32Error("拒绝关闭桌面 / Shell 窗口")
-        value = wintypes.DWORD()
-        user32.GetWindowThreadProcessId(wintypes.HWND(int(hwnd)), ctypes.byref(value))
-        if int(value.value) != int(pid):
-            raise Win32Error("目标 HWND 不属于被测 PID，拒绝关闭")
-        user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT,
-                                        wintypes.WPARAM, wintypes.LPARAM]
-        user32.PostMessageW(wintypes.HWND(int(hwnd)), WM_CLOSE, 0, 0)
+        self._message_target(int(hwnd), int(pid))
+        self._post(int(hwnd), int(pid), WM_CLOSE, 0, 0)
 
 
 def _crop_bgra(pixels: bytes, left: int, top: int, width: int, height: int,

@@ -98,13 +98,27 @@ class LeakScanTests(unittest.TestCase):
             self.assertFalse(result["hits"])
             self.assertTrue((root / "app.log").exists())
 
-    def test_oversized_file_is_skipped(self) -> None:
+    def test_large_file_is_scanned_across_chunks(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = pathlib.Path(temp)
-            (root / "big.bin").write_bytes(b"x" * 32)
-            result = isolation.scan_tree(root, [("fixture_token", "x")], limit=16)
-            self.assertEqual(result["skipped_files"], 1)
-            self.assertEqual(result["hits"], [])
+            payload = b"a" * (isolation.SCAN_CHUNK + 512) + b"needle"
+            (root / "big.bin").write_bytes(payload)
+            result = isolation.scan_tree(root, [("fixture_token", "needle")])
+            self.assertEqual(result["scanned_files"], 1)
+            self.assertEqual(result["unreadable"], [])
+            self.assertIn("big.bin:fixture_token", result["hits"])
+
+    def test_unreadable_file_is_incomplete(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = pathlib.Path(temp)
+            path = root / "locked.bin"
+            path.write_bytes(b"x")
+            path.chmod(0)
+            try:
+                result = isolation.scan_tree(root, [])
+                self.assertTrue(result["unreadable"])
+            finally:
+                path.chmod(0o600)
 
 
 class ReportTokenTests(unittest.TestCase):

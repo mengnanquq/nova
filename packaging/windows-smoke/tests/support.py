@@ -105,6 +105,7 @@ def good_run() -> dict:
             "interactive_desktop": True,
             "opengl_dll": True,
             "capture_method": "printwindow",
+            "input_method": "postmessage",
             "desktop_capture_used": False,
             "foreground_verified": True,
         },
@@ -127,8 +128,8 @@ def good_run() -> dict:
             "client": [800, 600],
         },
         "fixture_probe": {"rejected_unauthenticated": True},
-        "leaks": {"files": ["app.log"], "scanned_files": 2,
-                  "skipped_files": 0, "hits": [], "artifacts_removed": []},
+        "leaks": {"files": ["app.log"], "scanned_files": 2, "unreadable": [],
+                  "complete": True, "hits": [], "artifacts_removed": []},
         "elapsed_s": 20.0,
     }
 

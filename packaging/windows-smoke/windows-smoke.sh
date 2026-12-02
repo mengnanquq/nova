@@ -5,7 +5,7 @@
 # Nova Windows 桌面验收入口（只转发到 Python，不需要构建、不联网、不装依赖）。
 #
 #   packaging/windows-smoke/windows-smoke.sh capability [--binary PATH]
-#   packaging/windows-smoke/windows-smoke.sh run --binary PATH [--keep] [--report FILE]
+#   packaging/windows-smoke/windows-smoke.sh run --binary PATH [--report FILE] [--work-dir DIR]
 #   packaging/windows-smoke/windows-smoke.sh selftest [-v]
 #
 # 退出码：0 通过 / 1 证据不通过 / 2 环境能力不足（blocked） / 3 装配错误。
