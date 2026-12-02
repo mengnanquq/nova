@@ -41,6 +41,11 @@ cargo build --release -p nova-app
   （`NOVA_DATA_DIR` 仍然优先，见 `docs/architecture.md`「本地数据」）；
 - 本地字幕文件选择：macOS 用 `/usr/bin/osascript` 的 `choose file`，Windows 用系统
   PowerShell 的 `System.Windows.Forms.OpenFileDialog`；
+- 图形后端：Windows / macOS 在创建窗口前用
+  `slint::BackendSelector::new().require_opengl_with_version(3, 2).select()` 显式请求
+  桌面 OpenGL 3.2（播放层的要求见 `release/port-mpv` 的
+  `docs/playback-platforms.md` §2）；Linux 保持 Slint 默认的 GLES 路径。请求失败按
+  「界面错误」退出，不会回退到 GLES 2.0；
 - 调试通道：**Windows 暂不提供**。`std` 没有命名管道服务端，安全 API 又无法设置
   “仅当前用户”的 DACL；不开放未验证访问控制的端点，`--debug-socket` 会显式失败并只打
   一条 `warn`，窗口照常运行（见 `docs/debugging.md`）。Windows 打包 / smoke 不要依赖它；

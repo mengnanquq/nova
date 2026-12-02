@@ -523,6 +523,37 @@ impl UiChannel {
     }
 }
 
+/// Windows / macOS 启动时要求 Slint 先建桌面 OpenGL 3.2 上下文（见
+/// `release/port-mpv` 的 `docs/playback-platforms.md` §2）。
+///
+/// Linux 保持现状：Slint 默认的 GLES 路径已经过真机验证；
+/// 这里显式选桌面 GL 会改变 EGL/GLX 的上下文配置，不在本次移植范围内。
+#[cfg(any(windows, target_os = "macos", test))]
+const DESKTOP_OPENGL_VERSION: (u8, u8) = (3, 2);
+
+/// 在创建任何 Slint 窗口/组件之前选定图形后端。
+///
+/// Slint 1.19 的 `BackendSelector` 是程序化的 `SLINT_BACKEND`，必须在平台尚未
+/// 初始化时调用。Windows/macOS 显式要求桌面 GL 3.2：
+/// - Windows 默认先要 GLES 2.0，没有 ANGLE 时会退到桌面 GL；
+/// - macOS 默认先要 GLES 2.0，失败后才退到默认属性（通常是 4.1 core）。
+///
+/// 用 `select()` 而不是让 `BackendSelector` 在析构时隐式选择：失败要作为
+/// [`AppError::Platform`] 返回，不能落进 Slint 的 `unwrap`。
+#[cfg(any(windows, target_os = "macos"))]
+fn select_graphics_backend() -> Result<(), AppError> {
+    slint::BackendSelector::new()
+        .require_opengl_with_version(DESKTOP_OPENGL_VERSION.0, DESKTOP_OPENGL_VERSION.1)
+        .select()?;
+    Ok(())
+}
+
+/// Linux（以及其它非桌面 GL 目标）不改变 Slint 的后端选择。
+#[cfg(not(any(windows, target_os = "macos")))]
+fn select_graphics_backend() -> Result<(), AppError> {
+    Ok(())
+}
+
 /// 打开真实窗口并运行事件循环。
 ///
 /// 尺寸、页面、搜索、起播、自截都由调试通道驱动（`debug_socket` 非空时可用），
@@ -532,6 +563,9 @@ pub fn run_window(
     runtime: Handle,
     debug_socket: Option<std::path::PathBuf>,
 ) -> Result<(), AppError> {
+    // 必须在 `AppWindow::new()` 之前：Slint 的平台只能设置一次，窗口创建后再选就
+    // 返回 `AlreadySet`。Linux 上这是空操作。
+    select_graphics_backend()?;
     let ui = AppWindow::new()?;
     let app = Rc::new(App::new_with(ui));
     let status = local.status();
@@ -6445,6 +6479,22 @@ mod tests {
     use slint::Model as _;
 
     use crate::views;
+
+    /// 播放层要求 Windows/macOS 宿主显式请求桌面 OpenGL 3.2
+    /// （`release/port-mpv` 的 `docs/playback-platforms.md` §2）：常量是启动路径与
+    /// 文档的共同锚点，防止有人把版本改回默认的 GLES 2.0。Linux 不选后端，函数只能
+    /// 是空操作；真实上下文创建需要在 Windows/macOS 真机上验收。
+    #[test]
+    fn desktop_opengl_requirement_is_3_2_and_linux_is_a_noop() {
+        // Linux CI 也检查 Slint 升级没有移除启动路径依赖的公开 API；不调用
+        // `select()`，免得和测试后端抢全局平台。
+        let _ = slint::BackendSelector::new;
+        let _ = slint::BackendSelector::require_opengl_with_version;
+        let _ = slint::BackendSelector::select;
+        assert_eq!(super::DESKTOP_OPENGL_VERSION, (3, 2));
+        #[cfg(not(any(windows, target_os = "macos")))]
+        assert!(super::select_graphics_backend().is_ok());
+    }
 
     /// 复审 🟡：`capture` 的丢帧判定要把解码器侧（`decoder-frame-drop-count`）也算上。
     ///

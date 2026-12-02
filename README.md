@@ -97,9 +97,9 @@ packaging/appimage/build.sh        # 产物 dist/Nova-x86_64.AppImage
 - **AppImage 有明确的 glibc 下限**：发布包在 `ubuntu:24.04` 上构建，要求 glibc >= 2.39
   （Ubuntu 24.04+ / Debian 13）；更老的发行版用原生包。本机 Arch 自打的包下限更高，
   不能当成发布兼容承诺。
-- 没有 Windows / macOS 版本：应用层的数据目录、凭证存储与本地文件对话框已按平台接线；
-  调试通道 Windows 暂不提供（显式失败、不影响 GUI）。仍缺原生运行器 / libmpv 分发与
-  真机验收，见 [`docs/roadmap.md`](docs/roadmap.md)。
+- 没有 Windows / macOS 版本：应用层的数据目录、凭证存储、本地文件对话框与桌面
+  OpenGL 3.2 后端选择已按平台接线；调试通道 Windows 暂不提供（显式失败、不影响 GUI）。
+  仍缺原生运行器 / libmpv 分发与真机验收，见 [`docs/roadmap.md`](docs/roadmap.md)。
 - **播放页没有「下一集」按钮，也不会自动连播**：一集播完回到详情页，从选集面板接着点。
   投屏也没做——播放器就是本机的 mpv。
 - 剧集详情要算得出「下一集」才显示播放按钮：离线、缓存里又没有这一季的集时，只剩「更多信息」

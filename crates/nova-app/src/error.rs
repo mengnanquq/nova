@@ -30,11 +30,11 @@ pub enum AppError {
     #[error("服务端错误：{0}")]
     Provider(#[from] nova_provider::ProviderError),
 
-    /// Slint 平台错误（窗口创建、事件循环、自截）。
+    /// Slint 平台错误（窗口创建、GL 上下文、事件循环、自截）。
     ///
-    /// 只支持 Wayland 会话（见 README「已知限制」与打包脚本）：其它会话下这里会失败，
-    /// 提示里因此只提 Wayland（字符串里不出现别的会话类型，免得把人引到
-    /// 不受支持的路径上）。
+    /// Linux 只支持 Wayland 会话（见 README「已知限制」与打包脚本）：其它会话下这里会
+    /// 失败，提示里因此只提 Wayland。Windows / macOS 的窗口创建还依赖桌面 OpenGL 3.2
+    /// （`ui::run_window` 在 `AppWindow::new()` 之前显式选择），提示按平台区分。
     #[error("界面错误：{0}")]
     Platform(#[from] slint::PlatformError),
 
@@ -73,6 +73,11 @@ impl AppError {
             Self::Storage(_) => Some("本地缓存可删除后重建（服务端是唯一事实来源）"),
             Self::Image(_) => Some("图片缓存损坏时可删掉数据目录下的 images/"),
             Self::Provider(_) => Some("检查服务器是否在运行；未登录时用应用内的「重新登录」"),
+            #[cfg(any(windows, target_os = "macos"))]
+            Self::Platform(_) => {
+                Some("确认系统/显卡驱动支持桌面 OpenGL 3.2，并查看日志里的 GL 上下文错误")
+            }
+            #[cfg(not(any(windows, target_os = "macos")))]
             Self::Platform(_) => Some("确认在 Wayland 会话下运行，并检查 GPU 驱动"),
             Self::Playback(_) => Some("重跑一次看是偶发（网络/首帧慢）还是稳定失败"),
         }
@@ -83,13 +88,26 @@ impl AppError {
 mod tests {
     use super::AppError;
 
-    /// 提示只提 Wayland：README 与打包脚本都写明只支持 Wayland 会话，
+    /// 提示只提 Wayland：README 与打包脚本都写明 Linux 只支持 Wayland 会话，
     /// 提示里再让用户去查 X11 等于把人引到不受支持的路上。
+    #[cfg(not(any(windows, target_os = "macos")))]
     #[test]
     fn platform_hint_only_mentions_wayland() {
         let error = AppError::Platform(slint::PlatformError::Other("没有显示会话".to_owned()));
         let hint = error.hint().expect("平台错误要有下一步提示");
         assert!(hint.contains("Wayland"), "提示里要写明 Wayland：{hint}");
         assert!(!hint.contains("X11"), "提示不该再提不支持的方式：{hint}");
+    }
+
+    /// Windows/macOS 的窗口创建失败通常是桌面 GL 3.2 上下文建不起来
+    /// （`BackendSelector` 在 `AppWindow::new()` 之前显式请求，见 `ui`）。
+    /// 不能再让用户去查 Linux 的 Wayland 会话。
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn platform_hint_points_at_desktop_opengl() {
+        let error = AppError::Platform(slint::PlatformError::Other("没有显示".to_owned()));
+        let hint = error.hint().expect("平台错误要有下一步提示");
+        assert!(hint.contains("OpenGL 3.2"), "提示里要写明版本：{hint}");
+        assert!(!hint.contains("Wayland"), "不能提 Linux 的会话类型：{hint}");
     }
 }

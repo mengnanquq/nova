@@ -1008,6 +1008,7 @@ Windows / macOS 目标没有 CI 运行器。可自动验证的部分与验证方
 | 项 | 用例 | 说明 |
 |---|---|---|
 | 数据目录规则 | `nova-app::env::tests::data_dir_follows_xdg_rules_like_the_cli` / `…macos_uses_application_support` / `…windows_uses_local_appdata` | 平台是 `DataDirEnv` 的显式字段，三个平台都能在 Linux 上跑；Windows 不会拿 `HOME` 当候选 |
+| 图形后端版本锚点 | `nova-app::ui::tests::desktop_opengl_requirement_is_3_2_and_linux_is_a_noop` | 固定 Windows / macOS 启动要求的桌面 GL 版本（Slint 1.19 `BackendSelector::require_opengl_with_version`）；Linux 启动路径是 no-op。真实 GL 3.2 上下文与窗口创建需要 Windows / macOS 真机，**未验收** |
 | Windows 调试通道 | `nova-app::debug::tests::windows_debug_endpoint_is_explicitly_unsupported`（Windows） | `serve` 显式返回失败且不写端口/令牌文件；GUI 不受影响。Linux 上不编译该用例，`serve` 的 Unix 分支由 socket 权限用例覆盖 |
 | Unix 调试 socket 权限 | `…the_debug_socket_is_private_to_the_user` | `cfg(unix)`，Linux / macOS 都适用 |
 | Windows 本地路径规则 | `player::local_path::tests::windows_accepts_only_drive_absolute_paths` / `…windows_local_absolute_rejects_unc_and_devices`（Windows） | 纯字符串规则在 Linux 上跑；拒绝 UNC / `\\?\` / `\\.\` / ADS / DOS 设备名，盘符相对也拒 |

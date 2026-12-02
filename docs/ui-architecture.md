@@ -1767,6 +1767,21 @@ userinfo 校验，认证只走请求头。跨源 `DeliveryUrl` 是拒绝，不�
   `ProviderError::is_transient()` 同口径。mpv 内置的 ytdl_hook 已关（`ytdl=no`）：直链
   不需要 yt-dlp，否则它的 `HTTP Error 403` 会盖掉 curl 拿到的真实状态码。
 
+## 图形后端（Windows / macOS）
+
+`ui::run_window` 在 `AppWindow::new()` **之前**调用
+`slint::BackendSelector::new().require_opengl_with_version(3, 2).select()`（Slint 1.19
+的公开 API，见 `Cargo.lock` 的 `slint` / `i-slint-backend-selector`）。原因：
+
+- Slint 默认先请求 GLES 2.0；Windows 没有 ANGLE 时退到桌面 GL，macOS 失败后才退到
+  默认属性（通常是 4.1 core）。播放层需要桌面 GL 3.2 的入口点
+  （`glGenFramebuffers` 等；见 `release/port-mpv` 的 `docs/playback-platforms.md` §2）；
+- `select()` 在创建窗口前完成，失败返回 [`AppError::Platform`]；不能让 `BackendSelector`
+  在析构时隐式选择，那条路会 `unwrap`；
+- Linux 不调用它：Slint 默认的 GLES 路径已真机验证，显式改桌面 GL 不在本次范围。
+
+真实上下文创建与播放首帧仍只在 Linux 上验证过，Windows / macOS 未验收。
+
 ## HDR（现实约束，写清楚免得返工）
 
 Slint 的 `BorrowedOpenGLTextureBuilder::new_gl_2d_rgba_texture` 只接受 8bit `GL_RGBA` 纹理，
