@@ -145,12 +145,12 @@ SYMLINKS.tsv                 源码树内安全相对符号链接的 link→targ
 - `type2-runtime`（git）：真正随 AppImage 分发、在 AppImage 头部执行的 ELF，**不是**
   `appimagetool`，也不是宿主 `ldd` 看到的库。当前 pin：
   `fedfad51acc2860b2916a1eef32ba4a500ff31ef`；上游 raw API asset id `657374641`，
-  raw sha256 `617aa77314d57c8b8e4fae9c3f0b35af7b30d5529cb69e98f64f92510ed98a46`，
-  MIT。`collect.sh --runtime-file` 核对的是这个 **raw** hash；归档
+  raw sha256 `617aa77314d57c8b8e4fae9c3f0b35af7b30d5529cb69e98f64f92510ed98a46`
+  （下载字节已核对），MIT。`collect.sh --runtime-file` 核对的是这个 **raw** hash；归档
   `tools/type2-runtime/` 保存 `source/`、`licenses/`、`runtime`、`runtime.sha256`。
 
   **raw 与 shipped 必须区分**：appimagetool 在打包时写 ELF 的 `.digest_md5`
-  （16 字节，见固定源码 `appimagetool.c` 的 digest 写入逻辑）。因此最终 AppImage
+  （16 字节，见固定源码 `appimagetool.c:1473-1515` 的 digest 写入逻辑）。因此最终 AppImage
   头部前缀 hash 通常不等于 raw pin；历史包的 shipped 前缀是
   `9ef6c825b548656c47743c6543a98a2486558e72eb750ee794e234f17dffd565`，与 raw
   只差 `.digest_md5` 的 16 字节。`tools.lock` 不能把 shipped hash 当成 raw pin，
