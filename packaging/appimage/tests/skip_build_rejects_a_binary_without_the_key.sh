@@ -70,13 +70,13 @@ run_case() {
     "$BUILD_SH" 2>&1) || status=$?
   after=$(snapshot)
 
-  [[ $status -ne 0 ]] || fail "$label：应当以非 0 退出（实际 0）"
-  [[ "$out" != *"$FAKE_KEY"* ]] || fail "$label：输出里回显了 key"
-  [[ "$out" == *"$expect_hint"* ]] || fail "$label：提示里没有「$expect_hint」：$out"
-  [[ "$before" == "$after" ]] || fail "$label：.dev/ 或 dist/ 出现了新文件"
-  [[ ! -e "$ROOT/.dev/appimage/AppDir" ]] || fail "$label：留下了半成品 AppDir"
+  [[ $status -ne 0 ]] || fail "${label}：应当以非 0 退出（实际 0）"
+  [[ "$out" != *"$FAKE_KEY"* ]] || fail "${label}：输出里回显了 key"
+  [[ "$out" == *"$expect_hint"* ]] || fail "${label}：提示里没有「${expect_hint}」：$out"
+  [[ "$before" == "$after" ]] || fail "${label}：.dev/ 或 dist/ 出现了新文件"
+  [[ ! -e "$ROOT/.dev/appimage/AppDir" ]] || fail "${label}：留下了半成品 AppDir"
   if [[ $status -ne 0 && "$out" != *"$FAKE_KEY"* && "$out" == *"$expect_hint"* && "$before" == "$after" ]]; then
-    ok "$label：打包前退出、不回显 key、没动 .dev/ 与 dist/"
+    ok "${label}：打包前退出、不回显 key、没动 .dev/ 与 dist/"
   fi
 }
 

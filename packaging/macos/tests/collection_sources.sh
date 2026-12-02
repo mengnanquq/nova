@@ -91,7 +91,7 @@ else
     if (cd "$TMP" && bash "$TMP/driver.sh" >"$TMP/out" 2>&1); then
         note "组装段在非仓库根 cwd 下跑通"
     else
-        echo "红：组装段跑不通（cwd=$TMP）："
+        echo "红：组装段跑不通（cwd=${TMP}）："
         tail -n 15 "$TMP/out"
         fail=1
     fi

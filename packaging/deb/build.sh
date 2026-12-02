@@ -136,7 +136,7 @@ for _d in "${_deps[@]}"; do
 done
 case "$DEPENDS" in
   *"libmpv2 (>= $MPV_MIN)"*) ;;
-  *) nova_die "依赖里没有 libmpv2 (>= $MPV_MIN)：二进制没有链接 libmpv？（得到：$DEPENDS）" ;;
+  *) nova_die "依赖里没有 libmpv2 (>= $MPV_MIN)：二进制没有链接 libmpv？（得到：${DEPENDS}）" ;;
 esac
 
 INSTALLED_SIZE=$(du -ks "$STAGE/usr" | awk '{print $1}')

@@ -300,7 +300,7 @@ cp "$MPV_ROOT/libmpv-2.dll" "$MPV_DIR/libmpv-2.dll"
 if [ -f "$MPV_ROOT/LICENSE" ]; then
     cp "$MPV_ROOT/LICENSE" "$MPV_DIR/LICENSE"
 fi
-echo "MPV_DIR=$MPV_DIR（include/ + libmpv.dll.a + libmpv-2.dll）"
+echo "MPV_DIR=${MPV_DIR}（include/ + libmpv.dll.a + libmpv-2.dll）"
 
 echo "== 找 MSVC 工具 =="
 find_msvc_tool() {

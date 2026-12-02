@@ -179,7 +179,7 @@ nova_build_binary() {
     (cd "$NOVA_PKG_ROOT" &&
       NOVA_TMDB_KEY="$NOVA_KEY_SAVE" cargo build --release --offline --locked -p nova-app)
   fi
-  [[ -x "$bin" ]] || nova_die "找不到可执行文件 $bin（先跑 cargo build --release -p nova-app）"
+  [[ -x "$bin" ]] || nova_die "找不到可执行文件 ${bin}（先跑 cargo build --release -p nova-app）"
 
   # 无论新编还是复用，二进制里必须含**当前这个** key。
   # 核对走匿名 FD（进程替换）：key 字节只经文件描述符进 grep，不进 argv、

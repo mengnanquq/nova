@@ -78,7 +78,7 @@ while [[ $# -gt 0 ]]; do
     --check-runtime) CHECK_RUNTIME=1; shift ;;
     --report) REPORT="${2:-}"; shift 2 ;;
     -h|--help) usage 0 ;;
-    *) die "未知参数：$1（--help 看用法）" ;;
+    *) die "未知参数：${1}（--help 看用法）" ;;
   esac
 done
 
@@ -323,7 +323,7 @@ if [[ $REQUIRE_LIBMPV -eq 1 ]]; then
     MANIFEST="$ROOT/usr/share/licenses/nova/bundled-libraries.txt"
   fi
   if [[ ${#MPV_LIBS[@]} -gt 0 ]]; then
-    [[ -r "$MANIFEST" ]] || fail "缺第三方库清单 $MANIFEST（无法确认 libmpv 来源版本）"
+    [[ -r "$MANIFEST" ]] || fail "缺第三方库清单 ${MANIFEST}（无法确认 libmpv 来源版本）"
   fi
 
   BIN_UNDEF=""
@@ -343,7 +343,7 @@ if [[ $REQUIRE_LIBMPV -eq 1 ]]; then
     fi
     soname=$(sed -n 's/.*(SONAME).*\[\(.*\)\]/\1/p' <<<"$ldyn" | head -n 1)
     if [[ "$soname" != "$EXPECT_SONAME" ]]; then
-      fail "$librel: SONAME 是 '${soname:-<无>}'，要求 $EXPECT_SONAME（mpv >= 0.37 的 ABI）"
+      fail "$librel: SONAME 是 '${soname:-<无>}'，要求 ${EXPECT_SONAME}（mpv >= 0.37 的 ABI）"
     fi
 
     # 库内嵌的版本串（Ubuntu noble 的 libmpv.so.2 里是 "mpv 0.37.0"）。
@@ -400,7 +400,7 @@ if [[ $REQUIRE_LIBMPV -eq 1 ]]; then
   if [[ -f "$BIN" ]]; then
     bdyn=$(readelf --dynamic --wide -- "$BIN" 2>/dev/null || true)
     if ! grep -q "\[$EXPECT_SONAME\]" <<<"$bdyn"; then
-      fail "nova-desktop 的 NEEDED 里没有 $EXPECT_SONAME（没有链到预期 ABI 的 libmpv）"
+      fail "nova-desktop 的 NEEDED 里没有 ${EXPECT_SONAME}（没有链到预期 ABI 的 libmpv）"
     fi
   fi
 fi
@@ -410,12 +410,12 @@ fi
 # ---------------------------------------------------------------------------
 info "扫描 ELF：$SCANNED 个；上限 GLIBC<=$MAX_GLIBC GLIBCXX<=$MAX_GLIBCXX CXXABI<=$MAX_CXXABI"
 if [[ -n "$GLOBAL_GLIBC" ]]; then
-  info "包内最高 GLIBC 需求：$GLOBAL_GLIBC（$GLOBAL_GLIBC_FILE）"
+  info "包内最高 GLIBC 需求：${GLOBAL_GLIBC}（${GLOBAL_GLIBC_FILE}）"
 else
   info "包内最高 GLIBC 需求：<未读到>"
 fi
-[[ -n "$GLOBAL_GLIBCXX" ]] && info "包内最高 GLIBCXX 需求：$GLOBAL_GLIBCXX（$GLOBAL_GLIBCXX_FILE）"
-[[ -n "$GLOBAL_CXXABI" ]] && info "包内最高 CXXABI 需求：$GLOBAL_CXXABI（$GLOBAL_CXXABI_FILE）"
+[[ -n "$GLOBAL_GLIBCXX" ]] && info "包内最高 GLIBCXX 需求：${GLOBAL_GLIBCXX}（${GLOBAL_GLIBCXX_FILE}）"
+[[ -n "$GLOBAL_CXXABI" ]] && info "包内最高 CXXABI 需求：${GLOBAL_CXXABI}（${GLOBAL_CXXABI_FILE}）"
 
 if [[ -n "$REPORT_TMP" ]]; then
   {

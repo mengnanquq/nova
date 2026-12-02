@@ -50,7 +50,7 @@ out=$(cd "$ROOT" && CARGO_TARGET_DIR="$TMP/cargo-target" NOVA_SKIP_BUILD=1 \
   NOVA_APPDIR_ONLY=1 NOVA_TMDB_KEY="$FAKE_KEY" "$BUILD_SH" 2>&1) || status=$?
 
 if [[ $status -ne 0 ]]; then
-  fail "build.sh 应当按 CARGO_TARGET_DIR 找到二进制并以 0 退出（实际 $status）：$out"
+  fail "build.sh 应当按 CARGO_TARGET_DIR 找到二进制并以 0 退出（实际 ${status}）：$out"
 else
   ok "build.sh 按 CARGO_TARGET_DIR 找到二进制"
 fi

@@ -115,7 +115,7 @@ fi
 # 清单在 host-libs.txt（ERE，匹配 basename）；abi-gate.sh 读同一份，避免两边漂移。
 # ---------------------------------------------------------------------------
 HOST_LIBS_FILE="$SCRIPT_DIR/host-libs.txt"
-[[ -r "$HOST_LIBS_FILE" ]] || die "缺 $HOST_LIBS_FILE（必须由宿主提供的库清单）"
+[[ -r "$HOST_LIBS_FILE" ]] || die "缺 ${HOST_LIBS_FILE}（必须由宿主提供的库清单）"
 HOST_LIBS_RE=()
 while IFS= read -r _pat; do
   _pat="${_pat%$'\r'}"
@@ -150,7 +150,7 @@ else
   (cd "$ROOT" && NOVA_TMDB_KEY="$TMDB_KEY_TRIMMED" \
     cargo build --release --offline --locked -p nova-app)
 fi
-[[ -x "$BIN" ]] || die "找不到可执行文件 $BIN（先跑 cargo build --release -p nova-app）"
+[[ -x "$BIN" ]] || die "找不到可执行文件 ${BIN}（先跑 cargo build --release -p nova-app）"
 
 # 复用的二进制里必须真的含**当前这个** key。`NOVA_SKIP_BUILD=1` 最容易踩到：target/release
 # 里躺着的还是上一次（或没设 key 时）编出来的产物，包打出来看着成功、装到用户机器上却没 key。
@@ -324,7 +324,7 @@ MANIFEST="$LIC_DIR/bundled-libraries.txt"
       "$pkg_col" "$ver_col"
   done
 } >"$MANIFEST"
-log "第三方库清单：$MANIFEST（${#BUNDLED_SRCS[@]} 条）"
+log "第三方库清单：${MANIFEST}（${#BUNDLED_SRCS[@]} 条）"
 
 # ---------------------------------------------------------------------------
 # 3c) 逐库版权/许可文本随包
@@ -482,7 +482,7 @@ chmod 0755 "$APPDIR/AppRun"
 
 # 只给 tests/ 用：AppDir 组装完就收工，不跑 appimagetool（不下载、不碰 dist/）。
 if [[ "${NOVA_APPDIR_ONLY:-0}" == "1" ]]; then
-  log "NOVA_APPDIR_ONLY=1：AppDir 已就绪，跳过 appimagetool（$APPDIR）"
+  log "NOVA_APPDIR_ONLY=1：AppDir 已就绪，跳过 appimagetool（${APPDIR}）"
   exit 0
 fi
 

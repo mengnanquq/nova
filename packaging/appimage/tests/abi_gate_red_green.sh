@@ -62,22 +62,22 @@ run_gate() {
 expect_ok() {
   local label="$1"
   if [[ $STATUS -eq 0 ]]; then
-    ok "$label：通过"
+    ok "${label}：通过"
   else
-    fail "$label：应当通过，实际 rc=$STATUS：$OUT"
+    fail "${label}：应当通过，实际 rc=${STATUS}：$OUT"
   fi
 }
 
 expect_fail() {
   local label="$1" needle="$2"
   if [[ $STATUS -eq 0 ]]; then
-    fail "$label：应当失败，实际通过"
+    fail "${label}：应当失败，实际通过"
     return
   fi
   if [[ "$OUT" == *"$needle"* ]]; then
-    ok "$label：失败并报出「$needle」"
+    ok "${label}：失败并报出「${needle}」"
   else
-    fail "$label：失败了但提示里没有「$needle」：$OUT"
+    fail "${label}：失败了但提示里没有「${needle}」：$OUT"
   fi
 }
 

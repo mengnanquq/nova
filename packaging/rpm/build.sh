@@ -107,7 +107,7 @@ sed -e "s|@PKGNAME@|$PKG_NAME|g" \
   -e "s|@STAGE@|$STAGE|g" \
   "$SCRIPT_DIR/nova.spec.in" >"$SPEC"
 
-nova_log "rpmbuild -bb（$SPEC）"
+nova_log "rpmbuild -bb（${SPEC}）"
 rpmbuild -bb --define "_topdir $TOPDIR" "$SPEC" >/dev/null
 
 RPM=$(find "$TOPDIR/RPMS" -name '*.rpm' -type f | head -n 1)
@@ -123,7 +123,7 @@ REQ=$(rpm -qp --requires "$OUT" | tr '\n' ' ')
 nova_log "Requires: $REQ"
 case "$REQ" in
   *"$MPVDEP"*) ;;
-  *) nova_die "依赖里没有 '$MPVDEP'（实际：$REQ）" ;;
+  *) nova_die "依赖里没有 '$MPVDEP'（实际：${REQ}）" ;;
 esac
 LISTING=$(rpm -ql "$OUT")
 case "$LISTING" in

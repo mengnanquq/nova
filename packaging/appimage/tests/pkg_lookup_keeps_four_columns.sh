@@ -48,11 +48,11 @@ assert_two_cols() {
   local n
   n=$(printf '%s' "$out" | awk -F '\t' '{print NF}')
   if [[ "$n" != 2 ]]; then
-    fail "$label：应当是 2 列，实际 $n 列（$(printf '%q' "$out")）"
+    fail "${label}：应当是 2 列，实际 $n 列（$(printf '%q' "$out")）"
     return 1
   fi
   if [[ -z "${out%%$'\t'*}" || -z "${out#*$'\t'}" ]]; then
-    fail "$label：两列里有空列（$(printf '%q' "$out")）"
+    fail "${label}：两列里有空列（$(printf '%q' "$out")）"
     return 1
   fi
   return 0

@@ -39,11 +39,11 @@ ok() { printf 'ok   %s\n' "$*"; }
 same_file() {
   local label="$1" produced="$2" source="$3"
   if [[ ! -f "$produced" ]]; then
-    fail "$label：AppDir 里没有 $produced"
+    fail "${label}：AppDir 里没有 $produced"
     return
   fi
   if ! cmp -s "$produced" "$source"; then
-    fail "$label：$produced 与仓库里的 $source 内容不一致"
+    fail "${label}：$produced 与仓库里的 $source 内容不一致"
     return
   fi
   ok "$label"
@@ -106,7 +106,7 @@ status=0
 out=$(cd "$ROOT" && NOVA_SKIP_BUILD=1 NOVA_BIN="$BIN" NOVA_APPDIR_ONLY=1 \
   NOVA_TMDB_KEY="$FAKE_KEY" "$BUILD_SH" 2>&1) || status=$?
 if [[ $status -ne 0 ]]; then
-  fail "build.sh 应当以 0 退出（实际 $status）：$out"
+  fail "build.sh 应当以 0 退出（实际 ${status}）：$out"
 else
   ok "build.sh 走完 AppDir 组装后退出"
 fi

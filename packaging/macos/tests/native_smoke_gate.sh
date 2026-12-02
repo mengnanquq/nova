@@ -124,7 +124,7 @@ run_accept() {
 
 BEFORE="$(repo_digest)"
 case "$TMP" in
-"$(pwd)"/*) note_xx "临时目录落在源码树里（$TMP），后续写入会污染 checkout" ;;
+"$(pwd)"/*) note_xx "临时目录落在源码树里（${TMP}），后续写入会污染 checkout" ;;
 esac
 
 echo "== 红 A：隔离副本里没有 native-smoke.sh 时，要求播放证据必须红 =="
@@ -178,9 +178,9 @@ fi
 echo "== 源码树没被动过 =="
 AFTER="$(repo_digest)"
 if [ "$BEFORE" = "$AFTER" ] && [ -n "$BEFORE" ]; then
-    note_ok "packaging/ + Cargo.toml 摘要在两个用例前后一致（$BEFORE）"
+    note_ok "packaging/ + Cargo.toml 摘要在两个用例前后一致（${BEFORE}）"
 else
-    note_xx "测试改了源码树：前=$BEFORE 后=$AFTER"
+    note_xx "测试改了源码树：前=${BEFORE} 后=${AFTER}"
 fi
 
 echo "== 结果 =="

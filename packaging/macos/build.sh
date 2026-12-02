@@ -280,7 +280,7 @@ if [ -d "$MPV_HEADERS_SRC" ]; then
 else
     echo "警告：xcframework 里没有头文件目录（${MPV_HEADERS_SRC}）——libmpv2-sys 用预生成绑定，仍能编译" >&2
 fi
-echo "MPV_DIR=$MPV_DIR（libmpv.dylib + include/mpv/）"
+echo "MPV_DIR=${MPV_DIR}（libmpv.dylib + include/mpv/）"
 
 echo "== 预取依赖（不带 key：联网只发生在这一步） =="
 # 预取放在编译前、且此时环境里已经没有 key：后面 `--offline` 的编译不再碰网络，
