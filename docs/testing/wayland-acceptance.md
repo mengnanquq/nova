@@ -13,12 +13,13 @@
   back buffer）」与协议路径，**不能**证明真实显示器 vsync/撕裂，也**不能**证明 HDR 上屏。
 
 ```bash
-D=$(mktemp -d) && chmod 700 "$D"   # 本次临时素材/截图/应用数据都在 $D 下
+D=$(mktemp -d) || exit 1
+mkdir -m 700 "$D/run" "$D/config" "$D/data" "$D/cache" || exit 1
 export XDG_RUNTIME_DIR=$D/run XDG_CONFIG_HOME=$D/config XDG_DATA_HOME=$D/data \
        XDG_CACHE_HOME=$D/cache HOME=$D XDG_SESSION_TYPE=wayland WAYLAND_DISPLAY=wl-nova
 dbus-run-session -- kwin_wayland --virtual --socket wl-nova --no-lockscreen \
     --no-global-shortcuts --width 1920 --height 1080 >"$D/kwin.log" 2>&1 &
-KWIN_PID=$!                        # 收尾只 kill 这个 PID
+SESSION_PID=$!                     # 本次 dbus-run-session 启动进程
 ```
 
 ## 1. Gate 1.5 A′
@@ -36,7 +37,7 @@ KWIN_PID=$!                        # 收尾只 kill 这个 PID
 spike `frame_drop` 为 `14/194`、`14/189`，都不是 0；软解对照 `15/187` 只说明环境里同样有丢帧，
 **不构成**「这 14 个由环境造成」的证明。产品路径（`nova-desktop` 真窗口 + `metrics`）8.4 s 内
 `frame_drop_count=8`（约 500 帧，≈1.6%）、`decoder_frame_drop_count=0`，也不是 0。判据**未满足**；
-能确认的只有「窗口模式可用、解码器不丢帧、端到端跟得上 60 fps」。
+能确认的是窗口模式可用、当次解码器未丢帧；不能据此认定持续达到 60 fps。
 ### 1.3 真实显示器 vsync / 撕裂 —— 未测
 虚拟输出没有 vblank，且不允许解锁屏幕；解锁后重跑 1.1 的命令并确认 `render_mode=window` 才可能补上。
 ### 1.4 播放中缩放 / 全屏 —— 通过
@@ -51,8 +52,7 @@ spike `frame_drop` 为 `14/194`、`14/189`，都不是 0；软解对照 `15/187`
 - **snapshot 是播放结束后才翻的**：日志顺序为「像素回读（第 20/32/48 帧，均来自窗口 back buffer）
   → `EOF reached` → `500ms+ 内合成器没有给出任何一帧回调…改用 take_snapshot()`」；最终
   `render_mode` 是 EOF 之后的状态，不能当作播放期间的驱动方式。
-- 4K 首帧一次性 render 开销实测 **223 ms**（`--seconds 1` 只统计到 2 帧，`render_p50=223537 µs`），
-  解释了 56 帧那组 render 均值 4326 µs 与 p50 283 µs 的差距。
+- 单独的 `--seconds 1` 短测只统计到 2 帧，`render_p50=223537 µs`；这不是完整播放的 p50，也不是单独测得的首帧时间。
 ## 3. HDR
 - **解码/元数据：通过（系统软件渲染路径）**。合成 HDR10（4K HEVC Main10、`bt2020`/`smpte2084`、
   `max-cll=1000,400`）经 `libmpv-proto probe` 读到 `primaries=bt.2020`、`gamma=pq`、
@@ -96,5 +96,5 @@ spike `frame_drop` 为 `14/194`、`14/189`，都不是 0；软解对照 `15/187`
 - **需另改产品**（本次不改）：`metrics` 增 `primaries`/`gamma`/`max-cll`（或 `is_hdr`）；
   自建最小 PGS 样本 + PGS 叠加 `live_*` 用例；无声多音轨素材 + 轨道切换用例。
 ## 7. 收尾
-`kill "$KWIN_PID"`；`rm -rf "$D"`。本地开发服务端按 `scripts/jellyfin-dev.sh` 的既定方式停止
+仅停止本次启动的嵌套会话与其子进程，确认全部退出后再清理私有目录 `$D`。本地开发服务端按 `scripts/jellyfin-dev.sh` 的既定方式停止
 （端口/容器名由脚本管理）。本次未触碰真实数据、真实凭证、密钥环，未向合成器注入真实输入、未出声。

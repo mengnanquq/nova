@@ -42,14 +42,8 @@
 ### Gate 1.5（曾是阶段 4 的前置；阶段 4 已落地，剩余项见下）
 
 - [x] **A** Slint + libmpv OpenGL 零拷贝实机验证（`spikes/slint-mpv-gl`）
-  - [ ] A' 解锁屏幕后补一次窗口模式（`render_mode=window`），确认 1080p60 无丢帧、缩放/全屏不崩。
-        目前只有一次**软解 1080p** 的窗口模式参考（`spikes/slint-mpv-gl/FINDINGS.md` §3.1：
-        render p50 1233 µs、端到端 23.3 fps）；表 3 的四组零拷贝数据全是 snapshot 模式
-        （测量时会话锁屏），不能当作窗口模式的无丢帧证据。补测命令见 FINDINGS §6，
-        判据是报告里的 `render_mode=window`。
-- [ ] **B** 真实 4K HEVC 10bit / HDR 片源 + Windows(d3d11va)/macOS(videotoolbox) 硬解实测。
-      Linux/VA-API 的 4K HEVC10 零拷贝已实测；**HDR 片源**仍未测；Windows/macOS
-      不在批准范围，未开工。
+  - [ ] **A′ 1080p60 窗口零丢帧：未通过。** 嵌套 KWin 下确认了 `render_mode=window`、VA-API 零拷贝；播放中缩放和全屏未中断。两次原型各丢 14 帧，产品窗口 8.4 秒内丢 8 帧；解码器丢帧均为 0。实际显示器的垂直同步未测。[环境、判据及逐项结果](testing/wayland-acceptance.md)。
+- [ ] **B** Linux/VA-API 已验证合成 4K HEVC Main10 HDR10 的解码、元数据与 SDR 窗口输出；未验证真实 HDR 显示。Windows/macOS 硬解不在当前发布范围。
 - **原 C 不适用（不是通过）**：mpv `-Dgpl=false` 构建不再是当前分发的前置条件。ADR-0002 定为
       `GPL-3.0-or-later`，直接动态链接发行版的 GPL 构建 libmpv（见 `docs/packaging-distro.md`），
       不再需要 LGPL 构建。剩下的分发合规（随二进制提供 libmpv / FFmpeg 的源码获取方式）
@@ -141,7 +135,7 @@
       `apply_search_message`；独立 `Page::Search` 路由，见 `docs/ui-architecture.md`）
 - [x] 排序交互：`LibrarySort` 四种（最近添加 → 标题 A→Z → 标题 Z→A → 年份从新到旧），
       `cycle_library_sort` 就地重排，刷新重建视图时保留用户当前排序
-- [ ] 真实窗口下的滚动/焦点手感、窗口缩放/全屏（需要解锁屏幕；尚未验证）
+- [ ] 嵌套 Wayland 窗口下滚动钳位、焦点跟随、缩放/全屏已测；物理指针与触控板手感未测（见 [窗口验收](testing/wayland-acceptance.md)）。
 
 **出口条件已满足**：能一路点到详情页并看到元数据；播放页已接引擎（阶段 4）。
 
@@ -300,7 +294,6 @@ Jellyfin `UserDataManager.UpdatePlayState` 有三道闸门，任何一条不满�
    并给 AppImage 补 `LICENSE` / TMDB logo `NOTICE`。
 3. **需确认的冲突**：硬解降级提示要不要恢复用户可见（ADR-0001 vs Netflix 1:1 移除诊断块）；
    外挂字幕入口要不要恢复（需引入文件选择依赖，或做服务端字幕轨预下载）。
-4. **待真机/环境**：窗口模式 A' 与真实窗口手感（需解锁屏幕）、真实断流下的端到端重连、
-   音频输出（多音轨/直通/音画同步）、HDR 片源。
+4. **待真机/环境**：物理显示器下的 1080p60 丢帧与实际输入手感、真实断流下的端到端重连、音频输出/直通/音画同步、PGS 位图渲染。合成 HDR10 解码与 SDR 输出已测，不代表 HDR 上屏。
 5. **补测试**：空 `kinds` 时默认 `IncludeItemTypes` 过滤（阶段 2 遗留债第 2 条）。
 6. **未批准不开工**：签名与 zsync、Windows/macOS、Flatpak。
