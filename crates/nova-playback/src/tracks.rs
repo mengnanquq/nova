@@ -73,8 +73,19 @@ impl TrackSet {
     }
 
     /// 由服务端资源构造（`TracksChanged` 还没到、或引擎不支持枚举时的兜底）。
+    ///
+    /// **丢弃 `is_external` 的流**：服务端外挂字幕不在 mpv 的内嵌轨道命名空间里，
+    /// 它的 `index` 是服务端流序号，直接当 `sid` 用会选错轨或静默失败。
+    /// 外挂轨由播放层单独下载成临时文件，再以本地路径加载。
     pub fn from_source(source: &MediaSource) -> Self {
-        Self::new(source.streams.clone())
+        Self::new(
+            source
+                .streams
+                .iter()
+                .filter(|stream| !stream.is_external)
+                .cloned()
+                .collect(),
+        )
     }
 
     /// 全部流。
@@ -244,7 +255,7 @@ impl TrackSelector {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nova_core::{AudioDetails, Language};
+    use nova_core::{AudioDetails, Language, SourceId};
 
     fn audio(index: u32, language: &str, channels: u16) -> MediaStream {
         MediaStream::audio(
@@ -361,6 +372,31 @@ mod tests {
             TrackSelector::new().resolve_subtitle(&tracks(), &prefs, None),
             SubtitleSelection::Off
         );
+    }
+
+    #[test]
+    fn from_source_keeps_embedded_tracks_and_drops_server_external_ones() {
+        // 服务端外挂字幕的 index 属于服务端流编号，不是 mpv 的 `sid`。
+        // 拿它去选内嵌轨会选错（或什么都不选），必须由播放层先落盘再按本地路径加载。
+        let mut external = subtitle(9, "zh-Hans");
+        external.is_external = true;
+        external.url = Some("/Videos/1/Subtitles/9/Stream.srt".to_owned());
+        let source = MediaSource {
+            id: SourceId::new("src"),
+            item_id: nova_core::ItemId::new("item"),
+            name: None,
+            container: None,
+            size: None,
+            bitrate: None,
+            runtime: None,
+            streams: vec![audio(1, "eng", 2), subtitle(3, "zh-Hans"), external],
+        };
+        let tracks = TrackSet::from_source(&source);
+        assert_eq!(tracks.len(), 2, "外挂轨不能混进内嵌轨道集");
+        assert_eq!(tracks.audio().count(), 1);
+        assert_eq!(tracks.subtitles().count(), 1);
+        assert!(tracks.subtitle_at(3).is_some());
+        assert!(tracks.subtitle_at(9).is_none());
     }
 
     #[test]

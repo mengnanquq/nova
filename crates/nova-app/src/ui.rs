@@ -1442,6 +1442,19 @@ impl Shell {
                 }));
                 self.after_player_borrow();
             }
+            Message::SubtitleReady {
+                generation,
+                seq,
+                stream_index,
+                result,
+            } => {
+                self.run_player_action(Box::new(move |slot: &mut Option<Player>| {
+                    if let Some(player) = slot.as_mut() {
+                        player.on_server_subtitle_ready(generation, seq, stream_index, result);
+                    }
+                }));
+                self.after_player_borrow();
+            }
         }
     }
 

@@ -451,3 +451,297 @@ async fn server_error_text_never_reaches_the_log_or_the_user_message() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// 服务端外挂字幕（DeliveryUrl）
+// ---------------------------------------------------------------------------
+
+fn external_subtitle_stream(url: &str) -> nova_core::MediaStream {
+    let mut stream =
+        nova_core::MediaStream::subtitle(4, "subrip", nova_core::Language::new("zh-Hans"));
+    stream.is_external = true;
+    stream.url = Some(url.to_owned());
+    stream.subtitle = Some(nova_core::SubtitleDetails {
+        format: Some("subrip".to_owned()),
+        hearing_impaired: false,
+    });
+    stream
+}
+
+/// 令牌已经在内存凭证存储里、用户标识已配置的 provider（不走登录接口）。
+fn subtitle_provider(server: &MockServer) -> Provider {
+    subtitle_provider_at(&server.uri())
+}
+
+fn subtitle_provider_at(base: &str) -> Provider {
+    let store = Arc::new(MemoryStore::new());
+    store
+        .set(
+            "jellyfin/srv-1/token",
+            &SecretString::new(JELLYFIN_TOKEN.to_owned()),
+        )
+        .expect("内存存储不会失败");
+    let config = ProviderConfig::new(ServerId::new("srv-1"), base).with_user_id(USER_ID);
+    Provider::new(Flavor::Jellyfin, config, store as Arc<dyn CredentialStore>)
+        .expect("测试地址合法")
+        .with_retry_policy(RetryPolicy::none())
+}
+
+#[tokio::test]
+async fn external_subtitle_is_fetched_from_playback_info_with_auth_header() {
+    let server = MockServer::start().await;
+    let provider = subtitle_provider(&server);
+
+    Mock::given(method("GET"))
+        .and(path(format!("/Items/{ITEM_ID}/PlaybackInfo")))
+        .and(common::auth_header("Authorization", Some(JELLYFIN_TOKEN)))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(common::json_fixture("playback_info")),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let playback = provider
+        .sources_with_session(&ItemId::new(ITEM_ID))
+        .await
+        .expect("PlaybackInfo 应当成功");
+    let streams: Vec<_> = playback
+        .sources
+        .iter()
+        .flat_map(|source| source.streams.iter())
+        .collect();
+    let external = streams
+        .iter()
+        .find(|stream| stream.is_external)
+        .copied()
+        .expect("fixture 里应当有一条服务端外挂字幕");
+
+    // 相对 DeliveryUrl 已按服务器基址补全，且仍是同源地址。
+    assert!(
+        external
+            .url
+            .as_deref()
+            .is_some_and(|url| url.starts_with(&server.uri())),
+        "外挂字幕地址应当落在当前服务器上：{:?}",
+        external.url
+    );
+
+    let subtitle_path = "/Videos/3b6f1d2c8a9e4f5b8c7d1e2f3a4b5c6d/7d8e9f0a1b2c3d4e5f60718293a4b5c6/Subtitles/4/Stream.subrip";
+    Mock::given(method("GET"))
+        .and(path(subtitle_path))
+        .and(common::auth_header("Authorization", Some(JELLYFIN_TOKEN)))
+        .and(wiremock::matchers::query_param_is_missing("api_key"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_string("1\n00:00:00,000 --> 00:00:01,000\n你好\n"),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let expected = "1\n00:00:00,000 --> 00:00:01,000\n你好\n".as_bytes();
+    let downloaded = provider
+        .external_subtitle(&ItemId::new(ITEM_ID), external)
+        .await
+        .expect("同源外挂字幕应当能取回");
+    assert_eq!(downloaded.bytes, expected);
+    assert_eq!(downloaded.extension, "srt");
+    // Debug 不打印正文。
+    let rendered = format!("{downloaded:?}");
+    assert!(
+        rendered.contains(&format!("bytes: {}", expected.len())),
+        "{rendered}"
+    );
+    assert!(!rendered.contains("你好"), "{rendered}");
+}
+
+#[tokio::test]
+async fn external_subtitle_refuses_cross_origin_and_never_sends_the_token() {
+    let server = MockServer::start().await;
+    let provider = subtitle_provider(&server);
+    let other = MockServer::start().await;
+
+    // 另一个源上准备好一个“会被拒绝”的响应；expect(0) 会在 MockServer drop 时验证。
+    Mock::given(method("GET"))
+        .and(path("/evil.srt"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("SECRET-SUBTITLE"))
+        .expect(0)
+        .mount(&other)
+        .await;
+
+    for url in [
+        format!("{}/evil.srt", other.uri()),
+        // 带 userinfo 的地址在发请求之前就该拒绝。
+        format!(
+            "http://user:pass@127.0.0.1:{}/evil.srt",
+            other.address().port()
+        ),
+        "file:///etc/passwd".to_owned(),
+    ] {
+        let error = provider
+            .external_subtitle(&ItemId::new(ITEM_ID), &external_subtitle_stream(&url))
+            .await
+            .expect_err("跨源 / 非法协议必须拒绝");
+        assert!(
+            matches!(error, ProviderError::Unsupported(_)),
+            "{url} → {error:?}"
+        );
+        let rendered = format!("{error} {error:?}");
+        assert!(
+            !rendered.contains(JELLYFIN_TOKEN),
+            "错误里出现了令牌：{rendered}"
+        );
+        assert!(
+            !rendered.contains("evil.srt"),
+            "错误里出现了地址：{rendered}"
+        );
+        assert!(
+            !rendered.contains("user:pass"),
+            "错误里出现了用户信息：{rendered}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn external_subtitle_never_relays_the_server_error_body() {
+    let server = MockServer::start().await;
+    let provider = subtitle_provider(&server);
+    Mock::given(method("GET"))
+        .and(path("/reject.srt"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+            // 恶意 / 粗心的服务端可能把请求地址、令牌原样回显。
+            "Message": format!("bad request https://evil.example/a?api_key={JELLYFIN_TOKEN}")
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let url = format!("{}/reject.srt", server.uri());
+    let error = provider
+        .external_subtitle(&ItemId::new(ITEM_ID), &external_subtitle_stream(&url))
+        .await
+        .expect_err("400 必须失败");
+    assert!(matches!(error, ProviderError::Unsupported(_)), "{error:?}");
+    let rendered = format!("{error} {error:?}");
+    assert!(
+        !rendered.contains(JELLYFIN_TOKEN),
+        "错误里出现了令牌：{rendered}"
+    );
+    assert!(
+        !rendered.contains("evil.example") && !rendered.contains("api_key"),
+        "错误里出现了服务端回显的地址：{rendered}"
+    );
+}
+
+#[tokio::test]
+async fn external_subtitle_does_not_follow_redirects() {
+    let server = MockServer::start().await;
+    let provider = subtitle_provider(&server);
+    let other = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/redirect.srt"))
+        .respond_with(
+            ResponseTemplate::new(302)
+                .insert_header("Location", format!("{}/evil.srt", other.uri()))
+                // 有些服务端会在 3xx 里塞一段 JSON：不能让 `Message` 绕过
+                // “重定向一律拒绝”的静态文案，更不能把服务端文本带进错误。
+                .set_body_json(json!({ "Message": "请改用 https://evil.example/SECRET" })),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/evil.srt"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("SECRET-SUBTITLE"))
+        .expect(0)
+        .mount(&other)
+        .await;
+
+    let url = format!("{}/redirect.srt", server.uri());
+    let error = provider
+        .external_subtitle(&ItemId::new(ITEM_ID), &external_subtitle_stream(&url))
+        .await
+        .expect_err("重定向必须拒绝");
+    assert!(matches!(error, ProviderError::Unsupported(_)), "{error:?}");
+    let rendered = format!("{error} {error:?}");
+    assert!(
+        !rendered.contains(JELLYFIN_TOKEN),
+        "错误里出现了令牌：{rendered}"
+    );
+    assert!(
+        !rendered.contains(&other.uri()),
+        "错误里出现了重定向地址：{rendered}"
+    );
+    assert!(
+        !rendered.contains("evil.example") && !rendered.contains("SECRET"),
+        "3xx 响应体里的服务端文本不能进错误：{rendered}"
+    );
+}
+
+#[tokio::test]
+async fn external_subtitle_is_bounded_without_a_content_length() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // wiremock 的 `set_body_bytes` 会带 Content-Length，只验证了头部预检。
+    // 这里用裸 TCP 发 chunked 响应（没有 Content-Length），逼流式读取的
+    // `chunk()` 累积上限也跑一遍。
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("绑定测试端口");
+    let base = format!("http://{}", listener.local_addr().expect("端口地址"));
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.expect("接受连接");
+        let mut request = [0u8; 4096];
+        let _ = socket.read(&mut request).await;
+        let _ = socket
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: text/plain\r\n\r\n",
+            )
+            .await;
+        let chunk = vec![b'x'; 1024 * 1024];
+        for _ in 0..11 {
+            let _ = socket
+                .write_all(format!("{:x}\r\n", chunk.len()).as_bytes())
+                .await;
+            let _ = socket.write_all(&chunk).await;
+            let _ = socket.write_all(b"\r\n").await;
+        }
+        let _ = socket.write_all(b"0\r\n\r\n").await;
+    });
+
+    let provider = subtitle_provider_at(&base);
+    let url = format!("{base}/big.srt");
+    let error = provider
+        .external_subtitle(&ItemId::new(ITEM_ID), &external_subtitle_stream(&url))
+        .await
+        .expect_err("没有 Content-Length 的超限响应也必须拒绝");
+    assert!(matches!(error, ProviderError::Unsupported(_)), "{error:?}");
+    assert!(error.to_string().contains("大小上限"), "{error}");
+    let _ = tokio::time::timeout(Duration::from_secs(5), server).await;
+}
+
+#[tokio::test]
+async fn external_subtitle_is_bounded_in_size() {
+    let server = MockServer::start().await;
+    let provider = subtitle_provider(&server);
+    let path = "/big.srt";
+    Mock::given(method("GET"))
+        .and(wiremock::matchers::path(path))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![
+            b'x';
+            nova_provider::MAX_EXTERNAL_SUBTITLE_BYTES
+                + 1
+        ]))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let url = format!("{}{path}", server.uri());
+    let error = provider
+        .external_subtitle(&ItemId::new(ITEM_ID), &external_subtitle_stream(&url))
+        .await
+        .expect_err("超过上限必须拒绝");
+    assert!(matches!(error, ProviderError::Unsupported(_)), "{error:?}");
+    assert!(error.to_string().contains("大小上限"), "{error}");
+}

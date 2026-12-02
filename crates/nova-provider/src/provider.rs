@@ -16,6 +16,7 @@
 //! - **播放**：[`sources`](MediaProvider::sources)、
 //!   [`sources_with_session`](MediaProvider::sources_with_session)、
 //!   [`stream_target`](MediaProvider::stream_target)、
+//!   [`external_subtitle`](MediaProvider::external_subtitle)、
 //!   [`report_progress`](MediaProvider::report_progress)。
 //!
 //! 所有方法都是 `&self`：实现内部用内部可变性保存令牌缓存与认证状态，
@@ -23,12 +24,14 @@
 
 use async_trait::async_trait;
 use nova_core::{
-    ItemId, MediaItem, MediaSource, PlaybackProgress, ServerInfo, ServerKind, SourceId,
+    ItemId, MediaItem, MediaSource, MediaStream, PlaybackProgress, ServerInfo, ServerKind, SourceId,
 };
 use nova_secrets::SecretString;
 
 use crate::error::ProviderError;
-use crate::types::{ChildrenReport, ImageRequest, ItemQuery, Library, Page, StreamTarget};
+use crate::types::{
+    ChildrenReport, ImageRequest, ItemQuery, Library, Page, StreamTarget, SubtitleDownload,
+};
 
 /// 媒体服务器统一接口。
 ///
@@ -208,6 +211,32 @@ pub trait MediaProvider: Send + Sync {
         item: &ItemId,
         source: &SourceId,
     ) -> Result<StreamTarget, ProviderError>;
+
+    /// 经**有权的** HTTP 客户端取回一条服务端外挂字幕。
+    ///
+    /// `stream` 必须来自同一服务端的 `PlaybackInfo`，且 `is_external` 为真、
+    /// 带 `url`。实现负责：
+    ///
+    /// - 只接受 `http` / `https`，且与 [`base_url`](Self::base_url) **同源**；
+    ///   相对地址按基址补全（服务端在反向代理前缀下也能用）；
+    /// - 不跟随重定向（跨源重定向会把认证头带过去）；
+    /// - 认证只走请求头，**不**把令牌拼进地址；
+    /// - 读取有字节上限（[`MAX_EXTERNAL_SUBTITLE_BYTES`](crate::MAX_EXTERNAL_SUBTITLE_BYTES)），
+    ///   错误信息只含静态原因，不回显 URL / 查询串 / 令牌。
+    ///
+    /// 返回的是字节而不是地址：上层负责落盘成 0600 临时文件，再把**本地路径**
+    /// 交给 mpv。这样 libmpv 永远看不到带令牌的地址，也不会把播放请求头
+    /// 转发给字幕主机。
+    ///
+    /// 默认实现返回 [`ProviderError::Unsupported`]：测试假 provider / 离线方言
+    /// 明确表示不知道，不当成"服务器没有字幕"。
+    async fn external_subtitle(
+        &self,
+        _item: &ItemId,
+        _stream: &MediaStream,
+    ) -> Result<SubtitleDownload, ProviderError> {
+        Err(ProviderError::Unsupported("服务端外挂字幕"))
+    }
 
     /// 上报"开始播放"。
     ///

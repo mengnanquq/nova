@@ -425,6 +425,15 @@ impl MpvEngine {
         self.lock_shared().dropped_frames
     }
 
+    /// 当前选中的字幕流编号（mpv `sid`）。
+    ///
+    /// `None` 表示字幕关闭（`sid=no`）、还是自动（`auto`）或引擎已关闭。
+    /// 主要给“选中项是否真的落到 mpv”这类诊断 / 验收用；不参与界面渲染。
+    pub fn selected_subtitle_id(&self) -> Option<u32> {
+        let handle = self.handle.as_ref()?;
+        handle.get_string("sid")?.trim().parse().ok()
+    }
+
     /// 运行期量化指标快照（调试通道 `metrics` / `capture` 用）。
     ///
     /// 一次锁里取完整份：调用的间隔里 mpv 还在推进，分成几次读会得到互相矛盾的组合

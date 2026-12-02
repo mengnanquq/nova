@@ -28,6 +28,7 @@ pub(crate) mod capture;
 pub(crate) mod gl;
 pub(crate) mod metrics;
 mod open;
+mod server_subtitle;
 mod sink;
 mod subtitle_file;
 mod view;
@@ -197,6 +198,17 @@ pub(crate) enum Message {
         generation: u64,
         /// 选择的结局。
         outcome: subtitle_file::PickOutcome,
+    },
+    /// 服务端外挂字幕取回 / 落盘完成（或失败）。
+    SubtitleReady {
+        /// 会话代号：用户已经换片 / 退出时丢弃。
+        generation: u64,
+        /// 选择代号：用户又点了别的字幕时丢弃。
+        seq: u64,
+        /// 服务端流序号（不是菜单编号）。
+        stream_index: u32,
+        /// 临时文件或静态失败原因。
+        result: Result<server_subtitle::ServerSubtitleFile, String>,
     },
 }
 
@@ -885,6 +897,18 @@ pub(crate) struct Player {
     tracks: TrackSet,
     selected_audio: Option<u32>,
     selected_subtitle: SubtitleSelection,
+    /// 当前资源里的服务端外挂字幕轨（菜单项与取回时用）。
+    ///
+    /// 与 `tracks` 分开：它们的 `index` 属于服务端流编号，不是 mpv 的 `sid`。
+    server_subtitles: Vec<nova_core::MediaStream>,
+    /// 当前选中的服务端外挂轨（服务端流序号）。
+    selected_server_subtitle: Option<u32>,
+    /// 已经落盘的当前服务端外挂字幕；`Drop` 会删掉临时目录。
+    server_subtitle_file: Option<server_subtitle::ServerSubtitleFile>,
+    /// 正在取回的请求（`seq` 用来丢弃过期结果）。
+    server_subtitle_fetch: Option<ServerSubtitleFetch>,
+    /// 字幕选择代号：每次点菜单 / 换片 / 退出都递增。
+    server_subtitle_seq: u64,
     /// 起播失败 / 无服务器等界面错误（不是会话状态机给的）。
     error: Option<String>,
     /// 取直链的代数（丢弃过期结果）。
@@ -1013,6 +1037,30 @@ struct StartPoint {
     source_id: Option<String>,
     /// 上次起播所用资源的码率（bps）；服务端没给过就是 `None`。
     bitrate: Option<u64>,
+}
+
+/// 一次在飞的“取回服务端外挂字幕”请求。
+///
+/// `previous` 用于失败时把界面 / 引擎恢复到用户点之前的状态：请求失败不能把
+/// 原本正常的内嵌字幕或旧外挂字幕弄没。
+struct ServerSubtitleFetch {
+    seq: u64,
+    stream_index: u32,
+    previous: SubtitleSelection,
+    previous_server: Option<u32>,
+    /// 后台取回任务。用户改选 / 换片 / 退出时 `abort`，不让旧请求继续占连接。
+    ///
+    /// 结果本身还有 `seq` / `generation` 两道校验；`abort` 是资源层面的收尾，
+    /// 不是正确性的唯一依赖（abort 与“任务刚好完成”竞争时，结果也会被丢弃）。
+    handle: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl ServerSubtitleFetch {
+    fn abort(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            handle.abort();
+        }
+    }
 }
 
 /// 播放期间补取 `PlaySessionId` 的退避计划。
@@ -1151,6 +1199,11 @@ impl Player {
             tracks: TrackSet::default(),
             selected_audio: None,
             selected_subtitle: SubtitleSelection::Off,
+            server_subtitles: Vec::new(),
+            selected_server_subtitle: None,
+            server_subtitle_file: None,
+            server_subtitle_fetch: None,
+            server_subtitle_seq: 0,
             error: None,
             generation: 0,
             session_seq: 0,
@@ -1290,6 +1343,7 @@ impl Player {
         self.selected_audio = None;
         self.selected_subtitle = SubtitleSelection::Off;
         self.tracks = TrackSet::default();
+        self.reset_server_subtitles();
         self.dirty = true;
         self.subtitle_margin = 0;
         // 文件选择属于**上一会话**：在飞请求与它的提示一并撤掉（晚到的回执由
@@ -1416,6 +1470,13 @@ impl Player {
         };
         let duration = source.runtime.or(item.runtime);
         self.tracks = TrackSet::from_source(&source);
+        self.server_subtitles = source
+            .subtitle_streams()
+            .filter(|stream| {
+                stream.is_external && stream.url.as_deref().is_some_and(|url| !url.is_empty())
+            })
+            .cloned()
+            .collect();
         let plan = self.selector.reapply(&self.tracks, &prefs);
         self.apply_plan_locally(&plan);
         self.session.begin(resume_at, duration);
@@ -1944,7 +2005,16 @@ impl Player {
     }
 
     /// 选字幕：`None` = 关闭。
+    ///
+    /// 服务端外挂轨的菜单编号在 [`view::SERVER_SUBTITLE_MENU_BASE`] 之外，先减回来：
+    /// 它的序号属于服务端流列表，不是 mpv 的 `sid`，不能直接交给 `Track`。
     pub(crate) fn select_subtitle(&mut self, index: Option<u32>) {
+        if let Some(stream_index) = index.and_then(view::server_subtitle_stream_index) {
+            self.select_server_subtitle(stream_index);
+            return;
+        }
+        // 选内嵌轨 / 关闭：把在飞的外挂字幕请求作废，旧临时文件也不再需要。
+        self.cancel_server_subtitle_fetch();
         let selection = match index {
             Some(index) => SubtitleSelection::Track(index),
             None => SubtitleSelection::Off,
@@ -2049,9 +2119,9 @@ impl Player {
     ///
     /// **只接本地绝对路径**：用户挑的是一个文件，不是地址。带 scheme 的地址会落到引擎
     /// 的下载分支（`nova-playback-mpv/src/subtitles.rs` 的 `http://` 那个），而那条分支会把
-    /// 播放请求的 header——**含服务器令牌**——写进对那个地址的请求里。服务器给的外挂字幕轨
-    /// （`MediaStream { is_external, url: DeliveryUrl }`）是另一条没接线的路径，见
-    /// `docs/ui-architecture.md`「外挂字幕（本地文件）」的「范围」。
+    /// 播放请求的 header——**含服务器令牌**——写进对那个地址的请求里。服务器给的
+    /// `DeliveryUrl` 走 [`Player::select_server_subtitle`] 的另一条路径；两边都落成本地文件后
+    /// 才交给引擎，本地文件入口不能接收服务端地址。
     fn select_subtitle_external(&mut self, path: PathBuf) {
         let Some(path) = path.to_str().map(str::to_owned) else {
             // 非 UTF-8 路径交给引擎也只能失败（引擎接口是 `String`）：
@@ -2068,6 +2138,9 @@ impl Player {
             self.dirty = true;
             return;
         }
+        // 用户改成加载本地文件：作废在飞 / 已选中的服务端外挂轨，避免两套外部
+        // 选择同时存在（服务端临时文件由 `cancel_server_subtitle_fetch` 删掉）。
+        self.cancel_server_subtitle_fetch();
         tracing::info!(target: "nova_app", "外挂字幕：加载本地字幕文件");
         let selection = SubtitleSelection::External { path };
         self.selector.select_subtitle(selection.clone());
@@ -2075,6 +2148,160 @@ impl Player {
         let runtime = self.runtime.clone();
         self.host.borrow_mut().select_subtitle(&runtime, selection);
         self.report(ProgressTrigger::TrackChange);
+        self.dirty = true;
+    }
+
+    /// 新会话 / 退出：服务端外挂字幕的选择、请求与临时文件全部作废。
+    fn reset_server_subtitles(&mut self) {
+        self.server_subtitle_seq = self.server_subtitle_seq.wrapping_add(1);
+        self.server_subtitles.clear();
+        self.selected_server_subtitle = None;
+        if let Some(mut fetch) = self.server_subtitle_fetch.take() {
+            fetch.abort();
+        }
+        self.server_subtitle_file = None;
+    }
+
+    /// 用户改选内嵌轨 / 关闭：作废在飞请求并丢弃已落盘的外挂字幕。
+    ///
+    /// `server_subtitles` 菜单列表保留：用户可能只是想先关掉再重选。
+    fn cancel_server_subtitle_fetch(&mut self) {
+        self.server_subtitle_seq = self.server_subtitle_seq.wrapping_add(1);
+        self.selected_server_subtitle = None;
+        if let Some(mut fetch) = self.server_subtitle_fetch.take() {
+            fetch.abort();
+        }
+        self.server_subtitle_file = None;
+    }
+
+    /// 用户点了服务端外挂轨：后台经 provider 取回并落成私有临时文件，再交给引擎。
+    ///
+    /// 只在这里记录“待选中”；真正 `sub-add` 要等文件落盘。取回失败时恢复到
+    /// 点击之前的选择（内嵌字幕或旧外挂字幕都不受影响）。
+    fn select_server_subtitle(&mut self, stream_index: u32) {
+        let Some(stream) = self
+            .server_subtitles
+            .iter()
+            .find(|stream| stream.index == stream_index)
+            .cloned()
+        else {
+            tracing::warn!(
+                stream = stream_index,
+                "菜单里的服务端外挂轨已不在当前资源里"
+            );
+            return;
+        };
+        let Some(item_id) = self
+            .target
+            .as_ref()
+            .or(self.pending.as_ref())
+            .map(|target| target.item_id.clone())
+        else {
+            tracing::warn!(
+                stream = stream_index,
+                "没有可用的当前条目，忽略外挂字幕选择"
+            );
+            return;
+        };
+        let Some(provider) = self.provider() else {
+            tracing::warn!(stream = stream_index, "没有当前服务器，无法取回外挂字幕");
+            return;
+        };
+        let Some(post) = self.post.clone() else {
+            tracing::warn!(
+                stream = stream_index,
+                "没有播放消息通道，无法投递外挂字幕结果"
+            );
+            return;
+        };
+
+        // 用户已经改点服务端轨：还开着的本地文件对话框回执不再算数。
+        self.subtitle_pick = None;
+        self.subtitle_notice = None;
+        let seq = self.server_subtitle_seq.wrapping_add(1);
+        self.server_subtitle_seq = seq;
+        self.server_subtitle_fetch = Some(ServerSubtitleFetch {
+            seq,
+            stream_index,
+            previous: self.selected_subtitle.clone(),
+            previous_server: self.selected_server_subtitle,
+            handle: None,
+        });
+        // 立刻让菜单显示“已选中”：文件落盘后才真正切轨；失败时回滚。
+        self.selected_server_subtitle = Some(stream_index);
+        self.dirty = true;
+
+        let generation = self.generation;
+        let handle = self.runtime.spawn(async move {
+            let result = server_subtitle::fetch(provider, item_id, stream).await;
+            post(Message::SubtitleReady {
+                generation,
+                seq,
+                stream_index,
+                result,
+            });
+        });
+        // 任务可能瞬间完成并投递；即使那样，这条 `seq` 仍然是当前的。
+        if let Some(pending) = self
+            .server_subtitle_fetch
+            .as_mut()
+            .filter(|pending| pending.seq == seq)
+        {
+            pending.handle = Some(handle);
+        }
+    }
+
+    /// 后台取回完成：校验仍然是当前会话 / 当前选择，再落成 `SubtitleSelection::External`。
+    pub(crate) fn on_server_subtitle_ready(
+        &mut self,
+        generation: u64,
+        seq: u64,
+        stream_index: u32,
+        result: Result<server_subtitle::ServerSubtitleFile, String>,
+    ) {
+        if generation != self.generation {
+            // 旧条目 / 已退出：临时文件随 `result` 一起丢弃。
+            return;
+        }
+        let Some(pending) = self.server_subtitle_fetch.take() else {
+            return;
+        };
+        if pending.seq != seq || pending.stream_index != stream_index {
+            // 用户又换了选择：新请求还在飞，这次结果丢弃。
+            self.server_subtitle_fetch = Some(pending);
+            return;
+        }
+
+        match result {
+            Ok(file) => {
+                let path = file.path().to_string_lossy().into_owned();
+                self.server_subtitle_file = Some(file);
+                let selection = SubtitleSelection::External { path };
+                self.selector.select_subtitle(selection.clone());
+                self.selected_subtitle = selection.clone();
+                self.selected_server_subtitle = Some(stream_index);
+                let runtime = self.runtime.clone();
+                self.host
+                    .borrow_mut()
+                    .select_subtitle(&runtime, selection.clone());
+                if let Some(stream) = self
+                    .server_subtitles
+                    .iter()
+                    .find(|stream| stream.index == stream_index)
+                {
+                    let language = stream.language.clone();
+                    self.remember_language(false, &language);
+                }
+                self.report(ProgressTrigger::TrackChange);
+            }
+            Err(error) => {
+                // 静态原因（provider 保证不含 URL / 令牌）；只记流序号，便于定位。
+                tracing::warn!(stream = stream_index, %error, "服务端外挂字幕取回失败");
+                self.selected_subtitle = pending.previous;
+                self.selected_server_subtitle = pending.previous_server;
+                // 旧外挂字幕文件保留：失败不能把用户原本能看的字幕弄没。
+            }
+        }
         self.dirty = true;
     }
 
@@ -2263,6 +2490,7 @@ impl Player {
         self.tracks = TrackSet::default();
         self.selected_audio = None;
         self.selected_subtitle = SubtitleSelection::Off;
+        self.reset_server_subtitles();
         self.request = None;
         self.target = None;
         self.pending = None;
@@ -2944,6 +3172,20 @@ impl Player {
 
         view.audio_tracks = view::audio_tracks(&self.tracks, self.selected_audio);
         view.subtitle_tracks = view::subtitle_tracks(&self.tracks, &self.selected_subtitle);
+        // 服务端外挂轨选中时，引擎里那条“本地外挂”只是它的临时文件载体；菜单用
+        // 服务端独立编号那一行打勾，不能再把引擎轨同时标成选中（两个勾、两种来源）。
+        // 本地文件入口没有 `selected_server_subtitle`，所以引擎外挂轨照常显示并打勾。
+        if self.selected_server_subtitle.is_some() {
+            view.subtitle_tracks.retain(|item| {
+                self.tracks
+                    .subtitle_at(item.index)
+                    .is_none_or(|stream| !stream.is_external)
+            });
+        }
+        view.subtitle_tracks.extend(view::server_subtitle_tracks(
+            &self.server_subtitles,
+            self.selected_server_subtitle,
+        ));
         view.subtitle_notice = self.subtitle_notice.clone();
 
         let diagnostics = self.host.borrow().diagnostics().unwrap_or_default();
@@ -3831,7 +4073,9 @@ mod tests {
                     let message = queue.remove(0);
                     return match message {
                         Message::OpenReady { request, .. } => request,
-                        _ => unreachable!("begin() 只会投递 OpenReady"),
+                        Message::SubtitleFilePicked { .. } | Message::SubtitleReady { .. } => {
+                            continue;
+                        }
                     };
                 }
             }
@@ -4079,7 +4323,9 @@ mod tests {
                         Message::OpenReady { request, .. } => {
                             request.expect_err("没有令牌时取直链必须失败")
                         }
-                        _ => unreachable!("begin() 只会投递 OpenReady"),
+                        Message::SubtitleFilePicked { .. } | Message::SubtitleReady { .. } => {
+                            continue;
+                        }
                     };
                 }
             }
@@ -7023,6 +7269,237 @@ mod tests {
     // 真实断流→产品自动重连→恢复后继续出帧（`#[ignore]`，需要 libmpv/EGL/ffmpeg）。
     #[path = "reconnect_live.rs"]
     mod reconnect_live;
+
+    // 服务端外挂字幕 → 私有临时文件 → 真实 mpv 选中（`#[ignore]`）。
+    #[path = "server_subtitle_live.rs"]
+    mod server_subtitle_live;
+
+    /// 服务端外挂字幕：成功 / 过期结果 / 失败回滚 / 用户取消，四种路径都要管住
+    /// 临时文件的生命周期（不能泄漏，也不能把用户原本能看的字幕弄没）。
+    fn write_test_subtitle(
+        runtime: &tokio::runtime::Runtime,
+        bytes: &[u8],
+    ) -> server_subtitle::ServerSubtitleFile {
+        runtime
+            .block_on(server_subtitle::write_download(
+                nova_provider::SubtitleDownload {
+                    bytes: bytes.to_vec(),
+                    extension: "srt".to_owned(),
+                },
+            ))
+            .expect("写测试字幕")
+    }
+
+    fn external_stream(index: u32) -> nova_core::MediaStream {
+        let mut stream =
+            nova_core::MediaStream::subtitle(index, "subrip", nova_core::Language::new("zh-Hans"));
+        stream.is_external = true;
+        stream.url = Some(format!("/Videos/1/Subtitles/{index}/Stream.srt"));
+        stream.subtitle = Some(nova_core::SubtitleDetails {
+            format: Some("subrip".to_owned()),
+            hearing_impaired: false,
+        });
+        stream
+    }
+
+    fn pending_server_subtitle(
+        seq: u64,
+        stream_index: u32,
+        previous: SubtitleSelection,
+        previous_server: Option<u32>,
+    ) -> ServerSubtitleFetch {
+        ServerSubtitleFetch {
+            seq,
+            stream_index,
+            previous,
+            previous_server,
+            handle: None,
+        }
+    }
+
+    #[test]
+    fn server_subtitle_success_selects_external_file_and_reset_removes_it() {
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let (mut player, _dir) = silent_player();
+        let file = write_test_subtitle(
+            &runtime,
+            "1\n00:00:00,000 --> 00:00:01,000\n你好\n".as_bytes(),
+        );
+        let path = file.path().to_path_buf();
+        player.server_subtitles = vec![external_stream(4)];
+        player.server_subtitle_seq = 7;
+        player.server_subtitle_fetch =
+            Some(pending_server_subtitle(7, 4, SubtitleSelection::Off, None));
+
+        player.on_server_subtitle_ready(player.generation, 7, 4, Ok(file));
+
+        assert_eq!(player.selected_server_subtitle, Some(4));
+        assert_eq!(
+            player.selected_subtitle.external_path(),
+            Some(path.to_string_lossy().as_ref())
+        );
+        assert!(path.is_file());
+        assert!(player.server_subtitle_fetch.is_none());
+
+        // 换片 / 退出播放页走同一条清理路径。
+        player.reset_server_subtitles();
+        assert!(!path.exists(), "退出会话必须删掉临时字幕");
+        assert!(player.server_subtitles.is_empty());
+        assert_eq!(player.selected_server_subtitle, None);
+    }
+
+    #[test]
+    fn server_external_selection_hides_the_engine_carrier_track() {
+        let (mut player, _dir) = silent_player();
+        let mut carrier = external_stream(9);
+        carrier.url = None;
+        player.tracks = TrackSet::new(vec![external_stream(3), carrier]);
+        player.server_subtitles = vec![external_stream(4)];
+        player.selected_subtitle = SubtitleSelection::External {
+            path: "/tmp/carrier.srt".to_owned(),
+        };
+        player.selected_server_subtitle = Some(4);
+
+        let mut view = player.app.player_view();
+        player.fill_view(&mut view);
+        assert!(
+            !view.subtitle_tracks.iter().any(|item| item.index == 9),
+            "服务端轨选中时不能把引擎里的临时文件载体再列一条：{:?}",
+            view.subtitle_tracks
+        );
+        let menu_id = view::server_subtitle_menu_id(4).expect("菜单编号");
+        assert!(
+            view.subtitle_tracks
+                .iter()
+                .any(|item| item.index == menu_id && item.selected),
+            "服务端外挂行必须打勾：{:?}",
+            view.subtitle_tracks
+        );
+
+        // 本地文件入口没有 `selected_server_subtitle`：引擎外挂轨照常显示并打勾。
+        player.selected_server_subtitle = None;
+        player.fill_view(&mut view);
+        assert!(
+            view.subtitle_tracks
+                .iter()
+                .any(|item| item.index == 9 && item.selected),
+            "本地外挂按引擎 sid 打勾：{:?}",
+            view.subtitle_tracks
+        );
+    }
+
+    #[test]
+    fn stale_server_subtitle_result_is_dropped_without_replacing_the_newer_request() {
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let (mut player, _dir) = silent_player();
+        let stale = write_test_subtitle(&runtime, b"stale");
+        let stale_path = stale.path().to_path_buf();
+        player.server_subtitle_seq = 9;
+        player.server_subtitle_fetch =
+            Some(pending_server_subtitle(9, 4, SubtitleSelection::Off, None));
+
+        // 旧请求（seq 8）晚到：不能覆盖仍在飞的 seq 9。
+        player.on_server_subtitle_ready(player.generation, 8, 4, Ok(stale));
+
+        assert!(!stale_path.exists(), "过期结果的文件必须立刻删掉");
+        assert!(
+            player.server_subtitle_fetch.is_some(),
+            "新请求还在飞，不能被旧结果清掉"
+        );
+        assert_eq!(player.selected_server_subtitle, None);
+        assert_eq!(player.selected_subtitle, SubtitleSelection::Off);
+
+        player.reset_server_subtitles();
+    }
+
+    #[test]
+    fn failed_server_subtitle_keeps_the_previous_external_file_and_selection() {
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let (mut player, _dir) = silent_player();
+        let old = write_test_subtitle(&runtime, b"old");
+        let old_path = old.path().to_path_buf();
+        let old_selection = SubtitleSelection::External {
+            path: old_path.to_string_lossy().into_owned(),
+        };
+        player.server_subtitles = vec![external_stream(4), external_stream(5)];
+        player.selected_subtitle = old_selection.clone();
+        player.selected_server_subtitle = Some(4);
+        player.server_subtitle_file = Some(old);
+        player.server_subtitle_seq = 3;
+        player.server_subtitle_fetch = Some(pending_server_subtitle(
+            3,
+            5,
+            old_selection.clone(),
+            Some(4),
+        ));
+
+        player.on_server_subtitle_ready(
+            player.generation,
+            3,
+            5,
+            Err("服务端外挂字幕超过大小上限".to_owned()),
+        );
+
+        assert!(old_path.is_file(), "失败不能删掉原本能看的字幕文件");
+        assert_eq!(player.selected_subtitle, old_selection);
+        assert_eq!(player.selected_server_subtitle, Some(4));
+        player.reset_server_subtitles();
+        assert!(!old_path.exists());
+    }
+
+    #[test]
+    fn selecting_embedded_or_off_cancels_and_removes_the_server_subtitle_file() {
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let (mut player, _dir) = silent_player();
+        let old = write_test_subtitle(&runtime, b"old");
+        let old_path = old.path().to_path_buf();
+        player.selected_subtitle = SubtitleSelection::External {
+            path: old_path.to_string_lossy().into_owned(),
+        };
+        player.selected_server_subtitle = Some(4);
+        player.server_subtitle_file = Some(old);
+        player.server_subtitle_seq = 11;
+        player.server_subtitle_fetch =
+            Some(pending_server_subtitle(11, 4, SubtitleSelection::Off, None));
+
+        player.select_subtitle(None);
+
+        assert_eq!(player.selected_subtitle, SubtitleSelection::Off);
+        assert_eq!(player.selected_server_subtitle, None);
+        assert!(player.server_subtitle_fetch.is_none());
+        assert_eq!(player.server_subtitle_seq, 12, "取消要递增代号");
+        assert!(!old_path.exists(), "关闭字幕后临时文件必须立刻删掉");
+    }
+
+    #[test]
+    fn reset_aborts_the_pending_server_subtitle_fetch() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let completed = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&completed);
+        let handle = runtime.spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            flag.store(true, Ordering::SeqCst);
+        });
+        let (mut player, _dir) = silent_player();
+        player.server_subtitle_fetch = Some(ServerSubtitleFetch {
+            seq: 1,
+            stream_index: 4,
+            previous: SubtitleSelection::Off,
+            previous_server: None,
+            handle: Some(handle),
+        });
+
+        player.reset_server_subtitles();
+        runtime.block_on(async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        });
+        assert!(
+            !completed.load(Ordering::SeqCst),
+            "清理会话必须 abort 在飞取回任务"
+        );
+    }
 
     /// 一个不上报进度的播放器（没有 provider），配一个空数据库。
     fn silent_player() -> (Player, tempfile::TempDir) {

@@ -160,6 +160,42 @@ GL 上下文用 `libEGL` 的 surfaceless 平台建，音轨固定 `ao=null`（**
 cargo test -p nova-playback-mpv --test tracks -- --ignored --test-threads=1 --nocapture
 ```
 
+## 服务端外挂字幕（`PlaybackInfo` → 临时文件 → mpv）
+
+`MediaStream.is_external` / `DeliveryUrl` 的接线分三层验证，不靠“菜单里看得到”就算过：
+
+| 用例 | 钉住什么 |
+|---|---|
+| `nova-provider` `security.rs::external_subtitle_is_fetched_from_playback_info_with_auth_header` | wiremock 的 `PlaybackInfo` → 映射出外挂轨 → 同源取回；认证走 `Authorization` 头、查询串里**没有** `api_key`；`subrip` 落成 `srt` 扩展名，`Debug` 不打印正文 |
+| `security.rs::external_subtitle_refuses_cross_origin_and_never_sends_the_token` | 跨源绝对地址 / 带 `user:pass@` / `file://` 全部在发请求前拒绝；另一个 MockServer 收到 **0** 个请求，错误里没有令牌或地址 |
+| `security.rs::external_subtitle_does_not_follow_redirects` | 302 到另一个源时返回 `Unsupported`；目标 MockServer 收到 **0** 个请求（认证头不会跟着 `Location` 走）；3xx 响应体里的 `Message` 也不会进错误 |
+| `security.rs::external_subtitle_never_relays_the_server_error_body` | 4xx 响应体里的 `Message`（回显地址 / 令牌）不会进错误；一律换成静态原因 |
+| `security.rs::external_subtitle_is_bounded_in_size` | 带 `Content-Length` 的 10 MiB + 1 字节响应在读取正文前被拒绝 |
+| `security.rs::external_subtitle_is_bounded_without_a_content_length` | 裸 TCP 发 11 MiB chunked 响应（无 `Content-Length`），流式读取的累积上限同样拒绝 |
+| `nova-playback-mpv` `subtitles::tests::urls_are_rejected_before_touching_the_network` | 引擎层只接受本地文件；`http(s)` / `file` 都在发请求前报错，错误里没有令牌 |
+| `nova-app` `player::server_subtitle::tests::writes_a_private_file_and_removes_it_on_drop` | 临时目录 `0700`、文件 `0600`；`Drop` 后文件与目录都不存在 |
+| `player::server_subtitle::tests::oversized_or_empty_downloads_are_refused_before_writing` | 落盘边界也会拒绝超过 10 MiB 或空的下载（不假设所有 provider 实现守约） |
+| `player::tests::stale_server_subtitle_result_is_dropped_without_replacing_the_newer_request` | 旧请求晚到不覆盖新请求，旧临时文件立刻删除 |
+| `player::tests::failed_server_subtitle_keeps_the_previous_external_file_and_selection` | 取回失败恢复点击前的选择，原本能看的旧外挂文件仍存在 |
+| `player::tests::selecting_embedded_or_off_cancels_and_removes_the_server_subtitle_file` | 改选内嵌轨 / 关闭时作废在飞请求并立刻删临时文件 |
+| `player::tests::reset_aborts_the_pending_server_subtitle_fetch` | 换片 / 退出时 `abort` 在飞任务（不只是丢弃结果） |
+| `player::tests::server_subtitle_success_selects_external_file_and_reset_removes_it` | 成功后 `SubtitleSelection::External` 指向私有文件；换片 / 退出清理路径会删文件 |
+| `player::tests::server_external_selection_hides_the_engine_carrier_track` | 服务端轨选中时菜单只给服务端行打勾，隐藏引擎里的临时文件载体；本地文件选中时按引擎 `sid` 打勾，两套入口不互相冒充 |
+| `nova-app` `player::tests::server_subtitle_live::live_server_external_subtitle_reaches_mpv` | 真实 mpv + ffmpeg + mock Jellyfin：`PlaybackInfo` 选定外挂轨 → provider 取回 → `0600` 文件 → `select_subtitle` 后读回 `sid=1`；退出后临时文件消失 |
+
+真实 mpv 用例默认 `#[ignore]`（需要 libmpv、EGL、ffmpeg）：
+
+```bash
+cargo test -p nova-app --lib -- --ignored --nocapture --test-threads=1 \
+  live_server_external_subtitle_reaches_mpv
+```
+
+**实测边界**：文本外挂字幕（SRT）已在本机跑通；位图外挂字幕（PGS `.sup`）走同一条下载 /
+落盘 / `sub-add` 路径，但没有用真实片源做像素级验收。跨源 `DeliveryUrl` 是**拒绝**而不是
+代理下载；需要跨源字幕源时应由产品明确设计，而不是把服务器令牌发过去。本地文件入口已随
+`feat/rm-sub-picker` 合入（`U` / 字幕菜单「加载外挂字幕…」），与服务端外挂轨共用引擎的
+本地 `sub-add` 路径；本地文件本身不经过网络。
+
 ## 2 小时播放长跑（soak）
 
 [路线图](roadmap.md)中的两小时验收使用真实 libmpv 和 GPU 渲染：以 1 倍速连续播放至少

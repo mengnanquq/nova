@@ -51,7 +51,7 @@ pub use mapping::Flavor;
 pub use provider::MediaProvider;
 pub use types::{
     ChildrenReport, ImageKind, ImageRequest, ItemQuery, Library, Page, PlaybackSources,
-    PublicServerInfo, SortBy, StreamTarget,
+    PublicServerInfo, SortBy, StreamTarget, SubtitleDownload,
 };
 
 /// 本 crate 在认证头里声明的客户端名。
@@ -59,3 +59,6 @@ pub const CLIENT_NAME: &str = "Nova";
 
 /// 本 crate 在认证头里声明的客户端版本。
 pub const CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// 服务端外挂字幕的字节上限（详见 [`MAX_EXTERNAL_SUBTITLE_BYTES`]）。
+pub use types::MAX_EXTERNAL_SUBTITLE_BYTES;

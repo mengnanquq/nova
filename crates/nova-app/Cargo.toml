@@ -55,6 +55,8 @@ url = { workspace = true }
 # 与 slint 的 winit 后端用同一个 zbus（已在 `Cargo.lock` 里、feature 也一致：
 # `async-io`），不新增下载与编译。
 zbus = { version = "5", default-features = false, features = ["async-io"] }
+# 服务端外挂字幕的 0700 临时目录 / 0600 文件（`player::server_subtitle`）。
+tempfile = { workspace = true }
 # 第三方（刮削）图片用独立客户端：只有 UA，绝不带服务器令牌。
 reqwest = { workspace = true }
 thiserror = { workspace = true }
@@ -70,7 +72,6 @@ nova-core = { path = "../nova-core" }
 nova-storage = { path = "../nova-storage" }
 # 单元测试里的无头 Slint 后端（testing backend 内嵌软件光栅器，不依赖合成器帧回调）。
 i-slint-backend-testing = { version = "1.19", features = ["renderer-software"] }
-tempfile = { workspace = true }
 # 断流重连验收用 `dlopen("libEGL.so.1")` 建 surfaceless 上下文（不链接 libEGL/libGL）。
 libc = "0.2"
 # 刷新分页 / 清理的回归测试：跑在 wiremock 上，断言客户端实际发出的分页请求。

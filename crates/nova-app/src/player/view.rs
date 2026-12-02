@@ -10,6 +10,25 @@ use nova_core::{MediaStream, StreamKind};
 use nova_playback::{EngineDiagnostics, SubtitleSelection, TrackSet};
 use nova_ui::TrackItem;
 
+/// 服务端外挂字幕在菜单里的编号偏移。
+///
+/// 服务端流序号不是 mpv 的 `sid`；菜单回调只有一个 `u32`，所以外挂轨用
+/// `偏移 + 服务端 index` 生成一个**仅用于菜单**的编号，播放层收到后再减回去。
+/// 取值要能安全转成 Slint 的 `i32`（上层 `as i32`）：10 亿给服务端 index
+/// 留了足够空间（`PlaybackInfo` 的流数量本来就有上限）。
+pub(crate) const SERVER_SUBTITLE_MENU_BASE: u32 = 1_000_000_000;
+
+/// 服务端流序号 → 菜单编号。溢出 / 超出 `i32` 时不提供这一项。
+pub(crate) fn server_subtitle_menu_id(index: u32) -> Option<u32> {
+    let id = index.checked_add(SERVER_SUBTITLE_MENU_BASE)?;
+    (id <= i32::MAX as u32).then_some(id)
+}
+
+/// 菜单编号 → 服务端流序号（`None` = 不是服务端外挂轨）。
+pub(crate) fn server_subtitle_stream_index(menu_id: u32) -> Option<u32> {
+    menu_id.checked_sub(SERVER_SUBTITLE_MENU_BASE)
+}
+
 /// 引擎枚举出的音轨列表。
 pub(crate) fn audio_tracks(tracks: &TrackSet, selected: Option<u32>) -> Vec<TrackItem> {
     tracks
@@ -23,6 +42,11 @@ pub(crate) fn audio_tracks(tracks: &TrackSet, selected: Option<u32>) -> Vec<Trac
 }
 
 /// 引擎枚举出的字幕列表（"关闭"由界面上单独一项表示，不在这里）。
+///
+/// 包含引擎自己报上来的**本地外挂轨**（用户在文件对话框里挑的，或服务端外挂文件
+/// `sub-add` 之后的同一条引擎轨）：它们的 `index` 是 mpv `sid`，必须在这里参与打勾。
+/// 服务端 `DeliveryUrl` 的原始流序号不是 `sid`，由 [`server_subtitle_tracks`]
+/// 用独立菜单编号追加；两者不能互相冒充。
 pub(crate) fn subtitle_tracks(tracks: &TrackSet, selected: &SubtitleSelection) -> Vec<TrackItem> {
     let selected_index = selected.track_index();
     let external_index = external_subtitle_index(tracks, selected);
@@ -60,6 +84,38 @@ fn external_subtitle_index(tracks: &TrackSet, selected: &SubtitleSelection) -> O
         .filter(|stream| stream.is_external)
         .map(|stream| stream.index)
         .max()
+}
+
+/// 服务端外挂字幕列表（与引擎内嵌轨分开展示）。
+///
+/// 选中状态按**服务端流序号**判定：`selected` 是播放器记的 `selected_server_subtitle`，
+/// 不是 `SubtitleSelection`（外挂字幕在引擎侧没有 `sid`）。
+pub(crate) fn server_subtitle_tracks(
+    streams: &[MediaStream],
+    selected: Option<u32>,
+) -> Vec<TrackItem> {
+    streams
+        .iter()
+        .filter(|stream| {
+            stream.is_external && stream.url.as_deref().is_some_and(|url| !url.is_empty())
+        })
+        .filter_map(|stream| {
+            let menu_id = server_subtitle_menu_id(stream.index)?;
+            let detail = subtitle_detail(stream);
+            let detail = if detail.is_empty() {
+                "服务端外挂".to_owned()
+            } else {
+                format!("服务端外挂 · {detail}")
+            };
+            let mut item = TrackItem::new(menu_id, format!("{} · 外挂", subtitle_label(stream)))
+                .with_detail(detail)
+                .with_selected(selected == Some(stream.index));
+            if is_bitmap_subtitle(stream) {
+                item = item.with_bitmap_subtitle();
+            }
+            Some(item)
+        })
+        .collect()
 }
 
 /// 诊断行：`直连 · hwdec=vaapi · 1920x1080`。
@@ -281,6 +337,85 @@ mod tests {
         // 硬字幕：引擎只有视频 + 音轨，字幕列表就是空（界面上只剩「关闭」）。
         let hard_subbed = TrackSet::new(vec![audio(1, "eng", 2)]);
         assert!(subtitle_tracks(&hard_subbed, &SubtitleSelection::Off).is_empty());
+    }
+
+    #[test]
+    fn server_subtitles_use_a_separate_menu_id_namespace() {
+        let mut external = subtitle(4, "subrip");
+        external.is_external = true;
+        external.url = Some("/Videos/1/Subtitles/4/Stream.srt".to_owned());
+        let mut no_url = subtitle(5, "ass");
+        no_url.is_external = true;
+
+        let items = server_subtitle_tracks(&[external.clone(), no_url], Some(4));
+        assert_eq!(items.len(), 1, "没有地址的外挂轨不能列进菜单");
+        let menu_id = server_subtitle_menu_id(4).expect("4 号应当能生成菜单编号");
+        assert_eq!(items[0].index, menu_id);
+        assert_eq!(server_subtitle_stream_index(menu_id), Some(4));
+        assert_eq!(server_subtitle_stream_index(4), None);
+        assert!(items[0].selected, "外挂轨按服务端流序号标记选中");
+        assert!(items[0].label.contains("外挂"), "{}", items[0].label);
+        assert!(
+            items[0]
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("服务端外挂"))
+        );
+        assert!(!server_subtitle_tracks(&[external], Some(9))[0].selected);
+    }
+
+    /// 本地外挂（引擎 `sub-add` 后的那条轨）与服务端外挂（`DeliveryUrl` 菜单项）
+    /// 是两套编号 / 两套打勾依据，不能互相冒充。
+    #[test]
+    fn local_and_server_external_tracks_do_not_impersonate_each_other() {
+        let mut local = subtitle(9, "subrip");
+        local.is_external = true;
+        let set = TrackSet::new(vec![subtitle(3, "subrip"), local]);
+
+        let items = subtitle_tracks(
+            &set,
+            &SubtitleSelection::External {
+                path: "/tmp/local.srt".to_owned(),
+            },
+        );
+        assert_eq!(items.len(), 2, "引擎本地外挂轨必须留在列表里：{items:?}");
+        assert!(items[1].selected, "本地外挂按引擎 sid 打勾：{items:?}");
+        assert!(
+            items[1]
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("外挂文件")),
+            "本地外挂标来源：{:?}",
+            items[1].detail
+        );
+        assert!(
+            !items[1]
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("服务端外挂")),
+            "本地外挂不能冒充服务端外挂：{:?}",
+            items[1].detail
+        );
+
+        let mut server = subtitle(9, "subrip");
+        server.is_external = true;
+        server.url = Some("/Videos/1/Subtitles/9/Stream.srt".to_owned());
+        let server_items = server_subtitle_tracks(&[server], None);
+        assert_eq!(server_items.len(), 1);
+        assert!(
+            server_items[0]
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("服务端外挂")),
+            "{:?}",
+            server_items[0].detail
+        );
+        assert!(!server_items[0].selected, "没选服务端轨就不打勾");
+        assert_eq!(
+            server_items[0].index,
+            server_subtitle_menu_id(9).expect("菜单编号"),
+            "服务端轨必须落在独立编号空间"
+        );
     }
 
     #[test]

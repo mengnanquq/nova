@@ -10,6 +10,13 @@ use std::fmt;
 
 use nova_core::{ItemId, MediaItem, MediaKind, ServerKind, SourceId};
 
+/// 单条外挂字幕的字节上限。
+///
+/// 服务端返回的 `DeliveryUrl` 是普通 HTTP 响应，不能被无限读进内存：
+/// 下到一个视频文件、或者服务端被换成一个生成器，都会把播放器拖垮。
+/// 10 MiB 足够容纳正常字幕（几百 KiB），又远小于一个视频。
+pub const MAX_EXTERNAL_SUBTITLE_BYTES: usize = 10 * 1024 * 1024;
+
 // 共享领域类型定义在 `nova-core`（单一定义）；这里 re-export，保持
 // `nova_provider::{Library, Page, SortBy}` 这条公共路径不变。
 // `SortBy::as_api()` 仍是固有方法（定义在 core），只 import 旧路径的调用方无需改动。
@@ -128,6 +135,27 @@ pub enum ImageKind {
     Logo,
     /// 缩略图 / 截图。
     Thumb,
+}
+
+/// 经 provider 取回的外挂字幕字节。
+///
+/// 刻意**不含**原始地址：调用方只需要字节与一个安全的文件扩展名，
+/// 地址（可能带查询串）不进模型、日志或临时文件名。
+pub struct SubtitleDownload {
+    /// 字幕文件内容。
+    pub bytes: Vec<u8>,
+    /// 落盘用的扩展名（只含 ASCII 字母数字，如 `srt` / `ass` / `sup`）。
+    pub extension: String,
+}
+
+impl fmt::Debug for SubtitleDownload {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // 不打印正文：几十万字节既没有诊断价值，也可能带字幕内容。
+        f.debug_struct("SubtitleDownload")
+            .field("bytes", &self.bytes.len())
+            .field("extension", &self.extension)
+            .finish()
+    }
 }
 
 impl ImageKind {

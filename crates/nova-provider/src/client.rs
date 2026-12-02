@@ -29,11 +29,11 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use nova_core::{
-    AuthState, ItemId, Language, MediaItem, MediaKind, MediaSource, PlaybackProgress, ServerId,
-    ServerInfo, ServerKind, SourceId,
+    AuthState, ItemId, Language, MediaItem, MediaKind, MediaSource, MediaStream, PlaybackProgress,
+    ServerId, ServerInfo, ServerKind, SourceId, StreamKind,
 };
 use nova_secrets::{CredentialStore, SecretError, SecretString};
-use reqwest::header::{HeaderMap, HeaderValue, RETRY_AFTER};
+use reqwest::header::{ACCEPT, HeaderMap, HeaderValue, RETRY_AFTER};
 use reqwest::{RequestBuilder, Response, StatusCode};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -51,8 +51,9 @@ use crate::mapping::{
 use crate::provider::MediaProvider;
 use crate::types::{
     ChildrenReport, ImageRequest, ItemQuery, Library, Page, PlaybackSources, StreamTarget,
+    SubtitleDownload,
 };
-use crate::{CLIENT_NAME, CLIENT_VERSION};
+use crate::{CLIENT_NAME, CLIENT_VERSION, MAX_EXTERNAL_SUBTITLE_BYTES};
 
 /// 默认的单次请求超时。
 ///
@@ -187,6 +188,11 @@ pub struct Provider {
     display_base: String,
     plaintext: bool,
     http: reqwest::Client,
+    /// 下载服务端外挂字幕的客户端：**不跟随重定向**。
+    ///
+    /// 不能复用 `http`：reqwest 默认最多跟 10 次重定向，而字幕请求带着服务器
+    /// 令牌。一个 302 到别的主机就等于把令牌交给那个主机。
+    subtitle_http: reqwest::Client,
     credentials: Arc<dyn CredentialStore>,
     retry: RetryPolicy,
     device: DeviceInfo,
@@ -224,6 +230,7 @@ impl Provider {
     ) -> Result<Self, ProviderError> {
         let base = parse_base_url(&config.base_url)?;
         let http = build_http_client(DEFAULT_REQUEST_TIMEOUT)?;
+        let subtitle_http = build_subtitle_http_client(DEFAULT_REQUEST_TIMEOUT)?;
 
         let credential_key = format!(
             "{}/{}/token",
@@ -274,6 +281,7 @@ impl Provider {
             display_base,
             plaintext,
             http,
+            subtitle_http,
             credentials,
             retry: RetryPolicy::default(),
             device: config.device,
@@ -298,6 +306,10 @@ impl Provider {
         match build_http_client(timeout) {
             Ok(http) => self.http = http,
             Err(error) => tracing::warn!(%error, "重建 HTTP 客户端失败，保留原超时"),
+        }
+        match build_subtitle_http_client(timeout) {
+            Ok(http) => self.subtitle_http = http,
+            Err(error) => tracing::warn!(%error, "重建字幕 HTTP 客户端失败，保留原超时"),
         }
         self
     }
@@ -530,6 +542,14 @@ impl Provider {
         }
         if status == StatusCode::NOT_FOUND {
             return ProviderError::NotFound;
+        }
+        // 3xx 不读响应体：即使它是一段带 `Message` 的 JSON，也不该把服务端文本
+        // 带进错误（外挂字幕端点随后会把它翻译成“重定向已拒绝”）。主客户端会自动
+        // 跟随重定向，走到这里说明策略已经拒绝或重定向链结束；统一按状态码处理。
+        if status.is_redirection() {
+            return ProviderError::Http {
+                status: status.as_u16(),
+            };
         }
         let message = response
             .json::<RawErrorBody>()
@@ -1247,6 +1267,95 @@ impl MediaProvider for Provider {
         ))
     }
 
+    /// 取服务端外挂字幕：同源校验 + 认证头 + 有界读取，不经 libmpv。
+    ///
+    /// 这里的地址来自 `PlaybackInfo` 的 `DeliveryUrl`，属于**不可信输入**。
+    /// 三条硬约束都在真正发请求之前判定：
+    ///
+    /// 1. 只允许 `http` / `https`，且不带 `user:pass@`；
+    /// 2. 必须与 `Provider::base` 同源（scheme + host + 有效端口）；
+    /// 3. 不跟随重定向（客户端层面关掉，3xx 直接拒绝）。
+    ///
+    /// 令牌只放认证头；错误一律用静态文案，不回显地址。
+    async fn external_subtitle(
+        &self,
+        _item: &ItemId,
+        stream: &MediaStream,
+    ) -> Result<SubtitleDownload, ProviderError> {
+        if stream.kind != StreamKind::Subtitle || !stream.is_external {
+            return Err(ProviderError::Unsupported("不是服务端外挂字幕轨"));
+        }
+        let raw = stream
+            .url
+            .as_deref()
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+            .ok_or(ProviderError::Unsupported("外挂字幕缺少地址"))?;
+        let url =
+            Url::parse(raw).map_err(|_| ProviderError::Unsupported("外挂字幕地址无法解析"))?;
+        if !matches!(url.scheme(), "http" | "https") {
+            return Err(ProviderError::Unsupported(
+                "外挂字幕地址必须是 http 或 https",
+            ));
+        }
+        if !url.username().is_empty() || url.password().is_some() {
+            return Err(ProviderError::Unsupported("外挂字幕地址不能带用户信息"));
+        }
+        if !same_origin(&url, &self.base) {
+            return Err(ProviderError::Unsupported("外挂字幕地址与当前服务器不同源"));
+        }
+
+        let token = self.token()?;
+        let header = self.auth_header(Some(&token))?;
+        let name = self.flavor.auth_header_name();
+        let response = match self
+            .send(
+                || {
+                    self.subtitle_http
+                        .get(url.clone())
+                        .header(name, header.clone())
+                        .header(ACCEPT, "text/plain, text/vtt, */*")
+                },
+                true,
+            )
+            .await
+        {
+            Ok(response) => response,
+            // 不跟随重定向：3xx 一律拒绝，绝不让认证头跟着 Location 走。
+            Err(ProviderError::Http { status }) if (300..400).contains(&status) => {
+                return Err(ProviderError::Unsupported("外挂字幕地址发生重定向，已拒绝"));
+            }
+            // 服务端可读错误可能回显地址 / 令牌（`server_message` 只抹查询串）。
+            // 字幕请求一律换成静态原因，宁可少一点诊断信息。
+            Err(ProviderError::Server { .. }) => {
+                return Err(ProviderError::Unsupported("服务端拒绝了外挂字幕请求"));
+            }
+            Err(error) => return Err(error),
+        };
+
+        if response
+            .content_length()
+            .is_some_and(|length| length > MAX_EXTERNAL_SUBTITLE_BYTES as u64)
+        {
+            return Err(ProviderError::Unsupported("外挂字幕超过大小上限"));
+        }
+        let mut bytes = Vec::new();
+        let mut response = response;
+        while let Some(chunk) = response.chunk().await.map_err(network_error)? {
+            if bytes.len().saturating_add(chunk.len()) > MAX_EXTERNAL_SUBTITLE_BYTES {
+                return Err(ProviderError::Unsupported("外挂字幕超过大小上限"));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        if bytes.is_empty() {
+            return Err(ProviderError::Unsupported("外挂字幕内容为空"));
+        }
+        Ok(SubtitleDownload {
+            bytes,
+            extension: subtitle_extension(stream, &url),
+        })
+    }
+
     async fn report_started(&self, progress: &PlaybackProgress) -> Result<(), ProviderError> {
         let play_session_id = self.report_play_session(progress)?;
         let position_ticks = duration_to_ticks(progress.position);
@@ -1383,6 +1492,64 @@ fn build_http_client(timeout: Duration) -> Result<reqwest::Client, ProviderError
         .timeout(timeout)
         .build()
         .map_err(|error| ProviderError::Network(format!("无法初始化 HTTP 客户端：{error}")))
+}
+
+/// 外挂字幕专用客户端：同样的 UA / 超时，但**关闭重定向跟随**。
+///
+/// reqwest 的默认策略是最多跟 10 次；字幕请求带服务器令牌，跟到别的源就是泄漏。
+fn build_subtitle_http_client(timeout: Duration) -> Result<reqwest::Client, ProviderError> {
+    reqwest::Client::builder()
+        .user_agent(format!("{CLIENT_NAME}/{CLIENT_VERSION}"))
+        .connect_timeout(connect_timeout_for(timeout))
+        .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|error| ProviderError::Network(format!("无法初始化字幕 HTTP 客户端：{error}")))
+}
+
+/// 两个地址是否同源：scheme + host + 有效端口。
+///
+/// 端口比较用 `port_or_known_default`，否则 `https://host` 与 `https://host:443`
+/// 会被误判成不同源（服务端可能在 `DeliveryUrl` 里写默认端口）。
+fn same_origin(candidate: &Url, base: &Url) -> bool {
+    candidate.scheme() == base.scheme()
+        && candidate.host_str() == base.host_str()
+        && candidate.port_or_known_default() == base.port_or_known_default()
+}
+
+/// 从字幕元信息 / 地址推出一个安全的文件扩展名。
+///
+/// 不用服务端给的原始字符串做文件名：只输出固定表里的值，或经过
+/// `[a-z0-9]` 白名单筛选的最长 5 字符后缀，避免路径分隔符、引号、控制字符。
+fn subtitle_extension(stream: &MediaStream, url: &Url) -> String {
+    let format = stream
+        .subtitle
+        .as_ref()
+        .and_then(|details| details.format.as_deref())
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let mapped = match format.as_str() {
+        "srt" | "subrip" => Some("srt"),
+        "ass" | "ssa" => Some("ass"),
+        "vtt" | "webvtt" => Some("vtt"),
+        "pgs" | "pgssub" => Some("sup"),
+        "dvdsub" | "vobsub" => Some("sub"),
+        "ttml" | "dfxp" | "mov_text" => Some("ttml"),
+        _ => None,
+    };
+    if let Some(extension) = mapped {
+        return extension.to_owned();
+    }
+    url.path()
+        .rsplit_once('.')
+        .map(|(_, extension)| extension.trim().to_ascii_lowercase())
+        .filter(|extension| {
+            !extension.is_empty()
+                && extension.len() <= 5
+                && extension.chars().all(|c| c.is_ascii_alphanumeric())
+        })
+        .unwrap_or_else(|| "srt".to_owned())
 }
 
 /// 连接超时：默认 [`CONNECT_TIMEOUT`]，但不超过整体超时。
