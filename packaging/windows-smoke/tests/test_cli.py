@@ -6,6 +6,7 @@ import json
 import pathlib
 import tempfile
 import unittest
+from unittest import mock
 
 import win32
 import windows_smoke
@@ -13,13 +14,20 @@ import windows_smoke
 
 class CapabilityTests(unittest.TestCase):
     def test_non_windows_is_blocked_not_green(self) -> None:
-        output = io.StringIO()
-        with contextlib.redirect_stdout(output):
-            code = windows_smoke.main(["capability"])
+        # 这是平台边界用例，不是「当前 runner 恰好是什么系统」的探测器：
+        # GitHub 的 Windows runner 确实可能有交互桌面，capability 应该返回 0。
+        # 所以显式把平台桩成非 Windows，保证任何宿主上都在测同一条路径。
+        with mock.patch.object(win32, "IS_WINDOWS", False), \
+                mock.patch.object(windows_smoke.platform_mod, "system",
+                                  return_value="Linux"):
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                code = windows_smoke.main(["capability"])
         self.assertEqual(code, windows_smoke.EXIT_BLOCKED)
         info = json.loads(output.getvalue())
         self.assertFalse(info["supported"])
         self.assertTrue(info["reasons"])
+        self.assertIn("不是 Windows", " ".join(info["reasons"]))
 
     def test_missing_binary_is_blocked(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
@@ -36,8 +44,10 @@ class CapabilityTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             missing = pathlib.Path(temp) / "missing.exe"
             stderr = io.StringIO()
-            with contextlib.redirect_stderr(stderr):
-                code = windows_smoke.main(["run", "--binary", str(missing)])
+            with mock.patch.object(win32, "IS_WINDOWS", False):
+                with contextlib.redirect_stderr(stderr):
+                    code = windows_smoke.main(
+                        ["run", "--binary", str(missing)])
             self.assertEqual(code, windows_smoke.EXIT_BLOCKED)
             payload = json.loads(stderr.getvalue())
             self.assertTrue(payload["blocked"])
@@ -73,9 +83,14 @@ class SessionCleanupTests(unittest.TestCase):
 
     def test_work_dir_keeps_parent_and_removes_child(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
-            parent = pathlib.Path(temp)
+            # Windows 的 TemporaryDirectory() 可能返回 8.3 短路径
+            # （RUNNER~1），而 make_workroot 会 resolve 成规范路径；比较前
+            # 必须用同一口径。真正的语义是「子目录在 --work-dir 下、只删子目录」。
+            parent = pathlib.Path(temp).resolve()
             root = windows_smoke.make_workroot(temp)
+            self.assertEqual(root.parent, parent)
             self.assertTrue(root.is_relative_to(parent))
+            self.assertNotEqual(root, parent)
             session = windows_smoke.Session(pathlib.Path("missing.exe"), root)
             session.close()
             self.assertTrue(parent.exists())

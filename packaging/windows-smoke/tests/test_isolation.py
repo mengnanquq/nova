@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import builtins
 import pathlib
 import tempfile
 import unittest
+from unittest import mock
 
 import isolation
 
@@ -109,16 +111,30 @@ class LeakScanTests(unittest.TestCase):
             self.assertIn("big.bin:fixture_token", result["hits"])
 
     def test_unreadable_file_is_incomplete(self) -> None:
+        # chmod(0) 在 Windows 上不会让文件不可读（ACL 与 POSIX mode 不同），
+        # 不能拿它当跨平台夹具。这里在 open 上注入一次 PermissionError，
+        # 测的仍然是「有文件扫描失败 => unreadable 非空 => 不能判无泄漏」。
         with tempfile.TemporaryDirectory() as temp:
             root = pathlib.Path(temp)
-            path = root / "locked.bin"
-            path.write_bytes(b"x")
-            path.chmod(0)
-            try:
+            (root / "ok.log").write_text("normal log\n", encoding="utf-8")
+            locked = root / "locked.bin"
+            locked.write_bytes(b"x")
+            real_open = builtins.open
+
+            def deny_locked(file, *args, **kwargs):
+                if pathlib.Path(file) == locked:
+                    raise PermissionError("simulated ACL denial")
+                return real_open(file, *args, **kwargs)
+
+            with mock.patch("builtins.open", side_effect=deny_locked):
                 result = isolation.scan_tree(root, [])
-                self.assertTrue(result["unreadable"])
-            finally:
-                path.chmod(0o600)
+            # 不可读的文件不能留在 files 里（否则会按「已扫描」计数）。
+            self.assertEqual(result["unreadable"], ["locked.bin"])
+            self.assertEqual(result["files"], ["ok.log"])
+            self.assertEqual(result["scanned_files"], 1)
+            leaks = dict(result)
+            leaks["complete"] = not leaks["unreadable"]
+            self.assertFalse(leaks["complete"])
 
 
 class ReportTokenTests(unittest.TestCase):

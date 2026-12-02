@@ -190,6 +190,7 @@ def scan_tree(root: pathlib.Path,
                 continue
             files.append(relative)
             carry = b""
+            scanned = False
             try:
                 with open(path, "rb") as handle:
                     while True:
@@ -201,11 +202,16 @@ def scan_tree(root: pathlib.Path,
                             if needle in blob:
                                 hits.add(f"{relative}:{label}")
                         carry = blob[-(keep - 1):] if keep > 1 else b""
-            except (FileNotFoundError, IsADirectoryError):
-                files.pop()
-                continue
+                scanned = True
             except OSError:
+                # 打开/读取失败 = 这个文件没有被完整扫描；不能留在 files 里
+                # 被当成已扫描（否则 unreadable 和 scanned_files 会自相矛盾）。
                 unreadable.append(relative)
+            if not scanned:
+                if relative in files:
+                    files.remove(relative)
+                if relative not in unreadable:
+                    unreadable.append(relative)
     if traversal_errors:
         unreadable.extend(f"<walk:{name}>" for name in traversal_errors)
     return {"files": files[:12], "scanned_files": len(files),
