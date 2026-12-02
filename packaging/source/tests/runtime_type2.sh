@@ -10,7 +10,7 @@ set -euo pipefail
 # shellcheck source=common.sh
 . "$(dirname -- "${BASH_SOURCE[0]}")/common.sh"
 
-APPIMAGE="${NOVA_APPIMAGE:-/home/qqmr/nova/dist/Nova-x86_64.AppImage}"
+APPIMAGE="${NOVA_APPIMAGE:-$ROOT/dist/Nova-x86_64.AppImage}"
 LOCK="$SRC_DIR/tools.lock"
 if [[ ! -f "$APPIMAGE" ]]; then
   ok "跳过：没有 $APPIMAGE（设置 NOVA_APPIMAGE 可指定）"
