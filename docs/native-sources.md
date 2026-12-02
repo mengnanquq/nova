@@ -224,6 +224,37 @@ Windows 二进制已满足 GPL/LGPL 的完整对应源码义务。**
    允许的 LGPL 依赖源码；不能因此跳过对应源码归档。**是否满足 LGPL 由律师判断，
    本工具不做结论。**
 
+### 4.1 后续取证：MSYS2 UCRT64 候选（见 `packaging/native-sources/windows-provider/`）
+
+2026-12-03 追加调查，结论仍是缺口未解除，但把「不可枚举」缩小成「可枚举 + 明确缺口」：
+
+- **run 的 logs.7z 实际可以取得**：`64_logs` artifact 343 091 B（需已登录 `gh`，
+  直接 curl 是 401），sha256 `788742d9…2d89`；内层 `logs.7z` 342 858 B，
+  sha256 `65e2af94…cca59`。解出 1260 文件 / 447 非空。
+- **但 logs 不含静态组件的 commit**：`*-check-git-out.log` 全空；
+  `download-out.log` 多为“Avoiding repeated git clone, stamp file is up to date”
+  （build64 缓存复用了 2026-11-27 的 checkout）。因此第 4 节「缺什么」第 1 条
+  可进一步精确为：构建脚本提交能从 run 日志事后读出
+  `shinchiro/mpv-winbuild-cmake@7e36e1eab5094a642c5a3c1771551f06b5ec3224`，
+  但 95 个 git package 里 92 个只写 `master`/`main`/`dev`，日志没有这些 clone 的
+  rev，仍无法逐库定位源码。
+- **候选替代**：MSYS2 UCRT64 的 `mingw-w64-ucrt-x86_64-mpv 0.42.0-2` 有分离签名
+  （`msys2-keyring` 可验证）、`libmpv-2.dll`、GNU import library、头文件；从 DLL
+  导入表推出 112 包 / 140 个非系统 DLL（约 188 MiB），已用 Wine 跑通
+  `mpv.exe --version`（mpv v0.42.0 / FFmpeg 9.0.2 / libplacebo v7.387.0）。每个包
+  用 `.BUILDINFO.pkgbuild_sha256sum` 反查到 40 位 recipe 提交，并解析 PKGBUILD
+  `source` 数组得到 374 个 source ref（URL + 声明 sha256）。
+- **仍未解决**：构建时依赖（ffmpeg 9.0.2）已从仓库淘汰，实际闭包用 9.1；
+  source ref 已全部展开（374 个）；全量 `--sources` 首轮 336 条成功、6 条失败
+  （GCC 快照已轮转，改用同字节发行版后单独重跑通过；剩余 3 条 SourceForge/
+  ffmpeg.org VCS 无 archive API），修正后未重跑全量；
+  `libmpv.dll.a` 不是 MSVC `.lib`；只有 Wine CLI 冒烟，没有真实 Windows
+  渲染/硬解/播放测试。候选状态是 `CANDIDATE_NOT_ACCEPTED`，
+  `fetch.py` 默认写 `release_blocking=true` 并返回 1。
+
+详细证据、锁文件、消费接口与缺口清单见
+[`../packaging/native-sources/windows-provider/README.md`](../packaging/native-sources/windows-provider/README.md)。
+
 ## 5. macOS：可以完整归档的部分
 
 已核验的事实（2026-12-02）：
@@ -309,6 +340,10 @@ packaging/native-sources/collect.sh \
 5. Windows attestation 签名验证（需要已登录的 `gh`，本工具不代替）：
    `gh attestation verify <asset>.7z -R zhongfly/mpv-winbuild`；
 6. 归档不放进 git；`dist/` 已被忽略。
+7. （可选，候选）Windows 若改用 MSYS2 UCRT64，先跑
+   `packaging/native-sources/windows-provider/fetch.py --sources --out <release>/native-sources/windows`，
+   检查 `PROVENANCE.json.overall.release_blocking`。当前该值必然为 `true`
+   （候选未接受 + 源码缺口），不能代替第 4 步的 `--require-proven` 门禁。
 
 ## 8. 维护：换二进制 = 人工复核
 
