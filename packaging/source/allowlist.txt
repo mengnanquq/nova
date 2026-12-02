@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# 源码收集允许的来源。不是“任意 URL 都能下”的下载器：
+#
+# - git：精确匹配仓库 URL（忽略末尾 .git / 斜杠），不支持子路径、重定向到别的 host；
+# - apt：只允许使用系统 apt 源；这里列出可接受的 apt 源 host。收集脚本会读
+#   `apt-get indextargets` 的实际 SITE，任何一个不在表内就 fail closed。
+#
+# 新增来源必须同时改这里、tools.lock（或清单解析逻辑）并补测试。
+
+# 构建工具（AppImage 打包器）与随包分发的 type2 runtime
+git https://github.com/AppImage/appimagetool.git
+git https://github.com/AppImage/type2-runtime.git
+
+# Ubuntu 24.04（noble）默认源 + 常用可信镜像。发布 runner 用 archive/security；
+# 本地/容器若换成别的镜像，先把 host 加到这里再跑，不能静默使用未知源。
+apt archive.ubuntu.com
+apt security.ubuntu.com
+apt ports.ubuntu.com
+apt mirrors.tuna.tsinghua.edu.cn
+apt mirrors.ustc.edu.cn
+apt mirrors.aliyun.com

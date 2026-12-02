@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# 外部工具/运行时来源锁。列：name<TAB>kind<TAB>source<TAB>ref<TAB>binary_sha256<TAB>note
+#
+# appimagetool：build.sh 从 GitHub releases/continuous 下载。`continuous` 会移动，
+# 所以这里钉住本次构建对应的 commit（refs/tags/continuous）和下载文件的 sha256；
+# 发布前由执行人用 `git ls-remote` + `sha256sum` 更新并复核。缺失/不匹配就 fail closed。
+appimagetool	git	https://github.com/AppImage/appimagetool.git	11d54c9acc7f246df1398050a4b880314ac76862	e8c1169c4af66c3184d7ee110713d4be04befe671fa358e2c1591ee840553b03	构建 AppImage 的工具；不随最终产物分发，归档其源码用于核对
+type2-runtime	git	https://github.com/AppImage/type2-runtime.git	fedfad51acc2860b2916a1eef32ba4a500ff31ef	9ef6c825b548656c47743c6543a98a2486558e72eb750ee794e234f17dffd565	AppImage type2 runtime，随 AppImage 分发；MIT LICENSE，源码/实际 ELF 均归档
+squashfs-tools	apt	squashfs-tools	candidate	-	mksquashfs 由 appimagetool 内置；归档发行版源码用于核对压缩实现
+rust	record	rustc	1.85.0	-	构建工具链；不随产物分发，收集时记录 rustc -vV 的 commit
