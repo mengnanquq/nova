@@ -55,8 +55,117 @@ jobs:
       - if: github.ref_type == 'tag'
         run: python3 packaging/release-version.py Cargo.toml "$GITHUB_REF_NAME"
 
-  build:
+  # ---------------------------------------------------------------------------
+  # 真实 TMDB key 的**硬前提**：每次运行实时只读核验 environment `TMDB key` 的
+  # 部署分支/标签策略。environment 名字本身不是保护（实测 deployment_branch_policy
+  # 可能是 null）；这里不做自报 JSON、不做缓存：
+  #   - GET /repos/{owner}/{repo}/environments/TMDB%20key
+  #         必须 200，deployment_branch_policy.custom_branch_policies=true，
+  #         且 protected_branches=false（禁止用 protected branches 代替）；
+  #   - GET .../deployment-branch-policies（分页、type 必须存在）必须**恰好**是
+  #         branch master + tag v*；
+  #   - 读不到 / 非 200 / 字段歧义 → fail closed（所有真实 key job 都进不去）。
+  # 只读：不授予 environments/administration 写权限，不调用任何写接口。
+  # ---------------------------------------------------------------------------
+  env-guard:
+    name: TMDB environment guard (live read-only)
     needs: preflight
+    if: >-
+      github.ref == 'refs/heads/master' ||
+      (github.ref_type == 'tag' && startsWith(github.ref_name, 'v'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Live read-only environment policy check
+        shell: bash
+        run: |
+          # 不给任何 token：公共仓库的 environment metadata 可匿名 GET，避免把凭据
+          # 带进这一步；读不到就阻塞。
+          env -u GH_TOKEN -u GITHUB_TOKEN \
+            python3 packaging/release-assets/release_assets.py env-probe \
+              --repo "$GITHUB_REPOSITORY" \
+              --environment "TMDB key" \
+              --out "$RUNNER_TEMP/env-probe.json"
+          python3 - "$RUNNER_TEMP/env-probe.json" <<'PY'
+          import json, sys
+          d = json.load(open(sys.argv[1], encoding="utf-8"))
+          print("==>environment policy:", json.dumps({
+              "deployment_branch_policy": d.get("deployment_branch_policy"),
+              "branch_policies": d.get("branch_policies"),
+          }, ensure_ascii=False))
+          PY
+
+  # workflow 级 preflight：任何分支的 dry-run 都不能带着真实 key 跑。
+  # - 分支 / PR：env-guard 被 if 跳过 → 这里一次性失败，后面所有真实 key job 也跳过；
+  # - master 与 v* tag：env-guard 必须成功，本 job 才通过。
+  env-probe:
+    name: TMDB environment preflight
+    needs: [preflight, env-guard]
+    # 分支 / PR 上 env-guard 被跳过 → 这个 job 也跳过，所有真实 key job 随之跳过；
+    # 不把分支 dry-run 整体判红，但绝不进入 environment、绝不跑 keyed build。
+    if: needs.env-guard.result != 'skipped'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Require a green environment guard
+        shell: bash
+        run: |
+          if [ "${{ needs.env-guard.result }}" != "success" ]; then
+            echo "::error::environment 实时核验未通过（${{ needs.env-guard.result }}）：真实 key 不使用"
+            exit 1
+          fi
+
+  # 只观测、不阻断他人 job：静态审计哪些 build.sh 在下载/解压/验证阶段仍把
+  # NOVA_TMDB_KEY 留在子进程环境里。正式 keyed 构建前必须与 packager/lead 协调
+  # 修掉；本 job 不接触 key，也不允许把 secret 放宽来绕过。
+  key-scope-audit:
+    name: key scope audit (report only)
+    needs: preflight
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Audit build scripts
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/key-audit"
+          set +e
+          python3 packaging/release-assets/audit_key_scope.py --root . \
+            --out "$RUNNER_TEMP/key-audit/key-scope.json" --strict
+          rc=$?
+          set -e
+          {
+            echo "### key 环境审计（静态）"
+            echo ""
+            if [ "$rc" -eq 0 ]; then
+              echo "- 未发现暴露点"
+            else
+              echo "- **发现暴露点**：真实 key 在下载/解压/验证阶段仍会进入子进程环境；"
+              echo "  正式 keyed 构建前必须与 packager/lead 协调修掉，不能放宽 secret。"
+            fi
+            echo "- 报告：\`key-scope.json\`（只含文件与行号，不含 key）"
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$rc"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: key-scope-audit
+          path: ${{ runner.temp }}/key-audit/key-scope.json
+          if-no-files-found: warn
+
+  build:
+    # 真实 key 只在 environment 实时核验通过之后才可用；分支 dry-run 不会到这里。
+    needs: [preflight, env-probe]
+    if: needs.env-probe.result == 'success'
     name: build AppImage
     # 固定 ubuntu-24.04（noble，所有者已选方案 A）：AppImage 的 glibc 上限压到 2.39，
     # 同时保住项目下限 libmpv >= 0.37（noble 是 0.37.0）。不用 ubuntu-latest：镜像升级
@@ -364,13 +473,23 @@ jobs:
             exit 1
           fi
 
-      # 严格白名单：只传 AppImage 与它的 .sha256；target/（含明文 key）与 .dev/ 绝不进 artifact。
+      # 这里的 AppImage 是 builtin key 构建（build.sh 在 key 为空时直接失败），
+      # 所以标记可以如实写成 builtin；值里不含 key 本身。
+      - name: Mark builtin key
+        shell: bash
+        run: |
+          printf '{"tmdb_key_mode":"builtin"}\n' > dist/key-marker.txt
+
+      # 严格白名单：只传 AppImage、它的 .sha256 与 key 标记；runtime 记录走
+      # Nova-source-inputs（避免混进 inputs/linux 的装配白名单）。
+      # target/（含明文 key）与 .dev/ 绝不进 artifact。
       - uses: actions/upload-artifact@v4
         with:
           name: Nova-x86_64
           path: |
             dist/*.AppImage
             dist/*.sha256
+            dist/key-marker.txt
           if-no-files-found: error
 
       # 只传工具文件、raw runtime、runtime 记录与 checksum（不含 key）。
@@ -422,6 +541,14 @@ jobs:
         with:
           name: Nova-x86_64
           path: dist
+
+      # accept 的 appimage 模式要按 tools.lock 的 pin 复核 type2 runtime 前缀，
+      # 这里取 build 已按同一份 pin 核对过的 raw runtime 与记录（不含 key）。
+      - name: Download raw runtime inputs
+        uses: actions/download-artifact@v4
+        with:
+          name: Nova-source-inputs
+          path: source-inputs
 
       - name: Download source-collection inputs
         uses: actions/download-artifact@v4
@@ -608,7 +735,9 @@ jobs:
   # artifact 只传 dist/ 下的包与 .sha256、key 只在「构建包」那一步经 env 传入。
   # ---------------------------------------------------------------------------
   build-pkg:
-    needs: preflight
+    # 同上：environment 实时核验通过才允许进入 environment `TMDB key`。
+    needs: [preflight, env-probe]
+    if: needs.env-probe.result == 'success'
     name: "build pkg: ${{ matrix.name }}"
     runs-on: ubuntu-26.04
     timeout-minutes: 90
@@ -839,54 +968,575 @@ jobs:
             echo "- \`nova-desktop --version\` 退出码 0：\`$(printf '%s' "$out" | head -n1)\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
-  # 只在 push `v*` tag 时跑：下载上面的 artifact，用 runner 自带的 gh 建草稿 Release。
-  # 不拿 environment、不接触 key；单独给 write 权限。
-  release:
-    name: draft GitHub Release
-    # source-archive 是发布阻塞项（逐库许可/对应源码），与 AppImage、原生包一起进草稿。
-    # 三端齐全门禁由 lead 后续接；这里保持 draft，不自动发布。
-    needs: [build, build-pkg, verify-pkg, source-archive]
-    if: github.ref_type == 'tag'
-    runs-on: ubuntu-26.04
-    timeout-minutes: 15
-    permissions:
-      contents: write
+
+  # ---------------------------------------------------------------------------
+  # 原生最终包（Windows x64 / macOS arm64）：**正式构建，内建 key**。
+  # 前置条件是 env-probe（environment 实时只读核验）成功；分支 dry-run 不会到这里。
+  # key 只在 `Build package` 那一步经 env 传给 build.sh（--key-mode builtin），
+  # 之后的验收/播放 job 不挂 environment、不引用 secrets。
+  # ---------------------------------------------------------------------------
+  native-candidate:
+    name: "native build (builtin key): ${{ matrix.name }}"
+    needs: [preflight, env-probe]
+    if: needs.env-probe.result == 'success'
+    runs-on: ${{ matrix.runs_on }}
+    timeout-minutes: 90
+    environment: TMDB key
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: windows-x64
+            id: windows-x64
+            runs_on: windows-2025
+            artifact: Nova-native-windows-x64
+            build: bash packaging/windows/build.sh --key-mode builtin --dist dist
+            files: |
+              dist/nova-*-windows-x64.zip
+              dist/nova-*-windows-x64.zip.sha256
+              dist/build-report.txt
+          - name: macos-arm64
+            id: macos-arm64
+            runs_on: macos-15
+            artifact: Nova-native-macos-arm64
+            build: bash packaging/macos/build.sh --key-mode builtin --arch arm64 --dist dist
+            files: |
+              dist/nova-*-macos-arm64.tar.gz
+              dist/nova-*-macos-arm64.tar.gz.sha256
+              dist/build-report.txt
     steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      # 只判断存在/非空，不打印值、长度、前缀（与 build.sh 同口径）。
+      - name: Check TMDB key
+        env:
+          NOVA_TMDB_KEY: ${{ secrets.TMDB_KEY }}
+        shell: bash
+        run: |
+          key="${NOVA_TMDB_KEY:-}"
+          key="${key#"${key%%[![:space:]]*}"}"
+          key="${key%"${key##*[![:space:]]}"}"
+          if [ -z "$key" ]; then
+            echo "::error::environment TMDB key 缺少 TMDB_KEY"
+            exit 1
+          fi
+          unset key
+
+      - name: Build native package (builtin key)
+        env:
+          NOVA_TMDB_KEY: ${{ secrets.TMDB_KEY }}
+        shell: bash
+        run: ${{ matrix.build }}
+
+      # 同一个 commit 的标记由 job 写入（不把别的 commit 的产物混进来）。
+      - name: Mark commit and key mode
+        shell: bash
+        run: |
+          printf '%s\n' "$GITHUB_SHA" > dist/commit.txt
+          marker="$(sed -n 's/^key_marker=//p' dist/build-report.txt | tail -n1)"
+          if [ -z "$marker" ]; then
+            echo "::error::build-report.txt 里没有 key_marker（不能猜测 key 状态）"
+            exit 1
+          fi
+          printf '%s\n' "$marker" > dist/key-marker.txt
+
+      # 白名单：命名最终包 + .sha256 + 非敏感构建报告 + commit/key 标记。
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ matrix.files }}
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}-meta
+          path: |
+            dist/commit.txt
+            dist/key-marker.txt
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------------------
+  # 最终包的独立验收：只下载命名最终包，**解包后**跑真正的播放 harness。
+  # 不挂 environment、不引用 secrets。`run` 退出码非 0（含 blocked=2）就是红：
+  #   Windows → packaging/windows-smoke/windows-smoke.sh run --binary <解包的 exe>
+  #   macOS   → packaging/native-smoke/native-smoke.sh run --binary <解包的 nova-desktop>
+  # 报告按 `<最终包名>.windows-smoke.json` / `<最终包名>.native-smoke.json` 留档。
+  # ---------------------------------------------------------------------------
+  native-accept:
+    name: "native accept: ${{ matrix.name }}"
+    needs: native-candidate
+    runs-on: ${{ matrix.runs_on }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: windows-x64
+            runs_on: windows-2025
+            artifact: Nova-native-windows-x64
+            evidence: playback-evidence-windows
+            pattern: nova-*-windows-x64.zip
+            unpack: |
+              7z x -y -o"$RUNNER_TEMP/pkg" "$PKG" >/dev/null
+            binary: $RUNNER_TEMP/pkg/nova-desktop.exe
+            smoke: bash packaging/windows-smoke/windows-smoke.sh run
+            report: .windows-smoke.json
+            package_accept: bash packaging/windows/accept.sh --dist dist --no-gui
+          - name: macos-arm64
+            runs_on: macos-15
+            artifact: Nova-native-macos-arm64
+            evidence: playback-evidence-macos
+            pattern: nova-*-macos-arm64.tar.gz
+            unpack: |
+              mkdir -p "$RUNNER_TEMP/pkg"
+              tar -xzf "$PKG" -C "$RUNNER_TEMP/pkg"
+            binary: $RUNNER_TEMP/pkg/Nova.app/Contents/MacOS/nova-desktop
+            smoke: bash packaging/native-smoke/native-smoke.sh run
+            report: .native-smoke.json
+            # 包级验收（架构 / 依赖闭包 / 许可 / 签名状态 / GUI 启动）是独立的，
+            # 与播放 harness 分开：播放判据只有 harness 的退出码。
+            package_accept: bash packaging/macos/accept.sh --dist dist --arch arm64 --no-gui
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Download named package
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist
+
+      - name: Download commit/key markers
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}-meta
+          path: dist
+
+      - name: Verify package checksum and unpack
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          matches=(dist/${{ matrix.pattern }})
+          shopt -u nullglob
+          if [ "${#matches[@]}" -ne 1 ]; then
+            echo "::error::必须有且只有一个 ${{ matrix.pattern }}，实际 ${#matches[@]} 个"
+            exit 1
+          fi
+          PKG="${matches[0]}"
+          (cd dist && sha256sum -c "$(basename "$PKG").sha256")
+          ${{ matrix.unpack }}
+          if [ ! -f "${{ matrix.binary }}" ]; then
+            echo "::error::解包后没有 ${{ matrix.binary }}"
+            exit 1
+          fi
+          echo "PKG=$PKG" >> "$GITHUB_ENV"
+          echo "PKG_BASENAME=$(basename "$PKG")" >> "$GITHUB_ENV"
+
+      # 包级验收（可选）：只验包本身，不是播放判据。
+      - name: Package accept (not playback evidence)
+        if: matrix.package_accept != ''
+        shell: bash
+        run: ${{ matrix.package_accept }}
+
+      # 唯一的播放判据就是 harness 的退出码；blocked(2) 也不会被吞成通过。
+      - name: Playback harness (exit 0 required)
+        shell: bash
+        run: |
+          set -euo pipefail
+          ${{ matrix.smoke }} --binary "${{ matrix.binary }}" \
+            --report "$RUNNER_TEMP/$PKG_BASENAME${{ matrix.report }}"
+
+      # 只交出 harness **真的写出**的报告；不传 accept.log、不传截图/日志/临时目录。
+      # harness 失败时报告可能不存在，交给 asset-gate 拒绝。
+      - name: Collect run report (JSON only)
+        if: always()
+        shell: bash
+        run: |
+          mkdir -p evidence
+          shopt -s nullglob
+          for f in "$RUNNER_TEMP"/*${{ matrix.report }}; do
+            cp "$f" evidence/
+          done
+          shopt -u nullglob
+          ls -la evidence || true
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ${{ matrix.evidence }}
+          path: evidence/*${{ matrix.report }}
+          if-no-files-found: warn
+
+  # ---------------------------------------------------------------------------
+  # Windows / macOS 的 libmpv 对应源码 + 许可证归档：**无 secret job**。
+  # `--require-proven` 是硬门：Windows 的构建记录/驱动阶段仍有未证明项时它会
+  # 真实失败、不产出归档；不许补假数据，也不许加开关跳过。
+  # ---------------------------------------------------------------------------
+  native-source:
+    name: native sources (licenses + corresponding sources)
+    needs: preflight
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Install archive tools
+        shell: bash
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends zstd
+
+      - name: Check disk space
+        shell: bash
+        run: |
+          avail_kb="$(df -Pk . | awk 'NR==2 {print $4}')"
+          need_kb=$((6 * 1024 * 1024))
+          df -h .
+          if [ "$avail_kb" -lt "$need_kb" ]; then
+            echo "::error::原生源码归档至少需要 6 GiB 空闲磁盘，当前 ${avail_kb} KiB"
+            exit 1
+          fi
+
+      # 同一个 GITHUB_SHA；--require-proven 让“Windows 来源不完整”成为硬失败。
+      - name: Collect native sources (--require-proven)
+        shell: bash
+        run: |
+          version="$(awk -F'"' '/^\[workspace\.package\]$/{f=1} f && /^version = /{print $2; exit}' Cargo.toml)"
+          if [ -z "$version" ]; then
+            echo "::error::读不到 Cargo.toml 的 workspace.package.version"
+            exit 1
+          fi
+          if ! packaging/native-sources/collect.sh \
+              --lock packaging/native-sources/sources.lock \
+              --platform all \
+              --version "$version" \
+              --commit "$GITHUB_SHA" \
+              --out dist/native-sources \
+              --volume-size 1900M \
+              --require-proven; then
+            echo "::error::原生源码归档未通过 --require-proven：Windows 来源/驱动缺口未补齐时不得产出，也不得用开关跳过"
+            exit 1
+          fi
+          printf '%s\n' "$GITHUB_SHA" > dist/native-sources/commit.txt
+          # PROVENANCE.json 在归档内部；解出来单独随 artifact 交给草稿门禁核对 commit。
+          cat dist/native-sources/*.tar.zst.part-* \
+            | zstd -dc \
+            | tar -xOf - --wildcards '*/PROVENANCE.json' \
+            > dist/native-sources/PROVENANCE.json
+          test -s dist/native-sources/PROVENANCE.json
+
+      # 白名单：分卷、校验文件、PACK-INFO 与 PROVENANCE；不传工作目录与上游 tarball。
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Nova-native-source
+          path: |
+            dist/native-sources/*.tar.zst.part-*
+            dist/native-sources/SHA256SUMS
+            dist/native-sources/WHOLE.sha256
+            dist/native-sources/verify.sh
+            dist/native-sources/PACK-INFO.json
+            dist/native-sources/PROVENANCE.json
+            dist/native-sources/commit.txt
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------------------
+  # Linux AppImage 的**最终产物验收 + 播放证据**：解包下载的 AppImage，在 Weston
+  # headless 下对解包树的 AppRun 跑 native-smoke，并同时写 hashes.json 把
+  # 「下载的 AppImage sha256」与「真正跑过的 AppRun sha256」钉在一起。
+  # 不挂 environment、不引用 secrets（builtin key 已在 build 阶段编进二进制）。
+  # blocked(2) / 证据不通过(1) 一律红；没有报告就不产出证据。
+  # ---------------------------------------------------------------------------
+  appimage-accept:
+    name: "AppImage accept + playback (final artifact)"
+    needs: [preflight, env-probe, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
       - name: Download AppImage
         uses: actions/download-artifact@v4
         with:
           name: Nova-x86_64
           path: dist
 
-      - name: Download source archive
-        uses: actions/download-artifact@v4
-        with:
-          name: Nova-x86_64-source
-          path: dist/source
-
-      - name: Download distribution packages
-        uses: actions/download-artifact@v4
-        with:
-          pattern: pkg-*
-          path: dist
-          merge-multiple: true
-
-      - name: Verify release asset checksums
+      # 与 build 的干净容器步骤同一份系统依赖（Weston + Mesa 软件渲染 + 夹具依赖）。
+      - name: Install accept dependencies
         shell: bash
         run: |
-          shopt -s nullglob
-          for f in dist/*.sha256; do
-            (cd dist && sha256sum -c "$(basename "$f")")
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            build-essential pkg-config libmpv-dev libclang-dev libdbus-1-dev \
+            libfontconfig1-dev libxkbcommon-dev libwayland-dev \
+            file ocl-icd-libopencl1 binutils fonts-noto-cjk \
+            weston libegl1 libegl-mesa0 libgl1-mesa-dri libgles2 libgl1 libglx0 \
+            libopengl0 libwayland-egl1 libdrm2 libgbm1 libvulkan1 \
+            libasound2t64 libpulse0
+
+      - name: Accept final AppImage (native-smoke, exit 0 required)
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x dist/Nova-x86_64.AppImage
+          version="$(awk -F'"' '/^\[workspace\.package\]$/{f=1} f && /^version = /{print $2; exit}' Cargo.toml)"
+          if [ -z "$version" ]; then
+            echo "::error::读不到 Cargo.toml 的 workspace.package.version"
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/appimage-accept"
+          # 真实 key 不在这里出现：--key-kind 只标注性质，--require-key 只核对
+          # 「二进制里确实编进了某段 key」（build 阶段已保证），不打印任何值。
+          packaging/linux-candidate/accept-appimage.sh appimage \
+            --appimage "$PWD/dist/Nova-x86_64.AppImage" \
+            --runtime "$PWD/source-inputs/type2-runtime-x86_64" \
+            --expected-version "$version" \
+            --report-dir "$RUNNER_TEMP/appimage-accept" \
+            --key-kind real \
+            --require-key \
+            --git-sha "$GITHUB_SHA"
+
+      # 只交出审过的两份 JSON：native-smoke 报告 + hashes.json 绑定。
+      # 不传 accept-report.txt / 控制台日志 / ABI 表 / 解包树。
+      - name: Stage playback evidence (JSON only)
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          src="$RUNNER_TEMP/appimage-accept"
+          if [ -s "$src/native-smoke.json" ]; then
+            cp "$src/native-smoke.json" "evidence/Nova-x86_64.AppImage.native-smoke.json"
+          fi
+          if [ -s "$src/hashes.json" ]; then
+            cp "$src/hashes.json" "evidence/Nova-x86_64.AppImage.accept.json"
+          fi
+          ls -la evidence || true
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: playback-evidence-linux
+          path: |
+            evidence/Nova-x86_64.AppImage.native-smoke.json
+            evidence/Nova-x86_64.AppImage.accept.json
+          if-no-files-found: warn
+
+  # ---------------------------------------------------------------------------
+  # 扁平 Release 暂存 + 草稿门禁：把各平台产物装配到**一个扁平目录**，
+  # 逐件 sha256、两边同名 sidecar 加前缀并重写 verify.sh、按 manifest 复核；
+  # 门禁要求三份播放载体（AppImage / Windows zip / macOS tar.gz）都有**实际运行
+  # 报告**，且报告绑定的被测字节 == 下载的最终包字节；源码归档 commit 一致且
+  # release_blocking=false、内建 key 标记为 builtin。任一不满足都不产出暂存目录。
+  # 本 job 无凭据、只读；`verify --run-verify` 只在这里跑。
+  # ---------------------------------------------------------------------------
+  asset-gate:
+    name: flat release assets gate
+    needs: [build, build-pkg, verify-pkg, source-archive, native-candidate, native-accept, native-source, appimage-accept]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Download all release inputs
+        shell: bash
+        run: |
+          mkdir -p inputs/linux inputs/linux-source inputs/native-source inputs/windows inputs/macos evidence
+      - uses: actions/download-artifact@v4
+        with:
+          name: Nova-x86_64
+          path: inputs/linux
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: pkg-*
+          path: inputs/linux
+          merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: Nova-x86_64-source
+          path: inputs/linux-source
+      - uses: actions/download-artifact@v4
+        with:
+          name: Nova-native-source
+          path: inputs/native-source
+      - uses: actions/download-artifact@v4
+        with:
+          name: Nova-native-windows-x64
+          path: inputs/windows
+      - uses: actions/download-artifact@v4
+        with:
+          name: Nova-native-macos-arm64
+          path: inputs/macos
+      - uses: actions/download-artifact@v4
+        with:
+          name: Nova-native-windows-x64-meta
+          path: inputs/windows
+      - uses: actions/download-artifact@v4
+        with:
+          name: Nova-native-macos-arm64-meta
+          path: inputs/macos
+      # 报告缺失时不在下载步骤失败，让 gate 给出精确的“缺哪个载体的报告”。
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          pattern: playback-evidence-*
+          path: evidence
+          merge-multiple: true
+
+      # 输入目录只允许最终产物、.sha256、报告、commit/key 标记；五个目录都写同一个
+      # GITHUB_SHA，装配时再和 PACK-INFO/PROVENANCE 的 commit 交叉核对。
+      - name: Bind inputs to this commit
+        shell: bash
+        run: |
+          for d in inputs/linux inputs/linux-source inputs/native-source inputs/windows inputs/macos; do
+            printf '%s\n' "$GITHUB_SHA" > "$d/commit.txt"
           done
-          (cd dist/source && sha256sum -c SHA256SUMS)
+
+      - name: Assemble flat release assets
+        shell: bash
+        run: |
+          version="$(awk -F'"' '/^\[workspace\.package\]$/{f=1} f && /^version = /{print $2; exit}' Cargo.toml)"
+          if [ -z "$version" ]; then
+            echo "::error::读不到 Cargo.toml 的 workspace.package.version"
+            exit 1
+          fi
+          python3 packaging/release-assets/release_assets.py assemble \
+            --linux-dist inputs/linux \
+            --linux-source inputs/linux-source \
+            --native-source inputs/native-source \
+            --windows inputs/windows \
+            --macos inputs/macos \
+            --out staging \
+            --version "$version" \
+            --commit "$GITHUB_SHA"
+
+      - name: Verify flat release assets
+        shell: bash
+        run: |
+          python3 packaging/release-assets/release_assets.py verify \
+            --dir staging \
+            --manifest staging/RELEASE-MANIFEST.json \
+            --run-verify
+
+      - name: Draft gate (real playback + sources + builtin key)
+        shell: bash
+        run: |
+          python3 packaging/release-assets/release_assets.py gate \
+            --manifest staging/RELEASE-MANIFEST.json \
+            --evidence evidence \
+            --run-id "${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
+            --out "$RUNNER_TEMP/release-gate.json"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: release-gate-report
+          path: ${{ runner.temp }}/release-gate.json
+          if-no-files-found: warn
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-staging
+          path: staging/
+          if-no-files-found: error
+
+  release:
+    name: draft GitHub Release
+    # 发布阻塞项全部接在这里：Linux 源码/许可归档、native-source（--require-proven）、
+    # 三平台最终包的**实际运行报告**（asset-gate）、environment 实时核验（env-probe）。
+    # 任何一项红都不建草稿；这里仍然只是 draft，不自动发布。
+    needs: [build, build-pkg, verify-pkg, source-archive, asset-gate, env-probe]
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      # 这个 job 有 contents:write，因此**不 checkout、不执行任何附件/仓库代码**。
+      # 只下载 asset-gate 产出的扁平暂存目录与 gate 报告，做纯数据校验。
+      - name: Download flat release staging
+        uses: actions/download-artifact@v4
+        with:
+          name: release-staging
+          path: release-staging
+
+      - name: Download gate report
+        uses: actions/download-artifact@v4
+        with:
+          name: release-gate-report
+          path: .
+
+      - name: Data-only verify (checksums + manifest + gate + ref SHA)
+        shell: bash
+        run: |
+          set -euo pipefail
+          # 1) 逐件 checksum：只读数据，不把附件字段当命令路径。
+          (cd release-staging && sha256sum -c SHA256SUMS.release)
+          # 2) manifest / gate / ref SHA：纯 Python 数据校验；不执行附件里的
+          #    verify.sh，也不 import 附件代码。附件名只用于安全的 open()。
           python3 - <<'PY'
-          import json, pathlib
-          record = json.loads(pathlib.Path("dist/source/Nova-x86_64.AppImage.runtime.json").read_text(encoding="utf-8"))
-          app_sha = pathlib.Path("dist/Nova-x86_64.AppImage.sha256").read_text(encoding="utf-8").split()[0]
-          assert record["appimage_sha256"] == app_sha, record["appimage_sha256"]
-          assert record["digest_md5"]["shipped_hex"] == record["digest_md5"]["algorithm_hex"]
-          print(f"==> runtime 记录：raw={record['runtime_sha256']} prefix={record['shipped_prefix_sha256']}")
+          import hashlib, json, os, re, pathlib
+          root = pathlib.Path("release-staging").resolve()
+          manifest = json.loads((root / "RELEASE-MANIFEST.json").read_text(encoding="utf-8"))
+          gate = json.loads(pathlib.Path("release-gate.json").read_text(encoding="utf-8"))
+          assert manifest["schema"] == "nova-release-assets/manifest/1"
+          assert gate["schema"] == "nova-release-assets/gate/1"
+          assert gate["ok"] is True, gate["failures"]
+          assert not gate["failures"], gate["failures"]
+          assert manifest["commit"] == os.environ["GITHUB_SHA"], (manifest["commit"], os.environ["GITHUB_SHA"])
+          assert gate["commit"] == manifest["commit"], (gate["commit"], manifest["commit"])
+          assert gate["version"] == manifest["version"], (gate["version"], manifest["version"])
+          expected_run = f'{os.environ["GITHUB_RUN_ID"]}-{os.environ["GITHUB_RUN_ATTEMPT"]}'
+          assert gate["run_id"] == expected_run, (gate["run_id"], expected_run)
+          assert os.environ["GITHUB_REF_NAME"] == "v" + manifest["version"], (
+              os.environ["GITHUB_REF_NAME"], manifest["version"])
+          counts = manifest["counts"]
+          assert counts == {
+              "linux_appimage": 1, "linux_deb": 3, "linux_rpm": 4, "linux_arch": 1,
+              "linux_packages": 8, "windows": 1, "macos": 1,
+              "files": counts["files"],
+          }, counts
+          safe = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]*")
+          listed = set()
+          for entry in manifest["files"]:
+              name = entry["release_name"]
+              assert safe.fullmatch(name), f"不安全的附件名：{name!r}"
+              path = root / name
+              assert path.is_file(), f"缺附件 {name}"
+              assert path.stat().st_size == entry["size"], f"{name} 字节数不符"
+              digest = hashlib.sha256(path.read_bytes()).hexdigest()
+              assert digest == entry["sha256"], f"{name} sha256 不符"
+              listed.add(name)
+          # gate 的每个最终包都必须与 manifest 里的二进制条目一一对应。
+          binary = {e["release_name"]: e["sha256"] for e in manifest["files"]
+                    if e["role"] in ("appimage", "linux-package", "windows-package", "macos-package")}
+          gate_assets = {a["asset"]: a for a in gate["assets"]}
+          assert set(gate_assets) == set(binary), (sorted(gate_assets), sorted(binary))
+          assert all(a["ok"] is True for a in gate_assets.values()), gate["failures"]
+          for name, digest in binary.items():
+              assert gate_assets[name].get("sha256") == digest, (name, gate_assets[name].get("sha256"), digest)
+          print(f"==> 草稿数据校验：{len(listed)} 个附件，{len(binary)} 个最终包，commit {manifest['commit']}")
           PY
+          # 3) 已存在同名 Release 时**不覆盖、不重试**。
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::error::Release $GITHUB_REF_NAME 已存在：拒绝覆盖已公开的 Release"
+            exit 1
+          fi
 
       - name: Create draft release
         shell: bash
@@ -894,19 +1544,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           shopt -s nullglob
-          # 严格白名单：AppImage、发行版包、源码归档分卷与各自 checksum。
-          # target/、.dev/、解包树、临时目录永远进不来。
-          assets=(
-            dist/*.AppImage
-            dist/*.deb dist/*.rpm dist/*.pkg.tar.zst
-            dist/*.sha256
-            dist/source/*.tar.zst.part-*
-            dist/source/*.tar.zst.sha256
-            dist/source/SHA256SUMS
-            dist/source/verify.sh
-            dist/source/PACK-INFO.json
-            dist/source/*.runtime.json
-          )
+          assets=(release-staging/*)
           if [ "${#assets[@]}" -eq 0 ]; then
             echo "::error::没有可附到 Release 的产物"
             exit 1

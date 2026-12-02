@@ -103,14 +103,15 @@ has "$TMP/source" 'dist/source/verify.sh' "源码归档 artifact 白名单含 ve
 hasnt "$TMP/source" 'dist/source/\*$' "源码归档 artifact 不是宽通配 dist/source/*"
 hasnt "$TMP/source" '\.dev/' "源码归档 artifact 里没有 .dev/"
 
-# ---- release：挂源码归档与 checksums，仍然 draft ---------------------------
+# ---- release：只挂扁平暂存（含源码归档），仍然 draft ----------------------
 has "$TMP/release" 'source-archive' "release job 依赖 source-archive"
-has "$TMP/release" 'name: Nova-x86_64-source' "release job 下载源码归档"
-has "$TMP/release" 'dist/source/*.tar.zst.part-*' "release 附件含源码分卷"
-has "$TMP/release" 'dist/source/SHA256SUMS' "release 附件含源码 CHECKSUMS"
-has "$TMP/release" 'dist/source/*.runtime.json' "release 附件含 runtime 前缀记录"
-has "$TMP/release" 'Verify release asset checksums' "release 建草稿前先校验 checksums"
-has "$TMP/release" 'sha256sum -c SHA256SUMS' "release 校验源码归档分卷"
+has "$TMP/release" 'name: release-staging' "release 下载扁平暂存（源码归档已装配进去）"
+has "$TMP/release" 'SHA256SUMS.release' "release 逐件校验扁平暂存的 SHA256SUMS.release"
+has "$TMP/release" 'sha256sum -c SHA256SUMS.release' "release 只做数据式 checksum 校验"
+hasnt "$TMP/release" 'name: Nova-x86_64-source' "release 不再重复下载源码归档"
+hasnt "$TMP/release" 'dist/source/' "release 不再直接读 dist/source"
+hasnt "$TMP/release" '--run-verify' "release 不执行附件里的 verify.sh"
+has "$TMP/release" 'release-gate.json' "release 复核 gate 报告"
 has "$TMP/release" '--draft' "release 仍然是草稿（不自动发布）"
 hasnt "$TMP/release" 'target/\*' "release 附件里没有 target/ 通配"
 hasnt "$TMP/release" '\.dev/\*' "release 附件里没有 .dev/ 通配"
