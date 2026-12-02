@@ -322,6 +322,39 @@ fn export_rebuilds_only_whitelisted_fields() {
     }
 }
 
+/// 报告来自**别处**的 panic（`main.rs`、`nova-ui` 页面）也照样能导出：`location` 的
+/// 白名单是 `crates/…` 前缀，不是本模块；形不成该形状时写 `unknown`，同样可导出。
+#[test]
+fn export_accepts_reports_from_other_panic_sources() {
+    let dir = tempfile::tempdir().expect("临时数据目录");
+    let crash = crash_dir(dir.path());
+    fs::create_dir_all(&crash).expect("建崩溃目录");
+    // 这两种就是 `main.rs` / 其他 crate 里 panic 时写出来的形状。
+    for (seq, location) in [
+        (0, "crates/nova-app/src/main.rs:12:5"),
+        (1, "crates/nova-ui/src/pages/app.rs:88:9"),
+        // crate 目录内编译把路径缩成 `src/main.rs` 时，写报告会降级成 unknown。
+        (2, "unknown"),
+    ] {
+        fs::write(
+            crash.join(format!("crash-20260101T000000Z-1-{seq:03}.txt")),
+            valid_report_body(location),
+        )
+        .expect("写报告");
+    }
+
+    let outcome = nova_app::crash::export(dir.path()).expect("别处 panic 的报告也要能导出");
+    assert_eq!(outcome.reports, 3);
+    let bundle = fs::read_to_string(&outcome.path).expect("导出包是文本");
+    for location in [
+        "location=crates/nova-app/src/main.rs:12:5",
+        "location=crates/nova-ui/src/pages/app.rs:88:9",
+        "location=unknown",
+    ] {
+        assert!(bundle.contains(location), "缺 {location}：{bundle}");
+    }
+}
+
 /// 有文件但全都不是本程序的固定格式：说清「格式不匹配」，不谎报「没有记录」。
 #[test]
 fn export_reports_a_format_mismatch_when_nothing_parses() {

@@ -513,7 +513,7 @@ tag、重新刮削换了地址都会重新请求），但 `Primary` 自己的版
 key 区整块不实例化，见下）；`export_slot() = back_slot() + 1`、
 `credits_slot() = back_slot() + 2`。导出按钮常驻：有没有崩溃记录都能点，失败文案说清
 「没有本地崩溃记录」；成功时页面上显示导出文件的**完整路径**（
-`<数据目录>/crash/exports/nova-crash-<UTC>-<pid>.txt`，`0600`）。导出只认本程序的严格
+`<数据目录>/crash/exports/nova-crash-<UTC>-<pid>-<序号>.txt`，`0600`）。导出只认本程序的严格
 文件名与固定字段并重建输出（手改文件整份丢弃）；报告只含白名单字段（线程是固定类别，
 不是线程名）、不联网，范围见 [`docs/privacy.md`](privacy.md)。
 

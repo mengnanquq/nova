@@ -53,6 +53,7 @@ hook 后带哨兵 payload panic）。真机文件权限按 `unix` 断言。
 | `crash_report.rs::prune_ignores_files_that_are_not_nova_reports` | 剪枝只认严格文件名：`crash-…-evil.txt` / `notes.txt` 一根不动（前后缀匹配不算） |
 | `crash_report.rs::export_rebuilds_only_whitelisted_fields` | 手改文件（URL 版 `location`、合法字段后夹带额外行）整份丢弃；合法报告按白名单重建成 `===== report =====`，**不写原文件名、不照抄正文**（URL / 哨兵 / 原文件名都不在包里） |
 | `crash_report.rs::export_bundles_reports_privately_and_skips_symlinks` | 两份真报告 → 一个 `0600` 导出包（含重建后的白名单字段、无 payload 哨兵）；符号链接伪装成报告不被读入；再导一次是新文件，不覆盖上一份 |
+| `crash_report.rs::export_accepts_reports_from_other_panic_sources` | `location` 白名单是 `crates/…` 前缀、不是 `crash.rs`：`main.rs` / `nova-ui` 页面写的报告都能导出，降级成 `unknown` 的也能 |
 | `crash_report.rs::export_reports_a_format_mismatch_when_nothing_parses` | 有候选文件但全解析不出来 → 「格式不匹配」，不是「没有本地崩溃记录」，且不留 `exports/` |
 | `crash_report.rs::export_with_only_symlinks_fails` / `export_without_reports_fails_and_writes_nothing` | 没有可导出的普通文件时明确失败，不产生 `exports/` 空文件 |
 | `crash_report.rs::a_symlinked_crash_directory_is_refused` | `crash/` 被换成符号链接时拒绝导出，外部目录里不多任何文件 |
