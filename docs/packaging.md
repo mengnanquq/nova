@@ -86,7 +86,10 @@ AppDir；两个 payload 通过、改 `.upd_info`/`.sha256_sig` 1 字节或伪造
 `NOVA_APPIMAGETOOL_APPIMAGE`、`NOVA_RUNTIME_FILE`、`NOVA_WORK_DIR`、`NOVA_CACHE_DIR`、
 `NOVA_DIST_DIR` 把工具锁/工具文件/中间目录/产物目录指到临时位置（**不能绕过 sha256
 核对**）；`NOVA_PKG_TOOL=dpkg|pacman|none` 覆盖包管理器探测；
-`NOVA_REQUIRE_LICENSE_FILES=1` 是发布模式：任何捆绑库缺版权/许可文本都失败。
+`NOVA_COMMON_LICENSES_DIR` 覆盖 `/usr/share/common-licenses`（测试用假公共许可证
+正文）；`NOVA_SKIP_FINAL_PACKAGE_VERIFY=1` 只给假 appimagetool 测试跳过“最终 AppImage
+字节核对”——真实构建不能设；`NOVA_REQUIRE_LICENSE_FILES=1` 是发布模式：任何捆绑库
+缺版权/许可文本都失败。
 
 中间目录 `.dev/appimage/`（AppDir）与 `.dev/cache/`（appimagetool / type2-runtime）都在
 `.gitignore` 里，仓库只提交 `packaging/appimage/{build.sh,abi-gate.sh,host-libs.txt,
@@ -271,6 +274,7 @@ packaging/appimage/
 ├── tests/tools_lock_pins_and_runtime_file.sh  # tools.lock sha256 + 固定 --runtime-file + digest 结构
 ├── tests/runtime_prefix_real_appimagetool.sh  # 真工具/真 runtime/合成 AppDir 的 digest 红绿
 ├── tests/third_party_licenses_ship_and_fail_closed.sh  # 逐库许可随包 + 发布模式 fail closed
+├── tests/final_package_bytes_match_manifest.sh  # 最终包字节/许可文本必须与清单一致
 ├── nova.desktop  # Name=Nova / Exec=nova-desktop / Categories=AudioVideo;Video;Player; / StartupWMClass=Nova
 ├── nova.svg      # 品牌图标：深色圆角方块 + 琥珀色 "N"，纯 path/rect，不依赖字体
 └── nova.png      # nova.svg 导出的 256×256 PNG（rsvg-convert 生成）
@@ -299,7 +303,12 @@ usr/share/licenses/nova/third-party/common/*.txt # Debian copyright 引用的公
 `third-party/` 按包名分目录。Ubuntu/Debian 取 `/usr/share/doc/<pkg>/copyright`（`.gz`
 会解压）；Arch 取 `/usr/share/licenses/<pkg>/` 下的文件。Debian copyright 里用
 `/usr/share/common-licenses/<name>` 引用的公共许可证，把**正文**复制进 `common/`，
-不只留路径。发布模式（`NOVA_REQUIRE_LICENSE_FILES=1`，`release.yml` 的 Build AppImage
+不只留路径。少见的 SPDX 风格引用（如 `GPL-3.0`、`GPL-3.0-or-later`）只映射到一份
+**精确等价名单**（`GPL-1/2/3`、`LGPL-2/2.1/3`、`AGPL-3`、`GFDL-1.2/1.3` 的
+base/`-only`/`-or-later` 写法），与 `packaging/source/apt-source.sh` 在 Noble 的
+实测口径以及 `packaging/source/verify_vendor.py` 的 `COMMON_MAP` 一致；**不用**
+`GPL-3.0*` 宽通配，`GPL-3.0-with-foo` 这类未知名字不会被当成 `GPL-3`，缺正文就
+按缺失处理。发布模式（`NOVA_REQUIRE_LICENSE_FILES=1`，`release.yml` 的 Build AppImage
 步骤）下任何捆绑库缺可随包文本都直接失败；本地开发构建只告警，并在
 `third-party-licenses.tsv` 里把该行写成 `missing`，不伪装成 `ok`。
 
@@ -322,6 +331,8 @@ glibc 上限 2.0 必须失败、libmpv 0.32 清单必须失败、SONAME 冒充�
 `tests/runtime_prefix_real_appimagetool.sh` 用真实 appimagetool + 真实 raw runtime +
 极小合成 AppDir（不编译 Nova、不用 key）验证：两个 payload 都通过且 digest 不同；
 改 `.upd_info`/`.sha256_sig` 1 字节、伪造 digest、raw digest 非零都必须红。
+`tests/final_package_bytes_match_manifest.sh` 抽 `build.sh` 的
+`verify_final_package` 直测：最终包 `usr/lib` 字节/许可文本与清单不一致必须红。
 
 图标用 `rsvg-convert` 生成（SVG 里刻意没有 `<text>`，`N` 是一条 `path`，避免某些工具链不出字）：
 
@@ -344,6 +355,17 @@ merged-usr 下 ldd 给 `/lib/...`、dpkg 数据库记 `/usr/lib/...`，直接查
 `third-party-licenses.tsv`（5 列）和 `third-party/` 才是本次实际随包的逐库
 copyright/license 原文；发布 job 在**解包后的最终 AppImage** 上重新核对两边映射与
 文件 hash，`source-archive` job 再把同一份清单交给 `collect.sh` 归档 dpkg 源码。
+
+**sha256 不是“装 AppDir 时”的旧值**：清单里的 hash 确实先在 AppDir 的
+`usr/lib/<file>` 上算（因为清单要在打包前生成），但 `build.sh` 在 appimagetool 写完
+AppImage、且 `runtime_prefix.py` 核验过 runtime 前缀之后，会解包**最终 AppImage**，
+逐条重算 `usr/lib` 的 sha256，并核对随包的 `bundled-libraries.txt` 与
+`third-party-licenses.tsv`/`third-party/*` 的文件 hash；有任何差异直接失败，不会把
+打包前 hash 冒充成随包字节。依据：pinned appimagetool `11d54c9` 的
+`src/appimagetool.c:502-622` 只把 AppDir 交给 `mksquashfs`（参数只有
+`-offset/-comp/-root-owned/-noappend` 等），没有 `strip`/`objcopy`；本轮用真
+appimagetool + 真 raw runtime 对合成 AppDir 实测，打包前后 `libsample.so.1` 的
+sha256 都是 `3141dd35…`，逐字节 `cmp` 相同。若未来工具开始改写，最终包核对会红。
 
 当前两个构建环境的 libmpv：
 

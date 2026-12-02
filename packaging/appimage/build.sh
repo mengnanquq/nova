@@ -17,6 +17,9 @@
 #       # 正常打包不要设。无论是否覆盖，工具仍要按 tools.lock 核对 sha256。
 #   NOVA_REQUIRE_LICENSE_FILES=1  # 发布构建：第三方库缺版权/许可文本时直接失败。
 #   NOVA_PKG_TOOL=dpkg|pacman|none  # 只给 tests/ 用：覆盖包管理器探测。
+#   NOVA_COMMON_LICENSES_DIR=/path # 只给 tests/ 用：覆盖 /usr/share/common-licenses。
+#   NOVA_SKIP_FINAL_PACKAGE_VERIFY=1 # 只给 tests/ 的假 appimagetool 用：跳过最终包
+#                                    # 的字节核对；真实构建不要设。
 #
 # 环境变量 NOVA_TMDB_KEY 是**必需的**：发布包内置 TMDB key，未设置（或只有空白）
 # 时脚本在任何文件操作 / 编译之前就报错退出。开发构建不需要它。
@@ -318,6 +321,7 @@ log "第三方库清单：$MANIFEST（${#BUNDLED_SRCS[@]} 条）"
 # NOVA_REQUIRE_LICENSE_FILES=1，缺任何一个都直接失败。
 THIRD_PARTY_DIR="$LIC_DIR/third-party"
 COMMON_LIC_DIR="$THIRD_PARTY_DIR/common"
+COMMON_LICENSES_DIR="${NOVA_COMMON_LICENSES_DIR:-/usr/share/common-licenses}"
 LICENSE_TABLE="$LIC_DIR/third-party-licenses.tsv"
 mkdir -p "$THIRD_PARTY_DIR" "$COMMON_LIC_DIR"
 {
@@ -326,6 +330,7 @@ mkdir -p "$THIRD_PARTY_DIR" "$COMMON_LIC_DIR"
   printf '这不是一份新的授权声明：授权仍是各包自己的版权文件。\n'
 } >"$THIRD_PARTY_DIR/README.txt"
 
+# NOBLE-LICENSE-FUNCS-BEGIN
 license_files_of() { # $1=包名；stdout 一行一个实际存在的版权/许可文件
   local pkg="$1"
   if [[ "$PKG_TOOL" == "dpkg" ]]; then
@@ -343,23 +348,45 @@ license_files_of() { # $1=包名；stdout 一行一个实际存在的版权/许�
   fi
 }
 
+# Debian/Ubuntu 的公共许可证正文用短名（GPL-3、LGPL-2.1），而一些 upstream
+# copyright 引用 SPDX 风格名（GPL-3.0、GPL-3.0-or-later）。这里只接受一份**精确
+# 等价名单**（与 packaging/source/apt-source.sh 的 Noble 实测名单同口径，
+# packaging/source/verify_vendor.py 的 COMMON_MAP 也使用同一组 SPDX 名称），
+# 不用 `GPL-3.0*` 这类宽通配：否则 GPL-3.0-with-foo 会被错当成 GPL-3。
+common_license_name() {
+  case "$1" in
+    GPL-1.0|GPL-1.0-only|GPL-1.0-or-later) printf 'GPL-1' ;;
+    GPL-2.0|GPL-2.0-only|GPL-2.0-or-later) printf 'GPL-2' ;;
+    GPL-3.0|GPL-3.0-only|GPL-3.0-or-later) printf 'GPL-3' ;;
+    LGPL-2.0|LGPL-2.0-only|LGPL-2.0-or-later) printf 'LGPL-2' ;;
+    LGPL-2.1|LGPL-2.1-only|LGPL-2.1-or-later) printf 'LGPL-2.1' ;;
+    LGPL-3.0|LGPL-3.0-only|LGPL-3.0-or-later) printf 'LGPL-3' ;;
+    AGPL-3.0|AGPL-3.0-only|AGPL-3.0-or-later) printf 'AGPL-3' ;;
+    GFDL-1.2|GFDL-1.2-only|GFDL-1.2-or-later) printf 'GFDL-1.2' ;;
+    GFDL-1.3|GFDL-1.3-only|GFDL-1.3-or-later) printf 'GFDL-1.3' ;;
+    *) printf '%s' "$1" ;;
+  esac
+}
+
 copy_common_license_refs() { # $1=已落地的版权文本；stdout=相对 third-party/ 的新文件
-  local text="$1" ref name target rc=0
+  local text="$1" ref orig name target rc=0
   while IFS= read -r ref; do
     [[ -n "$ref" ]] || continue
-    name=${ref##*/}
-    while [[ "$name" == *[.,\;\:\)] ]]; do name=${name%?}; done
-    if [[ ! -f "/usr/share/common-licenses/$name" ]]; then
+    orig=${ref##*/}
+    while [[ "$orig" == *[.,\;\:\)] ]]; do orig=${orig%?}; done
+    name=$(common_license_name "$orig")
+    if [[ ! -f "$COMMON_LICENSES_DIR/$name" ]]; then
       printf '%s\n' "$name" >>"$THIRD_PARTY_DIR/missing-common-licenses.txt"
       rc=1
       continue
     fi
     target="$COMMON_LIC_DIR/$name.txt"
-    install -m 0644 "/usr/share/common-licenses/$name" "$target"
+    install -m 0644 "$COMMON_LICENSES_DIR/$name" "$target"
     printf 'common/%s.txt\n' "$name"
   done < <(grep -oE '/usr/share/common-licenses/[A-Za-z0-9._+-]+' "$text" 2>/dev/null | sort -u || true)
   return $rc
 }
+# NOBLE-LICENSE-FUNCS-END
 
 {
   printf '# 第三方库版权/许可文本索引（数据行恒为 5 列）\n'
@@ -543,11 +570,104 @@ log "本次 type2-runtime：$RUNTIME_ELF（tools.lock commit $TOOL_REF，sha256 
 # ---------------------------------------------------------------------------
 # 6) 产出 AppImage
 # ---------------------------------------------------------------------------
+# manifest 的 sha256 是在 AppDir 里算的；这里在**最终 AppImage**上重新解包并核对
+# 每个 usr/lib 文件与 third-party-licenses.tsv 的逐库文本。这样即使上游 appimagetool
+# 以后开始 strip/改写 AppDir，也不会把“打包前的 hash”冒充成“随包字节”。
+# 只在 runtime_prefix.py 已核验 runtime 前缀之后调用。
+verify_final_package() { # $1=AppImage $2=打包前 manifest $3=解包工作目录
+  local appimage="$1" manifest="$2" work="$3" root="$3/squashfs-root"
+  rm -rf -- "$work"
+  mkdir -p -- "$work"
+  if ! ( cd -- "$work" && "$appimage" --appimage-extract >/dev/null ); then
+    printf 'xx 最终 AppImage 解包失败：%s\n' "$appimage" >&2
+    return 1
+  fi
+  if [[ ! -f "$root/usr/share/licenses/nova/bundled-libraries.txt" ]]; then
+    printf 'xx 最终 AppImage 缺少 bundled-libraries.txt\n' >&2
+    return 1
+  fi
+  if ! cmp -s -- "$manifest" "$root/usr/share/licenses/nova/bundled-libraries.txt"; then
+    printf 'xx 最终 AppImage 里的 bundled-libraries.txt 与打包前清单不一致\n' >&2
+    return 1
+  fi
+  if ! python3 - "$manifest" "$root" <<'PY'
+import hashlib
+import pathlib
+import sys
+
+manifest = pathlib.Path(sys.argv[1])
+root = pathlib.Path(sys.argv[2])
+errors = []
+
+for line in manifest.read_text(encoding="utf-8").splitlines():
+    if not line or line.startswith("#"):
+        continue
+    cols = line.split("\t")
+    if len(cols) != 4:
+        errors.append(f"清单不是 4 列：{line!r}")
+        continue
+    name, want, _pkg, _ver = cols
+    path = root / "usr/lib" / name
+    if not path.is_file():
+        errors.append(f"最终 AppImage 缺 usr/lib/{name}")
+        continue
+    got = hashlib.sha256(path.read_bytes()).hexdigest()
+    if got != want:
+        errors.append(
+            f"最终 AppImage 的 usr/lib/{name} sha256 不一致："
+            f"清单 {want}，随包 {got}")
+
+table = root / "usr/share/licenses/nova/third-party-licenses.tsv"
+if not table.is_file():
+    errors.append("最终 AppImage 缺 third-party-licenses.tsv")
+else:
+    for line in table.read_text(encoding="utf-8").splitlines():
+        if not line or line.startswith("#"):
+            continue
+        cols = line.split("\t")
+        if len(cols) != 5:
+            errors.append(f"third-party-licenses.tsv 不是 5 列：{line!r}")
+            continue
+        pkg, ver, files, sums, status = cols
+        if status == "missing":
+            continue
+        if status != "ok":
+            errors.append(f"第三方许可状态未知：{pkg}={ver} {status!r}")
+            continue
+        wanted_files = files.split(",")
+        wanted_sums = sums.split(",")
+        if len(wanted_files) != len(wanted_sums):
+            errors.append(f"第三方许可文件/hash 数量不一致：{pkg}={ver}")
+            continue
+        for rel, want in zip(wanted_files, wanted_sums):
+            path = root / "usr/share/licenses/nova/third-party" / rel
+            if not path.is_file():
+                errors.append(f"最终 AppImage 缺 third-party/{rel}")
+                continue
+            got = hashlib.sha256(path.read_bytes()).hexdigest()
+            if got != want:
+                errors.append(
+                    f"最终 AppImage 的 third-party/{rel} sha256 不一致："
+                    f"清单 {want}，随包 {got}")
+
+if errors:
+    for msg in errors:
+        print(f"xx {msg}", file=sys.stderr)
+    raise SystemExit(1)
+PY
+  then
+    return 1
+  fi
+}
+# END verify_final_package
+
 mkdir -p "$DIST_DIR"
 rm -f "$DIST_DIR/$OUT_NAME"
 log "打包：$DIST_DIR/$OUT_NAME"
 
-# appimagetool 在 AppDir 里跑 strip；--no-appstream 跳过需要 appstreamcli 的元数据校验。
+# pinned appimagetool 不会在 AppDir 里跑 strip：它只把 source 交给 mksquashfs
+# （src/appimagetool.c:502-622，参数只有 -offset/-comp/-root-owned/-noappend 等）。
+# --no-appstream 跳过需要 appstreamcli 的元数据校验。
 # --runtime-file 固定传本次按 tools.lock 核对过的 runtime；APPIMAGE_EXTRACT_AND_RUN=1
 # 让它内部调用的工具也不需要 FUSE。
 (
@@ -570,4 +690,13 @@ python3 "$SCRIPT_DIR/runtime_prefix.py" verify \
   --appimage "$DIST_DIR/$OUT_NAME" \
   --record "$RUNTIME_RECORD" ||
   die "type2 runtime 前缀核验失败（见上面的 runtime-prefix 错误）"
+
+if [[ "${NOVA_SKIP_FINAL_PACKAGE_VERIFY:-0}" == "1" ]]; then
+  warn "NOVA_SKIP_FINAL_PACKAGE_VERIFY=1：跳过最终 AppImage 的字节核对（只给 tests/ 用）"
+else
+  FINAL_CHECK_DIR="$WORK_DIR/final-package-check"
+  verify_final_package "$DIST_DIR/$OUT_NAME" "$MANIFEST" "$FINAL_CHECK_DIR" ||
+    die "最终 AppImage 的 usr/lib 字节或第三方许可文本与打包前清单不一致；拒绝产出"
+  rm -rf -- "$FINAL_CHECK_DIR"
+fi
 log "完成：$DIST_DIR/$OUT_NAME ($(du -h "$DIST_DIR/$OUT_NAME" | cut -f1))；runtime 记录 $RUNTIME_RECORD"

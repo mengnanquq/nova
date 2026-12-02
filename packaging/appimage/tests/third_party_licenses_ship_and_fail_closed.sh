@@ -6,8 +6,9 @@
 # （NOVA_REQUIRE_LICENSE_FILES=1）在缺任何一个时 fail closed。
 #
 # 全部用假数据：假 ldd（指向一个真实的非白名单系统库）、假 dpkg/dpkg-query
-# （把该库归到 fakepkg 1.0-1）、假 key、假二进制。只走 NOVA_APPDIR_ONLY=1，
-# 不编译、不下载 appimagetool、不碰 target/release 与仓库的 .dev/、dist/。
+# （把该库归到 fakepkg 1.0-1）、假 key、假二进制、假 /usr/share/common-licenses
+# （NOVA_COMMON_LICENSES_DIR）。只走 NOVA_APPDIR_ONLY=1，不编译、不下载
+# appimagetool、不碰 target/release 与仓库的 .dev/、dist/。
 #
 # 修复前应红：AppDir 里只有 Nova LICENSE / TMDB NOTICE / bundled-libraries.txt，
 # 没有逐库版权文本，也没有 third-party-licenses.tsv。
@@ -120,6 +121,13 @@ LICENSE_FILE="$TMP/fakedoc/copyright"
 mkdir -p "$(dirname -- "$LICENSE_FILE")"
 printf 'fakepkg 1.0-1 copyright\n\nFake package license text.\n' >"$LICENSE_FILE"
 
+# ---- 假公共许可证目录：只有 Debian 的短名（Noble 实测就这些） --------------
+COMMON_DIR="$TMP/common-licenses"
+mkdir -p "$COMMON_DIR"
+for name in GPL-1 GPL-2 GPL-3 LGPL-2 LGPL-2.1 LGPL-3 AGPL-3 GFDL-1.2 GFDL-1.3 Apache-2.0; do
+  printf 'FAKE %s TEXT (nova test)\n' "$name" >"$COMMON_DIR/$name"
+done
+
 run_build() { # $1=日志标签；其余是额外的环境变量赋值
   local tag="$1"; shift
   ( cd "$ROOT" && env \
@@ -127,6 +135,7 @@ run_build() { # $1=日志标签；其余是额外的环境变量赋值
       NOVA_SKIP_BUILD=1 NOVA_BIN="$BIN" NOVA_TMDB_KEY="$FAKE_KEY" \
       NOVA_APPDIR_ONLY=1 NOVA_PKG_TOOL=dpkg \
       NOVA_WORK_DIR="$TMP/work" NOVA_CACHE_DIR="$TMP/cache" NOVA_DIST_DIR="$TMP/dist" \
+      NOVA_COMMON_LICENSES_DIR="$COMMON_DIR" \
       FAKE_DEP_BASE="$DEP_BASE" FAKE_DEP_PATH="$DEP" FAKE_LICENSE_FILE="$LICENSE_FILE" \
       "$@" "$BUILD_SH" ) >"$TMP/out-$tag" 2>&1
 }
@@ -200,13 +209,174 @@ else
   fail "索引没有 missing 行：$(grep -v '^#' "$TSV" 2>/dev/null)"
 fi
 
-# ---- 4) 引用的公共许可证正文不存在：发布模式也必须失败 ------------------
+# ---- 4) SPDX 风格名字只按精确等价名单映射（GPL-3.0 → GPL-3） -------------
+printf 'fakepkg copyright\nLicense: GPL-3.0-or-later\n/usr/share/common-licenses/GPL-3.0\n' >"$LICENSE_FILE"
+rm -rf "$TMP/work" "$TMP/dist"
+status=0
+run_build spdx-mapped NOVA_REQUIRE_LICENSE_FILES=1 || status=$?
+if [[ $status -eq 0 && -f "$LIC_DIR/common/GPL-3.txt" ]] &&
+   cmp -s "$LIC_DIR/common/GPL-3.txt" "$COMMON_DIR/GPL-3"; then
+  ok "GPL-3.0 映射到 Debian 的 GPL-3 正文并随包"
+else
+  fail "GPL-3.0 没有映射成 GPL-3 正文（status=$status）：$(cat "$TMP/out-spdx-mapped" 2>/dev/null)"
+fi
+if grep -q $'common/GPL-3.txt' "$TSV" 2>/dev/null; then
+  ok "索引里记的是映射后的 common/GPL-3.txt"
+else
+  fail "索引没有记映射后的 common/GPL-3.txt：$(grep -v '^#' "$TSV" 2>/dev/null)"
+fi
+
+# 未知 SPDX 名字不能被宽匹配成 GPL-3：发布模式必须失败。
+printf 'fakepkg copyright\nLicense: GPL-3.0-with-nova-fake-exception\n/usr/share/common-licenses/GPL-3.0-with-nova-fake-exception\n' >"$LICENSE_FILE"
+rm -rf "$TMP/work" "$TMP/dist"
+status=0
+run_build spdx-unknown NOVA_REQUIRE_LICENSE_FILES=1 || status=$?
+if [[ $status -ne 0 ]]; then
+  ok "未知 SPDX 名字（GPL-3.0-with-…）没有被当成 GPL-3，发布模式失败"
+else
+  fail "未知 SPDX 名字被宽匹配成了 GPL-3"
+fi
+if [[ -f "$TMP/work/AppDir/usr/share/licenses/nova/third-party/missing-common-licenses.txt" ]]; then
+  ok "缺正文的公共许可证名字记进了 missing-common-licenses.txt"
+else
+  fail "没有记录缺失的公共许可证名字"
+fi
+
+# ---- 5) 引用的公共许可证正文不存在：发布模式也必须失败 ------------------
 printf 'fakepkg copyright\n/usr/share/common-licenses/NoSuchLicenseNovaTest\n' >"$LICENSE_FILE"
 rm -rf "$TMP/work" "$TMP/dist"
 status=0
 run_build common-missing NOVA_REQUIRE_LICENSE_FILES=1 || status=$?
 [[ $status -ne 0 ]] && ok "引用的公共许可证正文缺失时发布模式失败" ||
   fail "引用的公共许可证正文缺失时发布模式仍然成功"
+
+# ---- 5b) 映射必须与 source/apt-source.sh 的 Noble 口径一致（已知别名） ----
+# 不是拿 source 的通配规则来放宽 build：只比较 build 的**精确别名**在两边是否
+# 落到同一个 Debian short name；未知名字仍由上面的负例证明不会被宽匹配。
+APTSRC="$ROOT/packaging/source/apt-source.sh"
+if [[ -f "$APTSRC" ]]; then
+  build_map=$(awk '/^common_license_name\(\) \{/{f=1} f{print} f && /^\}/{exit}' "$BUILD_SH")
+  source_map=$(awk '/^common_license_name\(\) \{/{f=1} f{print} f && /^\}/{exit}' "$APTSRC" |
+    sed 's/^common_license_name()/source_common_license_name()/')
+  if [[ -n "$build_map" && -n "$source_map" ]]; then
+    eval "$build_map"
+    eval "$source_map"
+    mapfile -t BUILD_ALIASES < <(printf '%s\n' "$build_map" |
+      sed -n 's/^    \([^)]*\)) printf .*/\1/p' | tr '|' '\n')
+    map_ok=1
+    for alias in "${BUILD_ALIASES[@]}"; do
+      [[ -n "$alias" && "$alias" != '*' ]] || continue
+      got=$(common_license_name "$alias")
+      want=$(source_common_license_name "$alias")
+      if [[ "$got" != "$want" ]]; then
+        map_ok=0
+        fail "映射与 source/apt-source.sh 不一致：$alias -> $got（source $want）"
+      fi
+    done
+    [[ "$map_ok" == "1" ]] && ok "已知 SPDX 别名与 source/apt-source.sh 的 Noble 口径一致"
+  else
+    fail "抽不出 build.sh 或 apt-source.sh 的 common_license_name"
+  fi
+else
+  skip "没有 $APTSRC，跳过映射一致性检查"
+fi
+
+# ---- 6) 真实 Noble（只读、不联网、不编译）：真实 copyright 解析 -------------
+# 在已装好的 ubuntu:24.04 容器里，用**镜像自带**的真实 dpkg 包（本轮取 libc6，
+# 它的 /usr/share/doc/libc6/copyright 引用 GFDL-1.3/GPL-2/LGPL-2.1 三个公共许可证）
+# 直接测 build.sh 里的 license_files_of / copy_common_license_refs。不 apt 安装、
+# 不联网、不取源码、不跑 appimagetool、不写容器（只读挂载）；镜像不可用时跳过。
+if command -v docker >/dev/null 2>&1 &&
+   docker image inspect ubuntu:24.04 >/dev/null 2>&1; then
+  # 抽函数：build.sh 的 NOBLE-LICENSE-FUNCS 标记之间（license_files_of …
+  # copy_common_license_refs），在 Noble 容器里用真实 dpkg 数据直测。
+  FUNCS="$TMP/noble-funcs.sh"
+  awk '/^# NOBLE-LICENSE-FUNCS-BEGIN$/{f=1;next} /^# NOBLE-LICENSE-FUNCS-END$/{f=0} f' \
+    "$BUILD_SH" >"$FUNCS"
+  if [[ ! -s "$FUNCS" ]]; then
+    fail "build.sh 里没有 NOBLE-LICENSE-FUNCS 标记（测试需要抽 license 函数）"
+  else
+    mkdir -p "$TMP/noble-out"
+    chmod -R a+rX "$TMP/noble-funcs.sh"
+    noble_out="$TMP/out-noble-real"
+    noble_script='
+set -euo pipefail
+PKG_TOOL=dpkg
+THIRD_PARTY_DIR="$1"
+COMMON_LIC_DIR="$THIRD_PARTY_DIR/common"
+COMMON_LICENSES_DIR=/usr/share/common-licenses
+mkdir -p "$THIRD_PARTY_DIR" "$COMMON_LIC_DIR"
+. /t/noble-funcs.sh
+pkg=""
+for cand in libc6 libgcc-s1 libstdc++6 bash; do
+  if dpkg-query -W -f="\${Status}" "$cand" 2>/dev/null | grep -q "install ok installed"; then
+    pkg="$cand"
+    break
+  fi
+done
+[ -n "$pkg" ] || { echo "NO-INSTALLED-PKG" >&2; exit 4; }
+pver=$(dpkg-query -W -f="\${Version}" "$pkg")
+echo "PKG=$pkg $pver"
+files=$(license_files_of "$pkg" | sort -u)
+[ -n "$files" ] || { echo "NO-COPYRIGHT:$pkg" >&2; exit 5; }
+lic_files=()
+lic_status=ok
+for src in $files; do
+  dest="$THIRD_PARTY_DIR/$pkg/$(basename -- "$src")"
+  mkdir -p "$THIRD_PARTY_DIR/$pkg"
+  case "$src" in
+    *.gz) zcat -- "$src" >"$dest" ;;
+    *) cp -p -- "$src" "$dest" ;;
+  esac
+  lic_files+=("$pkg/$(basename -- "$dest")")
+  if ! out=$(copy_common_license_refs "$dest"); then
+    lic_status=missing
+  fi
+  while IFS= read -r cref; do
+    [ -n "$cref" ] || continue
+    lic_files+=("$cref")
+  done <<<"$out"
+done
+echo "STATUS=$lic_status"
+printf "FILES=%s\n" "$(IFS=,; echo "${lic_files[*]}")"
+for f in "${lic_files[@]}"; do
+  [ -s "$THIRD_PARTY_DIR/$f" ] || { echo "EMPTY:$f" >&2; exit 6; }
+done
+'
+    printf '%s\n' "$noble_script" >"$TMP/noble-run.sh"
+    chmod 0755 "$TMP/noble-run.sh"
+    if timeout 300 docker run --rm --network none --cpus 2 --memory 4g \
+        --user "$(id -u):$(id -g)" \
+        -v "$TMP:/t:ro" -v "$TMP/noble-out:/out" \
+        ubuntu:24.04 /bin/bash /t/noble-run.sh /out >"$noble_out" 2>&1; then
+      noble_pkg=$(sed -n 's/^PKG=//p' "$noble_out" | head -n 1)
+      noble_status=$(sed -n 's/^STATUS=//p' "$noble_out" | head -n 1)
+      noble_files=$(sed -n 's/^FILES=//p' "$noble_out" | head -n 1)
+      if [[ "$noble_status" == "ok" ]]; then
+        ok "Noble 真实 copyright（$noble_pkg）解析出许可正文，状态 ok"
+      else
+        fail "Noble 真实 copyright（$noble_pkg）被标成 $noble_status：$(cat "$noble_out")"
+      fi
+      case ",$noble_files," in
+        *,common/GPL-2.txt,*) ok "Noble 真实数据：GPL-2 正文随包（映射到 short name）" ;;
+        *) fail "Noble 真实数据：没有 GPL-2 正文：$noble_files" ;;
+      esac
+      case ",$noble_files," in
+        *,common/LGPL-2.1.txt,*) ok "Noble 真实数据：LGPL-2.1 正文随包" ;;
+        *) fail "Noble 真实数据：没有 LGPL-2.1 正文：$noble_files" ;;
+      esac
+      case ",$noble_files," in
+        *,common/GFDL-1.3.txt,*) ok "Noble 真实数据：GFDL-1.3 正文随包" ;;
+        *) fail "Noble 真实数据：没有 GFDL-1.3 正文：$noble_files" ;;
+      esac
+    else
+      skip "Noble 真实数据：docker run ubuntu:24.04 不可用（见 $noble_out）"
+      tail -20 "$noble_out" >&2 || true
+    fi
+  fi
+else
+  skip "Noble 真实数据：没有 docker 或 ubuntu:24.04 镜像"
+fi
 
 # ---- 全程不碰仓库的 .dev/ 与 dist/ ----------------------------------------
 AFTER=$(repo_snapshot)

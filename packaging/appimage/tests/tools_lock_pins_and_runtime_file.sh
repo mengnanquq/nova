@@ -210,6 +210,7 @@ run_build() { # $1=lock 路径  $2=日志标签
       NOVA_PKG_TOOL=none \
       FAKE_ARGS_FILE="$ARGS_FILE" FAKE_RUNTIME_OFFSET="$RUNTIME_OFFSET" \
       FAKE_HELPER="$HELPER" FAKE_STALE_MARKER="${FAKE_STALE_MARKER:-}" \
+      NOVA_SKIP_FINAL_PACKAGE_VERIFY=1 \
       "$BUILD_SH" ) >"$TMP/out-$tag" 2>&1
 }
 
