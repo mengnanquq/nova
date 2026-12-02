@@ -11,8 +11,7 @@
 #   3) 伪造 .digest_md5 必须红；
 #   4) 完整 AppImage sha256 记录与实际文件一致。
 #
-# 工具下载会用 tools.lock 的 appimagetool pin 核对；raw runtime 只要求结构合法，
-# 因为 source 工位会把它的整文件 sha256 写进 tools.lock。可用 NOVA_TEST_CACHE 指定
+# 对工具和 raw runtime 都先核对 tools.lock 中的独立 SHA-256。可用 NOVA_TEST_CACHE 指定
 # 下载缓存；CI 无网络时设 NOVA_SKIP_NETWORK_TESTS=1 跳过。
 set -euo pipefail
 
@@ -64,8 +63,9 @@ if [[ ! -f "$RT" ]]; then
   mv "$RT.part" "$RT"
 fi
 RT_SHA="$(sha256sum "$RT" | awk '{print $1}')"
-if [[ -n "${NOVA_REAL_RUNTIME_SHA256:-}" && "$RT_SHA" != "$NOVA_REAL_RUNTIME_SHA256" ]]; then
-  fail "runtime sha256 与 NOVA_REAL_RUNTIME_SHA256 不一致（$RT_SHA）"
+rt_pin="$(awk -F '\t' '$1 == "type2-runtime" {print $5; exit}' "$ROOT/packaging/source/tools.lock")"
+if [[ "$RT_SHA" != "$rt_pin" ]]; then
+  fail "runtime sha256 与 tools.lock 不一致（pin $rt_pin，实际 $RT_SHA）"
   exit 1
 fi
 ok "raw runtime：$RT_SHA"
