@@ -403,4 +403,4 @@ exec "$APPDIR/usr/bin/nova-desktop" "$@"
 - 许可合规未完成：第三方库的许可证全文与对应源码供给（GPL 第 6 节）目前只到
   `bundled-libraries.txt` 的线索级别；要补齐得逐库收集许可证文本、并提供可访问的源码
   获取渠道（见「第三方库与源码获取」一节，已如实标注不是完整合规）。逐项核对、留证
-  与签署的动作见 [`docs/release-checklist.md`](release-checklist.md)（§4 源码、§5 许可证）。
+  与签署的动作见 [`docs/release-checklist.md`](release-checklist.md)。

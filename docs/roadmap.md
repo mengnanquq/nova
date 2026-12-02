@@ -283,8 +283,7 @@ Jellyfin `UserDataManager.UpdatePlayState` 有三道闸门，任何一条不满�
       （`tests/appdir_ships_license_and_notice.sh`、`tests/pkg_lookup_keeps_four_columns.sh`）。
       **精确剩余**：①173 个第三方库各自的许可证文本仍未逐个随包；②"对应源码"仍没有
       仓库/要约（GPLv3 §6 完整履行未完成），目前只有按清单回发行版/上游取源码的指引；
-      ③发布 checklist 已建（[`docs/release-checklist.md`](release-checklist.md)，§4 源码、
-      §5 许可证），但逐项执行、证据与所有者签署尚未做。
+      ③发布 checklist 已建（[`docs/release-checklist.md`](release-checklist.md)），但逐项执行、证据与所有者签署尚未做。
 - [ ] AppImage 签名与 zsync 更新通道：未做，且**需要所有者先批准**（签名密钥放哪、
       更新源谁托管）——未批准不开工。
 
