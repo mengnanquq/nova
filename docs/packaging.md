@@ -152,6 +152,11 @@ libdbus-1-3 libasound2t64 libpulse0 libpipewire-0.3-0 libudev1`，外加 `binuti
 readelf/nm）。缺其中任何一个都会在干净容器里报 `cannot open shared object file` 或
 `ldd` 的 `not found`。
 
+上面这 6 条只证明「包能解、ABI 不超限、依赖齐、`--version` 能跑」。**0.37 下的真实播放与
+窗口**是另一件事，已单独实测：解码/出帧、选项与属性覆盖、解包后 `AppRun` 在干净 noble +
+weston headless 下起窗口再 `{"cmd":"quit"}` 退出（含实测数字与未测边界）见
+[`docs/testing/noble-baseline-acceptance.md`](testing/noble-baseline-acceptance.md)。
+
 **权限**：workflow 顶层 `permissions: contents: read`；只有建 Release 的那个 job 给
 `contents: write`，它只下载 artifact，不接触 key、不跑构建。`actions/checkout` 设
 `persist-credentials: false`，`concurrency` 按 ref 分组防止重复打包。

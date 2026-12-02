@@ -276,6 +276,9 @@ Jellyfin `UserDataManager.UpdatePlayState` 有三道闸门，任何一条不满�
       Debian 12（2.36）、Ubuntu 22.04（2.35）起不来。更老的 bullseye 2.30 方案因
       libmpv 0.32 < 0.37 + Debian 11 EOL 未采用，历史实测保留在 `docs/packaging.md`
       「已知限制」1，不再作为待选项。
+      方案 A 的播放风险面已单独验收：0.37 上的解码/出帧、选项与属性覆盖、解包 AppDir 起
+      GUI 都有实测数字（[`docs/testing/noble-baseline-acceptance.md`](testing/noble-baseline-acceptance.md)）；
+      硬件解码、零拷贝上屏、出声、HDR 仍是真机未测项，那篇文档里列了边界与一处像素异常。
 - [x] 崩溃日志本地落盘 + 用户可导出；不得自动上传或泄露凭证。**Rust panic** 已支援
       （白名单字段、目录 `0700` / 文件 `0600`、设置页导出、零上传）；Native `SIGSEGV` /
       `SIGBUS` / `SIGKILL` 不经过 panic hook，归发行版 core dump，不在本项范围。
