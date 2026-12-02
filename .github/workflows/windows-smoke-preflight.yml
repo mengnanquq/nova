@@ -1,0 +1,29 @@
+name: Windows desktop harness preflight
+
+# These checks do not launch Nova or qualify a package for release.
+on:
+  push:
+    branches: [release/integration]
+    paths:
+      - .github/workflows/windows-smoke-preflight.yml
+      - packaging/windows-smoke/**
+      - packaging/native-smoke/fixture/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  harness:
+    runs-on: windows-2025
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Test harness on the native Python runtime
+        shell: bash
+        run: bash packaging/windows-smoke/windows-smoke.sh selftest
+      - name: Check runner session and desktop availability (not playback)
+        shell: bash
+        run: bash packaging/windows-smoke/windows-smoke.sh capability
