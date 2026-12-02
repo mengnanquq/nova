@@ -306,6 +306,13 @@ jobs:
           size="$(stat -c %s dist/Nova-x86_64.AppImage)"
           (cd dist && sha256sum Nova-x86_64.AppImage > Nova-x86_64.AppImage.sha256)
           hash="$(awk '{print $1}' dist/Nova-x86_64.AppImage.sha256)"
+          python3 - "$PWD/dist/Nova-x86_64.AppImage.runtime.json" "$hash" <<'PY'
+          import json, sys
+          record = json.load(open(sys.argv[1], encoding="utf-8"))
+          assert record["appimage_sha256"] == sys.argv[2], record["appimage_sha256"]
+          assert record["digest_md5"]["shipped_hex"] == record["digest_md5"]["algorithm_hex"]
+          print(f"==> runtime 记录已核验：prefix={record['shipped_prefix_sha256']} digest={record['digest_md5']['shipped_hex']}")
+          PY
           {
             echo "### Release 自检"
             echo ""
@@ -326,19 +333,34 @@ jobs:
           rm -rf target .dev/appimage .dev/cache/appimagetool-x86_64 squashfs-root
           df -h .
 
-      # source-archive 是独立 runner、无 secret；把 build 实际用过的 appimagetool
-      # 文件传过去，让它按 tools.lock 核对 sha256 后归档工具源码（不用重新下载到
-      # 可能已经移动的 continuous）。
-      - name: Stage source-collection tool
+      # source-archive 是独立 runner、无 secret；把 build 实际用过的 appimagetool、
+      # **原始 raw runtime** 与 shipped-prefix 记录传过去。source job 会按 tools.lock
+      # 重新核对 raw runtime，并把 raw runtime 交给 collect.sh；记录保证最终 AppImage
+      # 只改了 .digest_md5 那 16 字节。
+      - name: Stage source-collection inputs
         shell: bash
         run: |
           mkdir -p source-inputs
           cp -p .dev/cache/appimagetool-x86_64.AppImage source-inputs/
+          cp -p .dev/cache/type2-runtime-x86_64 source-inputs/
+          cp -p dist/Nova-x86_64.AppImage.runtime.json source-inputs/
           (cd source-inputs && sha256sum appimagetool-x86_64.AppImage > appimagetool-x86_64.AppImage.sha256)
           want="$(awk -F '\t' '$1 == "appimagetool" {print $5; exit}' packaging/source/tools.lock)"
           got="$(awk '{print $1}' source-inputs/appimagetool-x86_64.AppImage.sha256)"
           if [ "$got" != "$want" ]; then
             echo "::error::要传给 source-archive 的 appimagetool sha256 与 tools.lock 不一致"
+            exit 1
+          fi
+          want_rt="$(awk -F '\t' '$1 == "type2-runtime" {print $5; exit}' packaging/source/tools.lock)"
+          got_rt="$(sha256sum source-inputs/type2-runtime-x86_64 | awk '{print $1}')"
+          if [ "$got_rt" != "$want_rt" ]; then
+            echo "::error::要传给 source-archive 的 raw runtime sha256 与 tools.lock 不一致"
+            exit 1
+          fi
+          record_sha="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["appimage_sha256"])' source-inputs/Nova-x86_64.AppImage.runtime.json)"
+          app_sha="$(awk '{print $1}' dist/Nova-x86_64.AppImage.sha256)"
+          if [ "$record_sha" != "$app_sha" ]; then
+            echo "::error::runtime 记录里的完整 AppImage sha256 与 .sha256 不一致"
             exit 1
           fi
 
@@ -351,20 +373,23 @@ jobs:
             dist/*.sha256
           if-no-files-found: error
 
-      # 只传工具文件与 checksum（不含 key）；source-archive 用它核对 tools.lock。
+      # 只传工具文件、raw runtime、runtime 记录与 checksum（不含 key）。
       - uses: actions/upload-artifact@v4
         with:
           name: Nova-source-inputs
           path: |
             source-inputs/appimagetool-x86_64.AppImage
             source-inputs/appimagetool-x86_64.AppImage.sha256
+            source-inputs/type2-runtime-x86_64
+            source-inputs/Nova-x86_64.AppImage.runtime.json
           if-no-files-found: error
 
   # ---------------------------------------------------------------------------
   # 许可/源码归档：**无 secret job**（不写 environment、不引用 secrets）。
-  # 从 build 的同一份 AppImage（同一个 GITHUB_SHA）里取出最终产物自带的
-  # bundled-libraries.txt、nova-desktop 与 type2 runtime，再跑 collect.sh 归档
-  # 逐库 copyright/公共许可证正文 + 对应 dpkg 源码 + Cargo vendor + 工具来源。
+  # 只从 build 的同一份 AppImage（同一个 GITHUB_SHA）取最终产物自带的
+  # bundled-libraries.txt 与 nova-desktop；type2 runtime 用 build 传过来的 raw
+  # runtime，并用 runtime_prefix.py 证明最终 AppImage 只改了 .digest_md5。raw
+  # runtime 交给 collect.sh，shipped-prefix hash 记录单独随归档上传。
   # collect.sh 会重新严格校验清单、runtime pin 与工具 sha256；失败就不产出归档。
   # ---------------------------------------------------------------------------
   source-archive:
@@ -398,23 +423,42 @@ jobs:
           name: Nova-x86_64
           path: dist
 
-      - name: Download source-collection tool
+      - name: Download source-collection inputs
         uses: actions/download-artifact@v4
         with:
           name: Nova-source-inputs
           path: source-inputs
 
-      - name: Verify downloaded checksums
+      - name: Verify downloaded checksums and runtime prefix
         shell: bash
         run: |
+          set -euo pipefail
           (cd dist && sha256sum -c Nova-x86_64.AppImage.sha256)
           (cd source-inputs && sha256sum -c appimagetool-x86_64.AppImage.sha256)
-          # artifact 下载会丢掉可执行位；后面要从最终 AppImage 解包/切 runtime。
+          # artifact 下载会丢掉可执行位；后面要解包最终 AppImage。
           chmod +x dist/Nova-x86_64.AppImage source-inputs/appimagetool-x86_64.AppImage
 
-      # 只从**最终 AppImage** 取输入：清单/二进制/runtime 都是实际发出去的那一份，
-      # 不另编、不读 target/。顺便在最终产物上复核逐库许可文本与清单映射。
-      - name: Extract manifest, binary and runtime from the AppImage
+          runtime=source-inputs/type2-runtime-x86_64
+          want_runtime="$(awk -F '\t' '$1 == "type2-runtime" {print $5; exit}' packaging/source/tools.lock)"
+          got_runtime="$(sha256sum "$runtime" | awk '{print $1}')"
+          if [ "$got_runtime" != "$want_runtime" ]; then
+            echo "::error::raw runtime sha256 与 tools.lock 不一致（$got_runtime != $want_runtime）"
+            exit 1
+          fi
+          app_sha="$(awk '{print $1}' dist/Nova-x86_64.AppImage.sha256)"
+          # 不执行 AppImage 取 offset：直接拿 raw runtime 长度做前缀，独立复算 digest。
+          python3 packaging/appimage/runtime_prefix.py verify \
+            --runtime "$runtime" \
+            --runtime-sha256 "$want_runtime" \
+            --appimage "$PWD/dist/Nova-x86_64.AppImage" \
+            --expect-appimage-sha256 "$app_sha" \
+            --record "$RUNNER_TEMP/runtime-prefix.json"
+          cmp source-inputs/Nova-x86_64.AppImage.runtime.json "$RUNNER_TEMP/runtime-prefix.json"
+
+      # 清单/二进制从**最终 AppImage** 取（实际发出去的那一份，不另编、不读
+      # target/）；runtime 用 build 传过来的 raw 文件（前缀关系已由 helper 证明）。
+      # 顺便在最终产物上复核逐库许可文本与清单映射。
+      - name: Extract manifest and binary from the AppImage
         shell: bash
         run: |
           set -euo pipefail
@@ -459,22 +503,9 @@ jobs:
           mkdir -p "$RUNNER_TEMP/nova-source-inputs"
           cp -p "$lic/bundled-libraries.txt" "$RUNNER_TEMP/nova-source-inputs/"
           cp -p "squashfs-root/usr/bin/nova-desktop" "$RUNNER_TEMP/nova-source-inputs/"
-          offset="$("$appimage" --appimage-offset)"
-          case "$offset" in
-            ''|*[!0-9]*)
-              echo "::error::AppImage --appimage-offset 输出非法：$offset"
-              exit 1
-              ;;
-          esac
-          head -c "$offset" "$appimage" >"$RUNNER_TEMP/nova-source-inputs/type2-runtime-x86_64"
-          want_runtime="$(awk -F '\t' '$1 == "type2-runtime" {print $5; exit}' packaging/source/tools.lock)"
-          got_runtime="$(sha256sum "$RUNNER_TEMP/nova-source-inputs/type2-runtime-x86_64" | awk '{print $1}')"
-          if [ "$got_runtime" != "$want_runtime" ]; then
-            echo "::error::最终产物 runtime sha256 与 tools.lock 不一致（$got_runtime != $want_runtime）"
-            exit 1
-          fi
-          (cd "$RUNNER_TEMP/nova-source-inputs" && sha256sum bundled-libraries.txt nova-desktop type2-runtime-x86_64 > SHA256SUMS)
+          (cd "$RUNNER_TEMP/nova-source-inputs" && sha256sum bundled-libraries.txt nova-desktop > SHA256SUMS)
           # 最终 AppImage 与解包树已用完：删掉自己刚创建的东西给归档腾磁盘。
+          # raw runtime 在 source-inputs/，不删；collect.sh 要用它。
           rm -rf squashfs-root "$appimage"
           df -h .
 
@@ -502,7 +533,7 @@ jobs:
             --commit "$GITHUB_SHA" \
             --manifest "$RUNNER_TEMP/nova-source-inputs/bundled-libraries.txt" \
             --binary "$RUNNER_TEMP/nova-source-inputs/nova-desktop" \
-            --runtime-file "$RUNNER_TEMP/nova-source-inputs/type2-runtime-x86_64" \
+            --runtime-file "$PWD/source-inputs/type2-runtime-x86_64" \
             --tool-binary "appimagetool=$PWD/source-inputs/appimagetool-x86_64.AppImage" \
             --apt-mode docker \
             --apt-mirror http://archive.ubuntu.com/ubuntu \
@@ -516,23 +547,35 @@ jobs:
           set -euo pipefail
           test -x dist/source/verify.sh
           (cd dist/source && sha256sum -c SHA256SUMS)
+          # shipped-prefix 记录放在源码归档目录旁，不是归档 tar 的成员；单独上传/附到
+          # Release，供接收者核对“AppImage 里实际 runtime 前缀”与 raw runtime 的关系。
+          cp "$RUNNER_TEMP/runtime-prefix.json" dist/source/Nova-x86_64.AppImage.runtime.json
           python3 - <<'PY'
           import json, os, pathlib
           info = json.loads(pathlib.Path("dist/source/PACK-INFO.json").read_text(encoding="utf-8"))
           assert info["commit"] == os.environ["GITHUB_SHA"], info["commit"]
           assert info["parts"], "没有分卷"
+          record = json.loads(pathlib.Path("dist/source/Nova-x86_64.AppImage.runtime.json").read_text(encoding="utf-8"))
+          app_sha = pathlib.Path("dist/Nova-x86_64.AppImage.sha256").read_text(encoding="utf-8").split()[0]
+          assert record["appimage_sha256"] == app_sha, record["appimage_sha256"]
+          assert record["digest_md5"]["shipped_hex"] == record["digest_md5"]["algorithm_hex"]
           print(f"==> 源码归档：{len(info['parts'])} 卷，整包 {info['whole_size_bytes']} 字节，commit {info['commit']}")
+          print(f"==> runtime 记录：raw={record['runtime_sha256']} prefix={record['shipped_prefix_sha256']}")
           PY
 
       - name: Report source archive
         shell: bash
         run: |
           inputs="$RUNNER_TEMP/nova-source-inputs"
+          record="$RUNNER_TEMP/runtime-prefix.json"
+          raw_sha="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["runtime_sha256"])' "$record")"
+          prefix_sha="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["shipped_prefix_sha256"])' "$record")"
           {
             echo "### 许可/源码归档（无 TMDB key job）"
             echo ""
             echo "- 来源 AppImage sha256: \`$(awk '{print $1}' dist/Nova-x86_64.AppImage.sha256)\`"
-            echo "- type2 runtime sha256: \`$(awk '$2 == "type2-runtime-x86_64" {print $1}' "$inputs/SHA256SUMS")\`"
+            echo "- raw type2 runtime sha256: \`$raw_sha\`"
+            echo "- shipped runtime prefix sha256: \`$prefix_sha\`"
             echo "- bundled-libraries.txt sha256: \`$(awk '$2 == "bundled-libraries.txt" {print $1}' "$inputs/SHA256SUMS")\`"
             echo "- 归档 commit: \`$GITHUB_SHA\`"
             echo "- 分卷/校验：\`dist/source/SHA256SUMS\`、\`dist/source/*.tar.zst.sha256\`、\`verify.sh\`"
@@ -555,6 +598,7 @@ jobs:
             dist/source/SHA256SUMS
             dist/source/verify.sh
             dist/source/PACK-INFO.json
+            dist/source/*.runtime.json
           if-no-files-found: error
 
   # ---------------------------------------------------------------------------
@@ -835,6 +879,14 @@ jobs:
             (cd dist && sha256sum -c "$(basename "$f")")
           done
           (cd dist/source && sha256sum -c SHA256SUMS)
+          python3 - <<'PY'
+          import json, pathlib
+          record = json.loads(pathlib.Path("dist/source/Nova-x86_64.AppImage.runtime.json").read_text(encoding="utf-8"))
+          app_sha = pathlib.Path("dist/Nova-x86_64.AppImage.sha256").read_text(encoding="utf-8").split()[0]
+          assert record["appimage_sha256"] == app_sha, record["appimage_sha256"]
+          assert record["digest_md5"]["shipped_hex"] == record["digest_md5"]["algorithm_hex"]
+          print(f"==> runtime 记录：raw={record['runtime_sha256']} prefix={record['shipped_prefix_sha256']}")
+          PY
 
       - name: Create draft release
         shell: bash
@@ -853,6 +905,7 @@ jobs:
             dist/source/SHA256SUMS
             dist/source/verify.sh
             dist/source/PACK-INFO.json
+            dist/source/*.runtime.json
           )
           if [ "${#assets[@]}" -eq 0 ]; then
             echo "::error::没有可附到 Release 的产物"

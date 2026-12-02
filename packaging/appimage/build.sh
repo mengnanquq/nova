@@ -448,7 +448,7 @@ fi
 # packaging/source/tools.lock 是仓库唯一的工具/运行时来源锁。真正打包前必须先核：
 #   - appimagetool：下载文件（或本地缓存）的 sha256 必须等于 pin；每次都从已核对
 #     的文件重新解包，不信任 .dev/cache/ 里的旧解包目录；
-#   - type2-runtime：随 AppImage 分发的 ELF，sha256 必须等于 pin，并用固定的
+#   - type2-runtime：raw ELF，整文件 sha256 必须等于 pin，并用固定的
 #     --runtime-file 显式交给 appimagetool，不让它自行去 continuous 下载。
 # pin 不匹配时 fail closed：上游 continuous 会移动，必须复核后更新 tools.lock。
 file_sha256() { sha256sum -- "$1" | awk '{print $1}'; }
@@ -560,14 +560,14 @@ log "打包：$DIST_DIR/$OUT_NAME"
 
 chmod 0755 "$DIST_DIR/$OUT_NAME"
 
-# 产物头部就是实际分发的 type2 runtime：用产物自己的 --appimage-offset 切出运行时
-# 字节再核对一次 sha256，证明“交付的 runtime”就是刚按 pin 核对的那份。
-offset=$("$DIST_DIR/$OUT_NAME" --appimage-offset 2>/dev/null) ||
-  die "产物不支持 --appimage-offset，无法证明分发的 type2 runtime 与 tools.lock 一致"
-[[ "$offset" =~ ^[0-9]+$ ]] || die "产物 --appimage-offset 输出非法：$offset"
-shipped_runtime_sha=$(head -c "$offset" -- "$DIST_DIR/$OUT_NAME" | sha256sum | awk '{print $1}')
-expected_runtime_sha=$(file_sha256 "$RUNTIME_ELF")
-if [[ "$shipped_runtime_sha" != "$expected_runtime_sha" ]]; then
-  die "产物头部 runtime 与本次核对的 type2-runtime 不一致（期望 $expected_runtime_sha，实际 $shipped_runtime_sha）"
-fi
-log "完成：$DIST_DIR/$OUT_NAME ($(du -h "$DIST_DIR/$OUT_NAME" | cut -f1))，runtime sha256 $shipped_runtime_sha"
+# 产物头部是 appimagetool 拼接的 runtime 前缀：除 ELF 的 .digest_md5（16 字节）
+# 被填上“按最终 AppImage 计算的 MD5”外，其余字节必须与刚核对的 raw runtime
+# 逐字相同。helper 独立解析 ELF、独立复算该 MD5，**不执行**产物去取 offset。
+RUNTIME_RECORD="$DIST_DIR/$OUT_NAME.runtime.json"
+python3 "$SCRIPT_DIR/runtime_prefix.py" verify \
+  --runtime "$RUNTIME_ELF" \
+  --runtime-sha256 "$TOOL_SHA" \
+  --appimage "$DIST_DIR/$OUT_NAME" \
+  --record "$RUNTIME_RECORD" ||
+  die "type2 runtime 前缀核验失败（见上面的 runtime-prefix 错误）"
+log "完成：$DIST_DIR/$OUT_NAME ($(du -h "$DIST_DIR/$OUT_NAME" | cut -f1))；runtime 记录 $RUNTIME_RECORD"

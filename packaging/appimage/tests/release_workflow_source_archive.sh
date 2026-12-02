@@ -55,8 +55,15 @@ hasnt() { # $1=文件 $2=ERE $3=标签
 # ---- build：先核磁盘、发布模式、传工具、strict artifact ---------------------
 has "$TMP/build" 'Check disk space' "build job 先核对磁盘"
 has "$TMP/build" 'NOVA_REQUIRE_LICENSE_FILES: "1"' "build job 用发布模式要求逐库许可随包"
-has "$TMP/build" 'Stage source-collection tool' "build job 给无 secret job 准备工具文件"
-has "$TMP/build" 'name: Nova-source-inputs' "build job 上传 appimagetool artifact"
+has "$TMP/build" 'Stage source-collection inputs' "build job 给无 secret job 准备输入"
+has "$TMP/build" 'cp -p .dev/cache/type2-runtime-x86_64 source-inputs/' \
+  "build job 把 raw runtime 传给 source job"
+has "$TMP/build" 'cp -p dist/Nova-x86_64.AppImage.runtime.json source-inputs/' \
+  "build job 把 runtime 前缀记录传给 source job"
+has "$TMP/build" 'name: Nova-source-inputs' "build job 上传 source-inputs artifact"
+has "$TMP/build" 'source-inputs/type2-runtime-x86_64' "source-inputs artifact 含 raw runtime"
+has "$TMP/build" 'source-inputs/Nova-x86_64.AppImage.runtime.json' \
+  "source-inputs artifact 含 runtime 记录"
 has "$TMP/build" 'Free build-only directories' "build job 打包后删 target/AppDir 腾磁盘"
 hasnt "$TMP/build" 'target/\*' "build job 的 artifact 里没有 target/ 通配"
 hasnt "$TMP/build" '\.dev/\*' "build job 的 artifact 里没有 .dev/ 通配"
@@ -72,14 +79,21 @@ has "$TMP/source" '--manifest "$RUNNER_TEMP/nova-source-inputs/bundled-libraries
   "source-archive 把最终产物 manifest 交给 collect.sh"
 has "$TMP/source" '--binary "$RUNNER_TEMP/nova-source-inputs/nova-desktop"' \
   "source-archive 把最终产物二进制交给 collect.sh"
-has "$TMP/source" '--runtime-file "$RUNNER_TEMP/nova-source-inputs/type2-runtime-x86_64"' \
-  "source-archive 把最终产物 type2 runtime 交给 collect.sh"
+has "$TMP/source" '--runtime-file "$PWD/source-inputs/type2-runtime-x86_64"' \
+  "source-archive 把经核验的 raw runtime 交给 collect.sh"
+has "$TMP/source" 'packaging/appimage/runtime_prefix.py verify' \
+  "source-archive 用 helper 核验最终 AppImage 的 runtime 前缀"
+has "$TMP/source" '--runtime-sha256 "$want_runtime"' \
+  "source-archive 把 raw runtime 的整文件 pin 交给 helper"
+has "$TMP/source" 'cmp source-inputs/Nova-x86_64.AppImage.runtime.json' \
+  "source-archive 复核 build 传来的 runtime 记录"
+has "$TMP/source" 'dist/source/*.runtime.json' "源码归档 artifact 含 runtime 记录"
 has "$TMP/source" '--tool-binary "appimagetool=' "source-archive 把 build 用过的 appimagetool 交给 collect.sh"
 has "$TMP/source" '--apt-mode docker' \
   "source-archive 在干净容器里取源码（不受 runner 的第三方 apt 源影响）"
 has "$TMP/source" '--apt-mirror http://archive.ubuntu.com/ubuntu' \
   "source-archive 固定到 allowlist 里的 apt 源"
-has "$TMP/source" '--appimage-offset' "source-archive 从最终 AppImage 切 runtime"
+hasnt "$TMP/source" '--appimage-offset' "source-archive 不执行 AppImage 取 offset"
 has "$TMP/source" 'sha256sum -c SHA256SUMS' "source-archive 校验分卷 checksums"
 has "$TMP/source" 'sha256sum -c Nova-x86_64.AppImage.sha256' "source-archive 先校验 AppImage checksum"
 has "$TMP/source" 'name: Nova-x86_64-source' "source-archive 上传源码归档 artifact"
@@ -94,11 +108,24 @@ has "$TMP/release" 'source-archive' "release job 依赖 source-archive"
 has "$TMP/release" 'name: Nova-x86_64-source' "release job 下载源码归档"
 has "$TMP/release" 'dist/source/*.tar.zst.part-*' "release 附件含源码分卷"
 has "$TMP/release" 'dist/source/SHA256SUMS' "release 附件含源码 CHECKSUMS"
+has "$TMP/release" 'dist/source/*.runtime.json' "release 附件含 runtime 前缀记录"
 has "$TMP/release" 'Verify release asset checksums' "release 建草稿前先校验 checksums"
 has "$TMP/release" 'sha256sum -c SHA256SUMS' "release 校验源码归档分卷"
 has "$TMP/release" '--draft' "release 仍然是草稿（不自动发布）"
 hasnt "$TMP/release" 'target/\*' "release 附件里没有 target/ 通配"
 hasnt "$TMP/release" '\.dev/\*' "release 附件里没有 .dev/ 通配"
+
+# ---- 不执行未核验 AppImage 取 offset --------------------------------------
+if grep -qF -- '--appimage-offset' "$ROOT/packaging/appimage/build.sh"; then
+  fail "build.sh 仍用 --appimage-offset 取 runtime（会执行未核验产物）"
+else
+  ok "build.sh 不用 --appimage-offset"
+fi
+if grep -qF -- '--appimage-offset' "$WF"; then
+  fail "release.yml 仍用 --appimage-offset 取 runtime"
+else
+  ok "release.yml 不用 --appimage-offset"
+fi
 
 # ---- 全局：不缓存 target/ -------------------------------------------------
 if grep -qE 'uses:[[:space:]]*(Swatinem/rust-cache|actions/cache)' "$WF"; then

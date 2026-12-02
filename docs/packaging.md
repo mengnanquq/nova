@@ -55,15 +55,30 @@ squashfs-tools 也能打包。
 
 **工具 pin 与 type2 runtime（打包前强制核对）**：`build.sh` 在真正打包前读
 `packaging/source/tools.lock`，核对（1）appimagetool 下载文件/本地缓存的 sha256 等于
-pin；（2）随 AppImage 分发的 type2-runtime ELF 的 sha256 等于 pin。不匹配直接失败
-（上游 `continuous` 会移动，甚至同一个 commit 重新出包也会换 sha256；必须用
-`git ls-remote` 复核 commit、用 `sha256sum` 复核实际文件后再更新 `tools.lock`，不能跳过）。
-appimagetool **每次都从已核对的文件重新解包**，不信任 `.dev/cache/appimagetool-<arch>/` 里的旧
-`squashfs-root/`；runtime 固定用 `--runtime-file` 交给 appimagetool，不让它自行下载。
-产物写完后再用 `--appimage-offset` 切出头部字节核对一次 runtime hash——旧缓存不会
-冒充这次构建的输入。对应回归：
-`tests/tools_lock_pins_and_runtime_file.sh`（假工具/假 runtime，pin 不匹配、旧解包缓存、
-缺 `--runtime-file` 都会红）。
+pin；（2）**raw** type2-runtime ELF 的整文件 sha256 等于 pin，且它的 `.digest_md5` 段
+唯一、恰好 16 字节、边界合法、原字节全零。不匹配直接失败（上游 `continuous` 会移动；
+必须用 `git ls-remote` 复核 commit、用 `sha256sum` 复核实际文件后再更新 `tools.lock`）。
+appimagetool **每次都从已核对的文件重新解包**，不信任
+`.dev/cache/appimagetool-<arch>/` 里的旧 `squashfs-root/`；runtime 固定用
+`--runtime-file` 交给 appimagetool，不让它自行下载。
+
+appimagetool（pinned `11d54c9` 的 `src/appimagetool.c:1473-1520` + `src/digest.c`）拼完
+AppImage 后，会在 `.digest_md5` 写入按最终文件算出的 16 字节 MD5；这**不是** raw
+runtime 的 sha256 变了。`build.sh` 收尾调用
+`packaging/appimage/runtime_prefix.py` 独立核验：
+
+- **不执行**产物去取 `--appimage-offset`；raw runtime 的整文件长度就是前缀长度；
+- 最终 AppImage 前 N 字节除 `.digest_md5` 的 16 字节外，必须与 raw runtime 逐字相同；
+  `.upd_info`、`.sha256_sig`、`.sig_key` 等签名/更新保留段因此也不许变；
+- 按上游 `digest.c` 的分块/缓冲复用行为独立复算 MD5，并与产物里的 16 字节比对；
+- 记录 raw runtime sha256、shipped-prefix sha256、digest、完整 AppImage sha256；
+  完整 sha256 还要与随包 `.sha256` 一致。
+
+pinned appimagetool 没有“禁用嵌入 digest”的受支持选项（`--no-appstream` 只关
+AppStream），所以走校验而不是绕过。真实工具回归：
+`tests/runtime_prefix_real_appimagetool.sh`（真 appimagetool + 真 raw runtime + 极小合成
+AppDir；两个 payload 通过、改 `.upd_info`/`.sha256_sig` 1 字节或伪造 digest 必红）；
+离线工具 pin 回归：`tests/tools_lock_pins_and_runtime_file.sh`。
 
 只给 `packaging/appimage/tests/` 用的隔离钩子（正常打包不要设）：`NOVA_BIN` 覆盖复用
 的二进制路径；`NOVA_APPDIR_ONLY=1` 让脚本在 AppDir 组装完（含许可文件与第三方库清单）
@@ -106,10 +121,12 @@ nova.desktop,nova.svg,nova.png,tests/}`；`dist/`、`/squashfs-root/` 也已忽�
 **产物在哪**
 
 - workflow artifact `Nova-x86_64`：`dist/*.AppImage` + `dist/*.sha256`（只传这两个模式，
-  绝不传 `target/`、`.dev/`）；`Nova-source-inputs` 只传 build 实际用过的
-  appimagetool 文件与 checksum，给无 secret 的源码归档 job 核对 `tools.lock`；
+  绝不传 `target/`、`.dev/`）；
+- `Nova-source-inputs` 只传 build 实际用过的 appimagetool、**raw runtime** 与
+  `Nova-x86_64.AppImage.runtime.json`（shipped-prefix 记录），给无 secret 的源码归档
+  job 核对 `tools.lock` 并交给 `collect.sh`；
 - workflow artifact `Nova-x86_64-source`：`dist/source/` 的分卷、`SHA256SUMS`、
-  `verify.sh`、`PACK-INFO.json`（严格白名单，见下一节）；
+  `verify.sh`、`PACK-INFO.json` 与 `*.runtime.json` 记录（严格白名单，见下一节）；
 - 打 `v*` tag 时，同一份文件（AppImage、发行版包、源码归档及其 checksums）同时挂到该
   tag 的草稿 Release 上，建 Release 前先校验 AppImage/发行版包的 `.sha256` 与源码
   归档的 `SHA256SUMS`（整包 hash 由 `verify.sh` 重组后再校验）。
@@ -120,19 +137,31 @@ nova.desktop,nova.svg,nova.png,tests/}`；`dist/`、`/squashfs-root/` 也已忽�
 AppImage 构建完成后，独立的 `ubuntu-24.04` job 只下载上面两个 artifact，**不写
 `environment: TMDB key`、不引用任何 `secrets`**：
 
-1. 先 `sha256sum -c` 校验下载到的 AppImage 与 appimagetool；
-2. 从**最终 AppImage**（同一个 `GITHUB_SHA`）`--appimage-extract` 取
-   `usr/share/licenses/nova/bundled-libraries.txt` 与 `usr/bin/nova-desktop`，并用
-   `--appimage-offset` 切出实际随包的 type2 runtime；先核对 runtime sha256 等于
-   `tools.lock`，再在最终产物上复核 `third-party-licenses.tsv` 的逐库许可文件与 hash；
-3. 调 `packaging/source/collect.sh --commit "$GITHUB_SHA" --manifest … --binary …
-   --runtime-file … --tool-binary appimagetool=…`，归档逐库 dpkg 源码/copyright/
-   公共许可证正文、Cargo vendor 与工具来源；`collect.sh` 会再次严格校验清单、runtime
-   pin 与工具 sha256；`--apt-mode docker` 用干净的 `ubuntu:24.04` 容器（runner 镜像里的
-   `azure.archive.ubuntu.com`/第三方 apt 源不在 allowlist，不能静默使用），
+1. 先 `sha256sum -c` 校验下载到的 AppImage、appimagetool；核对 raw runtime 的整文件
+   sha256 等于 `tools.lock`；
+2. `runtime_prefix.py verify`：用 raw runtime 长度做前缀，证明最终 AppImage 只改了
+   `.digest_md5` 16 字节、digest 复算正确、完整 AppImage sha256 等于 `.sha256`；再
+   `cmp` build 传来的 `*.runtime.json`，确认记录可复现——**不执行 AppImage 取 offset**；
+3. 通过核验后才 `--appimage-extract` 取 `bundled-libraries.txt` 与 `nova-desktop`，
+   并在最终产物上复核 `third-party-licenses.tsv` 的逐库许可文件与 hash；
+4. 调 `packaging/source/collect.sh --commit "$GITHUB_SHA" --manifest … --binary …
+   --runtime-file <raw runtime> --tool-binary appimagetool=…`，归档逐库 dpkg 源码/
+   copyright/公共许可证正文、Cargo vendor 与工具来源；`collect.sh` 会再次严格校验清单、
+   raw runtime pin 与工具 sha256；`--apt-mode docker` 用干净的 `ubuntu:24.04` 容器
+   （runner 镜像里的 `azure.archive.ubuntu.com`/第三方 apt 源不在 allowlist），
    `--apt-mirror http://archive.ubuntu.com/ubuntu` 固定到 allowlist 里的源；
-4. 校验 `SHA256SUMS` 与 `PACK-INFO.json` 的 commit 等于 `GITHUB_SHA` 后上传 artifact；
-5. job 结束前删掉自己解包出来的二进制（内嵌发布 key，归档不需要）与私有 work 目录。
+5. 校验 `SHA256SUMS` 与 `PACK-INFO.json` 的 commit 等于 `GITHUB_SHA`；把
+   `runtime-prefix.json` 作为旁车 `dist/source/Nova-x86_64.AppImage.runtime.json`
+   上传/附到 Release（不是源码 tar 成员，tar 的 `SOURCE-MANIFEST.tsv` 不管它）；
+6. job 结束前删掉自己解包出来的二进制（内嵌发布 key，归档不需要）与私有 work 目录。
+
+`Nova-x86_64.AppImage.runtime.json`（`format: 1`）是 build 与 source 两个 job 的
+接口，至少含：`runtime`/`runtime_size`/`runtime_sha256`（raw 整文件）、
+`appimage`/`appimage_size`/`appimage_sha256`（最终产物）、`shipped_prefix_sha256`
+（最终产物前 `runtime_size` 字节）、`digest_md5.{offset,size,raw_hex,shipped_hex,
+algorithm_hex}`、`unchanged_sections` 与 `algorithm`。source job 用同一 helper 重算后
+`cmp`，不一致就失败；该记录只随源码归档/Release 旁车发布，不是
+`SOURCE-MANIFEST.tsv` 的成员。
 
 两个 job 都先 `df` 核对空闲磁盘（build ≥ 10 GiB、source-archive ≥ 12 GiB），构建完
 先删 `target/`（含明文 `env-dep:NOVA_TMDB_KEY`）、AppDir、解包树与已用完的 AppImage，
@@ -193,6 +222,11 @@ SONAME 与 `nova-desktop` 引用的每个 `mpv_*` 符号。本轮 noble 容器�
    `--version`（退出码 0，输出含 Cargo 版本号）。构建机装了开发包，`ldd` 在构建机上通过
    不代表用户机器能跑，所以这一步不能用构建机代替。
 
+另外，`build.sh` 收尾时已经用 `runtime_prefix.py` 核对过 `.digest_md5`、
+shipped-prefix 与完整 AppImage sha256；`release.yml` 在写 `.sha256` 后再断言记录里的
+完整 AppImage sha256 等于该文件的内容。之后的自检都建立在“产物里的 runtime 前缀已
+确认为本次 pin 的 raw runtime + 唯一 digest”之上。
+
 上面这 7 条只证明「包能解、ABI 不超限、依赖齐、许可文本随包、`--version` 能跑」；
 **源码归档 job 另行证明**每个捆绑库都能从清单里的包+版本回到对应源码（见
 「第三方库与源码获取」与 `docs/release-sources.md`）。
@@ -228,12 +262,14 @@ packaging/appimage/
 ├── build.sh      # 打包脚本（跟随 CARGO_TARGET_DIR 找 release 二进制）
 ├── abi-gate.sh   # ABI 门禁：逐 ELF 符号版本 + NEEDED + libmpv 版本/SONAME/符号
 ├── host-libs.txt # “必须由宿主提供”的库白名单（build.sh 与 abi-gate.sh 共用）
+├── runtime_prefix.py # raw runtime / AppImage 前缀 / .digest_md5 独立核验
 ├── tests/skip_build_rejects_a_binary_without_the_key.sh  # 复用二进制的 key 核对（失败路径）
 ├── tests/appdir_ships_license_and_notice.sh  # AppDir 必须带 LICENSE / TMDB NOTICE（NOVA_APPDIR_ONLY=1）
 ├── tests/pkg_lookup_keeps_four_columns.sh    # 查包恒两列 + merged-usr 路径（抽函数直测）
 ├── tests/abi_gate_red_green.sh               # 门禁红/绿对照（截断 ELF、上限、libmpv）
 ├── tests/cargo_target_dir_binary_is_used.sh  # build.sh 必须跟随 CARGO_TARGET_DIR
-├── tests/tools_lock_pins_and_runtime_file.sh  # tools.lock 的 sha256 核对 + 固定 --runtime-file
+├── tests/tools_lock_pins_and_runtime_file.sh  # tools.lock sha256 + 固定 --runtime-file + digest 结构
+├── tests/runtime_prefix_real_appimagetool.sh  # 真工具/真 runtime/合成 AppDir 的 digest 红绿
 ├── tests/third_party_licenses_ship_and_fail_closed.sh  # 逐库许可随包 + 发布模式 fail closed
 ├── nova.desktop  # Name=Nova / Exec=nova-desktop / Categories=AudioVideo;Video;Player; / StartupWMClass=Nova
 ├── nova.svg      # 品牌图标：深色圆角方块 + 琥珀色 "N"，纯 path/rect，不依赖字体
@@ -283,6 +319,9 @@ glibc 上限 2.0 必须失败、libmpv 0.32 清单必须失败、SONAME 冒充�
 缺 tools.lock、旧解包缓存、缺 `--runtime-file`）与
 `tests/third_party_licenses_ship_and_fail_closed.sh`（假 dpkg/假 ldd：许可文本落盘、
 5 列索引、发布模式缺文本/缺公共许可证正文 fail closed、本地模式只标 missing）。
+`tests/runtime_prefix_real_appimagetool.sh` 用真实 appimagetool + 真实 raw runtime +
+极小合成 AppDir（不编译 Nova、不用 key）验证：两个 payload 都通过且 digest 不同；
+改 `.upd_info`/`.sha256_sig` 1 字节、伪造 digest、raw digest 非零都必须红。
 
 图标用 `rsvg-convert` 生成（SVG 里刻意没有 `<text>`，`N` 是一条 `path`，避免某些工具链不出字）：
 

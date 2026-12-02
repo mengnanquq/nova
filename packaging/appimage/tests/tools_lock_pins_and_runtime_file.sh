@@ -4,8 +4,10 @@
 #
 # 回归测试：真正打包前必须按 packaging/source/tools.lock 核对 appimagetool 与
 # type2-runtime 的 sha256，并把**这一次核对过的** runtime 用 `--runtime-file` 固定
-# 交给 appimagetool；旧解包缓存不得信任。全部用假数据（假工具 AppImage、假 runtime、
-# 假 key、假 lock），不联网、不编译、不碰 target/release，也不碰仓库的 .dev/ 与 dist/。
+# 交给 appimagetool；旧解包缓存不得信任。全部用假数据（假工具 AppImage、合成 ELF
+# runtime、假 key、假 lock），不联网、不编译、不碰 target/release，也不碰仓库的 .dev/
+# 与 dist/。合成 runtime 的 .digest_md5 由 runtime_prefix.py 按上游算法填充；真实
+# appimagetool 的 digest 回归在 runtime_prefix_real_appimagetool.sh。
 #
 # 修复前应当红：
 #   - build.sh 不读 tools.lock，缓存里有什么就解包什么；
@@ -14,7 +16,8 @@
 #
 # 断言：
 #   1) 绿色：pin 正确 → 成功；旧解包目录里的 AppRun 被重新解包覆盖；argv 里有
-#      `--runtime-file <本次 runtime>`；产物头部字节 == runtime，sha256 一致；
+#      `--runtime-file <本次 runtime>`；产物头部除 .digest_md5 外与 runtime 相同，
+#      记录里的 raw/prefix/完整 AppImage sha256 都对得上；
 #   2) 再次运行前把解包目录里的 AppRun 换成毒药，仍然成功（每次都重新解包）；
 #   3) appimagetool pin 不匹配 → 非 0、提示 sha256/tools.lock、工具没有被执行、无产物；
 #   4) type2-runtime pin 不匹配 → 非 0、工具没有被执行、无产物；
@@ -65,19 +68,77 @@ mkdir -p "$(dirname -- "$BIN")"
 cp /bin/true "$BIN"
 printf '%s' "$FAKE_KEY" >>"$BIN"
 
-# ---- 假 runtime：支持 --appimage-offset（父进程导出偏移量） -------------------
+# ---- 合成 ELF runtime：含唯一的 16 字节 .digest_md5（初始全零） ----------------
 RUNTIME="$TMP/type2-runtime-x86_64"
-cat >"$RUNTIME" <<'FAKE_RUNTIME'
-#!/bin/sh
-if [ "$1" = "--appimage-offset" ]; then
-  printf '%s\n' "${FAKE_RUNTIME_OFFSET:-0}"
-  exit 0
-fi
-exit 0
-FAKE_RUNTIME
-chmod 0755 "$RUNTIME"
-RUNTIME_OFFSET=$(stat -c %s "$RUNTIME")
+RUNTIME_OFFSET=8192
+python3 - "$RUNTIME" "$RUNTIME_OFFSET" <<'PY'
+import struct, sys
+out, digest_off = sys.argv[1], int(sys.argv[2])
+names = [b"", b".digest_md5", b".upd_info", b".sha256_sig", b".sig_key", b".shstrtab"]
+shstr = b"\0"
+name_off = {}
+for name in names[1:]:
+    name_off[name] = len(shstr)
+    shstr += name + b"\0"
+data = bytearray(20000)
+shstr_off = len(data)
+data += shstr
+while len(data) % 8:
+    data.append(0)
+shoff = len(data)
+ehdr = bytearray(64)
+ehdr[0:16] = b"\x7fELF" + bytes([2, 1, 1, 0]) + b"\0" * 8
+struct.pack_into("<HHIQQQIHHHHHH", ehdr, 16, 2, 62, 1, 0, 0, shoff, 0,
+                 64, 56, 0, 64, len(names), len(names) - 1)
+data[:64] = ehdr
+secs = [struct.pack("<IIQQQQIIQQ", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)]
+for name, off, size in (
+        (b".digest_md5", digest_off, 16),
+        (b".upd_info", digest_off + 16, 1024),
+        (b".sha256_sig", digest_off + 1040, 1024),
+        (b".sig_key", digest_off + 2064, 8192)):
+    secs.append(struct.pack("<IIQQQQIIQQ", name_off[name], 1, 3, off, off, size,
+                            0, 0, 1, 0))
+secs.append(struct.pack("<IIQQQQIIQQ", name_off[b".shstrtab"], 3, 0, 0,
+                        shstr_off, len(shstr), 0, 0, 1, 0))
+assert shoff == len(data)
+data += b"".join(secs)
+open(out, "wb").write(data)
+PY
+RUNTIME_SIZE=$(stat -c %s -- "$RUNTIME")
 RUNTIME_SHA=$(sha256sum -- "$RUNTIME" | awk '{print $1}')
+HELPER="$ROOT/packaging/appimage/runtime_prefix.py"
+[[ -f "$HELPER" ]] || { printf 'FAIL: 缺 %s\n' "$HELPER" >&2; exit 1; }
+
+# helper 的结构校验：.digest_md5 必须唯一、恰好 16 字节。
+python3 - "$RUNTIME" "$TMP/bad-size" "$TMP/bad-dup" <<'PY'
+import struct, sys
+src, bad_size, bad_dup = sys.argv[1:]
+data = bytearray(open(src, "rb").read())
+shoff = struct.unpack_from("<Q", data, 0x28)[0]
+# section 1 是 .digest_md5，section 2 是 .upd_info
+digest_name = data[shoff + 64:shoff + 68]
+size = bytearray(data)
+struct.pack_into("<Q", size, shoff + 64 + 32, 15)
+open(bad_size, "wb").write(size)
+dup = bytearray(data)
+dup[shoff + 128:shoff + 132] = digest_name
+open(bad_dup, "wb").write(dup)
+PY
+if python3 "$HELPER" inspect --runtime "$TMP/bad-size" >"$TMP/bad-size.out" 2>&1; then
+  fail "helper 接受了 15 字节的 .digest_md5"
+elif grep -q '必须是 16 字节' "$TMP/bad-size.out"; then
+  ok "helper 拒绝非 16 字节的 .digest_md5"
+else
+  fail "非 16 字节错误不明显：$(tail -2 "$TMP/bad-size.out")"
+fi
+if python3 "$HELPER" inspect --runtime "$TMP/bad-dup" >"$TMP/bad-dup.out" 2>&1; then
+  fail "helper 接受了重复的 .digest_md5"
+elif grep -q '不唯一' "$TMP/bad-dup.out"; then
+  ok "helper 拒绝重复的 .digest_md5"
+else
+  fail "重复 section 错误不明显：$(tail -2 "$TMP/bad-dup.out")"
+fi
 
 # ---- 假 appimagetool：`--appimage-extract` 解出一个会记录 argv 的 AppRun --------
 TOOL_IMG="$TMP/appimagetool-x86_64.AppImage"
@@ -105,6 +166,14 @@ fi
 eval "out=\${$#}"
 cat "$rt" >"$out"
 printf 'FAKE-PAYLOAD\n' >>"$out"
+digest="$(python3 "$FAKE_HELPER" digest --appimage "$out")"
+python3 - "$out" "$FAKE_RUNTIME_OFFSET" "$digest" <<'PATCH'
+import sys
+path, off, digest = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+b = bytearray(open(path, "rb").read())
+b[off:off + 16] = bytes.fromhex(digest)
+open(path, "wb").write(b)
+PATCH
 chmod 0755 "$out"
 FAKE_APPRUN
   chmod 0755 squashfs-root/AppRun
@@ -140,7 +209,7 @@ run_build() { # $1=lock 路径  $2=日志标签
       NOVA_WORK_DIR="$TMP/work" NOVA_CACHE_DIR="$TMP/cache" NOVA_DIST_DIR="$TMP/dist" \
       NOVA_PKG_TOOL=none \
       FAKE_ARGS_FILE="$ARGS_FILE" FAKE_RUNTIME_OFFSET="$RUNTIME_OFFSET" \
-      FAKE_STALE_MARKER="${FAKE_STALE_MARKER:-}" \
+      FAKE_HELPER="$HELPER" FAKE_STALE_MARKER="${FAKE_STALE_MARKER:-}" \
       "$BUILD_SH" ) >"$TMP/out-$tag" 2>&1
 }
 
@@ -182,12 +251,30 @@ if grep -qx -- '--runtime-file' "$ARGS_FILE" 2>/dev/null &&
 else
   fail "appimagetool 的 argv 里没有 --runtime-file 或 runtime 路径不对：$(cat "$ARGS_FILE" 2>/dev/null)"
 fi
-if [[ -f "$TMP/dist/$OUT_NAME" ]]; then
-  shipped=$(head -c "$RUNTIME_OFFSET" -- "$TMP/dist/$OUT_NAME" | sha256sum | awk '{print $1}')
-  if [[ "$shipped" == "$RUNTIME_SHA" ]]; then
-    ok "产物头部字节就是本次核对的 runtime"
+RECORD="$TMP/dist/$OUT_NAME.runtime.json"
+if [[ -f "$TMP/dist/$OUT_NAME" && -f "$RECORD" ]]; then
+  read -r rec_runtime_sha rec_prefix_sha rec_app_sha < <(python3 - "$RECORD" <<'PY'
+import json, sys
+r = json.load(open(sys.argv[1], encoding="utf-8"))
+print(r["runtime_sha256"], r["shipped_prefix_sha256"], r["appimage_sha256"])
+PY
+)
+  if [[ "$rec_runtime_sha" == "$RUNTIME_SHA" ]]; then
+    ok "记录里的 raw runtime sha256 等于本次 pin"
   else
-    fail "产物头部 runtime sha256 不一致（期望 $RUNTIME_SHA，实际 $shipped）"
+    fail "记录里的 raw runtime sha256 不对（$rec_runtime_sha != $RUNTIME_SHA）"
+  fi
+  shipped=$(head -c "$RUNTIME_SIZE" -- "$TMP/dist/$OUT_NAME" | sha256sum | awk '{print $1}')
+  if [[ "$shipped" == "$rec_prefix_sha" ]]; then
+    ok "记录的 shipped-prefix hash 与产物头部一致"
+  else
+    fail "shipped-prefix hash 不一致（期望 $rec_prefix_sha，实际 $shipped）"
+  fi
+  actual_app_sha=$(sha256sum -- "$TMP/dist/$OUT_NAME" | awk '{print $1}')
+  if [[ "$rec_app_sha" == "$actual_app_sha" ]]; then
+    ok "记录里的完整 AppImage sha256 与实际一致"
+  else
+    fail "完整 AppImage sha256 不一致（期望 $rec_app_sha，实际 $actual_app_sha）"
   fi
   if [[ "$(tail -c 13 -- "$TMP/dist/$OUT_NAME")" == "FAKE-PAYLOAD" ]]; then
     ok "产物包含 appimagetool 写出的 payload"
@@ -195,7 +282,7 @@ if [[ -f "$TMP/dist/$OUT_NAME" ]]; then
     fail "产物没有 fake appimagetool 的 payload"
   fi
 else
-  fail "成功路径没有产物"
+  fail "成功路径没有产物或 runtime 记录"
 fi
 
 # ---- 2) 再跑一次：把解包目录里的 AppRun 换成毒药，仍必须成功 ---------------
