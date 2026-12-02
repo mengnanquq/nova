@@ -316,7 +316,27 @@ CI 的 `tmdb-live` job 只在 master 的 push 上运行，从 GitHub environment
 | `nova-app` `images::tests::provider_rejections_are_not_reported_as_empty_bodies` | `Decode` / `InvalidResponse` / `Server` / `Tls` / `Credentials` / `Unsupported` 各自映射到对应的 `RejectKind`，只带脱敏地址，错误文本不带服务端文本与查询串 |
 | `nova-app` `images::tests::provider_failures_keep_their_status_and_retry_semantics` | 401 / 403 / 404 / 5xx / 429 保留真实状态码；`Unavailable` / `Transient` 可重试；`Rejected` 永久失败；`NoToken` 仍走“本次跳过” |
 | `nova-app` `images::tests::a_rejected_fetch_is_not_an_empty_body` | 缓存层能分开：`Rejected{Decode}` → `ImageError::Fetch(FetchError::Rejected)`，真空响应 → `ImageError::EmptyBody` |
-| `nova-app` `images::tests::provider_rejections_log_only_the_static_kind` | 捕获实际 `tracing` 事件：warn 只含脱敏 `endpoint` 与静态 `kind`，服务端原文 / `api_key` / 查询串都不进日志；错误文本同样只有静态文案 |
+| `nova-app` `images::tests::provider_rejections_log_only_the_static_kind` | 捕获实际 `tracing` 事件：warn 只含脱敏 `endpoint` 与静态 `kind`，服务端原文 / `api_key` / 查询串都不进日志；错误文本同样只有静态文案。断言在**独立子进程**里跑（见下） |
+
+**捕获日志的断言要独占进程（子进程里跑）**。`tracing` 的 callsite `Interest` 缓存
+与全局 max level 是**进程级**状态：任何一个用例新建 / 丢弃 scoped subscriber，
+`tracing-core` 都会把所有 callsite 的 interest 重算一遍。同一二进制里几百个用例
+并行装卸 subscriber 时，`images::tests::provider_rejections_log_only_the_static_kind`
+被实测出过「本用例的 `warn!` callsite 被缓存成 `never`」：事件在宏里就被短路，
+`CaptureSubscriber::enabled` 一次都没被调用，`LevelFilter::current()` 却仍是 `TRACE`
+（同一时刻新注册的 callsite 照常收到事件），断言于是报「静态分类没进日志」——
+看着像生产代码把日志写丢了。规律是**单独跑必过、全量并行才偶发**（`--test-threads` 拉满
++ 多路并发复现率很高；空跑 `cargo test -p nova-app --lib` 几十次都不出）。
+
+所以这条用例拆成两半：`…log_only_the_static_kind` 只负责用 `current_exe()` 起一个
+`--exact …_in_child --ignored --test-threads=1` 的子进程，并断言子进程输出里有
+`1 passed`（过滤名写错会变成「0 个用例、退出码 0」的假绿）且退出码为 0；
+断言正文在 `…_in_child` 里，**一条都没放宽**（仍然要求两条 warn 真的被捕获、
+日志与错误文本里没有动态内容）。子进程里只有它一个用例，没人能重算它的 callsite
+interest。`--test-threads=1` 只用在那个子进程里，不是让整套门禁串行。
+
+同理，**别靠串行跑门禁掩盖这类问题**：串行只是把窗口变窄。崩溃日志那边的 panic hook
+（[上面](#崩溃日志nova-app-testscrash_reportrs--ui-rs-单测)）已经因为同一个理由用了子进程。
 
 **没有 `Primary` 时的海报兜底**（起始层级静态选定；`Thumb` 永久失败才降到 `Backdrop`，最后是首字母）：
 
@@ -538,6 +558,11 @@ ASS `\pos` 字幕不受 `sub-pos` 影响、启动时无焦点指示，这两条�
    被激活的那个进程就是**测试二进制自己**（`--exact … portal_stub_service_process --ignored`）：
    总线 `fork+exec` 它，它抢下门户名再回一条回执。`daemon` 的 stdout 落文件而不是管道——
    激活出来的子进程会继承它，管道读端一关，子进程写 stdout 就 EPIPE（Rust 侧直接 panic）。
+   用例之间**不共享**任何总线态：一条总线一个 `dbus-daemon`（独立 socket + 独立 `servicedir`）、
+   一个令牌、一个桩子进程；桩子进程只认 `DBUS_STARTER_ADDRESS`（激活注入），**不**回退到
+   `DBUS_SESSION_BUS_ADDRESS`，否则有人在真桌面上跑 `--ignored` 时它会去抢真门户的名字。
+   并发隔离是实测过的：`--test-threads=96` 单跑 25 轮、外加 6 路全量并发 100+ 轮，
+   这几条 D-Bus 用例零失败（同期被压出来的只有纯计时类断言）。
 
 生产路径在测试构建里由 `Player::pick_subtitle_file` 的 `cfg!(test)` 短路，**界面测试
 不会弹窗**；D-Bus 层由 `pick_with(connection, token, timeout)` 直接跑。

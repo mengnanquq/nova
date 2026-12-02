@@ -3132,13 +3132,18 @@ mod tests {
         }
     }
 
+    /// 断言正文（由 [`provider_rejections_log_only_the_static_kind`] 在独立子进程里拉起）。
+    ///
+    /// 捕获日志的用例必须独占进程，理由见那个入口用例。
+    ///
     /// 401 / 403 / 404 / 5xx / 429 / 网络 / 没有令牌的语义在重构后保持不变：
     /// provider 拒绝的 warn 日志**只**允许出现脱敏 endpoint 与静态分类。
     ///
     /// `Server` / `Decode` 的载荷是服务端文本（可能回显请求地址与 `api_key`）：
     /// 它既不进 `FetchError`，也不进日志。回归线盯住日志本身，别只盯错误。
     #[test]
-    fn provider_rejections_log_only_the_static_kind() {
+    #[ignore = "由 provider_rejections_log_only_the_static_kind 在独立子进程里拉起"]
+    fn provider_rejections_log_only_the_static_kind_in_child() {
         let captured = Arc::new(Mutex::new(Vec::new()));
         let guard = tracing::subscriber::set_default(CaptureSubscriber(Arc::clone(&captured)));
         let endpoint = "https://media.example.com/Items/m1/Images/Primary";
@@ -3169,6 +3174,50 @@ mod tests {
                 "错误文本不能带动态内容：{rendered}"
             );
         }
+    }
+
+    /// 入口用例：只负责把 [`provider_rejections_log_only_the_static_kind_in_child`]
+    /// 拉进**独立子进程**跑，断言本身一条都不放宽（子进程里必须 `1 passed`）。
+    ///
+    /// 为什么要这样：`tracing` 的 callsite `Interest` 缓存是**进程级**的——
+    /// `tracing-core` 里任何一次 scoped subscriber 的新建都会
+    /// （`callsite::register_dispatch` → `Callsites::rebuild_interest`）把**所有**
+    /// callsite 的 interest 重算一遍。这个二进制几百个用例并行跑、各自装卸
+    /// subscriber，实测（6 路全量并发压测）出过：本用例的 `warn!` callsite 被缓存成
+    /// `never`，事件在宏里就被短路——`CaptureSubscriber::enabled` 一次都没被调用，
+    /// 而 `LevelFilter::current()` 仍是 `TRACE`，同一时刻新注册的 callsite 照常收事件。
+    /// 于是断言报"静态分类没进日志"，看着像生产代码把日志写丢了：单独跑必过，
+    /// 全量并行才偶发——典型的并行污染。
+    ///
+    /// 哪一次重算把它算成 `never` 没有逐次定位到（要挂进 `tracing-core` 内部），但
+    /// 修法不依赖这一点：**子进程里只有这一个用例在跑**，没人能重算它的 callsite
+    /// interest。断言强度不变，仍然要求两条 warn 真的被捕获、日志与错误文本里没有动态内容。
+    #[test]
+    fn provider_rejections_log_only_the_static_kind() {
+        // 过滤名写错会变成"0 个用例、退出码 0"的假绿，所以下面同时盯 `1 passed`。
+        const CHILD: &str = "images::tests::provider_rejections_log_only_the_static_kind_in_child";
+        debug_assert!(
+            module_path!().ends_with("::images::tests"),
+            "子进程里的过滤名要和 libtest 打印的用例名一致：{CHILD}"
+        );
+
+        let exe = std::env::current_exe().expect("测试二进制路径");
+        let output = std::process::Command::new(exe)
+            .args(["--exact", CHILD, "--ignored", "--test-threads=1"])
+            .env("RUST_BACKTRACE", "1")
+            .output()
+            .expect("拉起子进程");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+
+        assert!(
+            stdout.contains("1 passed") && !stdout.contains("0 passed"),
+            "子进程必须真的跑了一条用例（过滤名对不上就是假绿）：\n{stdout}\n{stderr}"
+        );
+        assert!(
+            output.status.success(),
+            "捕获日志的断言在独占总线的子进程里也必须过：\n{stdout}\n{stderr}"
+        );
     }
 
     /// 状态码原样保留、临时失败才可重试、provider 拒绝是永久失败。
