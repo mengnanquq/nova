@@ -236,7 +236,8 @@ FFmpeg 同理：`libavcodec`/`libavformat`/… 都是构建机发行版的版本
 清单；**没有**逐个附上 173 个第三方库各自的许可证全文，也没有在仓库或任何服务器上架设
 对应源码的镜像/要约（GPL 第 6 节对下游的完整履行仍未完成）。`bundled-libraries.txt`
 只提供“哪个包、哪个版本、hash 是什么”的可核查线索，**不能**当作合规声明；
-完整合规要做的事列在「待办」。
+完整合规要做的事列在「待办」，逐项执行与签署见
+[`docs/release-checklist.md`](release-checklist.md)。
 
 ## 自证（无显示环境）
 
@@ -401,4 +402,5 @@ exec "$APPDIR/usr/bin/nova-desktop" "$@"
   或老容器里从源码编 mpv+ffmpeg，或把下限改成受支持环境里可达的 2.39（`ubuntu:24.04`）。
 - 许可合规未完成：第三方库的许可证全文与对应源码供给（GPL 第 6 节）目前只到
   `bundled-libraries.txt` 的线索级别；要补齐得逐库收集许可证文本、并提供可访问的源码
-  获取渠道（见「第三方库与源码获取」一节，已如实标注不是完整合规）。
+  获取渠道（见「第三方库与源码获取」一节，已如实标注不是完整合规）。逐项核对、留证
+  与签署的动作见 [`docs/release-checklist.md`](release-checklist.md)（§4 源码、§5 许可证）。

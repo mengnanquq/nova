@@ -283,7 +283,8 @@ Jellyfin `UserDataManager.UpdatePlayState` 有三道闸门，任何一条不满�
       （`tests/appdir_ships_license_and_notice.sh`、`tests/pkg_lookup_keeps_four_columns.sh`）。
       **精确剩余**：①173 个第三方库各自的许可证文本仍未逐个随包；②"对应源码"仍没有
       仓库/要约（GPLv3 §6 完整履行未完成），目前只有按清单回发行版/上游取源码的指引；
-      ③发布 checklist 里还没这一项。
+      ③发布 checklist 已建（[`docs/release-checklist.md`](release-checklist.md)，§4 源码、
+      §5 许可证），但逐项执行、证据与所有者签署尚未做。
 - [ ] AppImage 签名与 zsync 更新通道：未做，且**需要所有者先批准**（签名密钥放哪、
       更新源谁托管）——未批准不开工。
 
@@ -322,9 +323,9 @@ Jellyfin `UserDataManager.UpdatePlayState` 有三道闸门，任何一条不满�
    Debian 11 EOL），等所有者在 A/B/C/D 里选一条（阶段 5 阻塞项）；不选就维持 2.43/2.44
    并改写兼容承诺。
 2. **发布合规**：AppImage 的 `LICENSE` / TMDB logo `NOTICE` 与第三方库清单已随包（已修）；
-   剩下把逐库许可证文本与 libmpv / FFmpeg 的"对应源码获取方式"（GPLv3 §6）写进发布
-   checklist，并提供可访问的源码获取渠道（现状只有取源码指引，见 `docs/packaging.md`
-   「第三方库与源码获取」）。
+   逐库许可证文本与 libmpv / FFmpeg 的"对应源码获取方式"（GPLv3 §6）已写进发布 checklist
+   [`docs/release-checklist.md`](release-checklist.md)，剩下按它归档源码与许可证、留证并
+   由所有者签署（现状仍只有取源码指引，见 `docs/packaging.md`「第三方库与源码获取」）。
 3. **需确认的冲突**：硬解降级提示要不要恢复用户可见（ADR-0001 vs Netflix 1:1 移除诊断块）；
    外挂字幕入口要不要恢复（需引入文件选择依赖，或做服务端字幕轨预下载）。
 4. **待真机/环境**：物理显示器下的 1080p60 丢帧与实际输入手感、真实 WAN 断流恢复（私有本地 HTTP 端到端已验）、真实音频输出/直通/音画同步。PGS 位图渲染已用自造色块 `.sup` 在 headless 真机路径验过（不是真实片源，见 `docs/testing/track-acceptance.md`）；合成 HDR10 解码与 SDR 输出已测，不代表 HDR 上屏。
