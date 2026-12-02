@@ -248,8 +248,8 @@ Jellyfin `UserDataManager.UpdatePlayState` 有三道闸门，任何一条不满�
 **已批准范围**：Linux + Wayland；产物是 AppImage 与发行版原生包（`.deb` / `.rpm` /
 `.pkg.tar.zst`）。签名与 zsync、Flatpak、Windows/macOS 都不在其中。
 
-- [x] AppImage：`packaging/appimage/build.sh` → `dist/Nova-x86_64.AppImage`（94 988 792 字节
-      ≈ 90.6 MiB，170 个捆绑库，39 个宿主库按白名单排除）
+- [x] AppImage：`packaging/appimage/build.sh` → `dist/Nova-x86_64.AppImage`（97 249 784 字节
+      ≈ 92.8 MiB，173 个捆绑库，39 个宿主库按白名单排除；体积随捆绑库数量浮动）
 - [x] 发行版原生包：`packaging/{deb,rpm,arch}/build.sh` 在**对应发行版容器里从源码编译**，
       动态链接系统 libmpv、不捆绑；8 个目标全部完成「容器构建 → 包 → 另起干净同发行版容器
       安装 → `nova-desktop --version` 退出码 0」（矩阵与包大小见 `docs/packaging-distro.md`）
@@ -260,16 +260,30 @@ Jellyfin `UserDataManager.UpdatePlayState` 有三道闸门，任何一条不满�
       `GLIBCXX_3.4.36` / `CXXABI_1.3.15`。**2.43 不是"旧 ABI 兼容"**：Debian 13 是 2.41、
       Ubuntu 24.04 是 2.39、Debian 12 是 2.36，低于下限的系统起不来
       （`version 'GLIBC_2.43' not found`，机理与实测见 `docs/packaging.md`「已知限制」1）。
-      要广谱分发就得在更老的基线容器里跑同一份 `build.sh`（目标 glibc 2.28~2.31），
-      代价是 mpv 版本更旧、播放行为要重新验收。
+      **2026-12 实测（同一份 `build.sh`，已写进 `docs/packaging.md`，未采用）**：
+      `debian:bullseye`（glibc 2.31）容器能编译出包，包内上限 `GLIBC_2.30` / `GLIBCXX_3.4.25`，
+      并在干净 bullseye 容器里 `AppRun --version` → `nova-desktop 0.1.0`（rc=0）；
+      但 ①包里是 **libmpv 0.32**（`libmpv.so.1`）/ ffmpeg 4.3.9，低于既定下限 libmpv ≥ 0.37；
+      ②Debian 11 LTS 已于 2026-08-31 结束（live security 源 pool 404，只能钉 snapshot）；
+      ③`debian:buster`（2.28）实测 `GLIBC_2.29/2.30 not found`，这条路到不了 2.28；
+      ④glibc ≤ 2.31 的发行版里没有 mpv ≥ 0.37（bullseye/focal 0.32，0.37 最早见
+      `ubuntu:24.04` / 2.39）。
+      **精确剩余（需所有者选一条，选了才开工）**：A 把下限改成受支持环境可达的 **2.39**
+      （`ubuntu:24.04`，mpv 0.37 达标）；B 保 2.30 但把下限降到 libmpv ≥ 0.32 并在
+      mpv 0.32 上补播放验收 + 接受 EOL 构建环境；C 老基线容器里从源码编 mpv+ffmpeg
+      （大量第三方编译）；D 维持现状 2.43/2.44 并改写兼容承诺。
 - [x] 崩溃日志本地落盘 + 用户可导出；不得自动上传或泄露凭证。**Rust panic** 已支援
       （白名单字段、目录 `0700` / 文件 `0600`、设置页导出、零上传）；Native `SIGSEGV` /
       `SIGBUS` / `SIGKILL` 不经过 panic hook，归发行版 core dump，不在本项范围。
 - [x] 隐私说明与实际行为对齐（零遥测）
-- [ ] GPLv3 分发合规：`.deb`/`.rpm`/`.pkg.tar.zst` 装了 `LICENSE` 与 TMDB logo
-      `NOTICE`，但 **AppImage 包里没有这两个文件**（`build.sh` 不装）；所有产物也都
-      **没有**随二进制提供 libmpv / FFmpeg 的"对应源码获取方式"（GPLv3 §6），
-      发布 checklist 里还没这一项。
+- [ ] GPLv3 分发合规：**已修（本分支）**——AppImage 现在随包带
+      `usr/share/licenses/nova/{LICENSE,tmdb-logo.NOTICE,tmdb-logo.svg,bundled-libraries.txt}`，
+      与 deb/rpm/arch 同口径；清单逐库记 文件名/sha256/发行版包/版本，查不到写两列
+      `未知/未知`（恒 4 列），release.yml 解包自检 + 两个回归测试把关
+      （`tests/appdir_ships_license_and_notice.sh`、`tests/pkg_lookup_keeps_four_columns.sh`）。
+      **精确剩余**：①173 个第三方库各自的许可证文本仍未逐个随包；②"对应源码"仍没有
+      仓库/要约（GPLv3 §6 完整履行未完成），目前只有按清单回发行版/上游取源码的指引；
+      ③发布 checklist 里还没这一项。
 - [ ] AppImage 签名与 zsync 更新通道：未做，且**需要所有者先批准**（签名密钥放哪、
       更新源谁托管）——未批准不开工。
 
@@ -297,14 +311,20 @@ Jellyfin `UserDataManager.UpdatePlayState` 有三道闸门，任何一条不满�
    （Gate 1.5-D），需要决定是恢复一处提示还是接受只在日志/调试通道可见。
 6. **外挂字幕入口**：引擎能力在，界面入口与服务端外挂轨接线缺失（阶段 4 未勾项），
    要补就得引入文件选择依赖或做"服务端字幕轨预下载"。
-7. **AppImage 兼容范围**：是否投入老基线构建（阶段 5 阻塞项）。不做就只能把 AppImage
-   定位成"新发行版专用"，跨发行版分发的承诺要相应改写。
+7. **AppImage 兼容范围**：老基线已实测（`debian:bullseye` 出包、包内上限 `GLIBC_2.30`、
+   干净容器 `--version` 通过；但卡在 libmpv 0.32 < 0.37 下限与 Debian 11 EOL，2.28 实测
+   不可达——见阶段 5 阻塞项与 `docs/packaging.md`「已知限制」1），等所有者在 A/B/C/D 里
+   选一条。不投老基线就只能把 AppImage 定位成"新发行版专用"，跨发行版分发的承诺要相应改写。
 
 ## 下一步（对账后剩下的真缺口）
 
-1. **发布阻塞**：决定 AppImage 是否做老基线构建（glibc 2.28~2.31）；不做就改写兼容承诺。
-2. **发布合规**：把 libmpv / FFmpeg 的源码获取方式写进发布 checklist（GPLv3 §6），
-   并给 AppImage 补 `LICENSE` / TMDB logo `NOTICE`。
+1. **发布阻塞**：老基线已实测（2.30 可达、2.28 不可达；卡在 libmpv ≥ 0.37 下限与
+   Debian 11 EOL），等所有者在 A/B/C/D 里选一条（阶段 5 阻塞项）；不选就维持 2.43/2.44
+   并改写兼容承诺。
+2. **发布合规**：AppImage 的 `LICENSE` / TMDB logo `NOTICE` 与第三方库清单已随包（已修）；
+   剩下把逐库许可证文本与 libmpv / FFmpeg 的"对应源码获取方式"（GPLv3 §6）写进发布
+   checklist，并提供可访问的源码获取渠道（现状只有取源码指引，见 `docs/packaging.md`
+   「第三方库与源码获取」）。
 3. **需确认的冲突**：硬解降级提示要不要恢复用户可见（ADR-0001 vs Netflix 1:1 移除诊断块）；
    外挂字幕入口要不要恢复（需引入文件选择依赖，或做服务端字幕轨预下载）。
 4. **待真机/环境**：物理显示器下的 1080p60 丢帧与实际输入手感、真实 WAN 断流恢复（私有本地 HTTP 端到端已验）、真实音频输出/直通/音画同步。PGS 位图渲染已用自造色块 `.sup` 在 headless 真机路径验过（不是真实片源，见 `docs/testing/track-acceptance.md`）；合成 HDR10 解码与 SDR 输出已测，不代表 HDR 上屏。
