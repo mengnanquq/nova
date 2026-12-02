@@ -67,6 +67,8 @@ nova-storage = { path = "../nova-storage" }
 # 单元测试里的无头 Slint 后端（testing backend 内嵌软件光栅器，不依赖合成器帧回调）。
 i-slint-backend-testing = { version = "1.19", features = ["renderer-software"] }
 tempfile = { workspace = true }
+# 断流重连验收用 `dlopen("libEGL.so.1")` 建 surfaceless 上下文（不链接 libEGL/libGL）。
+libc = "0.2"
 # 刷新分页 / 清理的回归测试：跑在 wiremock 上，断言客户端实际发出的分页请求。
 wiremock = { workspace = true }
 # 自签名证书的 HTTPS 测试服务端（证书校验失败分类的回归测试）。与 reqwest 用的是

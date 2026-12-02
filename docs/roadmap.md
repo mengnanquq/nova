@@ -207,8 +207,11 @@
   —— 顺带修掉 4 个 Emby 差异（`/UserViews` 404、`/Users/Me` 500、无 `ProductName`、只认 `Pw`）
 
 - 出口：进度与服务端一致（Jellyfin 已验证）；本机播放引擎 2 小时长跑通过；
-  网络错误分类与自动重连有单测 + 真机（Network 判定）覆盖，但**端到端重连未被真实断流
-  触发过**（localhost + 整片进缓存，`docker pause` 50 秒都没造成断流）；Emby 的进度回写未闭环实测。
+  网络错误分类与自动重连有单测 + 真机（Network 判定）覆盖；**端到端重连已由合成断流
+  验收覆盖**（`crates/nova-app/src/player/tests/reconnect_live.rs`，私有本地 HTTP 首次只发
+  768 KiB 后挂住 → 产品报 `Network` 并自动重连 → 恢复服务后不手工 retry，会话位置
+  11.4s→13.4s、帧约 287→339 继续出帧；步骤与边界见 [断流重连验收](testing/reconnect-acceptance.md)）；
+  Emby 的进度回写未闭环实测。
 
 ### 服务端的续播策略（排查时会对你有用）
 

@@ -6687,6 +6687,10 @@ mod tests {
         );
     }
 
+    // 真实断流→产品自动重连→恢复后继续出帧（`#[ignore]`，需要 libmpv/EGL/ffmpeg）。
+    #[path = "reconnect_live.rs"]
+    mod reconnect_live;
+
     /// 一个不上报进度的播放器（没有 provider），配一个空数据库。
     fn silent_player() -> (Player, tempfile::TempDir) {
         init_test_backend();

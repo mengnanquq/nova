@@ -117,6 +117,16 @@ WAYLAND_DISPLAY=wayland-1 XDG_RUNTIME_DIR=/run/user/1000 \
 不可能生效的具体模式（按 `auto` 的实际值换厂商 API，Intel 上就是 `nvdec`），此时必须
 降级且 `hwdec_notice()` 带上请求值与实际值。
 
+### 端到端断流重连（`nova-app`）
+
+引擎级 live 只证明“断流会报 `Network`”；产品自己的自动重连接线由
+`nova-app` 的 `player::tests::reconnect_live::live_disconnect_is_recovered_by_product_auto_reconnect`
+验收：真实 `MpvEngine` + `Player`/`Session`，私有本地 HTTP 服务首次只发 768 KiB 就挂住
+（ring 预读有限，缓存吃完后真的等网络）→ 产品报 `Network` 并按退避自动 `open` →
+恢复服务后**不手工 retry**，新请求 / 会话位置 / 渲染帧继续推进。命令、断言、实测证据与
+覆盖边界见 [断流重连验收](testing/reconnect-acceptance.md)。这条与引擎级 live 是两层，
+不能互相替代。
+
 GL 上下文用 `libEGL` 的 surfaceless 平台建，音轨固定 `ao=null`（**绝不发出声音**），
 所以不需要窗口；带 `NOVA_JELLYFIN_URL` 的用例仍然要串行（`--test-threads=1`，同一
 `DeviceId` 再登录会吊销旧令牌）。
