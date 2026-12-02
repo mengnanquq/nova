@@ -4,7 +4,8 @@
 #
 # 一次生成可验证的发布源码归档：
 #   Nova 源码 + AppImage 每个捆绑库的 dpkg 源码（含补丁）+ 公共许可证正文 +
-#   Cargo.lock/vendor + 外部工具来源 + 可选宿主运行时 + SHA256/分卷。
+#   Cargo.lock/vendor + 外部工具来源 + type2 raw runtime + 可选宿主运行时 +
+#   SHA256/分卷。
 #
 # 设计给发布 runner 直接用；本机没有 apt 时可用 docker 跑 noble 步骤。
 #
@@ -12,7 +13,7 @@
 #     --version 0.1.0 \
 #     --manifest squashfs-root/usr/share/licenses/nova/bundled-libraries.txt \
 #     --binary squashfs-root/usr/bin/nova-desktop \
-#     --runtime-file .dev/cache/runtime-x86_64 \
+#     --runtime-file .dev/cache/type2-runtime-x86_64   # 上游 raw，不是 shipped 前缀 \
 #     --out dist/source \
 #     --volume-size 1900M
 #
@@ -78,10 +79,11 @@ done
 if [[ "$INCLUDE_HOST_SOURCES" == "1" && -z "$BINARY" ]]; then
   die "--include-host-runtime-sources 需要 --binary"
 fi
-# type2 runtime 是随 AppImage 分发的 ELF，和 appimagetool 构建工具不同；没有它
-# 就不能证明实际分发的 runtime 对应哪份源码。仅测试可用 --allow-missing-runtime。
+# type2 runtime 是随 AppImage 分发的 ELF，和 appimagetool 构建工具不同；这里接收
+# packaging/appimage 工位传入的**上游 raw** runtime（不是 AppImage 前缀 shipped 版本）。
+# 没有它就不能证明实际分发的 runtime 对应哪份源码。仅测试可用 --allow-missing-runtime。
 if [[ -z "$RUNTIME_FILE" && "$ALLOW_MISSING_RUNTIME" != "1" ]]; then
-  die "缺少 --runtime-file（AppImage type2 runtime）；发布归档必须提供，测试才可加 --allow-missing-runtime"
+  die "缺少 --runtime-file（AppImage type2 raw runtime）；发布归档必须提供，测试才可加 --allow-missing-runtime"
 fi
 if [[ -n "$RUNTIME_FILE" ]]; then
   [[ -f "$RUNTIME_FILE" ]] || die "找不到 --runtime-file：$RUNTIME_FILE"

@@ -212,8 +212,10 @@ Debian 补丁、copyright 与实际公共许可证正文。
     debian/rules 显式应用，原文仍归档并写 PATCHES-NOTE.txt。patches/ 保留每个补丁
     的 sha256，SOURCE-INFO.json 记录 patches.series。
   - 每个 Rust crate 的 package checksum 与文件 sha256 均由 verify_vendor.py 重算核对。
-  - tools 的 git 来源钉住 commit 与下载文件 sha256；type2-runtime 是随 AppImage 分发
-    的 ELF，tools/type2-runtime/ 同时保存源码、MIT LICENSE、实际 runtime 与 sha256。
+  - tools 的 git 来源钉住 commit 与下载文件 sha256；type2-runtime 是随 AppImage 分发的
+    ELF，tools/type2-runtime/ 保存源码、MIT LICENSE、**raw** runtime 与 sha256。
+    appimagetool 打包时写 .digest_md5，最终 AppImage 前缀 hash 不同；raw→shipped
+    映射由 packaging/appimage job 验证，TOOL-INFO 的 shipped_runtime_sha256 留空。
   - 记录类工具（rustc）不随产物分发，只记版本/commit 与理由。
   - 归档不含本机凭证、.cargo 凭据、target/、.dev/ 或临时工作目录。
 """

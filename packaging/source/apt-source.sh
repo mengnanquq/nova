@@ -533,6 +533,13 @@ info = {
 if name == "type2-runtime":
     info["runtime_file"] = "runtime"
     info["runtime_sha256"] = sha
+    # tools.lock pin 的是上游 raw runtime；最终 AppImage 前缀由 appimagetool
+    # 写入 .digest_md5，hash 会不同。raw→shipped 映射由 packaging/appimage job 验证。
+    info["runtime_role"] = "raw"
+    # 源码归档不接收 shipped 前缀；最终 AppImage 前缀由 appimagetool 写
+    # .digest_md5，hash 与 raw 不同。此字段显式留空，避免把两者混为一谈。
+    info["shipped_runtime_sha256"] = None
+    info["shipped_runtime_note"] = "由 packaging/appimage 验证 raw→shipped 并在发布清单记录；不是 raw pin"
 json.dump(info, open(out, "w", encoding="utf-8"), indent=2, ensure_ascii=False)
 open(out, "a", encoding="utf-8").write("\n")
 PY

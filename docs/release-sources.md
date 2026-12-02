@@ -30,12 +30,13 @@ packaging/source/collect.sh \
 - `--binary`：同一次构建的 `nova-desktop`。用于 `ldd` 记录宿主运行时库（白名单内、
   不随 AppImage 分发）的包/版本/hash。加 `--include-host-runtime-sources` 会连宿主
   运行时的 dpkg 源码一起归档；默认只记录来源。
-- `--runtime-file`：**本次 AppImage 实际使用的 type2 runtime ELF**（不是
-  `appimagetool` 构建工具，也不是宿主 libruntime）。发布归档必须提供；工具会校验
-  sha256 等于 `tools.lock` 的 type2-runtime pin，并归档该 commit 的源码、MIT LICENSE
-  与实际 runtime。取法：`./Nova-x86_64.AppImage --appimage-offset` 得到的字节数就是
-  runtime 长度，`head -c <offset> Nova-x86_64.AppImage` 即 runtime。测试可加
-  `--allow-missing-runtime` 跳过，正式发布不得使用。
+- `--runtime-file`：**上游 raw type2 runtime**（不是 `appimagetool` 构建工具，也不是
+  宿主 libruntime）。发布归档必须提供；工具会校验它的 sha256 等于 `tools.lock` 的
+  **raw** pin，并归档该 commit 的源码、MIT LICENSE 与 raw runtime。
+  `packaging/appimage` 工位负责把 raw 传给 appimagetool（`--runtime-file`），再验证
+  raw→最终 AppImage 前缀（shipped runtime）的映射；`collect.sh` 不接收 shipped
+  runtime，也不把它当成 raw pin。测试可加 `--allow-missing-runtime` 跳过，正式发布
+  不得使用。
 - `--out`：产物目录。必须为空/不存在；失败时不会留下半个 `--out`。`--out` 的父目录
   和 `--work` 父目录都不会被递归删除；工具只在其中 `mktemp` 私有子目录，失败/成功
   只清理自己的那个。
@@ -92,7 +93,7 @@ cargo/rust-crates.tsv        crate/版本/source/checksum/license/许可证目�
 cargo/rust-licenses/<crate>/ 每个 crate 的许可证文件或 SPDX 正文
 cargo/CARGO-INFO.json        锁文件 hash、crate 数、校验说明
 tools/<name>/                appimagetool 源码、squashfs-tools 源码/manifest、rustc 记录
-tools/type2-runtime/         实际随 AppImage 分发的 runtime + 源码 + MIT LICENSE + sha256
+tools/type2-runtime/         上游 raw type2 runtime + 源码 + MIT LICENSE + raw sha256
 runtime-libraries.tsv        宿主运行时库（不随分发）的包/版本/hash
 sources.json                 机器可读索引：库→源码包、crate、工具、宿主运行时
 README.txt                   接收者说明
@@ -143,10 +144,21 @@ SYMLINKS.tsv                 源码树内安全相对符号链接的 link→targ
   `continuous` 会移动，**每轮发布前必须复核并更新** commit/hash，否则 fail closed。
 - `type2-runtime`（git）：真正随 AppImage 分发、在 AppImage 头部执行的 ELF，**不是**
   `appimagetool`，也不是宿主 `ldd` 看到的库。当前 pin：
-  `fedfad51acc2860b2916a1eef32ba4a500ff31ef`，sha256
-  `9ef6c825b548656c47743c6543a98a2486558e72eb750ee794e234f17dffd565`，MIT。
-  `collect.sh --runtime-file` 会核对这个 hash，`tools/type2-runtime/` 同时保存
-  `source/`、`licenses/`、`runtime`、`runtime.sha256`。
+  `fedfad51acc2860b2916a1eef32ba4a500ff31ef`；上游 raw API asset id `657374641`，
+  raw sha256 `617aa77314d57c8b8e4fae9c3f0b35af7b30d5529cb69e98f64f92510ed98a46`，
+  MIT。`collect.sh --runtime-file` 核对的是这个 **raw** hash；归档
+  `tools/type2-runtime/` 保存 `source/`、`licenses/`、`runtime`、`runtime.sha256`。
+
+  **raw 与 shipped 必须区分**：appimagetool 在打包时写 ELF 的 `.digest_md5`
+  （16 字节，见固定源码 `appimagetool.c` 的 digest 写入逻辑）。因此最终 AppImage
+  头部前缀 hash 通常不等于 raw pin；历史包的 shipped 前缀是
+  `9ef6c825b548656c47743c6543a98a2486558e72eb750ee794e234f17dffd565`，与 raw
+  只差 `.digest_md5` 的 16 字节。`tools.lock` 不能把 shipped hash 当成 raw pin，
+  `runtime_type2.sh` 也不要求 shipped == pin；它把 shipped 的 `.digest_md5` 归零后
+  与 raw pin 对账。最终 shipped hash 由 `packaging/appimage` 的 raw→shipped 验证与
+  发布清单记录，源码归档只声明 raw 来源。`TOOL-INFO.json` 里
+  `binary_sha256`/`runtime_sha256`/`runtime_role=raw` 描述 raw；
+  `shipped_runtime_sha256` 明确留空，避免把它误当成 raw pin。
 - `squashfs-tools`（apt）：归档发行版源码；`mksquashfs` 由 appimagetool 内置，
   这里作为压缩实现的可核对来源。
 - `rust`（record）：构建工具链，不随产物分发；记录 `rustc -vV` 的版本/commit 与理由，
@@ -157,16 +169,17 @@ SYMLINKS.tsv                 源码树内安全相对符号链接的 link→targ
 不随 AppImage 分发，`runtime-libraries.tsv` 只记录实际解析到的包/版本/文件 hash。
 `--include-host-runtime-sources` 会再按 dpkg 源码归档这些宿主包（可选，默认只记录来源）。
 
-发布构建侧必须把同一个 runtime 显式交给 appimagetool：
+发布构建侧必须把同一个 **raw** runtime 显式交给 appimagetool：
 
 ```bash
 appimagetool --runtime-file /path/to/type2-runtime-x86_64 AppDir Nova-x86_64.AppImage
 # 或 APPIMAGETOOL_RUNTIME_FILE=/path/to/type2-runtime-x86_64 appimagetool AppDir ...
 ```
 
-否则 appimagetool 会自行从 `type2-runtime` 的 `continuous` release 下载，构建可重复性
-不受本归档控制。当前仓库的 `packaging/appimage/build.sh` 尚未传这个参数；在发布
-工作流接上之前，这是**硬阻塞**，不能宣称正式归档已完成。
+`packaging/appimage/build.sh` 已显式传 `--runtime-file`；`packaging/appimage` 工位还会
+在无 secret 的 source job 校验 raw→shipped 映射（只允许 `.digest_md5` 差异）。本分支
+不修改该工位，也不宣称真 CI/正式 Release 已通过：正式归档仍需在真实的 AppImage
+构建后运行并签字。
 
 ## 4. 允许的来源与安全边界
 
@@ -191,14 +204,16 @@ packaging/source/tests/cargo_vendor_verify.sh    # Cargo.lock↔vendor checksum�
 packaging/source/tests/snapshot_secret_scope.sh  # 只收 git 跟踪文件；canary/凭证 URL/符号链接
 packaging/source/tests/archive_split_verify.sh   # 分卷、SHA256SUMS、缺卷/篡改、verify.sh
 packaging/source/tests/tools_lock.sh             # 工具来源 kind/pin/白名单/理由
-packaging/source/tests/runtime_type2.sh          # 实际 AppImage runtime ↔ tools.lock pin/LICENSE
+packaging/source/tests/runtime_type2.sh          # raw pin ↔ shipped 前缀：.digest_md5 归零后对账
 packaging/source/tests/work_out_scope.sh         # --work/--out 父目录哨兵；只删自己的 mktemp
 packaging/source/tests/apt_source_noble.sh       # 真实 noble：.dsc/补丁/copyright/公共正文/去重
 packaging/source/tests/collect_e2e.sh            # docker+cargo 端到端：归档→verify.sh→sources.json
 ```
 
-`runtime_type2.sh` 需要本机已有 AppImage（没有则跳过，不重构建）；`apt_source_noble.sh`、
-`collect_e2e.sh` 需要 docker + 网络。其余离线。
+`runtime_type2.sh` 需要本机已有 AppImage（没有则跳过，不重构建）；它只读取
+`tools.lock` 的 raw pin，可用 `NOVA_RAW_RUNTIME` 额外核对 raw 文件，不依赖
+`/tmp/type2-runtime` 缓存。`apt_source_noble.sh`、`collect_e2e.sh` 需要 docker +
+网络。其余离线。
 测试创建的一次性容器都显式 `--name` 并在退出时删除；不使用共享卷。
 
 **红/绿说明**：这些测试在 `packaging/source/` 实现前是红的（脚本/校验器不存在，
@@ -218,10 +233,11 @@ packaging/source/tests/collect_e2e.sh            # docker+cargo 端到端：归�
 3. **正式 Release 尚未跑这一轮**：需要所有者/执行人在 noble 构建后实际运行，
    记录 `dist/source/` 的卷 hash、核验日期与维护人，并按 `docs/release-checklist.md`
    签字。本页与测试不能替代当次归档。
-4. **runtime 构建接口尚未接入（硬阻塞）**：`packaging/appimage/build.sh` 目前没有
-   `--runtime-file`，appimagetool 仍可能自行下载 `continuous` runtime。本分支只能
-   归档“本次实际 runtime”，并在 `collect.sh` 强制核对；要满足可重复构建，发布工作流
-   必须在构建时显式传 `--runtime-file`（接口见 §3）。
+4. **runtime 真 CI/正式归档尚未通过**：`packaging/appimage/build.sh` 已显式传
+   `--runtime-file`，但本分支没有运行真实 CI/正式 Release。raw→shipped 映射由
+   `packaging/appimage` 工位在无 secret source job 验证；`collect.sh` 只接收 raw。
+   正式归档仍要在真实构建后运行、记录 shipped 前缀 hash 并签字，不能把本页或测试
+   当成已完成。
 5. **appimagetool 的 `continuous` 会移动**：每轮发布前要复核 `tools.lock` 的 commit
    与 AppImage sha256；未更新会 fail closed（这是有意的）。
 6. **Rust 静态依赖/各平台 bundle 尚未逐平台证明**：`cargo vendor` 按

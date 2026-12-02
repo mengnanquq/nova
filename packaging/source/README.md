@@ -7,7 +7,7 @@
 
 ```bash
 packaging/source/collect.sh --version <ver> --manifest <bundled-libraries.txt> \
-  --binary <nova-desktop> --runtime-file <type2-runtime ELF> \
+  --binary <nova-desktop> --runtime-file <raw type2-runtime ELF> \
   --out dist/source --volume-size 1900M
 ```
 
