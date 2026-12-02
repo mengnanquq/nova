@@ -26,6 +26,7 @@
 
 pub(crate) mod capture;
 pub(crate) mod gl;
+mod local_path;
 pub(crate) mod metrics;
 mod open;
 mod server_subtitle;
@@ -2136,9 +2137,10 @@ impl Player {
             self.dirty = true;
             return;
         };
-        if !std::path::Path::new(&path).is_absolute() {
-            // 防御：`file://` / `http://` / 相对路径都不该走到这里（门户校验已经拦了）。
-            // 走到这条分支说明上游有 bug——宁可给一句"文件不可用"，也不把地址交给引擎。
+        if !local_path::is_local_absolute(std::path::Path::new(&path)) {
+            // 防御：`file://` / `http://` / 相对路径 / Windows UNC·设备路径都不该走到这里
+            // （对话框校验已经拦了）。走到这条分支说明上游有 bug——宁可给一句"文件不可用"，
+            // 也不把地址交给引擎。
             tracing::warn!(target: "nova_app", "外挂字幕：拒绝非本地绝对路径");
             self.subtitle_notice = Some(subtitle_file::MISSING_FILE.to_owned());
             self.dirty = true;

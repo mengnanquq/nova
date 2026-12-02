@@ -63,6 +63,8 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::fs_guard;
+
 /// 数据目录下的崩溃目录名。
 pub const CRASH_DIR_NAME: &str = "crash";
 /// 导出子目录名（`<数据目录>/crash/exports/`）。
@@ -486,8 +488,8 @@ fn write_report(dir: &Path, info: &PanicHookInfo<'_>) {
 pub fn export(data_dir: &Path) -> Result<ExportOutcome, String> {
     let dir = crash_dir(data_dir);
     match fs::symlink_metadata(&dir) {
-        Ok(meta) if meta.file_type().is_symlink() => {
-            return Err("崩溃日志目录不是普通目录（符号链接），拒绝导出。".to_owned());
+        Ok(meta) if meta.file_type().is_symlink() || fs_guard::is_reparse_point(&meta) => {
+            return Err("崩溃日志目录不是普通目录（符号链接 / 重解析点），拒绝导出。".to_owned());
         }
         Ok(meta) if !meta.is_dir() => {
             return Err("崩溃日志目录不是普通目录，拒绝导出。".to_owned());
@@ -656,7 +658,8 @@ fn export_files(dir: &Path) -> Vec<PathBuf> {
 
 /// 只认普通文件：符号链接 / 目录 / 设备文件一律不读、不导出。
 fn is_regular_file(path: &Path) -> bool {
-    fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file())
+    fs::symlink_metadata(path)
+        .is_ok_and(|meta| meta.file_type().is_file() && !fs_guard::is_reparse_point(&meta))
 }
 
 /// 只保留最新的 `keep` 份（升序删前面的）；删不掉的留在原地，不报错。
@@ -688,26 +691,39 @@ fn open_no_follow(path: &Path) -> io::Result<File> {
     Ok(File::from(fd))
 }
 
-/// Windows 没有 `O_NOFOLLOW`：打开前先拒绝符号链接 / 目录 / 设备文件。
+/// Windows 没有 `O_NOFOLLOW`：用 `FILE_FLAG_OPEN_REPARSE_POINT` 打开重解析点本身
+/// （绝不跟随），再对句柄 metadata 复查属性，失败就关掉。
 ///
-/// 这是 `symlink_metadata` + `open` 的两步写法，存在 TOCTOU 窗口；在个人数据目录
-/// 里（`%LOCALAPPDATA%\nova\crash`）它只用于“宁可少读一份也不能跟出去”的导出路径，
-/// 不在这里拿 ACL 之外的保证。
+/// 打开前先看一次 `symlink_metadata` 只是 fail-fast；真正的保证在“打开时不跟随 +
+/// 句柄复查”这一步。个人数据目录里（`%LOCALAPPDATA%\nova\crash`）这里不提供 ACL
+/// 之外的隔离。
 #[cfg(not(unix))]
 fn open_no_follow(path: &Path) -> io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
     let meta = fs::symlink_metadata(path)?;
-    if !meta.file_type().is_file() {
+    if !meta.file_type().is_file() || fs_guard::is_reparse_point(&meta) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "不是普通文件"));
     }
-    File::open(path)
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || fs_guard::is_reparse_point(&meta) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "不是普通文件"));
+    }
+    Ok(file)
 }
 
 /// 建私有目录：Unix 上**确认**是 `0700`（已有目录先收紧再复查，收不到就拒绝继续）；
 /// Windows 依赖用户数据目录的 ACL 继承（见 [`tighten_dir`]）。
 fn create_private_dir(dir: &Path) -> Result<(), String> {
     match fs::symlink_metadata(dir) {
-        Ok(meta) if meta.file_type().is_symlink() => {
-            Err("崩溃日志目录是符号链接，拒绝写入。".to_owned())
+        Ok(meta) if meta.file_type().is_symlink() || fs_guard::is_reparse_point(&meta) => {
+            Err("崩溃日志目录是符号链接 / 重解析点，拒绝写入。".to_owned())
         }
         Ok(meta) if !meta.is_dir() => Err("崩溃日志路径不是目录，拒绝写入。".to_owned()),
         Ok(_) => tighten_dir(dir),
@@ -943,6 +959,38 @@ mod tests {
                 & 0o777,
             0o700
         );
+    }
+
+    /// 符号链接目录不能当崩溃目录（Unix 对应 Windows 的“重解析点必须 fail closed”）。
+    #[cfg(unix)]
+    #[test]
+    fn private_dir_rejects_symlinked_directory() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().expect("临时目录");
+        let target = dir.path().join("real-crash");
+        fs::create_dir(&target).expect("建目标目录");
+        let link = dir.path().join("crash-link");
+        symlink(&target, &link).expect("建符号链接");
+        assert!(
+            create_private_dir(&link).is_err(),
+            "符号链接目录必须被拒绝，不能顺着链接建/收紧"
+        );
+    }
+
+    /// 报告读取只认普通文件：指向普通文件的符号链接也不能被导出。
+    #[cfg(unix)]
+    #[test]
+    fn regular_file_check_rejects_symlinked_file() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().expect("临时目录");
+        let real = dir.path().join("crash-20260101T000000Z-1-000.txt");
+        fs::write(&real, "format=1\n").expect("写文件");
+        let link = dir.path().join("crash-link.txt");
+        symlink(&real, &link).expect("建符号链接");
+        assert!(is_regular_file(&real));
+        assert!(!is_regular_file(&link), "符号链接不能被当成普通文件");
     }
 
     #[test]

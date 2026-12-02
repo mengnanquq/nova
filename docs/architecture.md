@@ -43,7 +43,7 @@ nova-app ──┬─> nova-ui
 | `nova-ui` | Slint 界面（18 个 `.slint`）与纯 Rust 视图模型；不碰网络/DB | 已建立 |
 | `nova-images` | 图片获取、解码、磁盘缓存（sha256(url+tag)、LRU、并发去重） | 已建立 |
 | `nova-scrape` | 元数据补全：TVmaze / Wikidata→Wikipedia / TMDB，只按外部 id 匹配，每来源独立限流 | 已建立 |
-| `nova-app` | 装配：DB 缓存 → 视图模型 → Slint；tokio 后台刷新；调试通道（`--debug-socket`） | 已建立 |
+| `nova-app` | 装配：DB 缓存 → 视图模型 → Slint；tokio 后台刷新；调试通道（`--debug-socket`，Unix；Windows 暂不提供） | 已建立 |
 
 `nova-provider` 是一个 crate、两套适配：Emby 与 Jellyfin 的 HTTP API 是同一份代码的两个分支
 （字段差异很小，差异点集中在 `Flavor` 与少数 DTO 上）。分两个 crate 会让约 90% 的映射代码重复，

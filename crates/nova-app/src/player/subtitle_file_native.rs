@@ -24,6 +24,8 @@
 
 use std::path::{Path, PathBuf};
 
+use super::local_path;
+
 /// 界面上的失败文案（短句，能塞进字幕菜单一行）。
 pub(crate) const NO_PORTAL: &str = "无法打开文件选择对话框";
 /// 返回的不是本地字幕文件（非绝对路径 / 后缀不在白名单）。
@@ -104,8 +106,8 @@ fn outcome_from_path(path: Option<&str>) -> PickOutcome {
         return PickOutcome::Cancelled;
     };
     let path = PathBuf::from(path);
-    if !path.is_absolute() {
-        tracing::warn!(target: "nova_app", "外挂字幕：原生对话框返回的不是绝对路径");
+    if !local_path::is_local_absolute(&path) {
+        tracing::warn!(target: "nova_app", "外挂字幕：原生对话框返回的不是本机绝对路径");
         return PickOutcome::Failed(NOT_SUBTITLE);
     }
     if !is_subtitle_path(&path) {
@@ -314,6 +316,29 @@ mod tests {
         assert_eq!(dialog_path(b""), None);
         // 非 UTF-8 输出整条丢弃：不猜路径。
         assert_eq!(dialog_path(&[0xff, 0xfe, b'a']), None);
+    }
+
+    /// Windows：UNC / 设备命名空间在 `is_file` 之前就被拒；盘符路径才进入存在性检查。
+    #[cfg(windows)]
+    #[test]
+    fn windows_unc_and_device_paths_are_rejected_before_filesystem_access() {
+        for path in [
+            r"\\server\share\missing.srt",
+            r"//server/share/missing.srt",
+            r"\\?\C:\media\missing.srt",
+            r"\\.\pipe\missing.srt",
+        ] {
+            assert_eq!(
+                outcome_from_path(Some(path)),
+                PickOutcome::Failed(NOT_SUBTITLE),
+                "{path}"
+            );
+        }
+        assert_eq!(
+            outcome_from_path(Some(r"C:\media\missing.srt")),
+            PickOutcome::Failed(MISSING_FILE),
+            "本机盘符路径才做 is_file"
+        );
     }
 
     #[test]

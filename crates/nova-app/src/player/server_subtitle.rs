@@ -8,8 +8,8 @@
 //! （同源校验、认证头、不跟随重定向、有界读取），本模块只做两件事：
 //!
 //! 1. 调 [`MediaProvider::external_subtitle`]；
-//! 2. 写进私有临时目录 / 文件（Unix `0700` / `0600`；Windows 依赖 `%TEMP%` 的用户 ACL），
-//!    把**本地路径**交给 mpv。
+//! 2. 写进私有临时目录 / 文件（Unix `0700` / `0600`；Windows 依赖 `%TEMP%` 的用户 ACL，
+//!    并拒绝重解析点），把**本地路径**交给 mpv。
 //!
 //! 文件由 [`ServerSubtitleFile`] 持有，`Drop` 时连同目录一起删除；切换轨道 / 换片 /
 //! 退出播放页 / 切服都通过替换或丢弃它来清理。这样取消旧会话不会与新会话串轨。
@@ -21,6 +21,8 @@ use std::sync::Arc;
 use nova_core::{ItemId, MediaStream};
 use nova_provider::{MediaProvider, SubtitleDownload};
 use tokio::io::AsyncWriteExt;
+
+use crate::fs_guard;
 
 /// 一条已落盘的服务端外挂字幕。
 ///
@@ -85,6 +87,9 @@ pub(crate) async fn write_download(download: SubtitleDownload) -> io::Result<Ser
         builder.permissions(std::fs::Permissions::from_mode(0o600));
     }
     let named = builder.tempfile_in(dir.path())?;
+    // 新建的成功不代表是普通文件：Windows 上若临时目录被替换成重解析点，
+    // 这里宁可失败（`NamedTempFile` 随即删掉）也不把句柄交给播放器。
+    ensure_plain_file(named.as_file())?;
     // `keep` 防止 `NamedTempFile` 在函数返回时把文件删掉；生命周期交给 `ServerSubtitleFile`。
     let (file, path) = named.keep().map_err(|error| error.error)?;
     let mut file = tokio::fs::File::from_std(file);
@@ -103,7 +108,33 @@ fn private_dir() -> io::Result<tempfile::TempDir> {
         use std::os::unix::fs::PermissionsExt;
         builder.permissions(std::fs::Permissions::from_mode(0o700));
     }
-    builder.tempdir()
+    let dir = builder.tempdir()?;
+    ensure_plain_dir(dir.path())?;
+    Ok(dir)
+}
+
+/// 临时目录必须是普通目录且不是重解析点（Windows；其他平台后者恒为 false）。
+fn ensure_plain_dir(dir: &Path) -> io::Result<()> {
+    let meta = std::fs::symlink_metadata(dir)?;
+    if !meta.is_dir() || fs_guard::is_reparse_point(&meta) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "字幕临时目录不是普通目录",
+        ));
+    }
+    Ok(())
+}
+
+/// 临时文件必须是普通文件且不是重解析点。
+fn ensure_plain_file(file: &std::fs::File) -> io::Result<()> {
+    let meta = file.metadata()?;
+    if !meta.is_file() || fs_guard::is_reparse_point(&meta) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "字幕临时文件不是普通文件",
+        ));
+    }
+    Ok(())
 }
 
 /// 扩展名白名单：只允许 ASCII 字母数字，最长 5 字符，否则退回 `srt`。

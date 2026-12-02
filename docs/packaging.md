@@ -324,6 +324,8 @@ LD_DEBUG=libs ./dist/Nova-x86_64.AppImage --version 2>&1 \
 
 要看界面 / 截图的完整流程需要真实显示会话（窗口 + GL 3.2+）：用
 `--debug-socket` 起窗口，再按 `docs/debugging.md` 的 `screenshot` 命令自己拍一张。
+Windows 打包**不要照搬**：Windows 暂不提供 `--debug-socket`（未验证命名管道的当前用户
+ACL，传入即显式失败），不能拿它做 Windows smoke。
 
 ## 捆绑边界（这是 AppImage 最容易做错的地方）
 

@@ -18,7 +18,7 @@
 nova-desktop --debug-socket /tmp/nova.sock
 ```
 
-**行分隔 JSON**，一问一答。传输按平台分两种：
+**行分隔 JSON**，一问一答。平台支持：
 
 - **Linux / macOS**：Unix socket，权限收紧到 `0600`。用 `socat`/`nc -U` 每次连一条命令最省心：
 
@@ -26,33 +26,12 @@ nova-desktop --debug-socket /tmp/nova.sock
   printf '{"cmd":"view"}\n' | socat - UNIX-CONNECT:/tmp/nova.sock
   ```
 
-- **Windows**：`std` 没有命名管道服务端，改用 `127.0.0.1` 上的**回环 TCP**（不监听外部网络）。
-  `<path>` 是一个普通文件，启动后内容为两行：
-
-  ```text
-  127.0.0.1:54321
-  token=0123456789abcdef0123456789abcdef
-  ```
-
-  每条连接的第一行必须原样发送这个令牌，否则服务端回一条 `{"ok":false,"error":"未授权"}`
-  并断开；之后才是命令 JSON。例如（PowerShell）：
-
-  ```powershell
-  $endpoint = Get-Content .\nova-debug.txt
-  $port = ($endpoint[0] -split ':')[-1]
-  $token = $endpoint[1] -replace '^token=', ''
-  $client = [System.Net.Sockets.TcpClient]::new('127.0.0.1', [int]$port)
-  $stream = $client.GetStream()
-  $writer = [System.IO.StreamWriter]::new($stream)
-  $reader = [System.IO.StreamReader]::new($stream)
-  $writer.WriteLine($token); $writer.Flush()
-  $writer.WriteLine('{"cmd":"view"}'); $writer.Flush()
-  $reader.ReadLine()
-  ```
-
-  令牌是一次性随机值，只用于挡掉同机其它用户的随手连接；回环 TCP 本身**没有 TLS /
-  鉴权之外的加密**，只该在开发机 / 测试机上开启。Windows 上不会创建 `0600` 的 socket
-  文件，令牌文件的保护依赖用户数据目录的 ACL。
+- **Windows：暂不提供调试通道**。`std` 没有命名管道服务端，而安全的
+  `tokio::net::windows::named_pipe::ServerOptions` 不能设置“仅当前用户”的 DACL；
+  回环 TCP + 令牌文件会把令牌写到调用方指定路径，端口也对本机所有用户可见，不满足
+  本地 IPC 的访问控制要求。传入 `--debug-socket` 时**显式失败**：只打一条 `warn`，
+  不监听、不写文件、不创建令牌，窗口与其余功能照常运行。Windows 打包 / smoke
+  **不要**把 `--debug-socket` 当成可用手段。
 
 **流水线发送时要逐条读回应答**：服务端读一行 → 执行 → 回一行，再读下一行；
 回写失败（客户端已经把连接关了）就 `break`，**还没读到的后续命令一条都不会执行**。
@@ -592,8 +571,8 @@ printf '{"cmd":"timings"}\n' | socat - UNIX-CONNECT:/tmp/nova.sock
 地址 / 引擎指标里塞的地址）验证同一层出口。
 
 Unix socket 文件本身也会 `chmod 0600`（`serve` 在 `bind` 之后立刻收紧）：能连上它就能
-起播、读缓存、驱动界面，不能留给同机的其他用户。Windows 没有这一步：回环端口先要求
-令牌文件里的 32 位令牌，能读到令牌文件等价于能连上。
+起播、读缓存、驱动界面，不能留给同机的其他用户。Windows 没有可用的端点：`serve` 在
+验证访问控制之前就返回失败，不存在“令牌文件 / 回环端口”这条替代路径。
 
 ### 1.1.8 release 构建里开放哪些命令
 

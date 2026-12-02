@@ -6,8 +6,9 @@
 //! 启动参数只剩三件事：开窗口（默认）、`--debug-socket <path>`、`-h/--help` / `-V/--version`。
 //! 其余能力都在**调试通道**里（见 `docs/debugging.md`）：改窗口尺寸 `resize`、搜索
 //! `search`、自截 `screenshot`、切页面 `route` / `open` / `tab`、起播 `open` +
-//! `key Enter`。`<path>` 在 Unix（含 macOS）是 Unix socket，Windows 上是写入
-//! `127.0.0.1` 端口与令牌的普通文件（见 `debug.rs`）。
+//! `key Enter`。`<path>` 在 Unix（含 macOS）是 Unix socket；Windows 暂不提供调试
+//! 通道（`std` 没有经过访问控制验证的命名管道实现），传入 `--debug-socket` 会显式
+//! 失败且窗口照常运行（见 `debug.rs`）。
 
 use std::path::PathBuf;
 
@@ -19,11 +20,11 @@ nova-desktop — Nova 桌面应用
 
 用法：
   nova-desktop                          打开窗口
-  nova-desktop --debug-socket <path>    打开窗口，并开一个本地调试通道
+  nova-desktop --debug-socket <path>    打开窗口，并在 Unix（Linux/macOS）上开本地调试通道
 
 选项：
-  --debug-socket <path>                 本地调试通道（行分隔 JSON；Unix socket，
-                                        Windows 为回环 TCP + 令牌文件；命令表见
+  --debug-socket <path>                 本地调试通道（行分隔 JSON，Unix socket；Windows
+                                        暂不支持，显式失败但不影响窗口；命令表见
                                         docs/debugging.md）
   -h, --help                            显示本帮助
   -V, --version                         显示版本

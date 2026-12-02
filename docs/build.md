@@ -41,8 +41,9 @@ cargo build --release -p nova-app
   （`NOVA_DATA_DIR` 仍然优先，见 `docs/architecture.md`「本地数据」）；
 - 本地字幕文件选择：macOS 用 `/usr/bin/osascript` 的 `choose file`，Windows 用系统
   PowerShell 的 `System.Windows.Forms.OpenFileDialog`；
-- 调试通道：Windows 没有标准库命名管道，改用 `127.0.0.1` 回环 TCP + 一次性令牌文件
-  （见 `docs/debugging.md`）；
+- 调试通道：**Windows 暂不提供**。`std` 没有命名管道服务端，安全 API 又无法设置
+  “仅当前用户”的 DACL；不开放未验证访问控制的端点，`--debug-socket` 会显式失败并只打
+  一条 `warn`，窗口照常运行（见 `docs/debugging.md`）。Windows 打包 / smoke 不要依赖它；
 - 凭证：macOS Keychain / Windows Credential Manager（`nova-secrets` 的 `keyring` feature
   已按目标平台选择后端，不用明文文件）。
 

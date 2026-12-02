@@ -589,8 +589,12 @@ ASS `\pos` 字幕不受 `sub-pos` 影响、启动时无焦点指示，这两条�
 **平台边界**：下面的 D-Bus 用例只在 Linux 编译与运行（`player/mod.rs` 按
 `cfg(target_os = "linux")` 选择 portal 实现）；macOS / Windows 的原生对话框纯函数用例
 （`player::subtitle_file::tests`，验证空输出=取消、绝对路径+后缀白名单、UTF-8 单行输出）
-只在对应目标上编译。原生对话框的真实交互需要 GUI 会话，本仓库**没有自动化真机用例**，
-也未在 Windows / macOS 上验收。
+只在对应目标上编译。Windows 的路径规则**只接盘符绝对路径**（`C:\…` / `C:/…`），
+UNC（`\\server\share`、`//server/share`）、设备/远端命名空间（`\\?\…`、`\\.\…`）、
+盘符相对路径、ADS 与 DOS 设备名在 `is_file` **之前**就被拒；纯规则在
+`player::local_path::tests::windows_accepts_only_drive_absolute_paths`（Linux 也能跑），
+Windows 上另有“UNC 缺失文件必须回「不是字幕」而不是「文件不存在」”的用例。原生对话框的
+真实交互需要 GUI 会话，本仓库**没有自动化真机用例**，也未在 Windows / macOS 上验收。
 
 Linux portal 路径的测试分两层：
 
@@ -1004,9 +1008,11 @@ Windows / macOS 目标没有 CI 运行器。可自动验证的部分与验证方
 | 项 | 用例 | 说明 |
 |---|---|---|
 | 数据目录规则 | `nova-app::env::tests::data_dir_follows_xdg_rules_like_the_cli` / `…macos_uses_application_support` / `…windows_uses_local_appdata` | 平台是 `DataDirEnv` 的显式字段，三个平台都能在 Linux 上跑；Windows 不会拿 `HOME` 当候选 |
-| Windows 调试通道令牌 | `nova-app::debug::tests::debug_token_is_32_hex_chars_and_fresh` / `…token_comparison_is_exact` / `…windows_endpoint_file_lists_port_and_token` | 纯函数；回环 TCP 服务端本身（`serve` 的 `cfg(not(unix))` 分支）需要 Windows 才能编译，未运行 |
+| Windows 调试通道 | `nova-app::debug::tests::windows_debug_endpoint_is_explicitly_unsupported`（Windows） | `serve` 显式返回失败且不写端口/令牌文件；GUI 不受影响。Linux 上不编译该用例，`serve` 的 Unix 分支由 socket 权限用例覆盖 |
 | Unix 调试 socket 权限 | `…the_debug_socket_is_private_to_the_user` | `cfg(unix)`，Linux / macOS 都适用 |
-| 原生字幕对话框 | `player::subtitle_file::tests::{empty_dialog_output_is_a_cancel,picked_paths_are_validated_like_the_portal_path,dialog_output_uses_the_first_non_empty_utf8_line}` | 只在 macOS / Windows 目标编译；真实弹窗需要 GUI 会话，**没有自动化用例** |
+| Windows 本地路径规则 | `player::local_path::tests::windows_accepts_only_drive_absolute_paths` / `…windows_local_absolute_rejects_unc_and_devices`（Windows） | 纯字符串规则在 Linux 上跑；拒绝 UNC / `\\?\` / `\\.\` / ADS / DOS 设备名，盘符相对也拒 |
+| Windows 重解析点判定 | `nova-app::fs_guard::tests::only_the_reparse_attribute_bit_is_treated_as_reparse` | 只认 `FILE_ATTRIBUTE_REPARSE_POINT`；crash 读取用 `FILE_FLAG_OPEN_REPARSE_POINT` 打开后再复查，临时目录/文件同样复查，失败即关闭 |
+| 原生字幕对话框 | `player::subtitle_file::tests::{empty_dialog_output_is_a_cancel,picked_paths_are_validated_like_the_portal_path,dialog_output_uses_the_first_non_empty_utf8_line}` + Windows 的 `…windows_unc_and_device_paths_are_rejected_before_filesystem_access` | 只在 macOS / Windows 目标编译；真实弹窗需要 GUI 会话，**没有自动化用例** |
 | 凭证后端 | `nova-secrets` 的 `available_keyring_roundtrip`（`#[ignore]`） | 需要解锁的 Keychain / Credential Manager / Secret Service；普通单测只验证对象安全与构造 |
 
 Windows / macOS 的播放链路（libmpv、D3D11 / VideoToolbox、原生运行器）不在本表的范围内，

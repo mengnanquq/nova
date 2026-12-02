@@ -652,72 +652,79 @@ pub fn run_window(
     // 调试通道：socket 线程只负责收发，命令排队到 UI 线程执行（50ms 轮询）。
     let debug_timer = if let Some(path) = debug_socket {
         let (job_tx, job_rx) = std::sync::mpsc::channel::<crate::debug::Job>();
-        crate::debug::serve(path, job_tx);
-        let job_rx = std::sync::Arc::new(std::sync::Mutex::new(job_rx));
-        let weak = Rc::downgrade(&shell);
-        // 需要"等一拍"的命令留在这里，下一拍继续（不阻塞 UI 线程）。
-        let pending: std::rc::Rc<RefCell<VecDeque<DebugTask>>> =
-            std::rc::Rc::new(RefCell::new(VecDeque::new()));
-        let timer = slint::Timer::default();
-        timer.start(slint::TimerMode::Repeated, DEBUG_TICK, move || {
-            let Some(shell) = weak.upgrade() else {
-                return;
-            };
-            // 命令：逐条在 UI 线程执行，回信给调试线程。
-            let jobs: Vec<crate::debug::Job> = match job_rx.lock() {
-                Ok(receiver) => receiver.try_iter().collect(),
-                Err(poisoned) => poisoned.into_inner().try_iter().collect(),
-            };
-            {
-                let mut queue = pending.borrow_mut();
-                for (command, reply) in jobs {
-                    queue.push_back(DebugTask {
-                        settle: if command.needs_settle() { 2 } else { 0 },
-                        wait_ms: command.wait_ms(),
-                        command,
-                        reply,
-                    });
-                }
+        match crate::debug::serve(path, job_tx) {
+            Err(error) => {
+                tracing::warn!(%error, "调试通道未启用（窗口与其余功能照常运行）");
+                None
             }
-            let mut queue = std::mem::take(&mut *pending.borrow_mut());
-            let mut later = VecDeque::new();
-            let tick_ms = DEBUG_TICK.as_millis() as u64;
-            while let Some(mut task) = queue.pop_front() {
-                if task.wait_ms > tick_ms {
-                    task.wait_ms -= tick_ms;
-                    later.push_back(task);
-                } else if task.settle > 0 {
-                    // 让目标重新登记一遍，这一拍先不执行命令。
-                    shell.app.refresh_targets();
-                    task.settle -= 1;
-                    later.push_back(task);
-                } else if let Some(reply) =
-                    shell.debug_execute_replying(task.command, Some(task.reply.clone()))
-                {
-                    // 异步命令返回 `None`：回包由事件循环后续节拍送出。
-                    let _ = task.reply.send(reply);
-                }
+            Ok(()) => {
+                let job_rx = std::sync::Arc::new(std::sync::Mutex::new(job_rx));
+                let weak = Rc::downgrade(&shell);
+                // 需要"等一拍"的命令留在这里，下一拍继续（不阻塞 UI 线程）。
+                let pending: std::rc::Rc<RefCell<VecDeque<DebugTask>>> =
+                    std::rc::Rc::new(RefCell::new(VecDeque::new()));
+                let timer = slint::Timer::default();
+                timer.start(slint::TimerMode::Repeated, DEBUG_TICK, move || {
+                    let Some(shell) = weak.upgrade() else {
+                        return;
+                    };
+                    // 命令：逐条在 UI 线程执行，回信给调试线程。
+                    let jobs: Vec<crate::debug::Job> = match job_rx.lock() {
+                        Ok(receiver) => receiver.try_iter().collect(),
+                        Err(poisoned) => poisoned.into_inner().try_iter().collect(),
+                    };
+                    {
+                        let mut queue = pending.borrow_mut();
+                        for (command, reply) in jobs {
+                            queue.push_back(DebugTask {
+                                settle: if command.needs_settle() { 2 } else { 0 },
+                                wait_ms: command.wait_ms(),
+                                command,
+                                reply,
+                            });
+                        }
+                    }
+                    let mut queue = std::mem::take(&mut *pending.borrow_mut());
+                    let mut later = VecDeque::new();
+                    let tick_ms = DEBUG_TICK.as_millis() as u64;
+                    while let Some(mut task) = queue.pop_front() {
+                        if task.wait_ms > tick_ms {
+                            task.wait_ms -= tick_ms;
+                            later.push_back(task);
+                        } else if task.settle > 0 {
+                            // 让目标重新登记一遍，这一拍先不执行命令。
+                            shell.app.refresh_targets();
+                            task.settle -= 1;
+                            later.push_back(task);
+                        } else if let Some(reply) =
+                            shell.debug_execute_replying(task.command, Some(task.reply.clone()))
+                        {
+                            // 异步命令返回 `None`：回包由事件循环后续节拍送出。
+                            let _ = task.reply.send(reply);
+                        }
+                    }
+                    *pending.borrow_mut() = later;
+                    // 自截：回读到了 / 等帧超时改走离屏渲染，然后写盘。
+                    if let Some((path, result)) = shell.take_pending_shot() {
+                        match result {
+                            Ok(frame) => match player::gl::write_png(&path, &frame) {
+                                Ok(()) => tracing::info!(
+                                    path = %path.display(),
+                                    width = frame.width,
+                                    height = frame.height,
+                                    "调试自截已保存"
+                                ),
+                                Err(error) => tracing::warn!(%error, "调试自截写盘失败"),
+                            },
+                            Err(error) => tracing::warn!(%error, "调试自截失败"),
+                        }
+                    }
+                    // `metrics` / `capture` 的取帧请求：回包是异步的（命令线程在等）。
+                    shell.service_pending_frame();
+                });
+                Some(timer)
             }
-            *pending.borrow_mut() = later;
-            // 自截：回读到了 / 等帧超时改走离屏渲染，然后写盘。
-            if let Some((path, result)) = shell.take_pending_shot() {
-                match result {
-                    Ok(frame) => match player::gl::write_png(&path, &frame) {
-                        Ok(()) => tracing::info!(
-                            path = %path.display(),
-                            width = frame.width,
-                            height = frame.height,
-                            "调试自截已保存"
-                        ),
-                        Err(error) => tracing::warn!(%error, "调试自截写盘失败"),
-                    },
-                    Err(error) => tracing::warn!(%error, "调试自截失败"),
-                }
-            }
-            // `metrics` / `capture` 的取帧请求：回包是异步的（命令线程在等）。
-            shell.service_pending_frame();
-        });
-        Some(timer)
+        }
     } else {
         None
     };

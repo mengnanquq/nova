@@ -56,6 +56,7 @@ mod debug;
 mod debug_data;
 pub mod env;
 pub mod error;
+mod fs_guard;
 pub mod images;
 pub mod local;
 pub mod logging;
