@@ -25,11 +25,11 @@
 
 **当前状态（2026-12）：** 三平台无签名首发的硬阻塞仍未全部解除：
 
-- `TMDB key` environment 的 `deployment_branch_policy` 为 `null`、`protection_rules` 为空，真实 key 不使用；需所有者启用 selected branches/tags（`master`、`v*`）。配置后由 CI 每次实时只读核验，不再接受 90 天自报 attestation。
+- `TMDB key` environment 的 `deployment_branch_policy` 为 `null`、`protection_rules` 为空，真实 key 不使用；需所有者启用 selected branches/tags（`master`、`v*`）。配置后由 CI 每次实时只读核验，不再接受 90 天自报 attestation。`env-guard` 匿名 GET 实测：environment 本体 200；本仓库 branch-policies 404 只是因为 policy 为 `null`；对已配置 custom policy 的公共仓库（rust-lang/rust）匿名 GET 同一接口为 200，所以不需要 `GITHUB_TOKEN` / `actions:read`，读不到仍 fail closed。
 - Windows 的原生 libmpv 来源/驱动阶段仍有未证明项，`--require-proven` 会拒绝产出。
 - `packaging/windows-smoke` 的正式接口已集成，但本分支尚未合入；workflow 会真实失败，不得用 `accept.sh` 的 GUI 启动/窗口句柄替代。
 - `packaging/linux-candidate/accept-appimage.sh` 提供 AppImage 解包 + `native-smoke` + `hashes.json` 绑定；本分支尚未合入，缺失时 `appimage-accept` 会真实失败。
 - 有 `contents: write` 的 release job **不 checkout、不执行附件代码**：只下载扁平暂存与 gate 报告，做 `sha256sum -c SHA256SUMS.release`、manifest/gate/run_id/ref SHA 的数据式校验；`--run-verify` 只在无凭据、只读的 asset-gate 里跑。
-- 静态审计发现 `packaging/appimage/build.sh`、`packaging/macos/build.sh`、`packaging/windows/build.sh`、`packaging/common.sh` 在下载/解压/rustup 安装阶段仍会把 `NOVA_TMDB_KEY` 留在子进程环境；正式 keyed 构建前需与 packager/lead 协调修掉，不能放宽 secret。
+- 静态审计（`audit_key_scope.py --strict`，纯读码不执行）确认 appimage/deb/rpm/arch 已用 `TMDB_KEY_RAW` / `NOVA_KEY_SAVE` + `unset` 隔离；Windows/macOS 的 `build.sh` 仍在下载/解压子进程环境里保留 `NOVA_TMDB_KEY`（Windows L200/L227/L240/L271，macOS L176/L192/L231）。`key-scope-audit` 已是**阻塞** job，不再 `continue-on-error`；正式 keyed 构建前需由 packager 按同一隔离块修掉，不能放宽 secret。
 
 **当前状态：**仓库提供清单、源码定位方法与包内库清单；这不表示某一次正式 Release 的逐库许可和对应源码已归档或已通过审核。相关阻塞见[路线图阶段 5](roadmap.md)。

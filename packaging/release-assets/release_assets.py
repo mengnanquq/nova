@@ -1190,6 +1190,7 @@ def env_probe(args: argparse.Namespace) -> int:
         "repo": repo,
         "environment": args.environment,
         "api_base": base,
+        "auth": "anonymous",
         "ok": False,
         "failures": failures,
     }

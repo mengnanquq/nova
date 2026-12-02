@@ -38,8 +38,8 @@ job_block() {
   ' "$WF"
 }
 
-for job in preflight env-guard env-probe build build-pkg native-candidate native-accept \
-           native-source appimage-accept asset-gate release; do
+for job in preflight env-guard env-probe key-scope-audit build build-pkg native-candidate \
+           native-accept native-source appimage-accept asset-gate release; do
   job_block "$job" >"$TMP/$job"
   [[ -s "$TMP/$job" ]] && ok "存在 job $job" || fail "缺 job $job"
 done
@@ -49,6 +49,13 @@ has() {
 }
 hasnt() {
   if grep -qE -- "$2" "$1"; then fail "$3（意外命中 $2）"; else ok "$3"; fi
+}
+hasnt_code() { # 忽略注释行，只看会执行的文本
+  if grep -vE '^[[:space:]]*#' -- "$1" | grep -qE -- "$2"; then
+    fail "$3（意外命中 $2）"
+  else
+    ok "$3"
+  fi
 }
 
 # ---- 真实 key 的前提：environment 实时只读核验 ----------------------------
@@ -62,6 +69,16 @@ hasnt "$TMP/env-guard" 'permissions: write' "env-guard 不拿写权限"
 has "$TMP/env-guard" "github.ref == 'refs/heads/master'" "env-guard 只在 master 上跑"
 has "$TMP/env-guard" "startsWith(github.ref_name, 'v')" "env-guard 只在 v* tag 上跑"
 has "$TMP/env-guard" 'env -u GH_TOKEN' "env-guard 不把 token 交给核验步骤"
+has "$TMP/env-guard" '-u GITHUB_TOKEN' "env-guard 同时去掉 GITHUB_TOKEN"
+has "$TMP/env-guard" 'Record anonymous probe result' "env-guard 如实记录匿名探针结果"
+
+has "$TMP/key-scope-audit" 'name: key scope audit (blocking)' "key-scope-audit 是阻塞 job"
+has "$TMP/key-scope-audit" 'audit_key_scope.py' "key-scope-audit 调静态审计脚本"
+has "$TMP/key-scope-audit" '--strict' "key-scope-audit 用 --strict"
+hasnt "$TMP/key-scope-audit" 'continue-on-error' "key-scope-audit 不再 continue-on-error"
+hasnt "$TMP/key-scope-audit" 'environment:' "key-scope-audit 不挂 environment"
+hasnt "$TMP/key-scope-audit" 'secrets\.' "key-scope-audit 不接触 secret"
+hasnt "$TMP/key-scope-audit" 'build\.sh' "key-scope-audit 不执行 build.sh"
 
 has "$TMP/env-probe" "needs.env-guard.result != 'skipped'" "env-probe 在分支 dry-run 上跳过（不判红）"
 has "$TMP/env-probe" 'needs.env-guard.result' "env-probe 要求 env-guard 绿"
@@ -69,8 +86,9 @@ hasnt "$TMP/env-probe" 'secrets\.' "env-probe 不引用 secrets"
 
 # ---- 真实 key 的 job 必须等 env-probe ------------------------------------
 for job in build build-pkg native-candidate; do
-  has "$TMP/$job" 'needs: [preflight, env-probe]' "$job 在真实 key 之前等 env-probe"
+  has "$TMP/$job" 'needs: [preflight, env-probe, key-scope-audit]' "$job 在真实 key 之前等 env-probe + key 审计"
   has "$TMP/$job" "needs.env-probe.result == 'success'" "$job 只在 env-probe 通过后运行"
+  has "$TMP/$job" "needs.key-scope-audit.result == 'success'" "$job 只在 key 作用域审计通过后运行"
   has "$TMP/$job" 'environment: TMDB key' "$job 挂受保护的 environment"
 done
 
@@ -109,10 +127,15 @@ hasnt "$TMP/appimage-accept" 'environment:' "appimage-accept 不挂 environment"
 hasnt "$TMP/appimage-accept" 'secrets\.' "appimage-accept 不引用 secrets"
 has "$TMP/appimage-accept" 'accept-appimage.sh appimage' "appimage-accept 验下载的 AppImage"
 has "$TMP/appimage-accept" '--runtime "$PWD/source-inputs/type2-runtime-x86_64"' "appimage-accept 按 pin 复核 runtime 前缀"
+has "$TMP/appimage-accept" 'name: Nova-source-inputs' "appimage-accept 先下载 raw type2 runtime"
 has "$TMP/appimage-accept" 'Nova-x86_64.AppImage.native-smoke.json' "AppImage 报告按最终包名留档"
 has "$TMP/appimage-accept" 'Nova-x86_64.AppImage.accept.json' "AppImage 交出 accept 绑定（hashes.json）"
+has "$TMP/appimage-accept" '--key-kind real' "appimage-accept 标注真实 key 产物"
+hasnt_code "$TMP/appimage-accept" '^[[:space:]]+--require-key([[:space:]]|$)' "appimage-accept 不读取当前 job 的 key"
 hasnt "$TMP/appimage-accept" '^ *path:.*accept-report\.txt' "appimage-accept 不传控制台报告"
-hasnt "$TMP/appimage-accept" '\*.tsv' "appimage-accept 不传 ABI 表"
+hasnt "$TMP/appimage-accept" '^ *path:.*accept-console\.txt' "appimage-accept 不传控制台摘要"
+hasnt "$TMP/appimage-accept" '^ *path:.*environment\.txt' "appimage-accept 不传环境摘要"
+hasnt "$TMP/appimage-accept" '\*\.tsv' "appimage-accept 不传 ABI 表"
 
 # ---- 扁平装配 + 草稿门禁 --------------------------------------------------
 hasnt "$TMP/asset-gate" 'environment:' "asset-gate 不挂 environment"
@@ -131,6 +154,7 @@ hasnt "$TMP/asset-gate" '\.dev/' "asset-gate artifact 里没有 .dev/"
 # ---- release：只挂扁平暂存目录、不覆盖已公开 Release ----------------------
 has "$TMP/release" 'asset-gate' "release 依赖 asset-gate"
 has "$TMP/release" 'env-probe' "release 依赖 env-probe（environment 核验）"
+has "$TMP/release" 'key-scope-audit' "release 依赖 key 作用域审计"
 hasnt "$TMP/release" 'env-protection' "release 不再依赖自报 attestation"
 hasnt "$TMP/release" 'actions/checkout' "release 不 checkout（不执行附件代码）"
 has "$TMP/release" 'sha256sum -c SHA256SUMS.release' "release 只做数据式 checksum 校验"

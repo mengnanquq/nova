@@ -92,10 +92,43 @@ jobs:
           import json, sys
           d = json.load(open(sys.argv[1], encoding="utf-8"))
           print("==>environment policy:", json.dumps({
+              "auth": d.get("auth"),
+              "environment_http_status": d.get("environment_http_status"),
+              "policies_http_status_page_1": d.get("policies_http_status_page_1"),
               "deployment_branch_policy": d.get("deployment_branch_policy"),
               "branch_policies": d.get("branch_policies"),
           }, ensure_ascii=False))
           PY
+
+      # 无论红绿都把匿名探针的实测结果写进 summary。实测（2026-12，
+      # 公共仓库 mengnanquq/nova）：environment 本体匿名 200；
+      # deployment-branch-policies 在本仓库匿名 404——因为 deployment_branch_policy
+      # 是 null（没有 policy 可列），不是鉴权失败。对已配置 custom policy 的公共
+      # 仓库（rust-lang/rust 的 bors / publish-crates-io）匿名 GET 同一接口为
+      # 200 且能读到 branch_policies，所以这里不需要 token，也不需要 actions:read。
+      - name: Record anonymous probe result
+        if: always()
+        shell: bash
+        run: |
+          f="$RUNNER_TEMP/env-probe.json"
+          if [ -f "$f" ]; then
+            python3 - "$f" >> "$GITHUB_STEP_SUMMARY" <<'PY'
+          import json, sys
+          d = json.load(open(sys.argv[1], encoding="utf-8"))
+          print("### environment 匿名只读探针")
+          print("")
+          print(f"- auth: `{d.get('auth')}` / api: `{d.get('api_base')}`")
+          print(f"- environment HTTP: `{d.get('environment_http_status')}`")
+          print(f"- policies HTTP: `{d.get('policies_http_status_page_1')}`")
+          print(f"- policy: `{json.dumps(d.get('deployment_branch_policy'), ensure_ascii=False)}`")
+          print(f"- branch_policies: `{json.dumps(d.get('branch_policies'), ensure_ascii=False)}`")
+          if d.get("failures"):
+              print(f"- failures: `{json.dumps(d.get('failures'), ensure_ascii=False)}`")
+          PY
+          else
+            echo "### environment 匿名只读探针" >> "$GITHUB_STEP_SUMMARY"
+            echo "- 没有生成报告（env-probe 未运行）" >> "$GITHUB_STEP_SUMMARY"
+          fi
 
   # workflow 级 preflight：任何分支的 dry-run 都不能带着真实 key 跑。
   # - 分支 / PR：env-guard 被 if 跳过 → 这里一次性失败，后面所有真实 key job 也跳过；
@@ -119,42 +152,39 @@ jobs:
             exit 1
           fi
 
-  # 只观测、不阻断他人 job：静态审计哪些 build.sh 在下载/解压/验证阶段仍把
-  # NOVA_TMDB_KEY 留在子进程环境里。正式 keyed 构建前必须与 packager/lead 协调
-  # 修掉；本 job 不接触 key，也不允许把 secret 放宽来绕过。
+  # 阻塞门禁：静态审计哪些 build.sh 在下载/解压/验证阶段仍把
+  # NOVA_TMDB_KEY 留在子进程环境里。新隔离模式（NOVA_KEY_SAVE / TMDB_KEY_RAW
+  # + unset）会被识别；Windows/macOS 尚未合并隔离的暴露点会让这个 job 真实红。
+  # 审计是纯静态读码，不执行任何 build.sh，不读 key。
   key-scope-audit:
-    name: key scope audit (report only)
+    name: key scope audit (blocking)
     needs: preflight
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
       contents: read
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
-      - name: Audit build scripts
+      - name: Audit build scripts (static, no execution)
         shell: bash
         run: |
           mkdir -p "$RUNNER_TEMP/key-audit"
-          set +e
-          python3 packaging/release-assets/audit_key_scope.py --root . \
-            --out "$RUNNER_TEMP/key-audit/key-scope.json" --strict
-          rc=$?
-          set -e
-          {
-            echo "### key 环境审计（静态）"
-            echo ""
-            if [ "$rc" -eq 0 ]; then
-              echo "- 未发现暴露点"
-            else
+          if python3 packaging/release-assets/audit_key_scope.py --root . \
+              --out "$RUNNER_TEMP/key-audit/key-scope.json" --strict; then
+            echo "### key 环境审计（静态）" >> "$GITHUB_STEP_SUMMARY"
+            echo "- 未发现暴露点" >> "$GITHUB_STEP_SUMMARY"
+          else
+            {
+              echo "### key 环境审计（静态）"
+              echo ""
               echo "- **发现暴露点**：真实 key 在下载/解压/验证阶段仍会进入子进程环境；"
-              echo "  正式 keyed 构建前必须与 packager/lead 协调修掉，不能放宽 secret。"
-            fi
-            echo "- 报告：\`key-scope.json\`（只含文件与行号，不含 key）"
-          } >> "$GITHUB_STEP_SUMMARY"
-          exit "$rc"
+              echo "  必须与 packager/lead 协调修掉，不能放宽 secret。"
+              echo "- 报告：\`key-scope.json\`（只含文件与行号，不含 key）"
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -164,8 +194,8 @@ jobs:
 
   build:
     # 真实 key 只在 environment 实时核验通过之后才可用；分支 dry-run 不会到这里。
-    needs: [preflight, env-probe]
-    if: needs.env-probe.result == 'success'
+    needs: [preflight, env-probe, key-scope-audit]
+    if: needs.env-probe.result == 'success' && needs.key-scope-audit.result == 'success'
     name: build AppImage
     # 固定 ubuntu-24.04（noble，所有者已选方案 A）：AppImage 的 glibc 上限压到 2.39，
     # 同时保住项目下限 libmpv >= 0.37（noble 是 0.37.0）。不用 ubuntu-latest：镜像升级
@@ -735,9 +765,10 @@ jobs:
   # artifact 只传 dist/ 下的包与 .sha256、key 只在「构建包」那一步经 env 传入。
   # ---------------------------------------------------------------------------
   build-pkg:
-    # 同上：environment 实时核验通过才允许进入 environment `TMDB key`。
-    needs: [preflight, env-probe]
-    if: needs.env-probe.result == 'success'
+    # 同上：environment 实时核验 + key 作用域静态审计都通过才允许进入 environment
+    # `TMDB key`。审计红时 keyed job 直接跳过，不会带着未隔离的 key 去构建。
+    needs: [preflight, env-probe, key-scope-audit]
+    if: needs.env-probe.result == 'success' && needs.key-scope-audit.result == 'success'
     name: "build pkg: ${{ matrix.name }}"
     runs-on: ubuntu-26.04
     timeout-minutes: 90
@@ -977,8 +1008,8 @@ jobs:
   # ---------------------------------------------------------------------------
   native-candidate:
     name: "native build (builtin key): ${{ matrix.name }}"
-    needs: [preflight, env-probe]
-    if: needs.env-probe.result == 'success'
+    needs: [preflight, env-probe, key-scope-audit]
+    if: needs.env-probe.result == 'success' && needs.key-scope-audit.result == 'success'
     runs-on: ${{ matrix.runs_on }}
     timeout-minutes: 90
     environment: TMDB key
@@ -1272,6 +1303,14 @@ jobs:
           name: Nova-x86_64
           path: dist
 
+      # type2-runtime 的**原始**字节：accept-appimage.sh --runtime 会按
+      # packaging/source/tools.lock 的 pin 复核它（build 已在 pin 核对后上传）。
+      - name: Download raw type2 runtime (pinned)
+        uses: actions/download-artifact@v4
+        with:
+          name: Nova-source-inputs
+          path: source-inputs
+
       # 与 build 的干净容器步骤同一份系统依赖（Weston + Mesa 软件渲染 + 夹具依赖）。
       - name: Install accept dependencies
         shell: bash
@@ -1296,15 +1335,19 @@ jobs:
             exit 1
           fi
           mkdir -p "$RUNNER_TEMP/appimage-accept"
-          # 真实 key 不在这里出现：--key-kind 只标注性质，--require-key 只核对
-          # 「二进制里确实编进了某段 key」（build 阶段已保证），不打印任何值。
+          # 真实 CLI（以已合入的 accept-appimage.sh 为准）：
+          #   appimage --appimage --runtime --expected-version --report-dir
+          #           --key-kind real --git-sha
+          # 这里**不能**加 --require-key：它会读当前 job 的 NOVA_TMDB_KEY 去和
+          # 解包后的二进制比对，而本 job 按设计不接触 secret。builtin key 的
+          # 事实由 build 的 key-marker（builtin）+ 静态审计/构建步骤保证；
+          # gate 只认 manifest 里的 builtin marker，不接受这份报告自报。
           packaging/linux-candidate/accept-appimage.sh appimage \
             --appimage "$PWD/dist/Nova-x86_64.AppImage" \
             --runtime "$PWD/source-inputs/type2-runtime-x86_64" \
             --expected-version "$version" \
             --report-dir "$RUNNER_TEMP/appimage-accept" \
             --key-kind real \
-            --require-key \
             --git-sha "$GITHUB_SHA"
 
       # 只交出审过的两份 JSON：native-smoke 报告 + hashes.json 绑定。
@@ -1460,8 +1503,8 @@ jobs:
     # 发布阻塞项全部接在这里：Linux 源码/许可归档、native-source（--require-proven）、
     # 三平台最终包的**实际运行报告**（asset-gate）、environment 实时核验（env-probe）。
     # 任何一项红都不建草稿；这里仍然只是 draft，不自动发布。
-    needs: [build, build-pkg, verify-pkg, source-archive, asset-gate, env-probe]
-    if: github.ref_type == 'tag'
+    needs: [build, build-pkg, verify-pkg, source-archive, asset-gate, env-probe, key-scope-audit]
+    if: github.ref_type == 'tag' && needs.key-scope-audit.result == 'success'
     runs-on: ubuntu-26.04
     timeout-minutes: 15
     permissions:

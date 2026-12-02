@@ -206,27 +206,72 @@ gh api "repos/$OWNER/$REPO/environments/TMDB%20key/deployment-branch-policies" \
 > 元数据读不到就阻塞；**不要**为了“先跑起来”把真实 `TMDB_KEY` 放进任何分支
 > dry-run 或候选 job。
 
+### 5.1 匿名只读实测（2026-12）
+
+`env-guard` 不传 token，靠匿名 GET。实测结果：
+
+```text
+# 公共仓库 mengnanquq/nova
+GET https://api.github.com/repos/mengnanquq/nova/environments/TMDB%20key
+→ HTTP 200；deployment_branch_policy=null，protection_rules=[]
+GET .../environments/TMDB%20key/deployment-branch-policies?per_page=100&page=1
+→ HTTP 404
+
+# 对比：已配置 custom policy 的公共仓库（证明 404 不是匿名鉴权失败）
+GET https://api.github.com/repos/rust-lang/rust/environments/bors/deployment-branch-policies
+→ HTTP 200，能读到 branch_policies
+GET .../rust-lang/rust/environments/publish-crates-io/deployment-branch-policies
+→ HTTP 200，能读到 {"name":"main","type":"branch"}
+```
+
+结论：本仓库的 404 是因为 `deployment_branch_policy` 为 `null`（没有 policy 可列），
+不是匿名不可读；GitHub 对此接口的读取不要求 `actions:read`，也不需要把
+`GITHUB_TOKEN` 交给这一步。若未来匿名被收紧，`env-probe` 会把非 200 当失败
+（fail closed），不会退化成“读不到就放行”。
+
+### 5.2 Linux AppImage accept 的产物命名映射
+
+`appimage-accept` 调用的真实 CLI 是（以已合入的脚本为准）：
+
+```bash
+packaging/linux-candidate/accept-appimage.sh appimage \
+  --appimage dist/Nova-x86_64.AppImage \
+  --runtime source-inputs/type2-runtime-x86_64 \
+  --expected-version 0.1.0 \
+  --report-dir "$RUNNER_TEMP/appimage-accept" \
+  --key-kind real \
+  --git-sha "$GITHUB_SHA"
+```
+
+不传 `--require-key`：它会读当前 job 的 `NOVA_TMDB_KEY` 与解包后的二进制比对，
+而本 job 不接触 secret；builtin key 由 build 的 `key-marker` 与静态审计负责。
+产物只映射两份 JSON，**不上传** `accept-console.txt` / `accept-report.txt` /
+`environment.txt` / `appimage-abi.tsv` / 解包树：
+
+| accept 输出 | 上传/证据名 |
+|---|---|
+| `native-smoke.json` | `evidence/Nova-x86_64.AppImage.native-smoke.json` |
+| `hashes.json` | `evidence/Nova-x86_64.AppImage.accept.json` |
+
 ---
 
 ## 6. 当前硬阻塞（如实拒绝，不补假数据）
 
-1. **environment 未配置 selected branches/tags**：真实 key 不使用，`env-guard`
-   实时核验红，`build`/`build-pkg`/`native-candidate` 全部不运行。
-2. **Windows 来源/驱动阶段未完成**：`packaging/native-sources` 的
+1. **environment 未配置 selected branches/tags**：本仓库实测
+   `deployment_branch_policy=null`，`env-guard` 实时核验红；真实 key 不使用，
+   `build`/`build-pkg`/`native-candidate` 全部不运行。
+2. **Windows 来源/驱动阶段仍未收口**：`packaging/native-sources` 的
    `PROVENANCE.json` 仍会 `release_blocking=true`，`--require-proven` 拒绝产出；
    `native-source` job 因此红。
-3. **Windows 播放 harness 尚未合入本分支**：workflow 已按
-   `packaging/windows-smoke/windows-smoke.sh run --binary <解包 exe> --report …`
-   的正式接口调用；该目录缺失时 job 真实失败，不会用 `accept.sh` 的 GUI 启动
-   或窗口句柄替代。
+3. **Windows/macOS build.sh 仍有 key 环境暴露**：静态审计（纯读码，不执行）
+   确认 appimage/deb/rpm/arch 已用 `TMDB_KEY_RAW` / `NOVA_KEY_SAVE` + `unset`
+   隔离；Windows 仍在 L200/L227/L240/L271、macOS 仍在 L176/L192/L231 把
+   `NOVA_TMDB_KEY` 留在下载/解压子进程环境里。`key-scope-audit` 现在是**阻塞**
+   job（没有 `continue-on-error`），这些暴露点会让发布 workflow 真实红。需要
+   packager 按同一隔离块修，不能放宽 secret，也不能把审计改回只观测。
 4. **macOS runner 的 WindowServer / native-smoke**：没有会话时 blocked(2)，不冒充通过。
-5. **Linux AppImage 验收脚本尚未合入本分支**：workflow 调用
-   `packaging/linux-candidate/accept-appimage.sh`（它同时写 `native-smoke.json`
-   与 `hashes.json`）；脚本缺失时 job 真实失败，asset-gate 不会凭空通过。
-6. **key 环境暴露**：静态审计（`audit_key_scope.py`）发现
-   `packaging/appimage/build.sh`、`packaging/macos/build.sh`、
-   `packaging/windows/build.sh`、`packaging/common.sh` 在下载/解压/rustup 安装时
-   `NOVA_TMDB_KEY` 仍在子进程环境里。需要与 packager/lead 协调修（例如下载前
-   `unset`/只对 cargo 传 key），**不能**用放宽 secret 的方式绕过。
-7. **接口未全部接通**：本分支的 release.yml 已引用上述正式脚本/接口，但它们
-   尚未合入本分支；在这些 job 真正跑通前，**不得宣称已交付** 正式 Release。
+5. **port-pack 的 accept/harness/key_scope 尚未合并**：本 release workflow 不依赖
+   它的 CI；如果后续把 port-pack 产物接进 Release，必须按同一证据契约重跑。
+6. **接口契约**：`packaging/windows-smoke` 与 `packaging/linux-candidate` 已合入
+   `origin/release/integration`；workflow 按它们的真实 CLI 调用。未在真实
+   Windows/macOS runner 上跑通前，**不得宣称已交付** 正式 Release。
