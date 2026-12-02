@@ -59,6 +59,13 @@ const PICK_TIMEOUT: Duration = Duration::from_secs(600);
 /// 门户对象的接收队列深度：一次选择只会有几条信号，留一点余量避免丢回执。
 const REQUEST_QUEUE: usize = 8;
 
+/// `StartServiceByName` 的上限。D-Bus 激活本身会**阻塞到服务起来**（或失败），
+/// 门户起不来时不能把整次选择挂在这里——到点就按"门户不可用"收尾。
+const ACTIVATION_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// 激活成功后等名字落地的上限（`StartServiceByName` 返回时通常已经落地，这里只是兜底）。
+const OWNER_WAIT: Duration = Duration::from_secs(2);
+
 /// 界面上的失败文案（短句，能塞进字幕菜单一行）。
 pub(crate) const NO_PORTAL: &str = "无法打开文件选择对话框";
 /// 门户返回的不是本地字幕文件（远端 URI / 不支持的后缀）。
@@ -194,14 +201,69 @@ async fn subscribe(
 
 /// `org.freedesktop.portal.Desktop` 当前的所有者（唯一名）。
 ///
-/// 没有门户时这里就失败（`NameHasNoOwner`），后面那段（订阅 + `OpenFile`）不会跑。
+/// **`GetNameOwner` 不会触发 D-Bus 激活**：桌面的常态是有 `.service` 文件、门户进程还没起
+/// （`$XDG_CURRENT_DESKTOP` 下第一次有人要文件对话框时才拉起）。把 `NameHasNoOwner` 直接当
+/// "没装门户"会在这种完全合法的环境里误报不可用，所以这里先按标准动作
+/// `StartServiceByName`（`flags = 0`：已在跑不算错，没在跑就拉起来）再读 owner。
+///
+/// 真的没装（没有 `.service` 文件）时 `StartServiceByName` 回 `ServiceUnknown`；
+/// `.service` 有但 Exec 起不来时回 `Spawn.*`。两种都归到"门户不可用"，日志只记静态类别。
 async fn portal_owner(connection: &Connection) -> zbus::Result<OwnedUniqueName> {
     let dbus = zbus::fdo::DBusProxy::new(connection).await?;
-    let name = zbus::names::BusName::try_from(PORTAL_DEST)?;
-    // `fdo::Error` → `zbus::Error`（`Error::FDO`），调用方只关心"哪一类失败"。
-    dbus.get_name_owner(name)
-        .await
-        .map_err(|error| error.into())
+    let name = zbus::names::WellKnownName::try_from(PORTAL_DEST)?;
+    match dbus.get_name_owner(name.clone().into()).await {
+        Ok(owner) => Ok(owner),
+        // 没在跑（但可能可激活）：先激活。
+        Err(zbus::fdo::Error::NameHasNoOwner(_) | zbus::fdo::Error::ServiceUnknown(_)) => {
+            activate_portal(&dbus, name.clone()).await;
+            // 激活失败也走这里：读不到 owner 就是同一个结局（门户不可用），
+            // 区别只在上面那条 warn 的类别。
+            wait_for_owner(&dbus, name).await
+        }
+        // `fdo::Error` → `zbus::Error`（`Error::FDO`），调用方只关心"哪一类失败"。
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// 按标准方式激活门户（`org.freedesktop.DBus.StartServiceByName`）。
+///
+/// 失败**不**在这里定结局：与"激活成功但名字还没落地"共用后面的 [`wait_for_owner`]，
+/// 最终都落到"读不到 owner → 门户不可用"。
+async fn activate_portal(dbus: &zbus::fdo::DBusProxy<'_>, name: zbus::names::WellKnownName<'_>) {
+    tracing::info!(target: "nova_app", "外挂字幕：门户未运行，按 D-Bus 激活");
+    let activated =
+        tokio::time::timeout(ACTIVATION_TIMEOUT, dbus.start_service_by_name(name, 0)).await;
+    match activated {
+        Ok(Ok(_status)) => {}
+        // 失败原因只记类别：没装（ServiceUnknown）/ 派生的进程立刻退出（Spawn.*）……
+        Ok(Err(error)) => {
+            tracing::warn!(
+                target: "nova_app",
+                class = fdo_error_class(&error),
+                "外挂字幕：D-Bus 激活门户失败"
+            );
+        }
+        Err(_) => tracing::warn!(target: "nova_app", "外挂字幕：D-Bus 激活门户超时"),
+    }
+}
+
+/// 读门户的所有者，最多等 [`OWNER_WAIT`]（激活成功后名字通常立刻就在）。
+async fn wait_for_owner(
+    dbus: &zbus::fdo::DBusProxy<'_>,
+    name: zbus::names::WellKnownName<'_>,
+) -> zbus::Result<OwnedUniqueName> {
+    let deadline = tokio::time::Instant::now() + OWNER_WAIT;
+    loop {
+        match dbus.get_name_owner(name.clone().into()).await {
+            Ok(owner) => return Ok(owner),
+            Err(zbus::fdo::Error::NameHasNoOwner(_) | zbus::fdo::Error::ServiceUnknown(_))
+                if tokio::time::Instant::now() < deadline =>
+            {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
 }
 
 /// 把 `zbus::Error` 归类成**静态**字符串：日志里只出现它。
@@ -215,20 +277,26 @@ fn error_class(error: &zbus::Error) -> &'static str {
         zbus::Error::Names(_) => "name",
         zbus::Error::InvalidMatchRule => "match-rule",
         zbus::Error::MethodError(name, _, _) => method_error_class(name.as_str()),
-        // `GetNameOwner` 这类 fdo 调用的错误也是自由文本，一律只留类别。
-        zbus::Error::FDO(error) => match &**error {
-            zbus::fdo::Error::ServiceUnknown(_) => "service-unknown",
-            zbus::fdo::Error::NameHasNoOwner(_) => "service-unknown",
-            zbus::fdo::Error::UnknownMethod(_) => "unknown-method",
-            zbus::fdo::Error::UnknownObject(_) => "unknown-object",
-            zbus::fdo::Error::InvalidArgs(_) => "invalid-args",
-            zbus::fdo::Error::Failed(_) => "failed",
-            zbus::fdo::Error::Disconnected(_) => "disconnected",
-            zbus::fdo::Error::NoReply(_) => "no-reply",
-            zbus::fdo::Error::Timeout(_) => "timeout",
-            _ => "fdo",
-        },
+        // `GetNameOwner` / `StartServiceByName` 这类 fdo 调用的错误也是自由文本。
+        zbus::Error::FDO(error) => fdo_error_class(error),
         _ => "other",
+    }
+}
+
+/// `fdo::Error` → 静态类别（`Display` 里可能是任意文本，不进日志）。
+fn fdo_error_class(error: &zbus::fdo::Error) -> &'static str {
+    match error {
+        zbus::fdo::Error::ServiceUnknown(_) | zbus::fdo::Error::NameHasNoOwner(_) => {
+            "service-unknown"
+        }
+        zbus::fdo::Error::UnknownMethod(_) => "unknown-method",
+        zbus::fdo::Error::UnknownObject(_) => "unknown-object",
+        zbus::fdo::Error::InvalidArgs(_) => "invalid-args",
+        zbus::fdo::Error::Failed(_) => "failed",
+        zbus::fdo::Error::Disconnected(_) => "disconnected",
+        zbus::fdo::Error::NoReply(_) => "no-reply",
+        zbus::fdo::Error::Timeout(_) => "timeout",
+        _ => "fdo",
     }
 }
 
@@ -625,7 +693,7 @@ mod tests {
 
     // ---- 私有总线 + 桩门户：真的走一遍 D-Bus 往返，但不碰用户会话 ----
 
-    /// 一条**私有**会话总线：`dbus-daemon --session --nofork`（独立 socket、独立配置），
+    /// 一条**私有**总线：自己写的 `dbus-daemon` 配置（独立 socket、独立 `servicedir`），
     /// 用完就杀。
     ///
     /// 用例**绝不连用户自己的会话总线**——那条路上可能真有一个门户，会弹出一个没人点的
@@ -633,30 +701,74 @@ mod tests {
     struct PrivateBus {
         child: std::process::Child,
         address: String,
+        /// 配置文件所在目录：`dbus-daemon` 启动时读它，进程活着期间不能删。
+        _config: tempfile::TempDir,
     }
 
     impl PrivateBus {
-        /// 起一条私有总线；本机没有 `dbus-daemon` 时返回 `None`（用例自己声明跳过）。
-        fn start() -> Option<Self> {
-            use std::io::BufRead;
-
+        /// 起一条私有总线；`services` 给定时该目录里的 `.service` 文件可被激活。
+        /// 本机没有 `dbus-daemon` 时返回 `None`（用例自己声明跳过）。
+        fn start(services: Option<&Path>) -> Option<Self> {
+            let config_dir = tempfile::tempdir().ok()?;
+            let servicedir = match services {
+                Some(dir) => format!("  <servicedir>{}</servicedir>\n", dir.display()),
+                None => String::new(),
+            };
+            // 只用最小配置：私有 socket（`tmpdir`）、本机进程用 EXTERNAL 认证、
+            // 放开策略（这是测试总线，不是产品策略）。
+            let config = format!(
+                r#"<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig>
+  <type>session</type>
+  <listen>unix:tmpdir=/tmp</listen>
+  <auth>EXTERNAL</auth>
+  <policy context="default">
+    <allow send_destination="*" eavesdrop="true"/>
+    <allow eavesdrop="true"/>
+    <allow own="*"/>
+  </policy>
+{servicedir}</busconfig>
+"#
+            );
+            let config_path = config_dir.path().join("bus.conf");
+            std::fs::write(&config_path, config).ok()?;
+            // stdout 落文件而不是管道：被激活的服务**继承** daemon 的 stdout，管道读端一旦
+            // 被丢掉，那个进程写 stdout 就是 EPIPE（Rust 侧直接 panic，退出码 101）——
+            // 而激活目标正是测试二进制自己。文件不会。
+            let log_path = config_dir.path().join("daemon.log");
+            let stdout = std::fs::File::create(&log_path).ok()?;
             let mut child = std::process::Command::new("dbus-daemon")
-                .args(["--session", "--nofork", "--print-address=1"])
-                .stdout(std::process::Stdio::piped())
+                .args([
+                    "--config-file",
+                    &config_path.to_string_lossy(),
+                    "--nofork",
+                    "--print-address=1",
+                ])
+                .stdout(std::process::Stdio::from(stdout))
                 .stderr(std::process::Stdio::null())
                 .spawn()
                 .ok()?;
-            let stdout = child.stdout.take()?;
+            // 等 daemon 把地址写进日志（正常是立刻，最多等 5 秒）。
             let mut address = String::new();
-            std::io::BufReader::new(stdout)
-                .read_line(&mut address)
-                .ok()?;
-            let address = address.trim().to_owned();
+            for _ in 0..500 {
+                address = std::fs::read_to_string(&log_path).unwrap_or_default();
+                let first = address.lines().next().unwrap_or_default().trim().to_owned();
+                if !first.is_empty() {
+                    address = first;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
             if address.is_empty() {
                 let _ = child.kill();
                 return None;
             }
-            Some(Self { child, address })
+            Some(Self {
+                child,
+                address,
+                _config: config_dir,
+            })
         }
     }
 
@@ -777,7 +889,7 @@ mod tests {
 
     /// 私有总线 + 桩门户上跑一次 `pick_with`；本机没有 `dbus-daemon` 时返回 `None`。
     fn run_portal_case(reply: Reply, timeout: Duration) -> Option<PickOutcome> {
-        let bus = PrivateBus::start()?;
+        let bus = PrivateBus::start(None)?;
         let deferred = matches!(reply, Reply::Deferred(..));
         let outbox = std::sync::Arc::new(std::sync::Mutex::new(None));
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -892,6 +1004,220 @@ mod tests {
         };
         assert_eq!(outcome, PickOutcome::Failed(NO_PORTAL));
         assert!(!NO_PORTAL.contains("srt"));
+    }
+
+    // ---- D-Bus 激活：`GetNameOwner` 不触发激活，必须自己 `StartServiceByName` ----
+
+    /// 把「测试二进制自己」写成可激活的门户服务。
+    ///
+    /// 总线的激活就是 `fork+exec` 一个程序：让 `Exec` 重新拉起本测试二进制，跑那个
+    /// `#[ignore]` 的 [`portal_stub_service_process`]——它抢下门户名、导出桩
+    /// `FileChooser`，然后一直服务到总线断开。
+    fn write_portal_service_file(services: &Path, exe: &Path, exec: Option<&str>) {
+        let exec = match exec {
+            Some(exec) => exec.to_owned(),
+            None => format!(
+                "{} --exact player::subtitle_file::tests::portal_stub_service_process --ignored",
+                exe.display()
+            ),
+        };
+        std::fs::write(
+            services.join("org.freedesktop.portal.Desktop.service"),
+            format!("[D-BUS Service]\nName={PORTAL_DEST}\nExec={exec}\n"),
+        )
+        .expect("写 .service");
+    }
+
+    /// 在私有总线上连一个客户端连接（用例自己拿它当"应用"）。
+    fn client_on(runtime: &tokio::runtime::Runtime, bus: &PrivateBus) -> Connection {
+        runtime
+            .block_on(
+                zbus::connection::Builder::address(bus.address.as_str())
+                    .expect("总线地址")
+                    .build(),
+            )
+            .expect("客户端连接")
+    }
+
+    /// **可激活但没在跑**：`GetNameOwner` 只回 `NameHasNoOwner`，必须
+    /// `StartServiceByName` 把门户拉起来（桌面常态——`.service` 在、进程没起）。
+    ///
+    /// 激活目标是测试二进制自己：总线派生一个新进程，它抢下门户名并回一条"选中"。
+    #[test]
+    fn portal_is_activated_when_nothing_owns_the_name() {
+        let Ok(exe) = std::env::current_exe() else {
+            return eprintln!("跳过 portal_is_activated_…：拿不到测试二进制路径");
+        };
+        let services = tempfile::tempdir().expect("service 目录");
+        write_portal_service_file(services.path(), &exe, None);
+        let Some(bus) = PrivateBus::start(Some(services.path())) else {
+            return eprintln!("跳过 portal_is_activated_…：本机没有 dbus-daemon");
+        };
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("tokio 运行时");
+        let client = client_on(&runtime, &bus);
+
+        let outcome = runtime.block_on(async {
+            // 前提：门户**没在跑**（否则这个用例测不到激活，等于白跑）。
+            let dbus = zbus::fdo::DBusProxy::new(&client).await.expect("bus proxy");
+            let name = zbus::names::BusName::try_from(PORTAL_DEST).expect("总线名");
+            assert!(
+                matches!(
+                    dbus.get_name_owner(name).await,
+                    Err(zbus::fdo::Error::NameHasNoOwner(_))
+                ),
+                "用例前提：激活前门户不该有 owner"
+            );
+            pick_with(&client, "nova_subtitle_activated", Duration::from_secs(30)).await
+        });
+        match outcome {
+            PickOutcome::Picked(path) => {
+                let name = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or_default();
+                assert!(
+                    name.starts_with("nova-activated-") && name.ends_with(".srt"),
+                    "选中的应该是激活起来的桩门户给的文件：{name}"
+                );
+                assert!(path.is_file(), "桩门户给的文件要真的在盘上");
+                let _ = std::fs::remove_file(&path);
+            }
+            other => panic!("激活后应该能选到文件，实际 {other:?}"),
+        }
+    }
+
+    /// **确实没装**：`servicedir` 里没有门户的 `.service`，激活只能回 `ServiceUnknown` →
+    /// 可读失败，且**有界**（不挂住）。
+    ///
+    /// 同时塞一个别的服务，证明这个 `servicedir` 真的生效了（否则"未安装"可能只是配置
+    /// 没读到，用例就成了假绿）。
+    #[test]
+    fn uninstalled_portal_fails_fast_after_activation() {
+        let services = tempfile::tempdir().expect("service 目录");
+        std::fs::write(
+            services.path().join("com.example.NotAPortal.service"),
+            "[D-BUS Service]\nName=com.example.NotAPortal\nExec=/bin/false\n",
+        )
+        .expect("写占位 .service");
+        let Some(bus) = PrivateBus::start(Some(services.path())) else {
+            return eprintln!("跳过 uninstalled_portal_…：本机没有 dbus-daemon");
+        };
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("tokio 运行时");
+        let client = client_on(&runtime, &bus);
+        let started = std::time::Instant::now();
+        let outcome = runtime.block_on(async {
+            let dbus = zbus::fdo::DBusProxy::new(&client).await.expect("bus proxy");
+            let activatable = dbus.list_activatable_names().await.expect("可激活清单");
+            assert!(
+                activatable
+                    .iter()
+                    .any(|name| name.as_str() == "com.example.NotAPortal"),
+                "私有总线没有读到我们的 servicedir：{activatable:?}"
+            );
+            assert!(
+                !activatable.iter().any(|name| name.as_str() == PORTAL_DEST),
+                "这个用例要的是「门户没装」"
+            );
+            pick_with(&client, "nova_subtitle_missing", Duration::from_secs(10)).await
+        });
+        assert_eq!(outcome, PickOutcome::Failed(NO_PORTAL));
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "激活失败也要有界：{:#?}",
+            started.elapsed()
+        );
+    }
+
+    /// `.service` 在、但 `Exec` 起不来（半装坏的环境）：激活报错 → 同样是有界失败。
+    #[test]
+    fn broken_portal_service_still_reports_unavailable() {
+        let Ok(exe) = std::env::current_exe() else {
+            return eprintln!("跳过 broken_portal_…：拿不到测试二进制路径");
+        };
+        let services = tempfile::tempdir().expect("service 目录");
+        write_portal_service_file(services.path(), &exe, Some("/bin/false"));
+        let Some(bus) = PrivateBus::start(Some(services.path())) else {
+            return eprintln!("跳过 broken_portal_…：本机没有 dbus-daemon");
+        };
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("tokio 运行时");
+        let client = client_on(&runtime, &bus);
+        let started = std::time::Instant::now();
+        let outcome = runtime.block_on(pick_with(
+            &client,
+            "nova_subtitle_broken",
+            Duration::from_secs(10),
+        ));
+        assert_eq!(outcome, PickOutcome::Failed(NO_PORTAL));
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "激活失败不该把选择挂住：{:#?}",
+            started.elapsed()
+        );
+    }
+
+    /// 被总线激活时才会跑到这里：抢下 `org.freedesktop.portal.Desktop`、导出桩
+    /// `FileChooser`，回一条 `Response(0, {uris:[自己写的临时 .srt]})`；总线断开就退出
+    /// （再留 120s 兜底，不漏孤儿进程）。
+    #[test]
+    #[ignore = "由 D-Bus 激活时单独拉起，正常测试不跑"]
+    fn portal_stub_service_process() {
+        // 只认总线激活注入的 `DBUS_STARTER_ADDRESS`：**不**回退到
+        // `DBUS_SESSION_BUS_ADDRESS`——那样有人在真桌面上跑 `--ignored` 时，这个桩
+        // 就会去抢用户会话总线上的门户名字（真门户没起时还会抢到手），冒充 120s。
+        let Ok(address) = std::env::var("DBUS_STARTER_ADDRESS") else {
+            return;
+        };
+        let file = std::env::temp_dir().join(format!("nova-activated-{}.srt", std::process::id()));
+        std::fs::write(&file, "1\n00:00:01,000 --> 00:00:02,000\nhi\n").expect("写字幕");
+        let uri = format!("file://{}", file.display());
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("tokio 运行时");
+        runtime.block_on(async move {
+            let connection = zbus::connection::Builder::address(address.as_str())
+                .expect("总线地址")
+                .build()
+                .await
+                .expect("连上激活总线");
+            connection
+                .request_name(PORTAL_DEST)
+                .await
+                .expect("门户总线名");
+            connection
+                .object_server()
+                .at(
+                    PORTAL_OBJECT,
+                    StubPortal {
+                        connection: connection.clone(),
+                        reply: Reply::Early(0, vec![uri]),
+                        outbox: std::sync::Arc::new(std::sync::Mutex::new(None)),
+                        rogue: None,
+                    },
+                )
+                .await
+                .expect("导出 FileChooser");
+            // 总线断开（父用例结束、daemon 被杀）时这个流会结束；120s 只是兜底。
+            let mut stream = MessageStream::from(connection.clone());
+            let _ = tokio::time::timeout(Duration::from_secs(120), async {
+                while stream.next().await.is_some() {}
+            })
+            .await;
+        });
+        let _ = std::fs::remove_file(&file);
     }
 
     /// 伪造回执：另一个连接往**同一个**请求路径发 `Response(0, {uris:[真字幕]})`，

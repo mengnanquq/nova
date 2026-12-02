@@ -1499,8 +1499,15 @@ hero 上那种深色圆钮（`rgba(22,22,22,.7)` + 描边）**不用于播放器
 - **只认门户本人发的回执**：请求对象路径是公开可推算的（`…/request/<我们的唯一名>/<令牌>`），
   任何连上会话总线的进程都能往那个路径上发一条 `Response(0, {uris:[file:///…]})`，替用户
   "选"一个它自己造的文件。所以匹配规则里有 `sender`——取 `org.freedesktop.portal.Desktop`
-  的**唯一名**（`GetNameOwner`），别的发送者发来的回执在 zbus 侧就被丢掉。没有门户时
-  `GetNameOwner` 先失败，连订阅都不会发生。
+  的**唯一名**（`GetNameOwner`），别的发送者发来的回执在 zbus 侧就被丢掉。拿不到唯一名
+  （门户起不来）时连订阅都不会发生。
+- **门户没在跑就先激活（`GetNameOwner` 不触发激活）**：桌面的常态是 `.service` 文件在、
+  `xdg-desktop-portal` 进程还没起（第一次有人要文件对话框时才拉起）。`GetNameOwner` 对这种
+  状态只回 `NameHasNoOwner`，把它当"没装门户"会误报不可用——所以要按标准动作
+  `org.freedesktop.DBus.StartServiceByName`（`flags = 0`：已在跑不算错）先激活，再读唯一名
+  （`wait_for_owner` 最多 2s 兜底；激活调用本身 20s 上限，起不来不会把选择挂住）。
+  真的没装（`servicedir` 里没有 `.service`）回 `ServiceUnknown`，`.service` 有但 `Exec` 起不来
+  回 `Spawn.*`：两种都归到「无法打开文件选择对话框」，日志只记静态类别。
 - **接现有引擎链路**：选中 → `SubtitleSelection::External { path }` → 引擎 `sub-add` + `select`，
   轨道列表仍由引擎的 `TracksChanged` 回来，外挂轨在菜单里标「外挂文件」并打勾
   （`view.rs` 的 `external_subtitle_index`：`is_external` 里 index 最大的那条）。
@@ -1512,8 +1519,11 @@ hero 上那种深色圆钮（`rgba(22,22,22,.7)` + 描边）**不用于播放器
   文案**不含路径**：不记用户文件名、不进日志。
 - **晚到回执不污染新会话**：每次发起递增代号（`subtitle_pick_seq`），回执过三道门——
   没有在飞请求 / 已被新一次选择取代 / `session_seq` 变了或会话已结束——命中任一条整条丢弃。
-- **真机前提**：会话总线 + `xdg-desktop-portal` 与至少一个后端（`-gtk` / `-kde`）；缺了给
-  第一条提示，不崩。`Player::pick_subtitle_file` 在测试构建里用 `cfg!(test)` 短路，
+- **真机前提**：会话总线 + `xdg-desktop-portal` 与至少一个后端（`-gtk` / `-kde`）。发行版把
+  二进制装在 `/usr/lib/xdg-desktop-portal` / `/usr/lib64/…`、把
+  `org.freedesktop.portal.Desktop.service` 装在 `/usr/share/dbus-1/services/`——**是否安装不看
+  `PATH`**（门户通常是总线激活的，路径里根本没有它）。缺了给第一条提示，不崩。
+  `Player::pick_subtitle_file` 在测试构建里用 `cfg!(test)` 短路，
   **不会弹真对话框**（会挂住无头用例、也会打扰开发机桌面）；D-Bus 那一层的时序与作恶场景
   用「私有 `dbus-daemon` + 桩门户」的用例钉住，真实门户的交互仍靠真机体检，见
   `docs/testing.md` 的「外挂字幕的文件选择」。

@@ -531,10 +531,13 @@ ASS `\pos` 字幕不受 `sub-pos` 影响、启动时无焦点指示，这两条�
 测试分两层：
 
 1. **纯函数**（URI→路径、后缀白名单、回执代号、请求路径、过滤器签名、错误归类）；
-2. **真 D-Bus 往返，但在一条私有总线上**：用例自己起一个
-   `dbus-daemon --session --nofork`（独立 socket，`Drop` 时杀掉），再挂一个只实现
-   `FileChooser.OpenFile` 的**桩门户**。它不连用户自己的会话总线——那条路上可能真有一个
-   门户，会弹出一个没人点的真对话框。`dbus-daemon` 不在的机器上这些用例打印一行原因后跳过。
+2. **真 D-Bus 往返，但在一条私有总线上**：用例自己写一份最小 `dbus-daemon` 配置并起进程
+   （独立 socket、独立 `servicedir`，`Drop` 时杀掉），再挂一个只实现 `FileChooser.OpenFile`
+   的**桩门户**。它不连用户自己的会话总线——那条路上可能真有一个门户，会弹出一个没人点的
+   真对话框。`dbus-daemon` 不在的机器上这些用例打印一行原因后跳过。
+   被激活的那个进程就是**测试二进制自己**（`--exact … portal_stub_service_process --ignored`）：
+   总线 `fork+exec` 它，它抢下门户名再回一条回执。`daemon` 的 stdout 落文件而不是管道——
+   激活出来的子进程会继承它，管道读端一关，子进程写 stdout 就 EPIPE（Rust 侧直接 panic）。
 
 生产路径在测试构建里由 `Player::pick_subtitle_file` 的 `cfg!(test)` 短路，**界面测试
 不会弹窗**；D-Bus 层由 `pick_with(connection, token, timeout)` 直接跑。
@@ -555,13 +558,26 @@ ASS `\pos` 字幕不受 `sub-pos` 影响、启动时无焦点指示，这两条�
 | `…portal_silence_times_out` | 没人发回执 → 在给定超时（用例给 300ms）后返回 `Failed`，不挂住 |
 | `…portal_errors_come_back_as_static_text` | 门户 `OpenFile` 报错（错误文本里带路径）→ 结局是**静态**文案 |
 | `…forged_responses_from_other_senders_are_ignored` | 另一个连接往同一请求路径发伪造 `Response(0, {uris:[真字幕]})`、门户随后发"取消" → 必须是 `Cancelled`。去掉 `sender` 过滤这条立刻变红（等于让任意本机进程替用户选文件） |
+| `…portal_is_activated_when_nothing_owns_the_name` | **可激活但没在跑**（桌面常态）：用例先断言门户此时没有 owner（`NameHasNoOwner`），再走完整流程——`StartServiceByName` 把测试二进制自己拉起来当桩门户，回执是它自己写的 `nova-activated-*.srt` → `Picked`。把激活那一步删掉这条立刻变红 |
+| `…uninstalled_portal_fails_fast_after_activation` | **确实没装**：`servicedir` 里没有门户的 `.service`（同时放一个别的服务，断言它出现在 `ListActivatableNames` 里，证明 `servicedir` 真被读到）→ 激活回 `ServiceUnknown` → `Failed`，且有界不挂住 |
+| `…broken_portal_service_still_reports_unavailable` | `.service` 在但 `Exec=/bin/false`（半装坏的环境）→ 激活失败（`Spawn.ChildExited`）→ 同样是有界失败 |
 | `…error_classes_are_static_tags` | `zbus::Error` 的 `Display` 可能带路径（`IOError` / 门户自由文本 / `Connection` 的 socket 地址）：归类只能是固定短标签，日志里没有动态文本 |
 | `player::tests::external_subtitles_only_take_local_absolute_paths` | 带 scheme 的地址（`http(s)://` / `file://`）与相对路径**不下发引擎**、给「字幕文件不存在或无法读取」——那条路会把服务器令牌写进对那个地址的请求 |
 | `nova-ui` `tests/player.rs::subtitle_file_row_and_u_key_request_a_local_subtitle_file` | 点 `player.menu.subtitle.external` 与按 `U` 走**同一条**回调；菜单保持打开、不伪造提示 |
 | `…subtitle_notice_reaches_the_ui_and_grows_the_menu_by_one_row` | 失败文案到达界面，菜单整块向上长一行（提示行必须算进菜单高度；漏掉就会被砍在面板外面） |
 | `nova-ui` `tests/interaction_targets.rs` | `player.menu.subtitle.external` 在 `ActionRow` 的覆盖率清单里（真的注册成可点目标） |
 
-真机（需要桌面会话 + `xdg-desktop-portal` 与 `-gtk`/`-kde` 后端之一），手动：
+真机（需要桌面会话 + `xdg-desktop-portal` 与 `-gtk`/`-kde` 后端之一），手动。
+先确认装没装（**别看 `PATH`**，门户是总线激活的）：
+
+```bash
+ls -l /usr/lib/xdg-desktop-portal /usr/lib64/xdg-desktop-portal \
+      /usr/share/dbus-1/services/org.freedesktop.portal.Desktop.service
+busctl --user call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus \
+      NameHasOwner s org.freedesktop.portal.Desktop          # 桌面常态是 b false
+busctl --user call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus \
+      StartServiceByName su org.freedesktop.portal.Desktop 0 # u 1 = 刚被激活（不弹对话框）
+```
 
 ```bash
 cargo run -p nova-app            # 连真实服务器，播任意条目
@@ -573,9 +589,11 @@ cargo run -p nova-app            # 连真实服务器，播任意条目
 ```
 
 第 4、5 步的文案由纯逻辑用例钉住，第 1、2、3 步的**协议时序**由私有总线 + 桩门户的
-用例钉住，但**真实门户（`xdg-desktop-portal` + GTK/KDE 后端）一次都没跑过**：
-本仓库的 CI 与开发容器里没有桌面会话，这一段仍然是"未验证"，只有真机能确认
-（装了 portal 的机器上执行上面 5 步）。私有总线上的桩门户**不能**替代真门户的验证。
+用例钉住。**真门户的激活已实测过一次**（见上面三条命令：真实会话总线上
+`NameHasOwner` 为假 → `StartServiceByName` 返回 `u 1` → 拿得到 owner），但
+**`OpenFile` → 真对话框那一段没有跑过**（这台机器上没有 `WAYLAND_DISPLAY`，也不该在
+别人的桌面上弹窗）。所以第 2、3 步仍然是"未验证"。私有总线上的桩门户**不能**替代真门户的
+对话框验证。
 
 ## 交互目标与"死按钮"测试
 
