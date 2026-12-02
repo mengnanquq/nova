@@ -594,8 +594,10 @@ key 照旧 purge（上面第 3 条）。内置构建里「保存 / 删除 key」
 - host 必须**等于**白名单域或是它的子域：`evil-themoviedb.org`（不是
   `.themoviedb.org` 的后缀）与 `themoviedb.org.evil.com` 都拒绝。
 
-打开方式是 `xdg-open` + `spawn`（不阻塞 UI 线程，失败只 `warn`），`spawn` 之后立刻
-起一个线程 `wait` 回收子进程（不 wait 的 xdg-open 退出后会变成僵尸），不引入新 crate。
+打开方式交给系统默认浏览器：Linux/BSD 用 `xdg-open`，macOS 用 `/usr/bin/open`，Windows 用
+`rundll32.exe url.dll,FileProtocolHandler`（不经 `cmd`，URL 不参与 shell 解析）。都是
+`spawn` + 后台线程 `wait`（不阻塞 UI 线程，失败只 `warn`；不 wait 的进程退出后会变成僵尸），
+不引入新 crate。
 链接的目标 id 是 `settings.credit.N` / `detail.credit.N`，都按前缀进
 `SWEEP_NEVER_CLICK_PREFIXES`（扫描不该给人开浏览器窗口）。
 
@@ -1488,19 +1490,28 @@ hero 上那种深色圆钮（`rgba(22,22,22,.7)` + 描边）**不用于播放器
 
 「加载外挂字幕…」是字幕菜单最后一行，也可以直接按 `U`（遥控走同一套键位映射）。
 
-- **用系统文件对话框**：XDG FileChooser portal（`org.freedesktop.portal.FileChooser.OpenFile`），
-  经 `zbus` 连**会话总线**——与 `i-slint-backend-winit` 用的是同一个 zbus 5，所以没有新增
-  下载、没有新的 unsafe。不自建文件浏览器、也不用 GTK/Qt 私有 API：Wayland / 沙箱里都是
-  同一个入口。`parent_window` 传空串（我们还没有 xdg-foreign 导出的窗口句柄），
-  所以对话框**不跟主窗口模态**——这是已知限制。
+- **用系统文件对话框**，按平台：
+  - Linux：XDG FileChooser portal（`org.freedesktop.portal.FileChooser.OpenFile`），经 `zbus`
+    连**会话总线**——与 `i-slint-backend-winit` 用的是同一个 zbus 5，所以没有新增下载、
+    没有新的 unsafe。不自建文件浏览器、也不用 GTK/Qt 私有 API：Wayland / 沙箱里都是同一个
+    入口。`parent_window` 传空串（我们还没有 xdg-foreign 导出的窗口句柄），所以对话框
+    **不跟主窗口模态**——这是已知限制。
+  - macOS：`/usr/bin/osascript` 的 `choose file`（标准 Cocoa 打开面板）；取消时 AppleScript
+    的 `-128` 被吞掉并映射成「取消」。
+  - Windows：Windows PowerShell 5.1 的 `System.Windows.Forms.OpenFileDialog`
+    （`-NoProfile -NonInteractive -STA`，`CREATE_NO_WINDOW` 不弹控制台，输出编码固定 UTF-8）。
+  两条原生路径都不新增 crate / `unsafe`，在 `spawn_blocking` 里等用户，不阻塞 UI；脚本是
+  常量，选中的路径不参与脚本拼接。**未真机验收**（见 `docs/testing.md` 的平台说明）。
 - **异步，不阻塞 UI**：`nova-app` 起一个后台任务等回执（`spawn_subtitle_picker` →
   `player::subtitle_file::choose_subtitle_file`），界面照常响应；回执经
   `Message::SubtitleFilePicked { generation, outcome }` 回到主线程。
-- **只接受本地字幕**：对话框过滤器限白名单后缀（`srt/ass/ssa/vtt/sub/smi/sami/ttml/dfxp/sup`，
-  大小写不敏感），回执再校验一次——只认 `file://`（`localhost` 视为本机）或裸绝对路径，
-  `http(s)://`、`ftp://`、相对路径一律当失败。**不会把任何 URL 交给网络**：路径只用于本机
-  `sub-add`。落到 `Player::select_subtitle_external` 之前还有一道 `is_absolute()` 检查，
-  带 scheme 的地址即使从别处塞进来也只会得到「字幕文件不存在或无法读取」。
+- **只接受本地字幕**：对话框过滤器（Linux portal；Windows 的 `Filter`；macOS 的 `choose file`
+  不过滤）之外，三条路径都会再校验一次白名单后缀
+  （`srt/ass/ssa/vtt/sub/smi/sami/ttml/dfxp/sup`，大小写不敏感）：Linux 只认
+  `file://`（`localhost` 视为本机）或裸绝对路径，`http(s)://`、`ftp://`、相对路径一律当失败；
+  macOS / Windows 只认绝对路径。**不会把任何 URL 交给网络**：路径只用于本机 `sub-add`。
+  落到 `Player::select_subtitle_external` 之前还有一道 `is_absolute()` 检查，带 scheme 的
+  地址即使从别处塞进来也只会得到「字幕文件不存在或无法读取」。
 - **只认门户本人发的回执**：请求对象路径是公开可推算的（`…/request/<我们的唯一名>/<令牌>`），
   任何连上会话总线的进程都能往那个路径上发一条 `Response(0, {uris:[file:///…]})`，替用户
   "选"一个它自己造的文件。所以匹配规则里有 `sender`——取 `org.freedesktop.portal.Desktop`
@@ -1542,7 +1553,7 @@ hero 上那种深色圆钮（`rgba(22,22,22,.7)` + 描边）**不用于播放器
 | 来源 | 用户在系统对话框里挑的本地文件 | 服务端 `MediaStream { is_external: true, url: Some(DeliveryUrl) }`（`nova-provider/src/mapping.rs` 把 `IsExternal` / `DeliveryUrl` 映射进来） |
 | 用户动作 | 字幕菜单「加载外挂字幕…」/`U` | 字幕菜单里「服务端外挂」那一行 |
 | 网络 | 没有 | provider 用同源、只走认证头、不跟随重定向、10 MiB 有界的客户端取回字节 |
-| 传给引擎的 | **本地绝对路径** | 先落成 `0700` 目录 / `0600` 临时文件，再传**本地路径** |
+| 传给引擎的 | **本地绝对路径** | 先落成私有目录 / 临时文件（Unix `0700` / `0600`；Windows 依赖用户临时目录 ACL），再传**本地路径** |
 | 菜单编号 / 打勾 | 引擎 `sub-add` 后的本地 `is_external` 轨按 mpv `sid` 打勾 | `SERVER_SUBTITLE_MENU_BASE + 服务端流序号`，按 `selected_server_subtitle` 打勾 |
 | 生命周期 | 用户挑的文件由用户负责，会话内不复制 | 临时文件随选择 / 会话结束 / 退出 / 切服删除；失败保留旧文件并回滚选择 |
 

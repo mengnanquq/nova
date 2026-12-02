@@ -36,7 +36,8 @@ serde = { workspace = true }
 # 只为了 `futures::Stream` 这个 trait：引擎事件流是 `&mut dyn Stream`（不 await，只 poll 一次）。
 futures = "0.3"
 
-# 与 nova-ui 完全一致的版本与 feature：界面渲染器只选 winit + femtovg。
+# 与 nova-ui 完全一致的版本与 feature：界面渲染器只选 winit + femtovg
+# （winit 在 Linux 走 Wayland/X11，在 macOS / Windows 走各自的原生窗口与 OpenGL 上下文）。
 slint = { version = "1.19", default-features = false, features = [
     "std",
     "backend-winit",
@@ -51,10 +52,6 @@ png = "0.18"
 
 tokio = { workspace = true }
 url = { workspace = true }
-# XDG FileChooser portal（本地字幕文件选取，`player::subtitle_file`）。
-# 与 slint 的 winit 后端用同一个 zbus（已在 `Cargo.lock` 里、feature 也一致：
-# `async-io`），不新增下载与编译。
-zbus = { version = "5", default-features = false, features = ["async-io"] }
 # 服务端外挂字幕的 0700 临时目录 / 0600 文件（`player::server_subtitle`）。
 tempfile = { workspace = true }
 # 第三方（刮削）图片用独立客户端：只有 UA，绝不带服务器令牌。
@@ -66,6 +63,13 @@ tracing-subscriber = { workspace = true }
 # 崩溃日志只读打开用 `O_NOFOLLOW`（不跟随符号链接）。rustix 是安全 crate：这里不写 unsafe。
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs"] }
+
+# XDG FileChooser portal（本地字幕文件选取，`player::subtitle_file`）。
+# 与 slint 的 winit 后端用同一个 zbus（已在 `Cargo.lock` 里、feature 也一致：
+# `async-io`），不新增下载与编译。macOS / Windows 没有会话总线，走原生对话框
+# （`player/subtitle_file_native.rs`），所以 zbus 只在 Linux 目标上编译。
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus = { version = "5", default-features = false, features = ["async-io"] }
 
 [dev-dependencies]
 nova-core = { path = "../nova-core" }

@@ -420,7 +420,13 @@ overlay 立刻消失、**不清缓存**），再在后台把 `prefs.scrape_enabl
 | 刮削解除标记 | SQLite `scrape_dismissed` | 用户「解除匹配」的条目：不显示刮削结果，也不拉取 |
 | 图片缓存 | 文件系统，按内容哈希命名 | 有容量上限与 LRU 淘汰 |
 | 凭证 | 系统凭证存储 | 不落 SQLite，不落日志 |
-| 崩溃报告 | `<data>/crash/` | panic hook 写的本地诊断（`0600`，目录 `0700`，最多 20 份）；导出包在 `crash/exports/`（最多 10 份），不联网 |
+| 崩溃报告 | `<data>/crash/` | panic hook 写的本地诊断（Unix `0600` / 目录 `0700`；Windows 依赖用户目录 ACL，最多 20 份）；导出包在 `crash/exports/`（最多 10 份），不联网 |
+
+`<data>` 的解析顺序：`NOVA_DATA_DIR` 优先；否则 Linux/BSD 用 `$XDG_DATA_HOME/nova` >
+`$HOME/.local/share/nova`，macOS 用 `$HOME/Library/Application Support/nova`（显式
+`XDG_DATA_HOME` 时优先），Windows 用 `%LOCALAPPDATA%\nova` > `%USERPROFILE%\AppData\Local\nova`
+> `%APPDATA%\nova`。实现在 `nova-app::env`（`Platform` / `DataDirEnv`），平台规则是显式
+字段，非宿主平台也能在 Linux 上单测。
 
 ### 本地 schema 版本（v8）
 

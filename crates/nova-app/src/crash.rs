@@ -36,9 +36,11 @@
 //!
 //! # 文件与权限
 //!
-//! - 目录 `<数据目录>/crash/`：必须是 `0700`。已存在的目录先收紧并**复查**，收不到
-//!   `0700`（不是属主、文件系统忽略权限位等）就拒绝写入 / 导出，不把宽权限当成功；
-//! - 报告 `crash-<UTC>-<pid>-<seq>.txt`：`0600`，只保留最新 [`MAX_REPORTS`] 份；
+//! - 目录 `<数据目录>/crash/`：Unix 上必须是 `0700`。已存在的目录先收紧并**复查**，
+//!   收不到 `0700`（不是属主、文件系统忽略权限位等）就拒绝写入 / 导出，不把宽权限当成功；
+//!   Windows 没有 POSIX 权限位，私有性由用户数据目录（`%LOCALAPPDATA%`）的 ACL 继承保证；
+//! - 报告 `crash-<UTC>-<pid>-<seq>.txt`：Unix `0600`（Windows 继承目录 ACL），
+//!   只保留最新 [`MAX_REPORTS`] 份；
 //! - 创建文件一律 `create_new`（`O_CREAT | O_EXCL`）：**不覆盖**已有文件，也不会顺着
 //!   预先摆好的符号链接写出去；读取用 `O_NOFOLLOW`（`rustix`，无 `unsafe`）；
 //! - hook 里没有锁、没有 `unsafe`、没有 `unwrap`：写盘失败就静默放弃，绝不因为
@@ -49,8 +51,8 @@
 //! [`export`] **不原样拼接文件**：它只认本程序的严格文件名与固定字段，逐字段校验后
 //! 用白名单**重建**输出（不写原文件名、不带正文其他内容）。手改过 / 不是本程序写的
 //! 文件整份丢弃；有候选文件但一份都解析不出来时说「格式不匹配」，不谎报「没有记录」。
-//! 输出写到 `<数据目录>/crash/exports/`（同样 `0700` + `0600`、`create_new`、
-//! 最多 [`MAX_BUNDLE_BYTES`]、只留最新 [`MAX_EXPORTS`] 份）。设置页的「导出崩溃日志」
+//! 输出写到 `<数据目录>/crash/exports/`（Unix 同样 `0700` + `0600`，Windows 靠目录 ACL；
+//! `create_new`、最多 [`MAX_BUNDLE_BYTES`]、只留最新 [`MAX_EXPORTS`] 份）。设置页的「导出崩溃日志」
 //! 按钮走这条路径，成功后显示**完整绝对路径**；失败只显示原因。
 
 use std::fs::{self, File, OpenOptions};
@@ -72,7 +74,8 @@ pub const NO_REPORTS: &str = "没有本地崩溃记录可导出：nova 没有在
 const NO_VALID_REPORTS: &str = "本地崩溃日志格式不匹配（文件可能被手工修改），未导出任何内容。";
 /// 读目录 / 读报告被拒绝。
 const PERMISSION_DENIED: &str = "没有权限读取崩溃日志目录，未导出任何内容。";
-/// 目录收不到 `0700`。
+/// 目录收不到 `0700`（只有 Unix 会做这项检查）。
+#[cfg(unix)]
 const DIR_NOT_PRIVATE: &str = "崩溃日志目录无法确保仅本人可访问（0700），已拒绝继续。";
 /// 其它 I/O 失败（不带路径：报告与文案都不带本机路径）。
 const IO_FAILED: &str = "读写崩溃日志失败（I/O 错误），未导出任何内容。";
@@ -125,23 +128,18 @@ pub fn crash_dir(data_dir: &Path) -> PathBuf {
     data_dir.join(CRASH_DIR_NAME)
 }
 
-/// 按进程环境（`NOVA_DATA_DIR` / `XDG_DATA_HOME` / `HOME`）装 hook。
+/// 按进程环境（`NOVA_DATA_DIR` / 平台数据目录变量）装 hook。
 ///
 /// 数据目录都解析不出来时返回 `None`（调用方打一条 warn），不猜路径、不写 `/tmp`。
 /// 已经装过时也返回 `None`（不重复链式调用旧 hook）。
 pub fn install_from_env() -> Option<PathBuf> {
-    let data_dir = crate::env::resolve_data_dir(
-        std::env::var("NOVA_DATA_DIR").ok().as_deref(),
-        std::env::var("XDG_DATA_HOME").ok().as_deref(),
-        std::env::var("HOME").ok().as_deref(),
-    )
-    .ok()?;
+    let data_dir = crate::env::data_dir_from_process().ok()?;
     install(&data_dir)
 }
 
 /// 在 `data_dir` 下落盘崩溃报告；返回崩溃目录。
 ///
-/// 目录建不出来 / 收不到 `0700`（只读、属主不同、父路径是符号链接等）时返回 `None`
+/// 目录建不出来 / Unix 上收不到 `0700`（只读、属主不同、父路径是符号链接等）时返回 `None`
 /// 且**不装 hook**：宁可没有崩溃日志，也不要每次 panic 都去撞一个不安全的路径。
 pub fn install(data_dir: &Path) -> Option<PathBuf> {
     let dir = crash_dir(data_dir);
@@ -494,7 +492,7 @@ pub fn export(data_dir: &Path) -> Result<ExportOutcome, String> {
         Ok(meta) if !meta.is_dir() => {
             return Err("崩溃日志目录不是普通目录，拒绝导出。".to_owned());
         }
-        // 已存在：必须收紧到 0700 并复查，收不到就拒绝继续。
+        // 已存在：Unix 上必须收紧到 0700 并复查，收不到就拒绝继续。
         Ok(_) => create_private_dir(&dir)?,
         Err(error) => return Err(export_error(error.kind())),
     }
@@ -690,12 +688,22 @@ fn open_no_follow(path: &Path) -> io::Result<File> {
     Ok(File::from(fd))
 }
 
+/// Windows 没有 `O_NOFOLLOW`：打开前先拒绝符号链接 / 目录 / 设备文件。
+///
+/// 这是 `symlink_metadata` + `open` 的两步写法，存在 TOCTOU 窗口；在个人数据目录
+/// 里（`%LOCALAPPDATA%\nova\crash`）它只用于“宁可少读一份也不能跟出去”的导出路径，
+/// 不在这里拿 ACL 之外的保证。
 #[cfg(not(unix))]
 fn open_no_follow(path: &Path) -> io::Result<File> {
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.file_type().is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "不是普通文件"));
+    }
     File::open(path)
 }
 
-/// 建私有目录并**确认**是 `0700`：已有目录先收紧再复查，收不到就拒绝继续。
+/// 建私有目录：Unix 上**确认**是 `0700`（已有目录先收紧再复查，收不到就拒绝继续）；
+/// Windows 依赖用户数据目录的 ACL 继承（见 [`tighten_dir`]）。
 fn create_private_dir(dir: &Path) -> Result<(), String> {
     match fs::symlink_metadata(dir) {
         Ok(meta) if meta.file_type().is_symlink() => {
@@ -741,12 +749,17 @@ fn tighten_dir(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Windows 没有 POSIX 权限位：私有性由 `%LOCALAPPDATA%` 的用户 ACL 继承保证。
+///
+/// 这里**不**假装设过 `0700`；建目录前已经拒绝符号链接 / 非目录，
+/// 如果用户把 `NOVA_DATA_DIR` 指到共享目录，那是用户自己的选择（文档已写明）。
 #[cfg(not(unix))]
 fn tighten_dir(_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// `create_new` + `0600`：不覆盖、不跟随符号链接（`O_CREAT | O_EXCL`）。
+/// `create_new` + `0600`：不覆盖、不跟随符号链接（`O_CREAT | O_EXCL`）；
+/// Windows 上没有 `0600`，新文件继承私有目录的 ACL，且同样不覆盖已有文件。
 fn create_private_file(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);

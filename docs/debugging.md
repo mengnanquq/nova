@@ -18,11 +18,41 @@
 nova-desktop --debug-socket /tmp/nova.sock
 ```
 
-Unix socket，**行分隔 JSON**，一问一答。用 `socat`/`nc -U` 每次连一条命令最省心：
+**行分隔 JSON**，一问一答。传输按平台分两种：
 
-```bash
-printf '{"cmd":"view"}\n' | socat - UNIX-CONNECT:/tmp/nova.sock
-```
+- **Linux / macOS**：Unix socket，权限收紧到 `0600`。用 `socat`/`nc -U` 每次连一条命令最省心：
+
+  ```bash
+  printf '{"cmd":"view"}\n' | socat - UNIX-CONNECT:/tmp/nova.sock
+  ```
+
+- **Windows**：`std` 没有命名管道服务端，改用 `127.0.0.1` 上的**回环 TCP**（不监听外部网络）。
+  `<path>` 是一个普通文件，启动后内容为两行：
+
+  ```text
+  127.0.0.1:54321
+  token=0123456789abcdef0123456789abcdef
+  ```
+
+  每条连接的第一行必须原样发送这个令牌，否则服务端回一条 `{"ok":false,"error":"未授权"}`
+  并断开；之后才是命令 JSON。例如（PowerShell）：
+
+  ```powershell
+  $endpoint = Get-Content .\nova-debug.txt
+  $port = ($endpoint[0] -split ':')[-1]
+  $token = $endpoint[1] -replace '^token=', ''
+  $client = [System.Net.Sockets.TcpClient]::new('127.0.0.1', [int]$port)
+  $stream = $client.GetStream()
+  $writer = [System.IO.StreamWriter]::new($stream)
+  $reader = [System.IO.StreamReader]::new($stream)
+  $writer.WriteLine($token); $writer.Flush()
+  $writer.WriteLine('{"cmd":"view"}'); $writer.Flush()
+  $reader.ReadLine()
+  ```
+
+  令牌是一次性随机值，只用于挡掉同机其它用户的随手连接；回环 TCP 本身**没有 TLS /
+  鉴权之外的加密**，只该在开发机 / 测试机上开启。Windows 上不会创建 `0600` 的 socket
+  文件，令牌文件的保护依赖用户数据目录的 ACL。
 
 **流水线发送时要逐条读回应答**：服务端读一行 → 执行 → 回一行，再读下一行；
 回写失败（客户端已经把连接关了）就 `break`，**还没读到的后续命令一条都不会执行**。
@@ -561,8 +591,9 @@ printf '{"cmd":"timings"}\n' | socat - UNIX-CONNECT:/tmp/nova.sock
 `metrics_reply_is_redacted_before_it_reaches_the_socket` 走**真实命令**（服务端回的
 地址 / 引擎指标里塞的地址）验证同一层出口。
 
-socket 文件本身也会 `chmod 0600`（`serve` 在 `bind` 之后立刻收紧）：能连上它就能
-起播、读缓存、驱动界面，不能留给同机的其他用户。
+Unix socket 文件本身也会 `chmod 0600`（`serve` 在 `bind` 之后立刻收紧）：能连上它就能
+起播、读缓存、驱动界面，不能留给同机的其他用户。Windows 没有这一步：回环端口先要求
+令牌文件里的 32 位令牌，能读到令牌文件等价于能连上。
 
 ### 1.1.8 release 构建里开放哪些命令
 
@@ -907,7 +938,7 @@ stderr 那条（panic hook 链式调用旧 hook）与本地报告是两条独立
   构建里这两个目标根本不存在（key 区整块不实例化），`settings.key.input` 也不存在；
   扫描清单按**实际目标 id** 匹配，不假设槽号；
 - `detail.credit.*` / `settings.credit.*`（按**前缀**匹配）：署名 / 许可链接点下去会
-  拉起浏览器（`xdg-open`）。它不改任何持久状态，但扫描不该在体检时给用户开一堆窗口，
+  拉起浏览器（Linux/BSD `xdg-open`、macOS `open`、Windows `rundll32`）。它不改任何持久状态，但扫描不该在体检时给用户开一堆窗口，
   而且恢复器也关不掉它们；
 - `detail.episode.*`（按**前缀**匹配）：选集面板里的集行，点下去**直接起播这一集**
   （`play_episode` → `Shell::play`：取直链、开 mpv、按续播点起播、上报 Started），

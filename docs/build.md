@@ -32,6 +32,23 @@ cargo build --release -p nova-app
 第一次启动首页是空的：点「连接服务器」（或按 `Ctrl+N`），填服务器地址、用户名和密码，
 连接成功后会在后台同步各媒体库。
 
+## Windows / macOS（应用层已接线，未验收）
+
+当前发布流程只覆盖 Linux；Windows / macOS 没有安装包，也没有真机验收记录。应用层已按
+平台拆开的地方：
+
+- 数据目录：macOS `~/Library/Application Support/nova`，Windows `%LOCALAPPDATA%\nova`
+  （`NOVA_DATA_DIR` 仍然优先，见 `docs/architecture.md`「本地数据」）；
+- 本地字幕文件选择：macOS 用 `/usr/bin/osascript` 的 `choose file`，Windows 用系统
+  PowerShell 的 `System.Windows.Forms.OpenFileDialog`；
+- 调试通道：Windows 没有标准库命名管道，改用 `127.0.0.1` 回环 TCP + 一次性令牌文件
+  （见 `docs/debugging.md`）；
+- 凭证：macOS Keychain / Windows Credential Manager（`nova-secrets` 的 `keyring` feature
+  已按目标平台选择后端，不用明文文件）。
+
+还缺的是**原生运行器 / libmpv 分发**（由并行任务负责）与 Windows D3D11 / macOS
+VideoToolbox 的播放验收；没有这些就不要把 Windows / macOS 当成可用平台。
+
 ## 打包
 
 单文件 AppImage：

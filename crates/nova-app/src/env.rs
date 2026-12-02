@@ -3,13 +3,16 @@
 
 //! 运行环境：数据目录与凭证后端。
 //!
-//! 数据目录规则：
+//! 数据目录规则（`NOVA_DATA_DIR` 永远优先）：
 //!
 //! ```text
-//! $NOVA_DATA_DIR > $XDG_DATA_HOME/nova > $HOME/.local/share/nova
+//! Linux/BSD：$XDG_DATA_HOME/nova > $HOME/.local/share/nova
+//! macOS：     $XDG_DATA_HOME/nova > $HOME/Library/Application Support/nova
+//! Windows：   %LOCALAPPDATA%\nova > %USERPROFILE%\AppData\Local\nova > %APPDATA%\nova
 //! ```
 //!
-//! `nova.db`、服务器记录与凭证键名都在这个目录里。
+//! `nova.db`、服务器记录与凭证键名都在这个目录里。平台规则被写进
+//! [`DataDirEnv`]，所以非宿主平台的路径也能在 Linux 上单测（见本文件底部）。
 //!
 //! 令牌仍然只经由 `nova-secrets` 进出：SQLite 里只有凭证键名，真正的令牌在系统
 //! 密钥环里。密钥环不可用时退化为进程内 [`MemoryStore`]，并明确告知
@@ -59,13 +62,9 @@ pub struct Env {
 }
 
 impl Env {
-    /// 从进程环境解析 `NOVA_DATA_DIR` / `XDG_DATA_HOME` / `HOME` 与 `NOVA_CREDENTIALS`。
+    /// 从进程环境解析数据目录与 `NOVA_CREDENTIALS`。
     pub fn from_process() -> Result<Self, AppError> {
-        let data_dir = resolve_data_dir(
-            std::env::var("NOVA_DATA_DIR").ok().as_deref(),
-            std::env::var("XDG_DATA_HOME").ok().as_deref(),
-            std::env::var("HOME").ok().as_deref(),
-        )?;
+        let data_dir = data_dir_from_process()?;
         Ok(Self {
             data_dir,
             credentials: CredentialMode::from_env_value(
@@ -75,23 +74,126 @@ impl Env {
     }
 }
 
-/// XDG 规则：`NOVA_DATA_DIR` > `XDG_DATA_HOME/nova` > `$HOME/.local/share/nova`。
-pub fn resolve_data_dir(
-    override_dir: Option<&str>,
-    xdg_data_home: Option<&str>,
-    home: Option<&str>,
-) -> Result<PathBuf, AppError> {
-    if let Some(dir) = override_dir.map(str::trim).filter(|dir| !dir.is_empty()) {
+/// 数据目录的解析规则。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Platform {
+    /// Linux / BSD 等 XDG 平台。
+    #[default]
+    Unix,
+    /// macOS。
+    MacOs,
+    /// Windows。
+    Windows,
+}
+
+impl Platform {
+    /// 当前编译目标。
+    #[must_use]
+    pub const fn current() -> Self {
+        if cfg!(target_os = "windows") {
+            Self::Windows
+        } else if cfg!(target_os = "macos") {
+            Self::MacOs
+        } else {
+            Self::Unix
+        }
+    }
+}
+
+/// 一次目录解析的输入。
+///
+/// 平台是**显式字段**而不是 `cfg!`：这样 macOS / Windows 的路径规则可以在
+/// Linux CI 上单测，不依赖宿主的 `HOME` / `LOCALAPPDATA`。
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DataDirEnv<'a> {
+    /// 按哪个平台的规则解析。
+    pub platform: Platform,
+    /// `NOVA_DATA_DIR`。
+    pub override_dir: Option<&'a str>,
+    /// `XDG_DATA_HOME`（Linux / macOS 可选）。
+    pub xdg_data_home: Option<&'a str>,
+    /// `HOME`（Linux / macOS）。
+    pub home: Option<&'a str>,
+    /// `LOCALAPPDATA`（Windows）。
+    pub local_appdata: Option<&'a str>,
+    /// `USERPROFILE`（Windows 的兜底之一）。
+    pub user_profile: Option<&'a str>,
+    /// `APPDATA`（Windows roaming，最后兜底）。
+    pub appdata: Option<&'a str>,
+}
+
+/// 从进程环境解析数据目录（`nova.db` / `images/` 的父目录）。
+///
+/// 候选变量要先全部读成 `String` 才能借给 [`DataDirEnv`]，所以这里不返回
+/// 带借用的中间结构。
+pub fn data_dir_from_process() -> Result<PathBuf, AppError> {
+    fn var(name: &str) -> Option<String> {
+        std::env::var(name).ok()
+    }
+    let override_dir = var("NOVA_DATA_DIR");
+    let xdg_data_home = var("XDG_DATA_HOME");
+    let home = var("HOME");
+    let local_appdata = var("LOCALAPPDATA");
+    let user_profile = var("USERPROFILE");
+    let appdata = var("APPDATA");
+    resolve_data_dir(&DataDirEnv {
+        platform: Platform::current(),
+        override_dir: override_dir.as_deref(),
+        xdg_data_home: xdg_data_home.as_deref(),
+        home: home.as_deref(),
+        local_appdata: local_appdata.as_deref(),
+        user_profile: user_profile.as_deref(),
+        appdata: appdata.as_deref(),
+    })
+}
+
+/// 按 [`DataDirEnv::platform`] 的规则解析数据目录；空白值视同未设置。
+///
+/// 平台优先顺序见模块文档。`NOVA_DATA_DIR` 在所有平台都是最高优先级，
+/// 供测试与便携安装显式覆盖。
+pub fn resolve_data_dir(env: &DataDirEnv<'_>) -> Result<PathBuf, AppError> {
+    fn present(value: Option<&str>) -> Option<&str> {
+        value.map(str::trim).filter(|value| !value.is_empty())
+    }
+
+    if let Some(dir) = present(env.override_dir) {
         return Ok(PathBuf::from(dir));
     }
-    if let Some(dir) = xdg_data_home.map(str::trim).filter(|dir| !dir.is_empty()) {
-        return Ok(PathBuf::from(dir).join("nova"));
-    }
-    if let Some(home) = home.map(str::trim).filter(|home| !home.is_empty()) {
-        return Ok(PathBuf::from(home).join(".local/share/nova"));
+    match env.platform {
+        Platform::Unix => {
+            if let Some(dir) = present(env.xdg_data_home) {
+                return Ok(PathBuf::from(dir).join("nova"));
+            }
+            if let Some(home) = present(env.home) {
+                return Ok(PathBuf::from(home).join(".local/share/nova"));
+            }
+        }
+        Platform::MacOs => {
+            // 用户显式设了 XDG 就按 XDG（macOS 上常见于从 Linux 迁过来的配置）。
+            if let Some(dir) = present(env.xdg_data_home) {
+                return Ok(PathBuf::from(dir).join("nova"));
+            }
+            if let Some(home) = present(env.home) {
+                return Ok(PathBuf::from(home).join("Library/Application Support/nova"));
+            }
+        }
+        Platform::Windows => {
+            if let Some(dir) = present(env.local_appdata) {
+                return Ok(PathBuf::from(dir).join("nova"));
+            }
+            if let Some(profile) = present(env.user_profile) {
+                return Ok(PathBuf::from(profile).join("AppData/Local/nova"));
+            }
+            // Roaming 不是理想位置（会跟着域漫游），只在 Local 完全拿不到时兜底。
+            if let Some(dir) = present(env.appdata) {
+                return Ok(PathBuf::from(dir).join("nova"));
+            }
+        }
     }
     Err(AppError::Config(
-        "无法确定状态目录：请设置 NOVA_DATA_DIR（或 XDG_DATA_HOME / HOME）".to_owned(),
+        "无法确定状态目录：请设置 NOVA_DATA_DIR（Windows 另需 LOCALAPPDATA / USERPROFILE / APPDATA，\
+         macOS 与 Linux 另需 HOME 或 XDG_DATA_HOME）"
+            .to_owned(),
     ))
 }
 
@@ -163,26 +265,114 @@ fn shared_memory_store() -> Arc<MemoryStore> {
 mod tests {
     use super::*;
 
+    fn unix_env<'a>(
+        override_dir: Option<&'a str>,
+        xdg: Option<&'a str>,
+        home: Option<&'a str>,
+    ) -> DataDirEnv<'a> {
+        DataDirEnv {
+            platform: Platform::Unix,
+            override_dir,
+            xdg_data_home: xdg,
+            home,
+            ..DataDirEnv::default()
+        }
+    }
+
     #[test]
     fn data_dir_follows_xdg_rules_like_the_cli() {
         assert_eq!(
-            resolve_data_dir(Some("/tmp/x"), Some("/xdg"), Some("/home/u"))
+            resolve_data_dir(&unix_env(Some("/tmp/x"), Some("/xdg"), Some("/home/u")))
                 .expect("NOVA_DATA_DIR 优先"),
             PathBuf::from("/tmp/x")
         );
         assert_eq!(
-            resolve_data_dir(None, Some("/xdg"), Some("/home/u")).expect("XDG 次之"),
+            resolve_data_dir(&unix_env(None, Some("/xdg"), Some("/home/u"))).expect("XDG 次之"),
             PathBuf::from("/xdg/nova")
         );
         assert_eq!(
-            resolve_data_dir(None, None, Some("/home/u")).expect("HOME 兜底"),
+            resolve_data_dir(&unix_env(None, None, Some("/home/u"))).expect("HOME 兜底"),
             PathBuf::from("/home/u/.local/share/nova")
         );
         assert_eq!(
-            resolve_data_dir(Some("  "), Some(""), Some("/home/u")).expect("空串等于没设置"),
+            resolve_data_dir(&unix_env(Some("  "), Some(""), Some("/home/u")))
+                .expect("空串等于没设置"),
             PathBuf::from("/home/u/.local/share/nova")
         );
-        assert!(resolve_data_dir(None, None, None).is_err());
+        assert!(resolve_data_dir(&unix_env(None, None, None)).is_err());
+    }
+
+    /// macOS 用 `~/Library/Application Support`，不再落到 XDG 的隐藏目录。
+    #[test]
+    fn macos_uses_application_support() {
+        let env = DataDirEnv {
+            platform: Platform::MacOs,
+            home: Some("/Users/u"),
+            ..DataDirEnv::default()
+        };
+        assert_eq!(
+            resolve_data_dir(&env).expect("macOS HOME 兜底"),
+            PathBuf::from("/Users/u/Library/Application Support/nova")
+        );
+        // 显式 XDG 仍优先（从 Linux 迁过来的配置）。
+        let env = DataDirEnv {
+            platform: Platform::MacOs,
+            xdg_data_home: Some("/Users/u/.local/share"),
+            home: Some("/Users/u"),
+            ..DataDirEnv::default()
+        };
+        assert_eq!(
+            resolve_data_dir(&env).expect("XDG 优先于 HOME"),
+            PathBuf::from("/Users/u/.local/share/nova")
+        );
+    }
+
+    /// Windows 按 `LOCALAPPDATA` > `USERPROFILE\AppData\Local` > `APPDATA`，
+    /// 不把 `HOME` 当候选（Git Bash / MSYS 会设置它，但那不是 Windows 的惯例）。
+    #[test]
+    fn windows_uses_local_appdata() {
+        let env = DataDirEnv {
+            platform: Platform::Windows,
+            home: Some("C:\\Users\\u"),
+            local_appdata: Some("C:\\Users\\u\\AppData\\Local"),
+            appdata: Some("C:\\Users\\u\\AppData\\Roaming"),
+            ..DataDirEnv::default()
+        };
+        assert_eq!(
+            resolve_data_dir(&env).expect("LOCALAPPDATA 优先"),
+            PathBuf::from("C:\\Users\\u\\AppData\\Local").join("nova")
+        );
+
+        let env = DataDirEnv {
+            platform: Platform::Windows,
+            home: Some("C:\\Users\\u"),
+            user_profile: Some("C:\\Users\\u"),
+            appdata: Some("C:\\Users\\u\\AppData\\Roaming"),
+            ..DataDirEnv::default()
+        };
+        assert_eq!(
+            resolve_data_dir(&env).expect("USERPROFILE 兜底"),
+            PathBuf::from("C:\\Users\\u").join("AppData/Local/nova")
+        );
+
+        // Local / USERPROFILE 都没有时才用 Roaming。
+        let env = DataDirEnv {
+            platform: Platform::Windows,
+            appdata: Some("C:\\Users\\u\\AppData\\Roaming"),
+            ..DataDirEnv::default()
+        };
+        assert_eq!(
+            resolve_data_dir(&env).expect("APPDATA 最后兜底"),
+            PathBuf::from("C:\\Users\\u\\AppData\\Roaming").join("nova")
+        );
+
+        // HOME 不是 Windows 的候选：只剩它时必须报错，而不是建到 POSIX 路径上。
+        let env = DataDirEnv {
+            platform: Platform::Windows,
+            home: Some("C:\\Users\\u"),
+            ..DataDirEnv::default()
+        };
+        assert!(resolve_data_dir(&env).is_err());
     }
 
     #[test]

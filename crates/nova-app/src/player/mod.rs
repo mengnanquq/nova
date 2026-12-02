@@ -30,6 +30,12 @@ pub(crate) mod metrics;
 mod open;
 mod server_subtitle;
 mod sink;
+// 本地字幕文件选取：Linux 走 XDG FileChooser portal（`zbus`）；macOS / Windows
+// 走系统原生对话框（`osascript` / PowerShell 的 System.Windows.Forms）。
+#[cfg(target_os = "linux")]
+mod subtitle_file;
+#[cfg(not(target_os = "linux"))]
+#[path = "subtitle_file_native.rs"]
 mod subtitle_file;
 mod view;
 
@@ -7267,10 +7273,15 @@ mod tests {
     }
 
     // 真实断流→产品自动重连→恢复后继续出帧（`#[ignore]`，需要 libmpv/EGL/ffmpeg）。
+    // 无窗口 EGL 辅助（`nova-playback-mpv/tests/support/headless_gl.rs`）只用 libEGL
+    // 的 surfaceless 平台，所以这两个真机模块只在 Linux 上编译；Windows / macOS 的
+    // 引擎链路需要各自的 GL 上下文与原生 runner，不能靠这个辅助。
+    #[cfg(target_os = "linux")]
     #[path = "reconnect_live.rs"]
     mod reconnect_live;
 
     // 服务端外挂字幕 → 私有临时文件 → 真实 mpv 选中（`#[ignore]`）。
+    #[cfg(target_os = "linux")]
     #[path = "server_subtitle_live.rs"]
     mod server_subtitle_live;
 

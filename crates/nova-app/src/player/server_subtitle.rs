@@ -8,7 +8,8 @@
 //! （同源校验、认证头、不跟随重定向、有界读取），本模块只做两件事：
 //!
 //! 1. 调 [`MediaProvider::external_subtitle`]；
-//! 2. 写进 `0700` 临时目录里的 `0600` 文件，把**本地路径**交给 mpv。
+//! 2. 写进私有临时目录 / 文件（Unix `0700` / `0600`；Windows 依赖 `%TEMP%` 的用户 ACL），
+//!    把**本地路径**交给 mpv。
 //!
 //! 文件由 [`ServerSubtitleFile`] 持有，`Drop` 时连同目录一起删除；切换轨道 / 换片 /
 //! 退出播放页 / 切服都通过替换或丢弃它来清理。这样取消旧会话不会与新会话串轨。
@@ -93,7 +94,7 @@ pub(crate) async fn write_download(download: SubtitleDownload) -> io::Result<Ser
     Ok(ServerSubtitleFile { _dir: dir, path })
 }
 
-/// 创建仅当前用户可访问的临时目录（`0700`）。
+/// 创建仅当前用户可访问的临时目录（Unix `0700`；Windows 用 `%TEMP%` 的用户私有目录）。
 fn private_dir() -> io::Result<tempfile::TempDir> {
     let mut builder = tempfile::Builder::new();
     builder.prefix("nova-server-subs-");

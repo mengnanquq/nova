@@ -35,7 +35,7 @@ pub const KEY_SHAPE_ERROR: &str = "TMDB key 格式不对：需要 v4 读取令�
 /// 允许打开的外部链接域（含子域）。
 ///
 /// 只有这些来源会出现在署名 / 许可行里；白名单缩短了"数据里带一个恶意 URL"能造成
-/// 的影响面（`xdg-open` 会把 URL 交给默认浏览器）。
+/// 的影响面（系统默认浏览器会被拉起）。
 pub const EXTERNAL_HOSTS: &[&str] = &[
     "themoviedb.org",
     "tvmaze.com",
@@ -229,22 +229,49 @@ pub fn external_url_allowed(raw: &str) -> Option<String> {
     allowed.then(|| parsed.to_string())
 }
 
-/// 打开外部链接：`xdg-open` + `spawn`，**不阻塞 UI 线程**；失败只记 `warn`。
+/// 打开外部链接：交给系统默认浏览器（`spawn`），**不阻塞 UI 线程**；失败只记 `warn`。
+///
+/// 平台命令：
+/// - Linux / BSD：`xdg-open`
+/// - macOS：`/usr/bin/open`
+/// - Windows：`rundll32.exe url.dll,FileProtocolHandler`（不经过 `cmd`，URL 不参与
+///   shell 解析）
 ///
 /// `spawn` 之后立刻起一个线程 `wait`，把退出码收走：不 wait 的子进程退出后会变成
-/// 僵尸进程（设置页的许可链接会被反复点开，僵尸会一直攒着）。
+/// 僵尸进程（设置页的许可链接会被反复点开，僵尸会一直攒着；Windows 上则由系统回收）。
 ///
 /// 不在白名单里的地址直接拒绝（一次进程都不 spawn）。返回是否真的发起了打开。
 pub fn open_external(raw: &str) -> bool {
     open_external_with(raw, |url| {
-        let mut child = std::process::Command::new("xdg-open").arg(url).spawn()?;
+        let mut child = spawn_browser(url)?;
         std::thread::spawn(move || {
             if let Err(error) = child.wait() {
-                tracing::warn!(%error, "回收 xdg-open 子进程失败");
+                tracing::warn!(%error, "回收浏览器打开器子进程失败");
             }
         });
         Ok(())
     })
+}
+
+/// 拉起系统默认浏览器（只接收已通过白名单的 `http(s)` URL）。
+#[cfg(target_os = "macos")]
+fn spawn_browser(url: &str) -> std::io::Result<std::process::Child> {
+    std::process::Command::new("/usr/bin/open").arg(url).spawn()
+}
+
+#[cfg(windows)]
+fn spawn_browser(url: &str) -> std::io::Result<std::process::Child> {
+    // `url.dll,FileProtocolHandler` 是 Windows 自带的外壳处理器；作为独立 argv 传 URL，
+    // 不经过 cmd，不存在 `&` / `^` 之类的二次解析。
+    std::process::Command::new("rundll32.exe")
+        .arg("url.dll,FileProtocolHandler")
+        .arg(url)
+        .spawn()
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+fn spawn_browser(url: &str) -> std::io::Result<std::process::Child> {
+    std::process::Command::new("xdg-open").arg(url).spawn()
 }
 
 /// 可注入 opener 的版本：测试只记录调用，CI 不会真的拉起浏览器。
@@ -858,7 +885,7 @@ mod tests {
 
         // opener 失败只记 warn，不 panic。
         let ok = open_external_with("https://www.wikidata.org/wiki/Q1", |_| {
-            Err(std::io::Error::other("没有 xdg-open"))
+            Err(std::io::Error::other("没有默认浏览器打开器"))
         });
         assert!(!ok);
     }

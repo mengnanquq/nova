@@ -15,7 +15,7 @@ Nova 就是为这个场景写的 Linux 桌面客户端：Rust + Slint 编出来�
 ![首页：主推大图，下面是继续观看与最近添加](docs/screenshots/home.jpg)
 
 > **预发布。** 功能已经可以日常使用，但还没有正式版本，装它要从源码构建；
-> 目前只支持 Wayland 会话。详见下面「现在还做不到的事」。
+> Linux 发布只支持 Wayland 会话，Windows / macOS 尚未发布。详见下面「现在还做不到的事」。
 
 ## 打开就是正在追的那一屏
 
@@ -66,7 +66,8 @@ Nova 就是为这个场景写的 Linux 桌面客户端：Rust + Slint 编出来�
 
 没有 Nova 账号，没有遥测，没有崩溃上报。访问令牌只存进系统密钥环，本地数据库里只记键名，
 密码不落盘；HTTPS 始终校验证书，也不提供「跳过证书校验」这类开关。本地数据在
-`~/.local/share/nova`（可用 `NOVA_DATA_DIR` 改），删掉只是丢缓存，下次连服务器会重新同步。
+`~/.local/share/nova`（macOS 为 `~/Library/Application Support/nova`，Windows 为
+`%LOCALAPPDATA%\nova`；都可用 `NOVA_DATA_DIR` 改），删掉只是丢缓存，下次连服务器会重新同步。
 联网只发生在你的媒体服务器，以及（默认关闭、设置页里可以关掉或打开的）客户端元数据补全；
 Rust panic 的崩溃日志只写在本机数据目录、可在设置页「隐私」导出，从不自动上传。
 逐条说明在 [`docs/privacy.md`](docs/privacy.md)。
@@ -89,13 +90,16 @@ packaging/appimage/build.sh        # 产物 dist/Nova-x86_64.AppImage
 ## 现在还做不到的事
 
 - **只支持 Wayland**。X11 会话下启动播放会崩，这条路径不打算修。
-- **加载本地字幕要走系统文件对话框**：需要 `xdg-desktop-portal` 和它的一套后端
-  （`xdg-desktop-portal-gtk` / `-kde` 等）。没装时点「加载外挂字幕…」只会给一句
-  「无法打开文件选择对话框」，其余功能不受影响。
+- **加载本地字幕要走系统文件对话框**：Linux 上需要 `xdg-desktop-portal` 和它的一套后端
+  （`xdg-desktop-portal-gtk` / `-kde` 等），没装时点「加载外挂字幕…」只会给一句
+  「无法打开文件选择对话框」，其余功能不受影响。macOS / Windows 走系统自带对话框
+  （`osascript` / PowerShell 的 `System.Windows.Forms`），**未真机验收**。
 - **AppImage 有明确的 glibc 下限**：发布包在 `ubuntu:24.04` 上构建，要求 glibc >= 2.39
   （Ubuntu 24.04+ / Debian 13）；更老的发行版用原生包。本机 Arch 自打的包下限更高，
   不能当成发布兼容承诺。
-- 没有 Windows / macOS 版本。
+- 没有 Windows / macOS 版本：应用层（数据目录、调试通道、凭证存储、本地文件对话框）
+  已按平台接线，但缺少原生运行器 / libmpv 分发与真机验收，见
+  [`docs/roadmap.md`](docs/roadmap.md)。
 - **播放页没有「下一集」按钮，也不会自动连播**：一集播完回到详情页，从选集面板接着点。
   投屏也没做——播放器就是本机的 mpv。
 - 剧集详情要算得出「下一集」才显示播放按钮：离线、缓存里又没有这一季的集时，只剩「更多信息」

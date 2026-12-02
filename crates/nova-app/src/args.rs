@@ -6,7 +6,8 @@
 //! 启动参数只剩三件事：开窗口（默认）、`--debug-socket <path>`、`-h/--help` / `-V/--version`。
 //! 其余能力都在**调试通道**里（见 `docs/debugging.md`）：改窗口尺寸 `resize`、搜索
 //! `search`、自截 `screenshot`、切页面 `route` / `open` / `tab`、起播 `open` +
-//! `key Enter`。
+//! `key Enter`。`<path>` 在 Unix（含 macOS）是 Unix socket，Windows 上是写入
+//! `127.0.0.1` 端口与令牌的普通文件（见 `debug.rs`）。
 
 use std::path::PathBuf;
 
@@ -21,16 +22,19 @@ nova-desktop — Nova 桌面应用
   nova-desktop --debug-socket <path>    打开窗口，并开一个本地调试通道
 
 选项：
-  --debug-socket <path>                 本地调试通道（Unix socket，行分隔 JSON；
-                                        命令表见 docs/debugging.md）
+  --debug-socket <path>                 本地调试通道（行分隔 JSON；Unix socket，
+                                        Windows 为回环 TCP + 令牌文件；命令表见
+                                        docs/debugging.md）
   -h, --help                            显示本帮助
   -V, --version                         显示版本
 
 窗口尺寸、页面跳转、搜索、自截、起播都由调试通道驱动（`resize` / `route` / `search` /
 `screenshot` / `open` + `key Enter`），没有对应的启动参数。
 
-数据目录：`$NOVA_DATA_DIR` > `$XDG_DATA_HOME/nova` > `$HOME/.local/share/nova`
-（`nova.db` 与 `<data>/images` 图片缓存都在里面）。
+数据目录（`nova.db` 与 `<data>/images` 图片缓存都在里面；`NOVA_DATA_DIR` 优先）：
+  Linux/BSD  `$XDG_DATA_HOME/nova` > `$HOME/.local/share/nova`
+  macOS      `$XDG_DATA_HOME/nova` > `$HOME/Library/Application Support/nova`
+  Windows    `%LOCALAPPDATA%\\nova` > `%USERPROFILE%\\AppData\\Local\\nova` > `%APPDATA%\\nova`
 
 环境变量：
   NOVA_DATA_DIR     覆盖数据目录

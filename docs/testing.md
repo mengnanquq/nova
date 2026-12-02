@@ -580,11 +580,19 @@ cargo test -p nova-app --lib library_overview_timing -- --ignored --nocapture
 ASS `\pos` 字幕不受 `sub-pos` 影响、启动时无焦点指示，这两条是**已知限制 /
 设计行为**，没有代码改动：判定依据写在 `docs/ui-architecture.md` 的「控制层」与「首页焦点模型」。
 
-## 外挂字幕的文件选择（XDG portal）
+## 外挂字幕的文件选择（平台）
 
-「加载外挂字幕…」/`U` 走系统文件对话框（`org.freedesktop.portal.FileChooser`，`zbus`）。
+「加载外挂字幕…」/`U` 走系统文件对话框：Linux 是 `org.freedesktop.portal.FileChooser`
+（`zbus`），macOS / Windows 是系统原生对话框（`osascript` / PowerShell）。两条实现都只把
+**本地绝对路径**交给引擎，白名单后缀与失败文案一致。
 
-测试分两层：
+**平台边界**：下面的 D-Bus 用例只在 Linux 编译与运行（`player/mod.rs` 按
+`cfg(target_os = "linux")` 选择 portal 实现）；macOS / Windows 的原生对话框纯函数用例
+（`player::subtitle_file::tests`，验证空输出=取消、绝对路径+后缀白名单、UTF-8 单行输出）
+只在对应目标上编译。原生对话框的真实交互需要 GUI 会话，本仓库**没有自动化真机用例**，
+也未在 Windows / macOS 上验收。
+
+Linux portal 路径的测试分两层：
 
 1. **纯函数**（URI→路径、后缀白名单、回执代号、请求路径、过滤器签名、错误归类）；
 2. **真 D-Bus 往返，但在一条私有总线上**：用例自己写一份最小 `dbus-daemon` 配置并起进程
@@ -623,6 +631,9 @@ ASS `\pos` 字幕不受 `sub-pos` 影响、启动时无焦点指示，这两条�
 | `…uninstalled_portal_fails_fast_after_activation` | **确实没装**：`servicedir` 里没有门户的 `.service`（同时放一个别的服务，断言它出现在 `ListActivatableNames` 里，证明 `servicedir` 真被读到）→ 激活回 `ServiceUnknown` → `Failed`，且有界不挂住 |
 | `…broken_portal_service_still_reports_unavailable` | `.service` 在但 `Exec=/bin/false`（半装坏的环境）→ 激活失败（`Spawn.ChildExited`）→ 同样是有界失败 |
 | `…error_classes_are_static_tags` | `zbus::Error` 的 `Display` 可能带路径（`IOError` / 门户自由文本 / `Connection` 的 socket 地址）：归类只能是固定短标签，日志里没有动态文本 |
+| `…empty_dialog_output_is_a_cancel`（macOS / Windows） | 原生对话框成功退出但没打印路径 = 取消；`null` / 空白同义，不产生副作用 |
+| `…picked_paths_are_validated_like_the_portal_path`（macOS / Windows） | 原生对话框返回的路径同样过绝对路径 + 后缀白名单 + `is_file()`；相对路径 / `.txt` / 文件不存在分别给出静态短文案 |
+| `…dialog_output_uses_the_first_non_empty_utf8_line`（macOS / Windows） | 只取第一条非空 UTF-8 行（PowerShell 的 `\r\n` 也能处理），非 UTF-8 输出整条丢弃，不猜路径 |
 | `player::tests::external_subtitles_only_take_local_absolute_paths` | 带 scheme 的地址（`http(s)://` / `file://`）与相对路径**不下发引擎**、给「字幕文件不存在或无法读取」——那条路会把服务器令牌写进对那个地址的请求 |
 | `nova-ui` `tests/player.rs::subtitle_file_row_and_u_key_request_a_local_subtitle_file` | 点 `player.menu.subtitle.external` 与按 `U` 走**同一条**回调；菜单保持打开、不伪造提示 |
 | `…subtitle_notice_reaches_the_ui_and_grows_the_menu_by_one_row` | 失败文案到达界面，菜单整块向上长一行（提示行必须算进菜单高度；漏掉就会被砍在面板外面） |
@@ -985,7 +996,23 @@ export NOVA_JELLYFIN_PASS=nova-dev-pass
 `EnableChapterImageExtraction=false`，样片也没有内嵌封面，Jellyfin 不会为视频抽帧生成
 Primary 图（实测 `ImageTags` 是空对象、`Chapters` 为空）。这个环境下打一行说明，不判失败。
 
+## 平台适配（Windows / macOS）的测试边界
+
+应用层（`nova-app` / `nova-ui` / `nova-secrets`）的平台分支**只在 Linux 上验证过**，
+Windows / macOS 目标没有 CI 运行器。可自动验证的部分与验证方式：
+
+| 项 | 用例 | 说明 |
+|---|---|---|
+| 数据目录规则 | `nova-app::env::tests::data_dir_follows_xdg_rules_like_the_cli` / `…macos_uses_application_support` / `…windows_uses_local_appdata` | 平台是 `DataDirEnv` 的显式字段，三个平台都能在 Linux 上跑；Windows 不会拿 `HOME` 当候选 |
+| Windows 调试通道令牌 | `nova-app::debug::tests::debug_token_is_32_hex_chars_and_fresh` / `…token_comparison_is_exact` / `…windows_endpoint_file_lists_port_and_token` | 纯函数；回环 TCP 服务端本身（`serve` 的 `cfg(not(unix))` 分支）需要 Windows 才能编译，未运行 |
+| Unix 调试 socket 权限 | `…the_debug_socket_is_private_to_the_user` | `cfg(unix)`，Linux / macOS 都适用 |
+| 原生字幕对话框 | `player::subtitle_file::tests::{empty_dialog_output_is_a_cancel,picked_paths_are_validated_like_the_portal_path,dialog_output_uses_the_first_non_empty_utf8_line}` | 只在 macOS / Windows 目标编译；真实弹窗需要 GUI 会话，**没有自动化用例** |
+| 凭证后端 | `nova-secrets` 的 `available_keyring_roundtrip`（`#[ignore]`） | 需要解锁的 Keychain / Credential Manager / Secret Service；普通单测只验证对象安全与构造 |
+
+Windows / macOS 的播放链路（libmpv、D3D11 / VideoToolbox、原生运行器）不在本表的范围内，
+需要对应的原生 runner 与真机环境；没有记录之前不要把这两个平台算作已验证。
+
 ## CI 策略
 
 CI 只跑不依赖外部服务的测试（单元 + wiremock）。真实 Jellyfin 测试在本地或专门的 pipeline 里跑，
-避免 CI 因为拉镜像、端口、扫描时序而随机红。
+避免 CI 因为拉镜像、端口、扫描时序而随机红。Windows / macOS 目标目前**没有 CI 作业**。

@@ -14,11 +14,14 @@
 //! ```
 //!
 //! 设计取舍：
-//! - **只用标准库的 Unix socket**，不引入 IPC 依赖；命令表刻意小（够驱动与取证即可）。
+//! - **只用标准库**，不引入 IPC 依赖：Unix（含 macOS）是 Unix socket，权限收紧到
+//!   `0600`；Windows 没有标准库的命名管道，改用 `127.0.0.1` 的**回环 TCP**，端口与
+//!   一次性令牌写进 `--debug-socket` 指定的文件，每条连接的第一行必须是该令牌。
+//!   Windows 的令牌不是加密，只是不让同机其它用户随手连上（回环端口对本机可见）。
 //! - 命令在 **UI 线程**执行（`invoke_from_event_loop`），所以能安全碰 Slint 与播放器状态；
 //!   调试线程用 oneshot 等结果，天然串行，不会两个命令同时改状态。
-//! - 不监听网络，只监听本地文件；socket 权限跟随用户目录，**没有鉴权也没有加密**——
-//!   它只该在开发机上开启。
+//! - 不监听外部网络：Unix socket 只在本机文件系统上，Windows 只绑定 `127.0.0.1`；
+//!   **没有加密**——它只该在开发机上开启。
 //! - 交互是通过 Slint 自己的 `Window::dispatch_event` 注入的（`PointerMoved` /
 //!   `PointerPressed` / `PointerReleased` / `PointerScrolled` / `KeyPressed`），
 //!   不需要操作系统级工具，也不会干扰用户桌面。目标清单由界面在 `ui/*.slint` 里
@@ -28,11 +31,16 @@
 //!   重新求值），见 `ui.rs` 的调试定时器。
 
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::Duration;
+
+#[cfg(not(unix))]
+use std::net::{TcpListener, TcpStream};
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
+use std::os::unix::net::{UnixListener, UnixStream};
 
 /// 一条调试命令。
 ///
@@ -634,9 +642,13 @@ impl Command {
     }
 }
 
+/// 一条待执行的命令 + 回信通道（在 UI 线程上执行）。
+pub(crate) type Job = (Command, mpsc::Sender<serde_json::Value>);
+
 /// 在后台线程上监听 `path`。
 ///
 /// 每条连接读一行、执行、回一行 JSON，然后关闭（用 `socat`/`nc -U` 一条命令一条连接最省心）。
+#[cfg(unix)]
 pub(crate) fn serve(path: PathBuf, jobs: mpsc::Sender<Job>) {
     let _ = std::fs::remove_file(&path);
     let listener = match UnixListener::bind(&path) {
@@ -661,18 +673,89 @@ pub(crate) fn serve(path: PathBuf, jobs: mpsc::Sender<Job>) {
     });
 }
 
-/// 一条待执行的命令 + 回信通道（在 UI 线程上执行）。
-pub(crate) type Job = (Command, mpsc::Sender<serde_json::Value>);
-
-fn handle(stream: UnixStream, jobs: mpsc::Sender<Job>) {
-    let mut writer = match stream.try_clone() {
-        Ok(writer) => writer,
+/// Windows：`std` 没有命名管道服务端，改用回环 TCP + 一次性令牌。
+///
+/// `path` 收到的是两行文本：`127.0.0.1:<port>` 与 `token=<32 位十六进制>`。
+/// 客户端连上后第一行必须原样发送令牌，否则服务端只回一条 `未授权` 并断开。
+/// 端口只绑定 `127.0.0.1`，不会出现在局域网里。
+#[cfg(not(unix))]
+pub(crate) fn serve(path: PathBuf, jobs: mpsc::Sender<Job>) {
+    let listener = match TcpListener::bind(("127.0.0.1", 0)) {
+        Ok(listener) => listener,
         Err(error) => {
-            tracing::debug!(%error, "调试连接复制失败");
+            tracing::warn!(%error, "调试通道绑定回环端口失败");
             return;
         }
     };
-    let reader = BufReader::new(stream);
+    let Ok(address) = listener.local_addr() else {
+        tracing::warn!("调试通道拿不到回环地址");
+        return;
+    };
+    let token = new_token();
+    let _ = std::fs::remove_file(&path);
+    if let Err(error) = std::fs::write(&path, endpoint_contents(address.port(), &token)) {
+        tracing::warn!(%error, path = %path.display(), "调试通道写入端口文件失败");
+        return;
+    }
+    tracing::info!(
+        path = %path.display(),
+        port = address.port(),
+        "调试通道已就绪（回环 TCP，首行必须是令牌文件里的 token）"
+    );
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let jobs = jobs.clone();
+            let token = token.clone();
+            std::thread::spawn(move || handle_tcp(stream, &token, jobs));
+        }
+    });
+}
+
+/// 端口文件的内容（两行，便于 `cat` / 脚本读取）。
+#[cfg(any(not(unix), test))]
+fn endpoint_contents(port: u16, token: &str) -> String {
+    format!("127.0.0.1:{port}\ntoken={token}\n")
+}
+
+/// 32 位十六进制的一次性令牌。
+///
+/// `RandomState` 的哈希键由操作系统随机源播种（`std` 的公开保证是“随机”），
+/// 两次实例各取一个 64 位值。不用于加密，只用于回环端口的连接鉴权。
+#[cfg(any(not(unix), test))]
+fn new_token() -> String {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    let mut token = String::with_capacity(32);
+    for _ in 0..2 {
+        let mut hasher = RandomState::new().build_hasher();
+        hasher.write_u64(u64::from(std::process::id()));
+        hasher.write_u128(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_nanos()),
+        );
+        let value = hasher.finish();
+        token.push_str(&format!("{value:016x}"));
+    }
+    token
+}
+
+/// 令牌比较：长度相同才逐字节比，且不因第一个不同字节提前返回。
+#[cfg(any(not(unix), test))]
+fn token_matches(candidate: &str, expected: &str) -> bool {
+    let (candidate, expected) = (candidate.as_bytes(), expected.as_bytes());
+    if candidate.len() != expected.len() {
+        return false;
+    }
+    candidate
+        .iter()
+        .zip(expected)
+        .fold(0u8, |acc, (left, right)| acc | (left ^ right))
+        == 0
+}
+
+/// 共用的一问一答循环（Unix socket / Windows TCP 走同一份命令处理）。
+fn handle_stream(reader: impl BufRead, mut writer: impl Write, jobs: mpsc::Sender<Job>) {
     for line in reader.lines() {
         let Ok(line) = line else { break };
         if line.trim().is_empty() {
@@ -692,6 +775,46 @@ fn handle(stream: UnixStream, jobs: mpsc::Sender<Job>) {
             break;
         }
     }
+}
+
+#[cfg(unix)]
+fn handle(stream: UnixStream, jobs: mpsc::Sender<Job>) {
+    let writer = match stream.try_clone() {
+        Ok(writer) => writer,
+        Err(error) => {
+            tracing::debug!(%error, "调试连接复制失败");
+            return;
+        }
+    };
+    handle_stream(BufReader::new(stream), writer, jobs);
+}
+
+#[cfg(not(unix))]
+fn handle_tcp(stream: TcpStream, token: &str, jobs: mpsc::Sender<Job>) {
+    let mut writer = match stream.try_clone() {
+        Ok(writer) => writer,
+        Err(error) => {
+            tracing::debug!(%error, "调试连接复制失败");
+            return;
+        }
+    };
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    match reader.read_line(&mut line) {
+        Ok(0) => return,
+        Ok(_) => {}
+        Err(error) => {
+            tracing::debug!(%error, "调试连接读取令牌失败");
+            return;
+        }
+    }
+    if !token_matches(line.trim_end_matches(['\r', '\n']), token) {
+        let reply = serde_json::json!({ "ok": false, "error": "未授权" });
+        let _ = writeln!(writer, "{reply}");
+        let _ = writer.flush();
+        return;
+    }
+    handle_stream(reader, writer, jobs);
 }
 
 /// 回包脱敏：**任何命令的输出都要过这一层**（`handle` 写回前统一调用）。
@@ -1394,6 +1517,7 @@ mod tests {
     }
 
     /// 复审 🟡：调试 socket 只给当前用户（新建文件受 umask 影响，可能是 0644）。
+    #[cfg(unix)]
     #[test]
     fn the_debug_socket_is_private_to_the_user() {
         let dir = tempfile::tempdir().expect("临时目录");
@@ -1407,5 +1531,35 @@ mod tests {
             & 0o777;
         assert_eq!(mode, 0o600, "调试通道不能被同机的其他用户连上");
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// Windows 回环通道的令牌形状：32 位十六进制，且每次新生成（不复用）。
+    #[test]
+    fn debug_token_is_32_hex_chars_and_fresh() {
+        let first = new_token();
+        let second = new_token();
+        assert_eq!(first.len(), 32, "令牌长度：{first}");
+        assert!(first.chars().all(|ch| ch.is_ascii_hexdigit()), "{first}");
+        assert_ne!(first, second, "两次生成的令牌不能相同");
+    }
+
+    /// 令牌比较必须完全相等：前缀 / 大小写 / 多一个字符都不行。
+    #[test]
+    fn token_comparison_is_exact() {
+        let token = "0123456789abcdef0123456789abcdef";
+        assert!(token_matches(token, token));
+        assert!(!token_matches("", token));
+        assert!(!token_matches(&token[..31], token));
+        assert!(!token_matches(&format!("{token}0"), token));
+        assert!(!token_matches(&token.to_ascii_uppercase(), token));
+        assert!(!token_matches("1123456789abcdef0123456789abcdef", token));
+    }
+
+    /// Windows 端口文件是两行：`127.0.0.1:<port>` 与 `token=<hex>`，不写别的。
+    #[test]
+    fn windows_endpoint_file_lists_port_and_token() {
+        let contents = endpoint_contents(45678, "deadbeef");
+        assert_eq!(contents, "127.0.0.1:45678\ntoken=deadbeef\n");
+        assert_eq!(contents.lines().count(), 2);
     }
 }

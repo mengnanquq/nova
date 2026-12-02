@@ -185,16 +185,15 @@ mod keyring_store {
         /// 探测后端是否真的可用。
         ///
         /// Linux 上没有解锁的密钥环时，`Entry::new` 会成功但读写失败，所以必须实测一次。
+        /// 探测**只读**：`NoEntry` 说明后端能把查询跑到底（就是“没这条”），算可用；
+        /// 不写探针口令，也就不会给用户的 keychain / Credential Manager 留垃圾条目
+        /// （写入后删除失败会残留）。macOS / Windows 的 `NoEntry` 同样代表后端已响应。
         pub fn is_available(&self) -> bool {
             let probe_key = "nova/availability-probe";
-            match self.entry(probe_key) {
-                Ok(entry) => {
-                    let ok = entry.get_password().is_ok() || entry.set_password("probe").is_ok();
-                    let _ = entry.delete_credential();
-                    ok
-                }
-                Err(_) => false,
-            }
+            let Ok(entry) = self.entry(probe_key) else {
+                return false;
+            };
+            matches!(entry.get_password(), Ok(_) | Err(keyring::Error::NoEntry))
         }
     }
 
