@@ -34,7 +34,21 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  preflight:
+    name: Check release version
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - run: python3 packaging/tests/release_version.py
+      - if: github.ref_type == 'tag'
+        run: python3 packaging/release-version.py Cargo.toml "$GITHUB_REF_NAME"
+
   build:
+    needs: preflight
     name: build AppImage
     # 固定 ubuntu-24.04（noble，所有者已选方案 A）：AppImage 的 glibc 上限压到 2.39，
     # 同时保住项目下限 libmpv >= 0.37（noble 是 0.37.0）。不用 ubuntu-latest：镜像升级
@@ -264,6 +278,7 @@ jobs:
   # artifact 只传 dist/ 下的包与 .sha256、key 只在「构建包」那一步经 env 传入。
   # ---------------------------------------------------------------------------
   build-pkg:
+    needs: preflight
     name: "build pkg: ${{ matrix.name }}"
     runs-on: ubuntu-26.04
     timeout-minutes: 90

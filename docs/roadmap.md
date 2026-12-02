@@ -4,8 +4,7 @@
 播放引擎选错会让后面所有 UI 工作白做。
 
 对账口径：未勾选项只有拿到**当前源码 + 测试/实测证据**才打勾；部分实现、跳过的用例、
-"环境不具备所以没跑"都不算通过。外平台（Windows/macOS）、签名与 zsync、Flatpak
-不在已批准范围内，未获项目所有者批准不开工（见阶段 5）。
+"环境不具备所以没跑"都不算通过。首发范围已扩为 Windows、Linux、macOS；发布者签名不做，zsync 与 Flatpak 不在本次范围（见阶段 5）。
 
 ## 阶段 0 — 骨架（已完成）
 
@@ -34,7 +33,7 @@
    （实测 21–70 ms/帧），真正的出口条件改为"**零拷贝路径**在 1080p60/4K30 下不掉帧"。
 2. 已批准发布平台（Linux/Wayland + VA-API）上硬解**真实生效且无回读**：Arc B580 实测
    `hwdec-current=vaapi`、4K HEVC10 零丢帧（见阶段 4 的表）。Windows（d3d11va）/
-   macOS（videotoolbox）未测，且不在当前批准范围——要做得先由项目所有者批准。
+   macOS（videotoolbox）未测；首次三平台发行需分别记录验证边界。
 3. 许可证与本项目兼容 → **已满足**：ADR-0002 已 Accepted，定为 `GPL-3.0-or-later`，
    与 GPL 构建的 libmpv 兼容（不再需要 `-Dgpl=false`）。
 4. 结论写进 ADR，含被否决方案与反转条件 → **已满足**（ADR-0001）。
@@ -43,7 +42,7 @@
 
 - [x] **A** Slint + libmpv OpenGL 零拷贝实机验证（`spikes/slint-mpv-gl`）
   - [ ] **A′ 1080p60 窗口零丢帧：未通过。** 嵌套 KWin 下确认了 `render_mode=window`、VA-API 零拷贝；播放中缩放和全屏未中断。两次原型各丢 14 帧，产品窗口 8.4 秒内丢 8 帧；解码器丢帧均为 0。实际显示器的垂直同步未测。[环境、判据及逐项结果](testing/wayland-acceptance.md)。
-- [ ] **B** Linux/VA-API 已验证合成 4K HEVC Main10 HDR10 的解码、元数据与 SDR 窗口输出；未验证真实 HDR 显示。Windows/macOS 硬解不在当前发布范围。
+- [ ] **B** Linux/VA-API 已验证合成 4K HEVC Main10 HDR10 的解码、元数据与 SDR 窗口输出；未验证真实 HDR 显示。Windows/macOS 硬解另行验证。
 - **原 C 不适用（不是通过）**：mpv `-Dgpl=false` 构建不再是当前分发的前置条件。ADR-0002 定为
       `GPL-3.0-or-later`，直接动态链接发行版的 GPL 构建 libmpv（见 `docs/packaging-distro.md`），
       不再需要 LGPL 构建。剩下的分发合规（随二进制提供 libmpv / FFmpeg 的源码获取方式）
@@ -253,8 +252,7 @@ Jellyfin `UserDataManager.UpdatePlayState` 有三道闸门，任何一条不满�
 
 ## 阶段 5 — 发布（进行中）
 
-**已批准范围**：Linux + Wayland；产物是 AppImage 与发行版原生包（`.deb` / `.rpm` /
-`.pkg.tar.zst`）。签名与 zsync、Flatpak、Windows/macOS 都不在其中。
+**首发目标**：无发布者签名的 Windows、Linux、macOS 桌面版。以下已验证的构建记录仍只涵盖 Linux/Wayland（AppImage 和原生包）；首发目标不等于三个平台已经可下载。zsync 与 Flatpak 不在本次范围。
 
 - [x] AppImage：`packaging/appimage/build.sh` → `dist/Nova-x86_64.AppImage`。本轮 noble
       容器实测 **109 283 832 字节 ≈ 104.2 MiB，193 个捆绑库，34 个宿主库**按白名单排除
@@ -262,7 +260,7 @@ Jellyfin `UserDataManager.UpdatePlayState` 有三道闸门，任何一条不满�
 - [x] 发行版原生包：`packaging/{deb,rpm,arch}/build.sh` 在**对应发行版容器里从源码编译**，
       动态链接系统 libmpv、不捆绑；8 个目标全部完成「容器构建 → 包 → 另起干净同发行版容器
       安装 → `nova-desktop --version` 退出码 0」（矩阵与包大小见 `docs/packaging-distro.md`）
-- [x] 平台范围：**只支持 Wayland**，X11 不在支持范围（不修 X11 下 `mpv_render_context_create()` 的崩溃）
+- [x] Linux 显示协议：**只支持 Wayland**，X11 不在支持范围（不修 X11 下 `mpv_render_context_create()` 的崩溃）
 - [x] **AppImage ABI 上限（方案 A，已落地）**：所有者确认取 **glibc 2.39** 上限、保住
       **libmpv >= 0.37**；AppImage 构建 job 固定 `ubuntu:24.04`（noble，libmpv 0.37.0）。
       本轮本地 noble 容器用假 key 实跑同一份 `build.sh`：包内最高 `GLIBC_2.39` /
@@ -294,12 +292,11 @@ Jellyfin `UserDataManager.UpdatePlayState` 有三道闸门，任何一条不满�
       **精确剩余**：①193 个第三方库各自的许可证文本仍未逐个随包；②"对应源码"仍没有
       仓库/要约（GPLv3 §6 完整履行未完成），目前只有按清单回发行版/上游取源码的指引；
       ③发布 checklist 已建（[`docs/release-checklist.md`](release-checklist.md)），但逐项执行、证据与所有者签署尚未做。
-- [ ] AppImage 签名与 zsync 更新通道：未做，且**需要所有者先批准**（签名密钥放哪、
-      更新源谁托管）——未批准不开工。
+- **签名已决定不做**：首发不使用发布者证书或发布密钥；提供 SHA-256 校验文件。zsync 更新通道另议。
+- [ ] Windows、macOS 原生包、干净环境启动与播放验收、动态依赖与许可证/源码核对、首发附件齐全。
 
 不在已批准范围（未经所有者批准不开工）：
 
-- Windows（MSI）、macOS（dmg + 公证）：当前没有版本，跨平台硬解与分发也未验证（见未决问题 2）。
 - Flatpak：刻意不做——公开构建会把内置 TMDB key 漏出去（理由见 `docs/packaging-distro.md`）。
 - 自建 PPA/COPR/AUR/OBS 渠道：同上，只发 GitHub Release 附件 + `.sha256`。
 
@@ -308,7 +305,7 @@ Jellyfin `UserDataManager.UpdatePlayState` 有三道闸门，任何一条不满�
 1. **许可证**：已定 `GPL-3.0-or-later`（ADR-0002 Accepted 2026-11-16，`Cargo.toml` 与
    `LICENSE` 一致）。剩下的是**分发合规**动作（源码 offer/checklist），见阶段 5。
 2. **跨平台硬解**：Linux/Arc B580 已实测通过；Windows（d3d11va）与 macOS（videotoolbox）
-   等价验证未做，且不在批准范围。所以"硬件解码 极高"这一项目前**只对 Linux 成立**。
+   等价验证未做，不能从 Linux 的记录推出支持。所以"硬件解码 极高"这一项目前**只对 Linux 成立**。
 3. **图形字幕（PGS）**：必须由引擎渲染到画面上，不能用文本字幕层代替。
    这会把"字幕样式自定义"限制在文本字幕上。合成 320×120 白块 `.sup` 已在 headless 真机
    路径做过像素级验证（`tests/tracks.rs`，见 `docs/testing/track-acceptance.md`）；
@@ -338,4 +335,4 @@ Jellyfin `UserDataManager.UpdatePlayState` 有三道闸门，任何一条不满�
 3. **需确认的冲突**：硬解降级提示要不要恢复用户可见（ADR-0001 vs Netflix 1:1 移除诊断块）；
    外挂字幕两条入口已接线；跨源字幕源要不要做产品化代理仍是待定项（当前拒绝且不转发凭据）。
 4. **待真机/环境**：物理显示器下的 1080p60 丢帧与实际输入手感、真实 WAN 断流恢复（私有本地 HTTP 端到端已验）、真实音频输出/直通/音画同步。PGS 位图渲染已用自造色块 `.sup` 在 headless 真机路径验过（不是真实片源，见 `docs/testing/track-acceptance.md`）；合成 HDR10 解码与 SDR 输出已测，不代表 HDR 上屏。
-5. **未批准不开工**：签名与 zsync、Windows/macOS、Flatpak。
+5. **三平台发布**：补 Windows、macOS 移植与原生验证；无发布者签名。zsync 与 Flatpak 不在本次范围。
