@@ -485,10 +485,41 @@ unset NOVA_TMDB_KEY
 curl -sSfL -o tool https://example.invalid/tool
 cargo build --release
 SH
+mkdir -p "$AUD/packaging/isolated"
+cat >"$AUD/packaging/isolated/build.sh" <<'SH'
+#!/usr/bin/env bash
+NOVA_KEY_SAVE="${NOVA_TMDB_KEY:-}"
+unset NOVA_TMDB_KEY
+export -n NOVA_KEY_SAVE
+curl -sSfL -o tool https://example.invalid/tool
+NOVA_TMDB_KEY="$NOVA_KEY_SAVE" cargo build --release
+SH
+mkdir -p "$AUD/packaging/conditional"
+cat >"$AUD/packaging/conditional/build.sh" <<'SH'
+#!/usr/bin/env bash
+NOVA_TMDB_KEY="${NOVA_TMDB_KEY:-}"
+curl -sSfL -o tool https://example.invalid/tool
+cargo build --release
+if [ "$MODE" != "builtin" ]; then
+  unset NOVA_TMDB_KEY
+fi
+SH
+mkdir -p "$AUD/packaging/commentonly"
+cat >"$AUD/packaging/commentonly/build.sh" <<'SH'
+#!/usr/bin/env bash
+NOVA_TMDB_KEY="${NOVA_TMDB_KEY:-}"
+# unset NOVA_TMDB_KEY 只是注释，不是隔离
+curl -sSfL -o tool https://example.invalid/tool
+cargo build --release
+SH
 expect 1 "审计抓到下载前未清理 key 的 build.sh" \
   python3 "$HERE/../audit_key_scope.py" --root "$AUD" --strict
-rm -rf "$AUD/packaging/bad"
-expect 0 "清理 key 后再下载的 build.sh 审计通过" \
+expect 1 "条件分支里的 unset 不能洗白下载前的暴露" \
+  python3 "$HERE/../audit_key_scope.py" --root "$AUD" --strict
+expect 1 "注释里的 unset 不能被当成真实隔离" \
+  python3 "$HERE/../audit_key_scope.py" --root "$AUD" --strict
+rm -rf "$AUD/packaging/bad" "$AUD/packaging/conditional" "$AUD/packaging/commentonly"
+expect 0 "清理 key 后再下载 + NOVA_KEY_SAVE 隔离的 build.sh 审计通过" \
   python3 "$HERE/../audit_key_scope.py" --root "$AUD" --strict
 
 echo
