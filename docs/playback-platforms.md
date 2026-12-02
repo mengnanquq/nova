@@ -136,7 +136,7 @@ mpv 自己的头文件就把这件事写明了（绑定注释原文）：
 |---|---|---|
 | Linux | `libmpv.so`（发行版/`packaging/` 负责） | 默认搜索路径即可 |
 | Windows | `mpv.lib`（MSVC）或 `libmpv.dll.a`（GNU）；运行期是 `libmpv-2.dll` | DLL 必须与 exe 同目录或落在 `PATH`（打包那一步负责） |
-| macOS | `libmpv.dylib` | 需要 rpath：本 crate 的测试/示例用 `cargo:rustc-link-arg-tests/-benches/-examples` 指到同一目录；**产品二进制的 rpath、签名与分发都在 runner/打包那一步**，本文不代为规定做法 |
+| macOS | `libmpv.dylib` | 需要 rpath：本 crate 的集成测试用 `cargo:rustc-link-arg-tests` 指到同一目录；**产品二进制的 rpath、签名与分发都在 runner/打包那一步**，本文不代为规定做法 |
 
 **`-L` 到底能不能到最终消费方？能，但只对动态库成立**（本机实测，两个独立实验）：
 
@@ -186,7 +186,7 @@ mpv 自己的头文件就把这件事写明了（绑定注释原文）：
 **`build.rs` 各平台 cfg 的分支**也直接验过：把 build.rs 单独编成可执行文件，用
 `CARGO_CFG_TARGET_OS` 分别喂 `linux` / `windows` / `macos` 观察输出——Linux 只发 `-L`（不设
 变量时什么都不发）、Windows 不设变量时给一条提示、缺产物时给一条列出候选文件名的警告、
-macOS 额外发三条 `rustc-link-arg-*` 的 `-rpath`。
+macOS 只对现有集成测试目标发 `rustc-link-arg-tests`。本 crate 没有 bench 或 example，Cargo 会拒绝针对不存在目标的链接指令；手工执行 build.rs 只能看到输出，验证不了这一层。
 
 **未验证（无真机，且本机无法交叉编译：没有 rustup target，`rust-src`/std 里没有
 `x86_64-pc-windows-msvc`、`aarch64-apple-darwin`）**

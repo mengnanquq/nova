@@ -88,14 +88,12 @@ fn main() {
         );
     }
 
-    // macOS 的 dylib 不会自动被 dyld 找到：本 crate 的测试/示例用 `-rpath` 指过去，
+    // macOS 的 dylib 不会自动被 dyld 找到：本 crate 的集成测试用 `-rpath` 指过去，
     // 产品二进制的 rpath 由 runner / 打包那一步加（`@loader_path/../Frameworks` 或
     // 指向这里的绝对路径）。`rustc-link-arg` 只影响本 crate 自己的目标，不会泄漏给别人。
     if target_os == "macos" {
         let rpath = format!("-Wl,-rpath,{}", dir.display());
         println!("cargo:rustc-link-arg-tests={rpath}");
-        println!("cargo:rustc-link-arg-benches={rpath}");
-        println!("cargo:rustc-link-arg-examples={rpath}");
     }
 
     // 目录存在但产物不在：把目录里看起来相关的东西列出来，省掉一次猜。
