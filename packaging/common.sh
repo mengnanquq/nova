@@ -6,11 +6,14 @@
 # packaging/{deb,rpm,arch}/build.sh source，不单独执行。
 #
 # 与 packaging/appimage/build.sh 同口径：
-#   - NOVA_TMDB_KEY 在任何文件操作 / 编译之前检查（build.sh source 本文件后第一件事）；
-#   - key 不回显、不打印长度或前缀、不进 argv，只经环境变量交给 cargo、经文件描述符
-#     交给 grep；
-#   - 编译固定 `cargo build --release --locked -p nova-app`；
-#   - 编译（或复用）后核对二进制里确实含当前 key。
+#   - key 由各 build.sh 顶部的隔离块在**任何外部命令之前**收进未导出的
+#     NOVA_KEY_SAVE（环境里的 NOVA_TMDB_KEY 当场 unset：curl / rustup 安装脚本 /
+#     cargo fetch / dpkg / rpmbuild / makepkg 等子进程一个都继承不到）；
+#   - key 不回显、不打印长度或前缀、不进 argv，只经环境变量交给编译那一条
+#     cargo 命令、经文件描述符交给 grep；
+#   - 先无 key `cargo fetch --locked` 拉依赖（联网阶段 key 不在场），随后 key 只
+#     交给 `cargo build --release --offline --locked -p nova-app`；
+#   - 编译（或复用）后核对二进制里确实含当前 key，核对完立刻销毁 key 变量。
 
 set -euo pipefail
 
@@ -26,19 +29,30 @@ nova_die() { printf 'xx  %s\n' "$*" >&2; exit 1; }
 # ---------------------------------------------------------------------------
 # 0) TMDB key：必须在所有文件操作 / 编译之前调用
 # ---------------------------------------------------------------------------
-# 只去首尾空白，与 Rust 的 `str::trim()` 同口径（`build.rs` 的 `is_valid`、
+# key 已经由 build.sh 顶部的隔离块收进**未导出**的 NOVA_KEY_SAVE（环境里的
+# NOVA_TMDB_KEY 在任何外部命令之前就被 unset 了），这里只做校验 + 去首尾空白，
+# 与 Rust 的 `str::trim()` 同口径（`build.rs` 的 `is_valid`、
 # `tmdb_key::builtin_tmdb_key` 都会 trim）。中间的空白必须留着：带内部空白的值会被
-# build.rs 判成形状不合法而编译失败。结果放在普通（未 export）的 NOVA_KEY 里，
+# build.rs 判成形状不合法而编译失败。结果仍留在未导出的 NOVA_KEY_SAVE 里，
 # 后面显式逐条命令传出去，不落进子进程环境。
 nova_require_key() {
-  local key="${NOVA_TMDB_KEY:-}"
+  # 先关 xtrace：xtrace 打开时，bash 会把赋值按**展开后的值**回显，碰到 key 的
+  # 赋值一律如此；收尾恢复调用方原本的 xtrace 状态。
+  local _xtrace=0
+  case $- in *x*) _xtrace=1 ;; esac
+  set +x
+  local key="${NOVA_KEY_SAVE:-}"
   key="${key#"${key%%[![:space:]]*}"}"
   key="${key%"${key##*[![:space:]]}"}"
   [[ -n "$key" ]] || nova_die "NOVA_TMDB_KEY 未设置：发布包要内置 TMDB key。先导出环境变量再运行，例如：
   export NOVA_TMDB_KEY='<32 位十六进制的 v3 api_key，或 eyJ 开头的 v4 读取令牌>'
   packaging/<deb|rpm|arch>/build.sh
 没有 key 就留在开发构建里（设置页会显示 key 输入框）；发布包不接受空值。"
-  NOVA_KEY="$key"
+  NOVA_KEY_SAVE="$key"
+  # 防御：万一上游在哪打开了 allexport，这里把导出属性摘掉（build.sh 顶部已
+  # set +a 并保持到脚本结束，这行只是兜底，正常情况下是无操作）。
+  export -n NOVA_KEY_SAVE
+  if (( _xtrace )); then set -x; fi
 }
 
 # ---------------------------------------------------------------------------
@@ -108,6 +122,8 @@ nova_version() {
 # ---------------------------------------------------------------------------
 # Rust：rustup 装 stable（与 CI 的 dtolnay/rust-toolchain@stable 同口径），
 # 不用发行版自带的 rustc（太老，且 rust-toolchain.toml 会把 cargo 指回 rustup）。
+# 本函数会跑 curl / sh（rustup 安装脚本）/ cargo --version 等**联网或外部**命令：
+# key 已在 build.sh 顶部收掉，这些子进程继承的环境里没有 NOVA_TMDB_KEY。
 # ---------------------------------------------------------------------------
 nova_ensure_rust() {
   export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
@@ -135,7 +151,14 @@ nova_ensure_rust() {
 # 编译 + key 核对
 # ---------------------------------------------------------------------------
 # 跑完把路径放在全局 NOVA_BIN 里（不用 stdout 返回：函数里还有 cargo 的输出）。
+# key 的完整生命周期都在本函数内：无 key fetch → key 只给 build 那一条命令 →
+# 匿名 FD 核对 → unset 销毁。全程关 xtrace（bash -x 会把赋值按展开后的值回显），
+# 结束前恢复调用方原本的 xtrace 状态。
 nova_build_binary() {
+  local _xtrace=0
+  case $- in *x*) _xtrace=1 ;; esac
+  set +x
+
   # 二进制位置跟随 CARGO_TARGET_DIR（相对路径按 cargo 的口径相对仓库根）。
   local target_dir="${CARGO_TARGET_DIR:-$NOVA_PKG_ROOT/target}"
   case "$target_dir" in
@@ -146,21 +169,29 @@ nova_build_binary() {
   if [[ "${NOVA_SKIP_BUILD:-0}" == "1" ]]; then
     nova_warn "跳过编译（NOVA_SKIP_BUILD=1）"
   else
-    [[ -n "${NOVA_KEY:-}" ]] || nova_die "nova_require_key 没跑过"
-    nova_log "编译 release 二进制：cargo build --release --locked -p nova-app（CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-<默认 target/>}）"
-    # key 只经环境变量交给这次编译；不回显、不留痕到文件。
+    [[ -n "${NOVA_KEY_SAVE:-}" ]] || nova_die "nova_require_key 没跑过"
+    # 先**无 key**拉依赖：cargo fetch 会联网（传输层可能把整个环境透出去），
+    # key 绝不在场；之后的编译走 --offline，不再有任何带 key 的网络命令。
+    (cd "$NOVA_PKG_ROOT" && cargo fetch --locked)
+    nova_log "编译 release 二进制：cargo build --release --offline --locked -p nova-app（CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-<默认 target/>}）"
+    # key 只经环境变量交给这一次编译；不进 argv、不落文件、不回显
+    # （本函数已关 xtrace）。
     (cd "$NOVA_PKG_ROOT" &&
-      NOVA_TMDB_KEY="$NOVA_KEY" cargo build --release --locked -p nova-app)
+      NOVA_TMDB_KEY="$NOVA_KEY_SAVE" cargo build --release --offline --locked -p nova-app)
   fi
   [[ -x "$bin" ]] || nova_die "找不到可执行文件 $bin（先跑 cargo build --release -p nova-app）"
 
   # 无论新编还是复用，二进制里必须含**当前这个** key。
-  # key 只经进程替换交给 grep（文件描述符），不进 argv，也不回显。
-  if ! grep -qF -f <(printf '%s' "$NOVA_KEY") "$bin"; then
+  # 核对走匿名 FD（进程替换）：key 字节只经文件描述符进 grep，不进 argv、
+  # 不落文件、不回显。
+  if ! grep -qF -f <(printf '%s' "$NOVA_KEY_SAVE") "$bin"; then
     nova_die "二进制里没有当前的 NOVA_TMDB_KEY：先重新编译（unset NOVA_SKIP_BUILD 再跑一次）。这里不会显示 key。"
   fi
-  # key 的使命到此结束：下面打包只用编译好的文件，不再需要它。
-  unset NOVA_KEY
+  # key 的使命到此结束：下面打包只用编译好的文件，不再需要它——立刻销毁，
+  # 之后 dpkg-shlibdeps / rpmbuild / makepkg 等所有子进程都与 key 无关。
+  unset -v NOVA_KEY_SAVE
+
+  if (( _xtrace )); then set -x; fi
   NOVA_BIN="$bin"
 }
 

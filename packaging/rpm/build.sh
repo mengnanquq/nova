@@ -25,6 +25,29 @@
 
 set -euo pipefail
 
+# ── 0) key 隔离：先于一切外部命令（含下方路径解析里的 dirname）─────────────
+# 调用方（release workflow、本地 shell）通常以 `export NOVA_TMDB_KEY=…` 提供
+# key；不收掉的话，这个 export 会继承给随后**每一条**外部命令：curl（下
+# rustup）、sh（rustup 安装脚本）、cargo fetch、rpmbuild、sed/awk……。
+# 这里只用 shell 内建把它收掉：
+#   1. set +x：xtrace 会把赋值按**展开后的值**回显，收 key 期间必须关掉
+#      （收完恢复调用方原本的 xtrace 状态）；
+#   2. set +a：allexport 下普通赋值也会被 export；本脚本其余部分不依赖
+#      allexport（key 只逐条命令显式传递），所以不再恢复；
+#   3. 若 NOVA_KEY_SAVE / NOVA_KEY 已被调用方 export（撞名），先 unset 摘掉
+#      导出属性再赋值，保证收进来的 key 永远躺在**不可导出**的普通变量里；
+#   4. 收进 NOVA_KEY_SAVE 后立刻 unset 环境里的 NOVA_TMDB_KEY——从这一刻起
+#      任何子进程都继承不到 key；它只在 common.sh 的 nova_build_binary 里
+#      显式交给那一条 cargo build 命令，核对完即销毁。
+case $- in *x*) _nova_xtrace=1 ;; *) _nova_xtrace=0 ;; esac
+set +x
+set +a
+unset -v NOVA_KEY_SAVE NOVA_KEY
+NOVA_KEY_SAVE="${NOVA_TMDB_KEY:-}"
+unset -v NOVA_TMDB_KEY
+if (( _nova_xtrace )); then set -x; fi
+unset -v _nova_xtrace
+
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../common.sh
 . "$SCRIPT_DIR/../common.sh"
