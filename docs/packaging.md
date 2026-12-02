@@ -207,7 +207,7 @@ usr/share/licenses/nova/bundled-libraries.txt   # 本次捆绑的库：文件名
 `packaging/appimage/tests/abi_gate_red_green.sh`（截断 ELF 必须报“读数缺失”、
 glibc 上限 2.0 必须失败、libmpv 0.32 清单必须失败、SONAME 冒充必须失败；绿例覆盖
 普通 ELF 与真 libmpv 的版本/SONAME/符号）；SONAME 负例的 libc 夹具按 `ldconfig -p`
-定位、再退回常见多架构路径（GitHub `ubuntu-24.04` runner 上是
+定位、再退回常见多架构路径（例如 Ubuntu 的路径是
 `/lib/x86_64-linux-gnu/libc.so.6`，本机 Arch 是 `/usr/lib/libc.so.6`），夹具造不出来
 直接判失败而不是略过；`tests/cargo_target_dir_binary_is_used.sh`
 钉住 `build.sh` 跟随 `CARGO_TARGET_DIR`（修复前会去 `$ROOT/target/release` 找死文件）。

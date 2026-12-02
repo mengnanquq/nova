@@ -123,7 +123,7 @@ fi
 
 # SONAME 负例的夹具：拿真的 libc.so.6 冒充 libmpv.so.2。路径随发行版/架构变
 # （Arch 是 /usr/lib/libc.so.6，Ubuntu noble 是 /lib/x86_64-linux-gnu/libc.so.6），
-# 写死会在 GitHub ubuntu-24.04 runner 上 cp 失败。按 ldconfig 查，再退回常见路径。
+# 写死会在 Ubuntu 的多架构目录布局上 cp 失败。按 ldconfig 查，再退回常见路径。
 LIBC_SRC=$(ldconfig -p 2>/dev/null | awk '/libc\.so\.6 /{print $NF; exit}' || true)
 if [[ -z "$LIBC_SRC" || ! -f "$LIBC_SRC" ]]; then
   for cand in /lib/x86_64-linux-gnu/libc.so.6 /usr/lib/x86_64-linux-gnu/libc.so.6 \
