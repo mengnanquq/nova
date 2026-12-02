@@ -82,19 +82,20 @@ spike `frame_drop` 为 `14/194`、`14/189`，都不是 0；软解对照 `15/187`
 | 项 | 状态 | 证据 / 说明 |
 |---|---|---|
 | 音轨枚举 + 外挂文本字幕 | **通过（真机）** | `live_first_frame_hwdec_tracks_seek`：1 passed / 0 failed / 0 skipped（11 filtered），5.28 s；含音轨枚举、SRT 加载/选中/关闭/延迟、seek 后仍可用 |
-| 无声多音轨切换 | **未做** | 没有多音轨合成素材与真机用例；`docs/roadmap.md` 仍列为未验 |
+| 无声多音轨切换 | **通过（合成素材，headless）** | `tests/tracks.rs::live_dual_audio_tracks_enumerate_switch_and_read_back`：2 条音轨（aac/eng、ac3/jpn）枚举，`aid` 1↔2 切换后 `audio-codec` 读回变成 AC-3 / 变回 AAC，位置推进；`ao=null` 不出声。详见 `docs/testing/track-acceptance.md` |
 | PGS 判定 / 标注 | **通过（单测）** | `nova-core --lib stream` 4 passed（含「音频流 codec 名带 pgs 不算字幕」）；`nova-app --lib bitmap` 1 passed |
-| PGS 位图渲染 | **未测** | 本机无 `.sup`/PGS 样本，ffmpeg 不能写 PGS |
+| PGS 位图渲染 | **通过（自造夹具，headless）** | `tests/tracks.rs::live_pgs_subtitle_toggle_changes_rendered_pixels`：自造 320×120 白块 `.sup` 内嵌进纯色背景 mkv；字幕区域亮像素 关闭 0/38400 → 选中 38400/38400 → 再关闭 0，区域外差异 0。详见 `docs/testing/track-acceptance.md` |
 | 音频输出 / 直通 / 音画同步 | **未测** | 强制 null sink（禁止出声）；自动化与 soak 同样 `ao=null` |
 
 ## 6. 结论与待补
 - **通过**：A′ 窗口模式（1080p60 `render_mode=window`）、播放中缩放/全屏；4K HEVC10 SDR 零拷贝；
   HDR10 解码/元数据与窗口零拷贝+色调映射；阶段 3 真窗口滚动/焦点/缩放；音轨枚举+SRT；PGS 判定/标注。
+- **补充通过（headless，合成素材）**：无声双音轨切换与 PGS 位图渲染，见 `docs/testing/track-acceptance.md`；
+  两者证明枚举/切换/读回/像素，不证明真实出声或真实片源的复杂 PGS。
 - **不通过**：A′ 的「1080p60 零丢帧」（spike 14/194、14/189；产品 8/8.4 s；decoder 0）。
 - **未测（环境/任务约束）**：真实显示器 vsync/撕裂（锁屏、虚拟输出无 vblank）；HDR 上屏；
-  PGS 位图渲染（无样本）；音频输出/直通/音画同步（禁止出声）；无声多音轨切换。
-- **需另改产品**（本次不改）：`metrics` 增 `primaries`/`gamma`/`max-cll`（或 `is_hdr`）；
-  自建最小 PGS 样本 + PGS 叠加 `live_*` 用例；无声多音轨素材 + 轨道切换用例。
+  音频输出/直通/音画同步（禁止出声）。
+- **需另改产品**（本次不改）：`metrics` 增 `primaries`/`gamma`/`max-cll`（或 `is_hdr`）。
 ## 7. 收尾
 仅停止本次启动的嵌套会话与其子进程，确认全部退出后再清理私有目录 `$D`。本地开发服务端按 `scripts/jellyfin-dev.sh` 的既定方式停止
 （端口/容器名由脚本管理）。本次未触碰真实数据、真实凭证、密钥环，未向合成器注入真实输入、未出声。

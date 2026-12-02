@@ -206,6 +206,9 @@ fn json_field(json: &str, name: &str) -> Option<String> {
 
 #[path = "support/headless_gl.rs"]
 mod headless_gl;
+// 纹理回读与 `tests/tracks.rs` 共用（入口点装载 / glReadPixels / 行序只写一次）。
+#[path = "support/texture_readback.rs"]
+mod texture_readback;
 
 use headless_gl::{egl, gl_functions};
 
@@ -1603,23 +1606,13 @@ struct Pumped {
 mod target_probe {
     use std::ffi::{CStr, c_int, c_void};
 
-    type GenFramebuffers = extern "C" fn(c_int, *mut u32);
-    type BindFramebuffer = extern "C" fn(u32, u32);
-    type FramebufferTexture2D = extern "C" fn(u32, u32, u32, u32, c_int);
-    type DeleteFramebuffers = extern "C" fn(c_int, *const u32);
-    type ReadPixels = extern "C" fn(c_int, c_int, c_int, c_int, u32, u32, *mut c_void);
-    type PixelStore = extern "C" fn(u32, c_int);
+    use crate::texture_readback::Readback;
+
     type Enable = extern "C" fn(u32);
     type Scissor = extern "C" fn(c_int, c_int, c_int, c_int);
     type BlendFuncSeparate = extern "C" fn(u32, u32, u32, u32);
     type GetIntegerv = extern "C" fn(u32, *mut c_int);
 
-    const GL_FRAMEBUFFER: u32 = 0x8D40;
-    const GL_COLOR_ATTACHMENT0: u32 = 0x8CE0;
-    const GL_TEXTURE_2D: u32 = 0x0DE1;
-    const GL_PACK_ALIGNMENT: u32 = 0x0D05;
-    const GL_RGBA: u32 = 0x1908;
-    const GL_UNSIGNED_BYTE: u32 = 0x1401;
     /// `GL_SCISSOR_TEST`。
     pub const GL_SCISSOR_TEST: u32 = 0x0C11;
     /// `GL_BLEND`。
@@ -1752,12 +1745,8 @@ mod target_probe {
         pub scissor: Scissor,
         pub blend_func_separate: BlendFuncSeparate,
         get_integer_v: GetIntegerv,
-        gen_fbo: GenFramebuffers,
-        bind_fbo: BindFramebuffer,
-        attach: FramebufferTexture2D,
-        delete_fbo: DeleteFramebuffers,
-        read: ReadPixels,
-        store: PixelStore,
+        /// 纹理回读本体（公共实现，见 `support/texture_readback.rs`）。
+        pub readback: Readback,
     }
 
     impl Probe {
@@ -1769,12 +1758,6 @@ mod target_probe {
                 let pointer = unsafe { gpa(name.as_ptr()) };
                 (!pointer.is_null()).then_some(pointer)
             };
-            let gen_fbo = take(c"glGenFramebuffers")?;
-            let bind_fbo = take(c"glBindFramebuffer")?;
-            let attach = take(c"glFramebufferTexture2D")?;
-            let delete_fbo = take(c"glDeleteFramebuffers")?;
-            let read = take(c"glReadPixels")?;
-            let store = take(c"glPixelStorei")?;
             let enable = take(c"glEnable")?;
             let scissor = take(c"glScissor")?;
             let blend_func_separate = take(c"glBlendFuncSeparate")?;
@@ -1789,12 +1772,7 @@ mod target_probe {
                         blend_func_separate,
                     ),
                     get_integer_v: std::mem::transmute::<*mut c_void, GetIntegerv>(get_integer_v),
-                    gen_fbo: std::mem::transmute::<*mut c_void, GenFramebuffers>(gen_fbo),
-                    bind_fbo: std::mem::transmute::<*mut c_void, BindFramebuffer>(bind_fbo),
-                    attach: std::mem::transmute::<*mut c_void, FramebufferTexture2D>(attach),
-                    delete_fbo: std::mem::transmute::<*mut c_void, DeleteFramebuffers>(delete_fbo),
-                    read: std::mem::transmute::<*mut c_void, ReadPixels>(read),
-                    store: std::mem::transmute::<*mut c_void, PixelStore>(store),
+                    readback: Readback::load(gpa)?,
                 }
             })
         }
@@ -1804,34 +1782,6 @@ mod target_probe {
             let mut value = 0;
             (self.get_integer_v)(name, &mut value);
             value
-        }
-
-        /// 把「引擎交出来的纹理」读回成 RGBA8（行序：第 0 行 = GL 坐标 y=0）。
-        pub fn read_texture(&self, texture: u32, width: u32, height: u32) -> Vec<u8> {
-            let mut fbo = 0u32;
-            (self.gen_fbo)(1, &mut fbo);
-            (self.bind_fbo)(GL_FRAMEBUFFER, fbo);
-            (self.attach)(
-                GL_FRAMEBUFFER,
-                GL_COLOR_ATTACHMENT0,
-                GL_TEXTURE_2D,
-                texture,
-                0,
-            );
-            let mut buffer = vec![0u8; (width as usize) * (height as usize) * 4];
-            (self.store)(GL_PACK_ALIGNMENT, 1);
-            (self.read)(
-                0,
-                0,
-                width as c_int,
-                height as c_int,
-                GL_RGBA,
-                GL_UNSIGNED_BYTE,
-                buffer.as_mut_ptr().cast(),
-            );
-            (self.bind_fbo)(GL_FRAMEBUFFER, 0);
-            (self.delete_fbo)(1, &fbo);
-            buffer
         }
     }
 
@@ -1929,7 +1879,7 @@ fn live_render_fills_whole_target_with_dirty_host_state() {
         "渲染目标尺寸应当是视频尺寸（素材 1920×1080）"
     );
 
-    let rgba = probe.read_texture(texture, width, height);
+    let rgba = probe.readback.read_texture(texture, width, height);
     let bands = target_probe::row_bands(&rgba, width, height);
     eprintln!("[target] 1920×1080 分段亮度：{bands:?}");
     // 没有内容的高度段 = 画面被切掉（R6-1 的形态：只有底部一条有画面）。

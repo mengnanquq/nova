@@ -141,6 +141,25 @@ GL 上下文用 `libEGL` 的 surfaceless 平台建，音轨固定 `ao=null`（**
 钉住“不误报”那半边：片尾前 1 秒暂停、片尾后拖回中段都不许报 `Ended`，而拖到 100%
 与真的播到片尾仍然要报。
 
+## 轨道验收（`nova-playback-mpv/tests/tracks.rs`）
+
+两项独立验收，都是 `#[ignore]`，需要 libmpv + GPU（EGL surfaceless）+ ffmpeg，
+**不需要 Jellyfin、不建窗口、`ao=null` 不出声**：
+
+- 无声双音轨：`TracksChanged` 枚举 2 条音轨 → `select_audio` 切换 → 用
+  `EngineMetrics::audio_codec` 读回已选轨（两条音轨编码不同）→ 切换前后位置继续推进；
+- PGS 图形字幕：`tests/support/pgs.rs` 手写最小 `.sup`（320×120 白块），封装进纯色背景的
+  mkv，比较**渲染纹理的字幕区域像素**（开/关 PGS 各 38400 像素），不只验证枚举。
+
+素材都在临时目录现造（ffmpeg 双音轨 / 仓库内 PGS 生成器），不碰用户媒体、不下载样本。
+没有 ffmpeg 时用例打印“跳过”并返回（缺工具，不是通过）；ffmpeg 在但素材生成失败则直接
+失败并打印命令行与 stderr。判定数字、夹具边界与本次实测结果见
+[`testing/track-acceptance.md`](testing/track-acceptance.md)。
+
+```bash
+cargo test -p nova-playback-mpv --test tracks -- --ignored --test-threads=1 --nocapture
+```
+
 ## 2 小时播放长跑（soak）
 
 [路线图](roadmap.md)中的两小时验收使用真实 libmpv 和 GPU 渲染：以 1 倍速连续播放至少
