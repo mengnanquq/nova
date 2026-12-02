@@ -1,0 +1,469 @@
+# 原生包（Windows / macOS）的 libmpv 二进制定点与其对应源码/许可证锁定。
+#
+# 这不是「一个短 SHA + 上游 URL」清单：每一项二进制、构建记录、源码 tarball、
+# 补丁都给出完整 40 位提交（或版本）与 **tarball 的 sha256**；collect.py 在同一次
+# 运行里下载并重算所有 hash，再与上游自己发布的 checksums、GitHub attestation、
+# 构建记录里的 packages.lock.nix 逐项对账。任何一项对不上就失败、不产出归档。
+#
+# 字段：
+#   commit      必须是完整 40 位十六进制（短 SHA 会被拒绝；见 tests/short_commit_rejected.sh）
+#   sha256      tarball/资产的 sha256（64 位小写十六进制）
+#   provenance  VERIFIED_HASH / VERIFIED_BUILD_RECORD / ATTESTED_* / OBSERVED_BINARY / UNPROVEN
+#
+# 维护：换任何二进制 = 换一份第三方产物，必须人工复核并在提交信息里写核验日期与
+# 来源；脚本只比对，绝不自动改写本文件。
+
+schema = 1
+tool_version = "1"
+# 发布归档的名；实际输出会追加 -<version>[-<platform>]
+archive_name = "nova-native-sources"
+
+# ---------------------------------------------------------------------------
+# Windows x86_64：zhongfly/mpv-winbuild 的 mpv-dev-x86_64（GPL 版 libmpv）
+# ---------------------------------------------------------------------------
+[platforms.windows]
+label = "Windows x86_64 libmpv (zhongfly/mpv-winbuild, GPL build)"
+release_tag = "2026-12-01-6a98198312"
+release_json_url = "https://api.github.com/repos/zhongfly/mpv-winbuild/releases/tags/2026-12-01-6a98198312"
+run_url = "https://github.com/zhongfly/mpv-winbuild/actions/runs/46641997545"
+
+# 本平台是否允许在「源码不完整」的情况下产出归档。Windows 现在是 true：
+# 上游没有公开 mpv-winbuild-cmake 的提交，静态链接的其余库无法逐一定位到源码，
+# PROVENANCE.json 里逐条列明缺什么；--require-proven 会直接失败。
+allow_incomplete_source = true
+
+[platforms.windows.binary]
+name = "mpv-dev-x86_64-20261201-git-6a98198312.7z"
+url = "https://github.com/zhongfly/mpv-winbuild/releases/download/2026-12-01-6a98198312/mpv-dev-x86_64-20261201-git-6a98198312.7z"
+size = 33230715
+sha256 = "2d34512097c473685d5fc7d0188a1eaaffbef27a33320bf2b59d64e75dba6152"
+note = "libmpv-2.dll + libmpv.dll.a + include/mpv；未使用 -lgpl / -v3 变体"
+
+# 上游同一发布里自己发布的 sha256.txt：与 binary.sha256 独立交叉核对。
+[platforms.windows.published_checksums]
+name = "sha256.txt"
+url = "https://github.com/zhongfly/mpv-winbuild/releases/download/2026-12-01-6a98198312/sha256.txt"
+size = 1907
+sha256 = "0c9404eef47f567679c677e771f71999ce64d37b76432fd81c67c5f04f1166a3"
+
+# GitHub Actions 的 build provenance attestation（SLSA v1）。本工具下载并解析
+# DSSE payload（subject digest / workflow / builder commit），bundle 原样归档。
+# 签名验证属于发布门禁：gh attestation verify <asset> -R zhongfly/mpv-winbuild。
+[platforms.windows.attestation]
+url = "https://api.github.com/repos/zhongfly/mpv-winbuild/attestations/sha256:2d34512097c473685d5fc7d0188a1eaaffbef27a33320bf2b59d64e75dba6152"
+subject_name = "mpv-dev-x86_64-20261201-git-6a98198312.7z"
+subject_sha256 = "2d34512097c473685d5fc7d0188a1eaaffbef27a33320bf2b59d64e75dba6152"
+workflow_path = ".github/workflows/mpv.yml"
+workflow_ref = "refs/heads/main"
+builder_commit = "afac330aa7ef39b43defd36bf288e8d4b90873b4"
+
+# 构建脚本本体（不是可执行的上游安装脚本；只归档、只做静态核对）。
+[platforms.windows.build_record]
+repo = "zhongfly/mpv-winbuild"
+commit = "afac330aa7ef39b43defd36bf288e8d4b90873b4"
+url = "https://codeload.github.com/zhongfly/mpv-winbuild/tar.gz/afac330aa7ef39b43defd36bf288e8d4b90873b4"
+sha256 = "bae004446c9c19e52c9b0bd4019ad02338dd085ea1e3d23fecae5a6860ef862a"
+required_files = [".github/workflows/mpv.yml", "build.sh", "LICENSE"]
+
+# 只归档能证明对应关系的两个上游源。其余静态链接成分见 [[platforms.windows.gaps]]。
+[[platforms.windows.components]]
+name = "mpv"
+version = "0.42.0"
+commit = "6a981983120a7008d206bfd754837749ab8ea128"
+url = "https://github.com/mpv-player/mpv/archive/6a981983120a7008d206bfd754837749ab8ea128.tar.gz"
+sha256 = "2be7bdff35903dd20e050b4ece4a31eb301f746c543238ef8fb5219bd2d70142"
+content_sha256 = "2f351a95f01de5599a199f52d35c8c16d5e78b53311cf988db8a2dd75dc9385e"
+role = "distributed"
+license_required = true
+provenance = "ATTESTED_RELEASE_METADATA"
+note = "release body 给出完整 40 位提交；同一 run 的 attestation 绑定二进制"
+
+[[platforms.windows.components]]
+name = "ffmpeg"
+version = "git-f45a79f62"
+commit = "f45a79f62997ee2ee23611a121ec67325e8a7395"
+short_commit = "f45a79f62"
+url = "https://github.com/FFmpeg/FFmpeg/archive/f45a79f62997ee2ee23611a121ec67325e8a7395.tar.gz"
+sha256 = "92c1cb25a2b2aaa4539b021f97f35b0dae087f7487a6a60fa0872ac49c99b7dc"
+content_sha256 = "f06d5492195c82728be32b2046af6868c75bbcafda023fa05fdc01df79549605"
+role = "distributed-static"
+license_required = true
+provenance = "ATTESTED_RELEASE_METADATA"
+note = "同一 release 的 ffmpeg-*-git-f45a79f62.7z 资产名给出短提交；collect 会解析为完整 SHA 并核对"
+
+# 从锁定的源推导出「二进制里应出现的版本串」，再在真实 DLL 里核对。
+[[platforms.windows.derived]]
+id = "ffmpeg-libavformat-version"
+component = "ffmpeg"
+files = ["libavformat/version_major.h", "libavformat/version.h"]
+defines = ["LIBAVFORMAT_VERSION_MAJOR", "LIBAVFORMAT_VERSION_MINOR", "LIBAVFORMAT_VERSION_MICRO"]
+join = "."
+scan_asset = "mpv-dev-x86_64-20261201-git-6a98198312.7z"
+scan_member_suffix = "/libmpv-2.dll"
+regex = "libavformat (\\d+)\\.(\\d+)\\.(\\d+)"
+join_regex = "."
+note = "libavformat 63.21.100 ↔ FFmpeg f45a79f62 的 version.h"
+
+# 具体缺什么、为什么阻塞、可行的替代。不是法律结论，只是可核对的事实清单。
+[[platforms.windows.gaps]]
+id = "unpinned-mpv-winbuild-cmake"
+components = ["mpv-winbuild-cmake"]
+what_missing = "workflow 里 `actions/checkout` 拉 shinchiro/mpv-winbuild-cmake 的默认分支，没有 ref/pin；release 与 attestation 只记录 zhongfly/mpv-winbuild 的提交 afac330，不记录 cmake 仓库提交。"
+why_blocking = "没有这次构建实际使用的包定义/patch 集合，无法证明 DLL 里静态链接的库来自哪一份构建脚本。"
+alternatives = ["请上游把 mpv-winbuild-cmake 提交写进 release body 或 attestation（workflow summary 里已有，但 summary 不随 release 保存）", "我方 fork：把 mpv-winbuild-cmake 固定到 40 位提交，并把每个 package 的 git commit 固定后自建 libmpv，附 SBOM 与 build log", "改用能提供 SBOM/源码包与商业支持的 libmpv 供应商"]
+
+[[platforms.windows.gaps]]
+id = "unarchived-static-dependencies"
+components = ["dav1d", "libass", "libplacebo", "harfbuzz", "freetype", "fribidi", "libpng", "libxml2", "libcurl", "libarchive", "libbluray", "libdvdnav", "uchardet", "lcms2", "rubberband", "openal", "spirv-cross", "vulkan", "vapoursynth", "shaderc", "luajit", "mujs", "angle"]
+what_missing = "除 mpv 与 FFmpeg 外，其余静态链接进 libmpv-2.dll 的第三方库没有版本/SHA/源码 tarball、没有对应 patch 列表，也没有该次构建的 build log。"
+why_blocking = "GPL/LGPL 发布需要**所有**随二进制分发的成分的对应源码；只归档 mpv+FFmpeg 不构成完整对应源码。DLL 的 Configuration 串证明了这些 feature 确实被编进去（例如 -Duchardet=enabled、-Dlibarchive=enabled、-Dlibcurl=enabled、-Dvapoursynth=enabled）。"
+alternatives = ["向上游索取该 run 的 logs.7z / packages version 表与全部 package 提交，然后按本文件同样格式逐项补 pin", "改用 -lgpl 变体并核对 LGPL 允许的动态链接方式（仍需 libmpv 自身与允许的 LGPL 依赖源码）", "自建 Windows libmpv（固定工具链 + 全依赖 commit），发布时同时产出 SBOM 与 source bundle"]
+
+# ---------------------------------------------------------------------------
+# macOS universal：labyrinth-apps/libmpv-builds 的 video-default xcframeworks
+# ---------------------------------------------------------------------------
+[platforms.macos]
+label = "macOS universal libmpv (labyrinth-apps/libmpv-builds, LGPL-only video-default)"
+release_tag = "darwin-20261124-mpv0.42.0-ff9.1-g3fd3031"
+release_json_url = "https://api.github.com/repos/labyrinth-apps/libmpv-builds/releases/tags/darwin-20261124-mpv0.42.0-ff9.1-g3fd3031"
+tag_ref_url = "https://api.github.com/repos/labyrinth-apps/libmpv-builds/git/ref/tags/darwin-20261124-mpv0.42.0-ff9.1-g3fd3031"
+allow_incomplete_source = false
+
+[[platforms.macos.assets]]
+name = "libmpv-xcframeworks_darwin-20261124-mpv0.42.0-ff9.1-g3fd3031_macos-universal-video-default_Ass.zip"
+url = "https://github.com/labyrinth-apps/libmpv-builds/releases/download/darwin-20261124-mpv0.42.0-ff9.1-g3fd3031/libmpv-xcframeworks_darwin-20261124-mpv0.42.0-ff9.1-g3fd3031_macos-universal-video-default_Ass.zip"
+sha256 = "f307ffc62cbf412ff43a142846269486df68b9a8fce8337c94fb06efb2806bd2"
+size = 208332
+
+[[platforms.macos.assets]]
+name = "libmpv-xcframeworks_darwin-20261124-mpv0.42.0-ff9.1-g3fd3031_macos-universal-video-default_Avcodec.zip"
+url = "https://github.com/labyrinth-apps/libmpv-builds/releases/download/darwin-20261124-mpv0.42.0-ff9.1-g3fd3031/libmpv-xcframeworks_darwin-20261124-mpv0.42.0-ff9.1-g3fd3031_macos-universal-video-default_Avcodec.zip"
+sha256 = "f56cb3f3e36759b7583fc350674945f3d920e3052b264dbbf764d69b1ed883c1"
+size = 3796530
+
+[[platforms.macos.assets]]
+name = "libmpv-xcframeworks_darwin-20261124-mpv0.42.0-ff9.1-g3fd3031_macos-universal-video-default_Avfilter.zip"
+url = "https://github.com/labyrinth-apps/libmpv-builds/releases/download/darwin-20261124-mpv0.42.0-ff9.1-g3fd3031/libmpv-xcframeworks_darwin-20261124-mpv0.42.0-ff9.1-g3fd3031_macos-universal-video-default_Avfilter.zip"
+sha256 = "0f8cc18e8149fd5e95db25f770bf9f38d4fe4b3d12a8e081f0163692cc5b98cd"
+size = 199844
+
+[[platforms.macos.assets]]
+name = "libmpv-xcframeworks_darwin-20261124-mpv0.42.0-ff9.1-g3fd3031_macos-universal-video-default_Avformat.zip"
+url = "https://github.com/labyrinth-apps/libmpv-builds/releases/download/darwin-20261124-mpv0.42.0-ff9.1-g3fd3031/libmpv-xcframeworks_darwin-20261124-mpv0.42.0-ff9.1-g3fd3031_macos-universal-video-default_Avformat.zip"
+sha256 = "231681a5b484078f627f45abf7881c31b28f9c0487dc04ed9c43c60a82458f80"
+size = 1017418
+
+[[platforms.macos.assets]]
+name = "libmpv-xcframeworks_darwin-20261124-mpv0.42.0-ff9.1-g3fd3031_macos-universal-video-default_Avutil.zip"
+url = "https://github.com/labyrinth-apps/libmpv-builds/releases/download/darwin-20261124-mpv0.42.0-ff9.1-g3fd3031/libmpv-xcframeworks_darwin-20261124-mpv0.42.0-ff9.1-g3fd3031_macos-universal-video-default_Avutil.zip"
+sha256 = "f1d2de4b7f4fbd9d92d9b15015842b754456c7c42a02e6f12459c08fc17b7158"
+size = 460407
+
+[[platforms.macos.assets]]
+name = "libmpv-xcframeworks_darwin-20261124-mpv0.42.0-ff9.1-g3fd3031_macos-universal-video-default_Dav1d.zip"
+url = "https://github.com/labyrinth-apps/libmpv-builds/releases/download/darwin-20261124-mpv0.42.0-ff9.1-g3fd3031/libmpv-xcframeworks_darwin-20261124-mpv0.42.0-ff9.1-g3fd3031_macos-universal-video-default_Dav1d.zip"
+sha256 = "6f28bdedd31f09aa65a994501de20f96106bc36608484cf6779cec87dbc5cea6"
+size = 759262
+
+[[platforms.macos.assets]]
+name = "libmpv-xcframeworks_darwin-20261124-mpv0.42.0-ff9.1-g3fd3031_macos-universal-video-default_Freetype.zip"
+url = "https://github.com/labyrinth-apps/libmpv-builds/releases/download/darwin-20261124-mpv0.42.0-ff9.1-g3fd3031/libmpv-xcframeworks_darwin-20261124-mpv0.42.0-ff9.1-g3fd3031_macos-universal-video-default_Freetype.zip"
+sha256 = "a874cb159cb9be33bbe38c2dc6e77774f31667ce4eef4c9c8aca88e73d577c68"
+size = 820140
+
+[[platforms.macos.assets]]
+name = "libmpv-xcframeworks_darwin-20261124-mpv0.42.0-ff9.1-g3fd3031_macos-universal-video-default_Fribidi.zip"
+url = "https://github.com/labyrinth-apps/libmpv-builds/releases/download/darwin-20261124-mpv0.42.0-ff9.1-g3fd3031/libmpv-xcframeworks_darwin-20261124-mpv0.42.0-ff9.1-g3fd3031_macos-universal-video-default_Fribidi.zip"
+sha256 = "64a89f75d456b60f870a11561c9fc159af06e11ecb14e6013f29bb7a9c616bb7"
+size = 61451
+
+[[platforms.macos.assets]]
+name = "libmpv-xcframeworks_darwin-20261124-mpv0.42.0-ff9.1-g3fd3031_macos-universal-video-default_Harfbuzz.zip"
+url = "https://github.com/labyrinth-apps/libmpv-builds/releases/download/darwin-20261124-mpv0.42.0-ff9.1-g3fd3031/libmpv-xcframeworks_darwin-20261124-mpv0.42.0-ff9.1-g3fd3031_macos-universal-video-default_Harfbuzz.zip"
+sha256 = "6542bc67035306b4de7b81d60e15350ebaa668b50d5e5982a4e176e3b8159a3f"
+size = 1245082
+
+[[platforms.macos.assets]]
+name = "libmpv-xcframeworks_darwin-20261124-mpv0.42.0-ff9.1-g3fd3031_macos-universal-video-default_Mpv.zip"
+url = "https://github.com/labyrinth-apps/libmpv-builds/releases/download/darwin-20261124-mpv0.42.0-ff9.1-g3fd3031/libmpv-xcframeworks_darwin-20261124-mpv0.42.0-ff9.1-g3fd3031_macos-universal-video-default_Mpv.zip"
+sha256 = "028ddf21a47ef3fb7919fa8a87d50e8a38a3592c197d6d32974b55a0d3c054f9"
+size = 5289608
+
+[[platforms.macos.assets]]
+name = "libmpv-xcframeworks_darwin-20261124-mpv0.42.0-ff9.1-g3fd3031_macos-universal-video-default_Png16.zip"
+url = "https://github.com/labyrinth-apps/libmpv-builds/releases/download/darwin-20261124-mpv0.42.0-ff9.1-g3fd3031/libmpv-xcframeworks_darwin-20261124-mpv0.42.0-ff9.1-g3fd3031_macos-universal-video-default_Png16.zip"
+sha256 = "bc92b288685d22908073435041eb1bb306f268204a443c4dbd6a6c613133eacc"
+size = 227504
+
+[[platforms.macos.assets]]
+name = "libmpv-xcframeworks_darwin-20261124-mpv0.42.0-ff9.1-g3fd3031_macos-universal-video-default_Swresample.zip"
+url = "https://github.com/labyrinth-apps/libmpv-builds/releases/download/darwin-20261124-mpv0.42.0-ff9.1-g3fd3031/libmpv-xcframeworks_darwin-20261124-mpv0.42.0-ff9.1-g3fd3031_macos-universal-video-default_Swresample.zip"
+sha256 = "025eec5401ec27be3f23fe22b3d22197657914a6281bf6ee8fe4182c2734861c"
+size = 73298
+
+[[platforms.macos.assets]]
+name = "libmpv-xcframeworks_darwin-20261124-mpv0.42.0-ff9.1-g3fd3031_macos-universal-video-default_Swscale.zip"
+url = "https://github.com/labyrinth-apps/libmpv-builds/releases/download/darwin-20261124-mpv0.42.0-ff9.1-g3fd3031/libmpv-xcframeworks_darwin-20261124-mpv0.42.0-ff9.1-g3fd3031_macos-universal-video-default_Swscale.zip"
+sha256 = "117789e66c089ec67bfcd13d052bc0a0beebd7ef09aea991c533eb3dff1dc2ba"
+size = 530838
+
+[[platforms.macos.assets]]
+name = "libmpv-xcframeworks_darwin-20261124-mpv0.42.0-ff9.1-g3fd3031_macos-universal-video-default_Uchardet.zip"
+url = "https://github.com/labyrinth-apps/libmpv-builds/releases/download/darwin-20261124-mpv0.42.0-ff9.1-g3fd3031/libmpv-xcframeworks_darwin-20261124-mpv0.42.0-ff9.1-g3fd3031_macos-universal-video-default_Uchardet.zip"
+sha256 = "1edf37576767765d30a9818d880c1de60106cc8f58d0260ea080dc8d1505f5b6"
+size = 173320
+
+[[platforms.macos.assets]]
+name = "libmpv-xcframeworks_darwin-20261124-mpv0.42.0-ff9.1-g3fd3031_macos-universal-video-default_Xml2.zip"
+url = "https://github.com/labyrinth-apps/libmpv-builds/releases/download/darwin-20261124-mpv0.42.0-ff9.1-g3fd3031/libmpv-xcframeworks_darwin-20261124-mpv0.42.0-ff9.1-g3fd3031_macos-universal-video-default_Xml2.zip"
+sha256 = "437cc3896e2bef44a98c89f6db39cf14d5e0dc79ba764938ed0678932b927b80"
+size = 1037235
+
+[platforms.macos.published_checksums]
+name = "checksums.txt"
+url = "https://github.com/labyrinth-apps/libmpv-builds/releases/download/darwin-20261124-mpv0.42.0-ff9.1-g3fd3031/checksums.txt"
+size = 5024
+sha256 = "de7dd0203c3ab19d15cd16233150caa603fe5286c312200a6f532779b572838e"
+
+[platforms.macos.build_record]
+repo = "labyrinth-apps/libmpv-builds"
+commit = "3fd303172fd55a874232dd9bf4ff992f21afad51"
+url = "https://codeload.github.com/labyrinth-apps/libmpv-builds/tar.gz/3fd303172fd55a874232dd9bf4ff992f21afad51"
+sha256 = "7f1070507c95595b2d8023b6fbe50df8558c65311563a06c05c83b9dba3d6348"
+required_files = ["darwin/README.md", "darwin/packages.lock.nix", "darwin/scripts/licence_gate.sh"]
+record_lock_path = "darwin/packages.lock.nix"
+record_package_glob = "darwin/nix/packages/mk-pkg-*/default.nix"
+
+# 全部来自构建记录里的 darwin/packages.lock.nix（同名 attr、同 version/url/sha256）。
+# collect 会重新解析该文件并逐项对账；构建记录里没有被 macOS 构建引用的条目（mbedtls）
+# 不要求归档，但引用了而这里缺的会失败。
+[[platforms.macos.components]]
+name = "mpv"
+version = "0.42.0"
+nix_attr = "mpv"
+url = "https://github.com/mpv-player/mpv/archive/refs/tags/v0.42.0.tar.gz"
+sha256 = "bcfebbfa2b65a6d88dc97ea18117831072373e38b5785a2afb874ed4df5070dd"
+content_sha256 = "51379e907cc57530a3ea09a38123f45a27bdc858b1d4dc46be2726ae265756e5"
+role = "distributed"
+license_required = true
+provenance = "VERIFIED_BUILD_RECORD"
+
+[[platforms.macos.components]]
+name = "ffmpeg"
+version = "9.1"
+nix_attr = "ffmpeg"
+url = "https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz"
+sha256 = "1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433"
+role = "distributed-static"
+license_required = true
+provenance = "VERIFIED_BUILD_RECORD"
+
+[[platforms.macos.components]]
+name = "dav1d"
+version = "1.5.5"
+nix_attr = "dav1d"
+url = "https://code.videolan.org/videolan/dav1d/-/archive/1.5.5/dav1d-1.5.5.tar.bz2"
+sha256 = "afc5378daba30eafd11d7b4f0ec863270d7b175f38393a2e1e0ff76f3a45c8b9"
+content_sha256 = "0717f07662a03c06470aace862b5b33ea5392a32eeb987147af4892aacb7d972"
+role = "distributed"
+license_required = true
+provenance = "VERIFIED_BUILD_RECORD"
+
+[[platforms.macos.components]]
+name = "freetype"
+version = "2.14.3"
+nix_attr = "freetype"
+url = "https://downloads.sourceforge.net/project/freetype/freetype2/2.14.3/freetype-2.14.3.tar.xz"
+sha256 = "36bc4f1cc413335368ee656c42afca65c5a3987e8768cc28cf11ba775e785a5f"
+role = "distributed"
+license_required = true
+provenance = "VERIFIED_BUILD_RECORD"
+
+[[platforms.macos.components]]
+name = "fribidi"
+version = "1.0.18"
+nix_attr = "fribidi"
+url = "https://github.com/fribidi/fribidi/releases/download/v1.0.18/fribidi-1.0.18.tar.xz"
+sha256 = "1de5e8073d035388b71d0b2d452b1da1f8caeea8a7702997b401fe1b6250727f"
+role = "distributed"
+license_required = true
+provenance = "VERIFIED_BUILD_RECORD"
+
+[[platforms.macos.components]]
+name = "harfbuzz"
+version = "14.6.0"
+nix_attr = "harfbuzz"
+url = "https://github.com/harfbuzz/harfbuzz/releases/download/14.6.0/harfbuzz-14.6.0.tar.xz"
+sha256 = "d07a007327277708a2a73ae437887cdbaf282937f6d03ca5467723e9099af586"
+role = "distributed"
+license_required = true
+provenance = "VERIFIED_BUILD_RECORD"
+
+[[platforms.macos.components]]
+name = "libass"
+version = "0.17.5"
+nix_attr = "libass"
+url = "https://github.com/libass/libass/releases/download/0.17.5/libass-0.17.5.tar.xz"
+sha256 = "2dca25c0e0c837ddf00b52011b3f82cac1e4ddd3ad018227806b0c2288864acc"
+role = "distributed"
+license_required = true
+provenance = "VERIFIED_BUILD_RECORD"
+
+[[platforms.macos.components]]
+name = "libplacebo"
+version = "7.387.0"
+nix_attr = "libplacebo"
+url = "https://github.com/haasn/libplacebo/archive/refs/tags/v7.387.0.tar.gz"
+sha256 = "f9e62d3774a9c4cfd198ec3abaa88294aaade2e31c04d5ab02bcf4abc98b1df5"
+content_sha256 = "3dc602ff1957ad933d5a60c12ad25f3773d4b73d2f72afdcf94cfaa804deed93"
+role = "distributed-static"
+license_required = true
+provenance = "VERIFIED_BUILD_RECORD"
+
+[[platforms.macos.components]]
+name = "libpng"
+version = "1.6.59"
+nix_attr = "libpng"
+url = "https://github.com/pnggroup/libpng/archive/v1.6.59.tar.gz"
+sha256 = "2540302a1844ad2b2b501977abecfa850f265f97b78f065a712ab4074a89f5b5"
+content_sha256 = "9d0a6e82c29467d63a1ba8311efd18f1871877a6672d2f905f5bc253c4a2666e"
+role = "distributed"
+license_required = true
+provenance = "VERIFIED_BUILD_RECORD"
+
+[[platforms.macos.components]]
+name = "libpng-patch"
+version = "1.6.59-1"
+nix_attr = "libpngPatch"
+url = "https://wrapdb.mesonbuild.com/v2/libpng_1.6.59-1/get_patch"
+sha256 = "d20d5e20516a550817026b0074c4051ff4342da43f0600827316ea85f89d1d38"
+content_sha256 = "63400cc5be033f40f0a66e151fb5151584f6f0d0652da6d91b90a18d981a055c"
+role = "patch"
+license_required = false
+provenance = "VERIFIED_BUILD_RECORD"
+
+[[platforms.macos.components]]
+name = "libxml2"
+version = "2.15.4"
+nix_attr = "libxml2"
+url = "https://download.gnome.org/sources/libxml2/2.15/libxml2-2.15.4.tar.xz"
+sha256 = "98087fd181d9070724f3fbc65c7377db03038eb92bd882374daff44940138821"
+role = "distributed"
+license_required = true
+provenance = "VERIFIED_BUILD_RECORD"
+
+[[platforms.macos.components]]
+name = "uchardet"
+version = "0.0.8"
+nix_attr = "uchardet"
+url = "https://www.freedesktop.org/software/uchardet/releases/uchardet-0.0.8.tar.xz"
+sha256 = "e97a60cfc00a1c147a674b097bb1422abd9fa78a2d9ce3f3fdcc2e78a34ac5f0"
+role = "distributed"
+license_required = true
+provenance = "VERIFIED_BUILD_RECORD"
+
+[[platforms.macos.components]]
+name = "glad"
+version = "73db193f"
+nix_attr = "glad"
+url = "https://github.com/Dav1dde/glad/archive/73db193f853e2ee079bf3ca8a64aa2eaf6459043.tar.gz"
+sha256 = "33dbeae44d8315ece57e14eba4b1b4a02ac5406d1c4f49cd20048c91522a6b9a"
+content_sha256 = "e745a36825199b4bb0c105b11a12e55e4126c2485d7188589182e6cfbcb0d989"
+role = "build-input"
+license_required = true
+provenance = "VERIFIED_BUILD_RECORD"
+
+[[platforms.macos.components]]
+name = "fast_float"
+version = "97b54ca9"
+nix_attr = "fast_float"
+url = "https://github.com/fastfloat/fast_float/archive/97b54ca9e75f5303507699d27c6b4f4efe4641a1.tar.gz"
+sha256 = "2b132274539286e41f37857cac22aa8441d21bd86d55de825a3342b149f66801"
+content_sha256 = "18110ec51a1a816907fbd1d923062b336172a37421cc0f7d118f216a33b69be4"
+role = "build-input"
+license_required = true
+provenance = "VERIFIED_BUILD_RECORD"
+
+[[platforms.macos.components]]
+name = "vulkan-headers"
+version = "74d8a6cb"
+nix_attr = "vulkan-headers"
+url = "https://github.com/KhronosGroup/Vulkan-Headers/archive/74d8a6cb930c68ef617b202c3ff3c59d919e086b.tar.gz"
+sha256 = "75967a8288ff16044a86d1af462b96d2e75c435937efb75f2bb4102ab0382f29"
+content_sha256 = "a4787785968fbbdd3cfae8b3219316916bd9041f21ad36e6d4e1927f26bd7a66"
+role = "build-input"
+license_required = true
+provenance = "VERIFIED_BUILD_RECORD"
+
+# 补丁原文：路径与 hash 都要和构建记录里的 darwin/patches/ 一致。
+[[platforms.macos.patches]]
+name = "ffmpeg-fix-ios-hdr-texture.patch"
+url = "https://raw.githubusercontent.com/labyrinth-apps/libmpv-builds/3fd303172fd55a874232dd9bf4ff992f21afad51/darwin/patches/ffmpeg-fix-ios-hdr-texture.patch"
+sha256 = "6808dfd1d893e77a182c40981f0772d0749c81b7312b7f471b23e6847d1a19b2"
+
+[[platforms.macos.patches]]
+name = "ffmpeg-hls-support-segments-pretend-to-be-gif-png.patch"
+url = "https://raw.githubusercontent.com/labyrinth-apps/libmpv-builds/3fd303172fd55a874232dd9bf4ff992f21afad51/darwin/patches/ffmpeg-hls-support-segments-pretend-to-be-gif-png.patch"
+sha256 = "f901c8a1cf172d366986ddd40d6e995fff58e14cabd4f0a123b78a5c4ca0dada"
+
+[[platforms.macos.patches]]
+name = "ltmain-target-passthrough.patch"
+url = "https://raw.githubusercontent.com/labyrinth-apps/libmpv-builds/3fd303172fd55a874232dd9bf4ff992f21afad51/darwin/patches/ltmain-target-passthrough.patch"
+sha256 = "7d797ab4f80111833d9b1631e7ce2c1422646ecda895bd96e9f7930d261f79b0"
+
+[[platforms.macos.patches]]
+name = "mpv-audiounit-shared-session.patch"
+url = "https://raw.githubusercontent.com/labyrinth-apps/libmpv-builds/3fd303172fd55a874232dd9bf4ff992f21afad51/darwin/patches/mpv-audiounit-shared-session.patch"
+sha256 = "b22d5fdf2c1322e2f789a54292f01cc78aae478c71a4e9aa2bd80909be27f626"
+
+[[platforms.macos.patches]]
+name = "mpv-fix-apple-framework-links.patch"
+url = "https://raw.githubusercontent.com/labyrinth-apps/libmpv-builds/3fd303172fd55a874232dd9bf4ff992f21afad51/darwin/patches/mpv-fix-apple-framework-links.patch"
+sha256 = "350befe3c399c8a29c74f3e519f3a25111d3707e16af3488afb1613b341f8d85"
+
+[[platforms.macos.patches]]
+name = "mpv-fix-cocoa-without-swift.patch"
+url = "https://raw.githubusercontent.com/labyrinth-apps/libmpv-builds/3fd303172fd55a874232dd9bf4ff992f21afad51/darwin/patches/mpv-fix-cocoa-without-swift.patch"
+sha256 = "0c85873166cac7b8012d229daae5401c2949a36ad6fe54318d8f715036cb0d7f"
+
+[[platforms.macos.patches]]
+name = "mpv-fix-mac-client-without-swift.patch"
+url = "https://raw.githubusercontent.com/labyrinth-apps/libmpv-builds/3fd303172fd55a874232dd9bf4ff992f21afad51/darwin/patches/mpv-fix-mac-client-without-swift.patch"
+sha256 = "330a8e77877b90a9698265cd334ac0c54cfe0b5d96e10e8b889c3c86c2b2eb65"
+
+[[platforms.macos.patches]]
+name = "mpv-fix-missing-objc.patch"
+url = "https://raw.githubusercontent.com/labyrinth-apps/libmpv-builds/3fd303172fd55a874232dd9bf4ff992f21afad51/darwin/patches/mpv-fix-missing-objc.patch"
+sha256 = "d4dceeaae441c4e18d98e836fbee0b9d2c45192ae1da1717e8cd42041d68f49b"
+
+# 从源码推导期望值，到真实框架二进制里核对。
+[[platforms.macos.derived]]
+id = "mpv-version"
+component = "mpv"
+files = ["MPV_VERSION"]
+scan_asset = "libmpv-xcframeworks_darwin-20261124-mpv0.42.0-ff9.1-g3fd3031_macos-universal-video-default_Mpv.zip"
+scan_member_suffix = "/Mpv.framework/Versions/A/Mpv"
+regex = "(0\\.42\\.0)"
+note = "MPV_VERSION ↔ Mpv.framework 二进制内嵌版本/调试路径"
+
+[[platforms.macos.derived]]
+id = "ffmpeg-release"
+component = "ffmpeg"
+files = ["RELEASE"]
+scan_asset = "libmpv-xcframeworks_darwin-20261124-mpv0.42.0-ff9.1-g3fd3031_macos-universal-video-default_Avcodec.zip"
+scan_member_suffix = "/Avcodec.framework/Versions/A/Avcodec"
+regex = "video-default-(9\\.1)"
+note = "RELEASE ↔ FFmpeg 二进制里 Nix 构建前缀 mk-pkg-ffmpeg-...-video-default-9.1"
+
+# LGPL-only 是上游自述；这里独立核对二进制里的 configure 串（不是法律结论）。
+[[platforms.macos.binary_checks]]
+asset = "libmpv-xcframeworks_darwin-20261124-mpv0.42.0-ff9.1-g3fd3031_macos-universal-video-default_Mpv.zip"
+member_suffix = "/Mpv.framework/Versions/A/Mpv"
+needles = ["-Dgpl=false"]
+note = "mpv 编译时关闭 GPL"
+
+[[platforms.macos.binary_checks]]
+asset = "libmpv-xcframeworks_darwin-20261124-mpv0.42.0-ff9.1-g3fd3031_macos-universal-video-default_Avcodec.zip"
+member_suffix = "/Avcodec.framework/Versions/A/Avcodec"
+needles = ["--disable-gpl", "--disable-nonfree", "--enable-version3"]
+note = "FFmpeg configure 关闭 GPL/nonfree、启用 LGPLv3"
