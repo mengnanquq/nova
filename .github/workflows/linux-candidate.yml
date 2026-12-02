@@ -1,0 +1,230 @@
+name: linux-candidate
+
+# 作用：在 release/integration 的 push（以及手动 dispatch）上，从源码产出**完整候选
+# AppImage**，解包后在 Weston headless 下用 **Nova 自己的窗口回读**做播放验收。
+#
+# 口径（2026-12-03）：
+#  1. 无密钥、不挂 environment。build.sh 要求非空 NOVA_TMDB_KEY，这里用
+#     **公开测试占位符**（32 位小写十六进制；crates/nova-app/build.rs 的形状要求是
+#     “32 个 ASCII hexdigit，或 eyJ 开头的 v4 令牌”）。它不是 TMDB 凭据，也不从
+#     secret / environment 读取；只让 build.sh 的本地非空检查与 build.rs 的形状校验
+#     通过。包里内置的就是这串公开值，产物不上传、不发布。
+#  2. 无缓存：不用 actions/cache / rust-cache；每次都在干净 runner 上
+#     `cargo build --release --locked`（target/ 与 .dev/cache 不跨运行复用），
+#     不使用 NOVA_SKIP_BUILD（accept-appimage.sh 会拒绝复用旧产物）。
+#  3. 测的是**最终 AppImage**：构建后用 packaging/linux-candidate/accept-appimage.sh
+#     appimage 解包最终产物 → 按 packaging/source/tools.lock 核对 type2-runtime 前缀
+#     → 逐 ELF ABI 门禁 + 逐库许可 → 用 LD_DEBUG 证明 AppRun 解析到**包内**
+#     usr/lib/libmpv.so.2 → 在解包树的 AppRun 上跑 packaging/native-smoke/。
+#  4. 只上传脱敏报告/哈希：不传包、不传日志、不发 release。
+#  5. blocked 不算绿：native-smoke 退出码 2 会让验收步骤失败；llvmpipe / 上屏无法
+#     确认时报告只写真实范围（见 packaging/linux-candidate/README.md）。
+#
+# Wayland / Slint：Slint 1.19 的 winit 0.30 后端在设置了 WAYLAND_DISPLAY 时走
+# Wayland（验收脚本还会清掉 DISPLAY，避免歧义）。合成器用 Ubuntu 24.04 noble 自带的
+# weston 13.x（headless 后端），Mesa 软渲染；版本不是 13.x 时验收直接失败，不悄悄
+# 换到未验证的组合。
+on:
+  push:
+    branches:
+      - release/integration
+    paths:
+      - "packaging/linux-candidate/**"
+      - "packaging/appimage/**"
+      - "packaging/native-smoke/**"
+      - "packaging/source/tools.lock"
+      - ".github/workflows/linux-candidate.yml"
+      - "crates/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: linux-candidate-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_BUILD_JOBS: "4"
+  CARGO_INCREMENTAL: "0"
+  # 公开测试占位符（不是凭据）：32 位小写十六进制，满足 build.rs 的 v3 形状。
+  NOVA_TMDB_KEY: "0123456789abcdef0123456789abcdef"
+
+jobs:
+  # ---------------------------------------------------------------- 快速红灯
+  lint:
+    name: 口径 / 红绿测试
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      # accept_red_green.sh 用**真 libmpv** 造夹具（不编译 Nova）；binutils 给 ABI 门禁。
+      - name: 安装夹具依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config libmpv-dev binutils
+
+      - name: bash 语法检查（bash -n）
+        run: |
+          for f in packaging/linux-candidate/accept-appimage.sh \
+                   packaging/linux-candidate/tests/*.sh; do
+            bash -n "$f" || { echo "::error::bash -n 没过：$f"; exit 1; }
+          done
+
+      - name: 口径 + 红绿测试
+        run: packaging/linux-candidate/tests/run.sh
+
+      - name: workflow YAML 可解析
+        run: |
+          if python3 -c 'import yaml' 2>/dev/null; then
+            python3 -c 'import yaml,sys; yaml.safe_load(open(sys.argv[1],encoding="utf-8")); print("yaml ok")' \
+              .github/workflows/linux-candidate.yml
+          elif command -v ruby >/dev/null 2>&1; then
+            ruby -ryaml -e 'YAML.load_file(ARGV[0]); puts "yaml ok"' \
+              .github/workflows/linux-candidate.yml
+          else
+            echo "::error::本机既没有 PyYAML 也没有 ruby，无法解析 workflow"
+            exit 1
+          fi
+
+  # ------------------------------------------------------- 构建 + 最终产物验收
+  candidate:
+    name: AppImage 候选构建 + 验收
+    needs: lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      # AppImage 全量编译 + 打包对根盘要求不低；先 fail fast，避免 ENOSPC 出现在
+      # 构建中途（数字写进日志）。
+      - name: 磁盘空间检查
+        run: |
+          avail_kb="$(df -Pk . | awk 'NR==2 {print $4}')"
+          need_kb=$((10 * 1024 * 1024))
+          df -h .
+          if [ "$avail_kb" -lt "$need_kb" ]; then
+            echo "::error::候选 AppImage 构建至少需要 10 GiB 空闲磁盘，当前 ${avail_kb} KiB"
+            exit 1
+          fi
+
+      # 构建依赖与 release.yml 同一份；另加验收需要的：
+      #   - weston：headless Wayland（noble 自带 13.x，与 docs/testing/noble-baseline-acceptance.md 一致）；
+      #   - Mesa 软渲染栈（libgl1-mesa-dri 提供 llvmpipe；没有 /dev/dri 时是唯一 GL 路径）；
+      #   - binutils：ABI 门禁逐 ELF 解析 readelf/nm；
+      #   - file / ocl-icd-libopencl1：appimagetool 自检与 libOpenCL 宿主依赖；
+      #   - fonts-noto-cjk：界面文本不缺字（不影响判定）。
+      # 不装 squashfs-tools：appimagetool 自带静态 mksquashfs。
+      - name: 安装系统包
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config libmpv-dev libclang-dev libdbus-1-dev \
+            libfontconfig1-dev libxkbcommon-dev libwayland-dev \
+            file ocl-icd-libopencl1 binutils fonts-noto-cjk \
+            weston libegl1 libegl-mesa0 libgl1-mesa-dri libgles2 libgl1 libglx0 \
+            libopengl0 libwayland-egl1 libdrm2 libgbm1 libvulkan1 \
+            libasound2t64 libpulse0
+
+      # build.rs 的契约就在这里显式核对一次：占位符形状不对时在编译前给出清楚的红，
+      # 而不是等 cargo build 报一条形状错误。**不打印值**。
+      - name: 核对公开测试占位符形状
+        run: |
+          key="${NOVA_TMDB_KEY:-}"
+          if [[ ! "$key" =~ ^[0-9a-f]{32}$ ]]; then
+            echo "::error::NOVA_TMDB_KEY 占位符不是 32 位小写十六进制（build.rs 形状要求）"
+            exit 1
+          fi
+          echo "占位符形状合法（32 位十六进制；公开测试值，不是 TMDB 凭据）"
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      # 无缓存、无 secret：key 来自上面的公开占位符；发布口径要求逐库许可随包
+      # （缺任何一个第三方库的版权/许可文本就直接失败）。
+      - name: 构建候选 AppImage
+        env:
+          NOVA_REQUIRE_LICENSE_FILES: "1"
+        run: packaging/appimage/build.sh
+
+      # 验收对象是**最终 AppImage**：解包、runtime 前缀、ABI、逐库许可，然后在
+      # Weston headless 下用解包树的 AppRun 跑 native-smoke（Nova 自己的窗口回读）。
+      # blocked(2) / 证据不通过(1) 都会让这一步失败。
+      - name: 验收最终 AppImage
+        run: |
+          set -o pipefail
+          version="$(awk -F'"' '/^\[workspace\.package\]$/{f=1} f && /^version = /{print $2; exit}' Cargo.toml)"
+          if [ -z "$version" ]; then
+            echo "::error::读不到 Cargo.toml 的 workspace.package.version"
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/linux-candidate-accept"
+          packaging/linux-candidate/accept-appimage.sh appimage \
+            --appimage dist/Nova-x86_64.AppImage \
+            --runtime .dev/cache/type2-runtime-x86_64 \
+            --expected-version "$version" \
+            --report-dir "$RUNNER_TEMP/linux-candidate-accept" \
+            --key-kind public-placeholder \
+            --require-key \
+            --git-sha "$GITHUB_SHA" \
+            2>&1 | tee "$RUNNER_TEMP/linux-candidate-accept/accept-console.txt"
+
+      # 环境读数（只有包版本，不含路径/凭据）：weston 版本与 Mesa/libmpv 来源。
+      - name: 记录 runner 包版本（脱敏）
+        if: always()
+        run: |
+          out="$RUNNER_TEMP/linux-candidate-accept"
+          mkdir -p "$out"
+          {
+            echo "# linux-candidate 环境（不含路径 / 凭据）"
+            echo "distro: $(. /etc/os-release; printf '%s' "${PRETTY_NAME:-unknown}")"
+            echo "kernel: $(uname -r)"
+            for p in weston libmpv2 libegl1 libegl-mesa0 libgl1-mesa-dri \
+                     libwayland-client0 libxkbcommon0 libfontconfig1 libdbus-1-3; do
+              printf '%s: %s\n' "$p" \
+                "$(dpkg-query -W -f='${Version}' "$p" 2>/dev/null || echo 未安装)"
+            done
+            echo "rustc: $(rustc -vV | awk '/^release:|^commit-hash:/{print}')"
+          } >"$out/environment.txt"
+          cat "$out/environment.txt"
+
+      - name: 写入 job summary（只放脱敏报告）
+        if: always()
+        run: |
+          f="$RUNNER_TEMP/linux-candidate-accept/accept-report.txt"
+          if [ -f "$f" ]; then
+            {
+              echo "## linux-candidate：最终 AppImage 验收"
+              echo '```'
+              cat "$f"
+              echo '```'
+            } >>"$GITHUB_STEP_SUMMARY"
+          else
+            echo "## linux-candidate：没有生成验收报告（构建或验收在写报告前失败）" \
+              >>"$GITHUB_STEP_SUMMARY"
+          fi
+
+      # 白名单：只有脱敏报告与哈希。不打包 AppImage、不传 dist/、不传 target/、
+      # 不传日志，也不创建 release。
+      - name: 上传脱敏报告 / 哈希
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-candidate-reports
+          path: |
+            ${{ runner.temp }}/linux-candidate-accept/accept-report.txt
+            ${{ runner.temp }}/linux-candidate-accept/hashes.json
+            ${{ runner.temp }}/linux-candidate-accept/appimage-abi.tsv
+            ${{ runner.temp }}/linux-candidate-accept/native-smoke.json
+            ${{ runner.temp }}/linux-candidate-accept/runtime-prefix.json
+            ${{ runner.temp }}/linux-candidate-accept/accept-console.txt
+            ${{ runner.temp }}/linux-candidate-accept/environment.txt
+          if-no-files-found: warn
