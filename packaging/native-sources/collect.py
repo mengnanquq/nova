@@ -209,12 +209,19 @@ def all_binaries(p: dict) -> list[dict]:
 # ---------------------------------------------------------------------------
 
 
+# Nix fetchurl 的内容寻址镜像：按 sha256 取同一份字节（hashed mirror）。只当上游失败后的
+# 回退，且只用于构建记录里本来就由 Nix fetchurl 按同一 sha256 取的源码组件。
+NIX_TARBALLS_MIRROR = "https://tarballs.nixos.org/sha256"
+
+
 class Fetcher:
     def __init__(self, offline: bool, jobs: int):
         self.offline = offline
         self.jobs = max(1, jobs)
         # dest -> 本次实际下载的字节 sha256（可能与锁文件不同，见 content_sha256）
         self.observed: dict[Path, str] = {}
+        # dest -> 实际取用的内容寻址镜像 URL（只在上游失败时出现；写进 PROVENANCE）
+        self.fallback_used: dict[Path, str] = {}
 
     def _one(self, job: dict) -> None:
         dest: Path = job["dest"]
@@ -257,8 +264,16 @@ class Fetcher:
 
         # 网络短读/偶发 5xx 允许重试；file:// 与校验失败不掩盖原因。
         attempts = 1 if url.startswith("file://") else 3
+        # 内容寻址回退（job["fallback_urls"]）：上游重试用尽后再试，字节核对完全相同。
+        # 只给锁了 sha256 的源码组件配（Nix fetchurl 的 tarballs.nixos.org/sha256/<hash>
+        # 就是同一份字节）；run 47152088305 里 freedesktop.org 证书过期 + 503 就是这种情况。
+        fallbacks = list(job.get("fallback_urls") or []) if expected else []
         last = None
-        for attempt in range(attempts):
+        for attempt in range(attempts + len(fallbacks)):
+            if attempt >= attempts:
+                url = fallbacks[attempt - attempts]
+                log(f"{job['label']}: 上游不可用，改用内容寻址镜像 {url}（sha256 核对不变）")
+                self.fallback_used[dest] = url
             part.unlink(missing_ok=True)
             try:
                 download()
@@ -288,9 +303,9 @@ class Fetcher:
             except (urllib.error.URLError, OSError, RuntimeError) as exc:
                 last = exc
                 part.unlink(missing_ok=True)
-                if attempt + 1 < attempts:
+                if attempt + 1 < attempts + len(fallbacks):
                     log(f"{job['label']} 第 {attempt + 1} 次失败，重试：{exc}")
-                    time.sleep(1 + attempt)
+                    time.sleep(1 + min(attempt, 2))
         die(f"{job['label']}: 下载/校验失败 {url}\n  {last}")
 
     def run(self, jobs: list[dict]) -> None:
@@ -1101,6 +1116,11 @@ def collect_platform(
                 "dest": plat / "sources" / comp["name"] / fname,
                 "sha256": comp.get("sha256"),
                 "content_sha256": comp.get("content_sha256"),
+                "fallback_urls": (
+                    [f"{NIX_TARBALLS_MIRROR}/{comp['sha256']}"]
+                    if comp.get("nix_attr") and comp.get("sha256") and not comp.get("content_sha256")
+                    else []
+                ),
                 "label": f"{name}/{comp['name']}",
             }
         )
@@ -1217,6 +1237,18 @@ def collect_platform(
                 row.update({"platform": name, "component": comp["name"]})
                 license_rows.append(row)
         bytes_sha = fetcher.observed.get(archive) or sha256_file(archive)
+        mirror = fetcher.fallback_used.get(archive)
+        if mirror:
+            evidence.append(
+                {
+                    "level": "VERIFIED_HASH",
+                    "claim": (
+                        f"{comp['name']} {comp['version']}：上游 {comp['url']} 不可用，"
+                        "取自内容寻址镜像，字节 sha256 与锁文件一致"
+                    ),
+                    "detail": {"mirror": mirror, "sha256": bytes_sha},
+                }
+            )
         source_rows.append(
             {
                 "platform": name,
