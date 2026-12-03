@@ -2,14 +2,16 @@
 排顺序。
 
 这些用例不建窗口：`win32.py` 里「怎么排消息」是纯函数（`build_key_press_sequence`
-/ `build_text_key_sequence` / `build_click_sequence` / `character_key` /
-`dialog_address_point`），Linux 上直接单测；只有真正调 `PostMessageW` 的发送
-方法需要 Windows，那部分靠 `test_delivery_contract.py` 的静态契约兜住。
+/ `build_text_messages` / `build_click_sequence` / `character_lparam` /
+`dialog_address_point`），Linux 上直接单测；只有真正调 `PostMessageW` /
+`SendMessageTimeoutW` 的发送方法需要 Windows，那部分靠
+`test_delivery_contract.py` 的静态契约兜住。
 """
 
 from __future__ import annotations
 
 import ctypes
+import pathlib
 import unittest
 import unittest.mock
 
@@ -57,38 +59,112 @@ class KeySequenceTests(unittest.TestCase):
         self.assertTrue(bits(sequence[0][2])["extended"])
         self.assertTrue(bits(sequence[1][2])["extended"])
 
-    def test_text_sequence_is_down_char_up(self) -> None:
-        sequence = win32.build_text_key_sequence(0x41, 0x1E, False, "a")
-        self.assertEqual([message for message, _, _ in sequence],
-                         [win32.WM_KEYDOWN, win32.WM_CHAR, win32.WM_KEYUP])
-        self.assertEqual(sequence[0][1], 0x41)      # wParam = VK
-        self.assertEqual(sequence[1][1], ord("a"))  # wParam = UTF-16 码元
-        self.assertEqual(bits(sequence[0][2])["scancode"], 0x1E)
+    def test_text_message_is_a_single_vk_packet_keydown(self) -> None:
+        # 一个字符 = 一条消息。多一条 WM_CHAR 就够让 winit 的配对出现竞态，
+        # 多一条 WM_KEYUP 就会把字符挤掉（run 47043357661 的根因）。
+        sequence = win32.build_text_messages("a")
+        self.assertEqual(len(sequence), 1)
+        message, wparam, lparam = sequence[0]
+        self.assertEqual(message, win32.WM_KEYDOWN)
+        self.assertEqual(wparam, win32.VK_PACKET)
+        # bit0-15 重复次数=1，bit16-31 是 UTF-16 码元。
+        self.assertEqual(bits(lparam)["repeat"], 1)
+        self.assertEqual((int(lparam) & 0xFFFFFFFF) >> 16, ord("a"))
+        self.assertEqual(bits(lparam)["scancode"], ord("a") & 0xFF)
 
-    def test_text_sequence_keydown_carries_no_vk_packet(self) -> None:
-        sequence = win32.build_text_key_sequence(0x41, 0x1E, False, "a")
-        self.assertNotEqual(sequence[0][1], win32.VK_PACKET)
+    def test_text_message_carries_shifted_characters_verbatim(self) -> None:
+        # `_` / `:` / 大写都要原样带过去：它们不再依赖 VkKeyScanW 的 Shift 状态，
+        # 也不再依赖宿主真实键盘是否按住 Shift。
+        for character in ("_", ":", "/", "-", "A", "Z", "0", "色"):
+            with self.subTest(character=character):
+                _message, wparam, lparam = win32.build_text_messages(character)[0]
+                self.assertEqual(wparam, win32.VK_PACKET)
+                self.assertEqual((int(lparam) & 0xFFFFFFFF) >> 16,
+                                 ord(character))
+                self.assertEqual(int(lparam) & 0xFFFF, 1)
 
-    def test_character_key_uses_layout_then_falls_back(self) -> None:
-        # VkKeyScanW 返回低字节虚拟键码 + 高字节 shift 状态。
-        vk, scancode, extended = win32.character_key(
-            "a", key_scan=lambda code: 0x0041,
-            to_scancode=lambda vk: 0x001E)
-        self.assertEqual((vk, scancode, extended), (0x41, 0x1E, False))
-        # 扩展键：MAPVK_VK_TO_VSC_EX 把 E0 标在高位。
-        vk, scancode, extended = win32.character_key(
-            "/", key_scan=lambda code: 0x006F,
-            to_scancode=lambda vk: 0xE035)
-        self.assertEqual((vk, scancode, extended), (0x6F, 0x35, True))
-        # 当前布局没有这个字符（VkKeyScanW == -1）=> VK_PACKET + 扫描码 0。
-        vk, scancode, extended = win32.character_key(
-            "。", key_scan=lambda code: -1,
-            to_scancode=lambda vk: 0x0000)
-        self.assertEqual((vk, scancode, extended), (win32.VK_PACKET, 0, False))
+    def test_text_message_keeps_surrogate_range_code_units(self) -> None:
+        # CJK 的码元高位会落到 bit24 以上：那是码元本身，不能当扩展位 / 重复位。
+        for character in ("色", "\u4e2d", "\u8272"):
+            with self.subTest(character=character):
+                lparam = win32.character_lparam(character)
+                self.assertEqual((lparam & 0xFFFFFFFF) >> 16, ord(character))
+                self.assertGreaterEqual(lparam & 0x80000000, 0)
 
-    def test_character_key_rejects_non_bmp(self) -> None:
+    def test_text_message_rejects_non_bmp(self) -> None:
         with self.assertRaises(win32.Win32Error):
-            win32.character_key("\U0001F600")
+            win32.build_text_messages("\U0001F600")
+
+    def test_no_layout_lookup_is_left_in_the_shipped_code_path(self) -> None:
+        # 文字走 VK_PACKET：`post_text` 不再问 `VkKeyScanW` 布局 / Shift 状态。
+        source = (pathlib.Path(win32.__file__).read_text(encoding="utf-8"))
+        self.assertNotIn("VkKeyScanW(", source)
+        self.assertEqual(win32.build_text_messages(":")[0][1], win32.VK_PACKET)
+
+
+class FlushBarrierTests(unittest.TestCase):
+    """`_flush`：只向目标 HWND 发一条 `WM_NULL`，超时按 blocked 处理。"""
+
+    class _Backend(win32.Win32):
+        def __init__(self, results: list[bool]) -> None:
+            self._sleep = lambda _seconds: None
+            self.desktop_hwnds = (0, 0)
+            self.results = list(results)
+            self.calls: list[tuple] = []
+
+        def _target_pid(self, hwnd: int) -> int:
+            return 42
+
+        def is_desktop(self, hwnd: int) -> bool:
+            return False
+
+        def is_window(self, hwnd: int) -> bool:
+            return True
+
+    def _run(self, results: list[bool]) -> "FlushBarrierTests._Backend":
+        backend = self._Backend(results)
+
+        def fake_send(hwnd, message, wparam, lparam, flags, timeout, result):
+            backend.calls.append((int(hwnd), int(message), int(wparam),
+                                  int(lparam), int(flags), int(timeout)))
+            return 1 if backend.results.pop(0) else 0
+
+        with unittest.mock.patch.object(win32, "user32") as user32_stub, \
+                unittest.mock.patch.object(win32, "wintypes") as wintypes_stub:
+            wintypes_stub.HWND.side_effect = lambda value: value
+            user32_stub.SendMessageTimeoutW.side_effect = fake_send
+            backend._flush(100, 42)
+        return backend
+
+    def test_barrier_is_a_wm_null_to_the_target_hwnd(self) -> None:
+        backend = self._run([True])
+        self.assertEqual(len(backend.calls), 1)
+        hwnd, message, wparam, lparam, flags, timeout = backend.calls[0]
+        self.assertEqual(hwnd, 100)
+        self.assertEqual(message, win32.WM_NULL)
+        self.assertEqual((wparam, lparam), (0, 0))
+        # 阻塞式（SMTO_BLOCK）+ 目标挂起就放弃，且有明确超时。
+        self.assertTrue(flags & win32.SMTO_BLOCK)
+        self.assertTrue(flags & win32.SMTO_ABORTIFHUNG)
+        self.assertEqual(timeout, win32.FLUSH_TIMEOUT_MS)
+
+    def test_barrier_refuses_foreign_or_desktop_windows(self) -> None:
+        backend = self._Backend([True])
+        backend._target_pid = lambda hwnd: 7  # type: ignore[method-assign]
+        with unittest.mock.patch.object(win32, "user32") as user32_stub:
+            with self.assertRaises(win32.FocusBlocked):
+                backend._flush(100, 42)
+        self.assertFalse(user32_stub.SendMessageTimeoutW.called)
+
+    def test_barrier_timeout_is_blocked_not_success(self) -> None:
+        with unittest.mock.patch.object(win32, "user32") as user32_stub, \
+                unittest.mock.patch.object(win32, "wintypes") as wintypes_stub:
+            wintypes_stub.HWND.side_effect = lambda value: value
+            user32_stub.SendMessageTimeoutW.return_value = 0
+            backend = self._Backend([])
+            with self.assertRaises(win32.FocusBlocked) as caught:
+                backend._flush(100, 42)
+        self.assertIn("SendMessageTimeoutW", str(caught.exception))
 
 
 class ClickSequenceTests(unittest.TestCase):
@@ -142,6 +218,7 @@ class RecordingBackend(win32.Win32):
         self._sleep = lambda _seconds: None
         self.desktop_hwnds = (0, 0)
         self.sent: list[tuple[int, int, int]] = []
+        self.flushes: list[tuple[int, int]] = []
         self.scancode_calls: list[tuple[int, int]] = []
 
     # ---- 前台 / 归属 ----
@@ -165,63 +242,54 @@ class RecordingBackend(win32.Win32):
     def vk_to_scancode(self, vk: int) -> int:
         return 0x1C
 
-    def _char_key(self, character: str) -> tuple[int, int, bool]:
-        return (0x41, 0x1E, False)
+    def _flush(self, hwnd: int, pid: int) -> None:
+        self.flushes.append((int(hwnd), int(pid)))
 
     def messages(self) -> list[int]:
         return [message for message, _, _ in self.sent]
 
 
-class VkKeyScanPrototypeTests(unittest.TestCase):
-    """用与 user32.VkKeyScanW 相同的 ctypes 原型（WCHAR → SHORT）回调 Python，
-    在 Linux 上也能验证参数转换（run 47033562088：传 int 给 WCHAR 抛 ArgumentError）。"""
-
-    def _prototype(self, impl):
-        proto = ctypes.CFUNCTYPE(ctypes.c_short, ctypes.c_wchar)
-        return proto(impl)
-
-    def test_passes_a_single_character_string(self) -> None:
-        seen = []
-
-        def impl(ch):
-            seen.append(ch)
-            return 0x0141
-
-        self.assertEqual(win32.vk_key_scan(self._prototype(impl), ord("A")), 0x0141)
-        self.assertEqual(seen, ["A"])
-
-    def test_minus_one_survives_short_return(self) -> None:
-        self.assertEqual(
-            win32.vk_key_scan(self._prototype(lambda ch: -1), ord("\u00e9")), -1)
-
-    def test_raw_int_argument_is_rejected_by_prototype(self) -> None:
-        # 对照：旧写法直接把 int 传给 WCHAR 原型就会失败。
-        with self.assertRaises(ctypes.ArgumentError):
-            self._prototype(lambda ch: 0)(ord("A"))
-
-
 class SendSequenceTests(unittest.TestCase):
     """发送方法实际排进队列的消息顺序（winit 的配对规则）。"""
 
-    def test_post_text_sends_focus_then_down_char_up_per_char(self) -> None:
+    def test_post_text_sends_one_keydown_per_character(self) -> None:
         backend = RecordingBackend()
         backend.post_text(100, 42, "ab")
         self.assertEqual(backend.messages(), [
             win32.WM_SETFOCUS,
-            win32.WM_KEYDOWN, win32.WM_CHAR, win32.WM_KEYUP,
-            win32.WM_KEYDOWN, win32.WM_CHAR, win32.WM_KEYUP,
+            win32.WM_KEYDOWN, win32.WM_KEYDOWN,
         ])
-        chars = [wparam for message, wparam, _ in backend.sent
-                 if message == win32.WM_CHAR]
-        self.assertEqual(chars, [ord("a"), ord("b")])
+        self.assertEqual([wparam for message, wparam, _ in backend.sent
+                          if message == win32.WM_KEYDOWN],
+                         [win32.VK_PACKET, win32.VK_PACKET])
+        self.assertEqual([(int(lparam) & 0xFFFFFFFF) >> 16
+                          for message, _, lparam in backend.sent
+                          if message == win32.WM_KEYDOWN],
+                         [ord("a"), ord("b")])
 
-    def test_post_text_keydown_is_not_vk_packet(self) -> None:
+    def test_post_text_never_posts_its_own_char_or_keyup(self) -> None:
+        # 回归：这两条消息以前和 WM_KEYDOWN 一起投，会被目标线程的
+        # TranslateMessage 抢在前面，导致丢字 / 重字 / 变成未按 Shift 的字符。
         backend = RecordingBackend()
-        backend.post_text(100, 42, "a")
-        down = next(item for item in backend.sent
-                    if item[0] == win32.WM_KEYDOWN)
-        self.assertNotEqual(down[1], win32.VK_PACKET)
-        self.assertEqual(bits(down[2])["scancode"], 0x1E)
+        backend.post_text(100, 42, "aB_:")
+        self.assertNotIn(win32.WM_CHAR, backend.messages())
+        self.assertNotIn(win32.WM_KEYUP, backend.messages())
+
+    def test_post_text_flushes_the_target_queue_after_each_character(self) -> None:
+        backend = RecordingBackend()
+        backend.post_text(100, 42, "abc")
+        self.assertEqual(backend.flushes, [(100, 42)] * 3)
+
+    def test_injected_text_never_depends_on_shift_state(self) -> None:
+        backend = RecordingBackend()
+        backend.post_text(100, 42, "http://127.0.0.1:8096")
+        down = [item for item in backend.sent if item[0] == win32.WM_KEYDOWN]
+        self.assertTrue(down)
+        for _message, wparam, _lparam in down:
+            self.assertEqual(wparam, win32.VK_PACKET)
+        colon = [int(lparam) & 0xFFFFFFFF for _message, _wparam, lparam in down
+                 if (int(lparam) & 0xFFFFFFFF) >> 16 == ord(":")]
+        self.assertTrue(colon)
 
     def test_post_key_sends_focus_down_up(self) -> None:
         backend = RecordingBackend()

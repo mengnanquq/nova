@@ -7,10 +7,15 @@
 
 - **不用全局输入队列**：没有 `SendInput` / `keybd_event` / `SetCursorPos` /
   剪贴板。键鼠通过 `PostMessageW` 直接投递到被测 HWND（`WM_SETFOCUS` /
-  `WM_KEYDOWN` / `WM_CHAR` / `WM_KEYUP` / `WM_MOUSEMOVE` / `WM_LBUTTONDOWN` /
+  `WM_KEYDOWN` / `WM_KEYUP` / `WM_MOUSEMOVE` / `WM_LBUTTONDOWN` /
   `WM_LBUTTONUP`），消息目标在内核里就是那一个 HWND，不会进入前台窗口的输入
   队列。`WM_MOUSEMOVE` 是必需的：Slint 的 winit 适配层用最近一次
   `CursorMoved` 给鼠标事件定位。
+- **文字只发一条消息**：一个字符 = 一条 `WM_KEYDOWN`（wParam=`VK_PACKET`、
+  UTF-16 码元放在扫描码字段）。**不**自己投 `WM_CHAR`，也不紧跟着投
+  `WM_KEYUP`：字符消息由被测进程自己的 `TranslateMessage` 生成（见
+  `build_text_messages` 的说明）。这样一个字符对应一条消息，不依赖投递时序，
+  也与真实键盘的 Shift 状态无关。
 - **只抓目标窗口**：`PrintWindow(hwnd, ...)`；失败才回退到
   `GetDC(hwnd)+BitBlt`。代码里没有全桌面 DC 或桌面窗口截图路径。抓之前还
   要求目标窗口在前台、且它客户区中心点下的根窗口就是目标窗口，
@@ -19,8 +24,8 @@
   存在；点击坐标还必须命中本 PID 的同一个根窗口。
 - 所有句柄都在本模块用完即释放（DC / DIB / 桌面句柄）。
 
-本模块只在 Windows 上实例化；纯逻辑（消息序列构造、lParam 位域、字符→键映射、
-坐标换算）都是模块级函数，Linux 上可单测。
+本模块只在 Windows 上实例化；纯逻辑（消息序列构造、lParam 位域、坐标换算）
+都是模块级函数，Linux 上可单测。
 """
 
 from __future__ import annotations
@@ -85,9 +90,13 @@ WM_CLOSE = 0x0010
 WM_NULL = 0x0000
 
 MK_LBUTTON = 0x0001
-# `MapVirtualKeyW` 的转换类型：`VK -> 扫描码`（简单 / 带 E0 高位）。
+# `MapVirtualKeyW` 的转换类型：`VK -> 扫描码`。
 MAPVK_VK_TO_VSC = 0
-MAPVK_VK_TO_VSC_EX = 4
+# `SendMessageTimeoutW` 的标志与超时（见 `Win32._flush` 的同步屏障）。
+SMTO_BLOCK = 0x0001
+SMTO_ABORTIFHUNG = 0x0002
+FLUSH_TIMEOUT_MS = 2000
+ERROR_TIMEOUT = 1460
 
 # “添加服务器”对话框的布局常数：面板 440px 宽、内容高度约 404px（两者都居中），
 # 面板内边距 `space-6=40px`，地址输入框从内容顶部约 100px 处开始、高 `input-height=36px`。
@@ -228,8 +237,12 @@ if IS_WINDOWS:
     user32.PostMessageW.restype = wintypes.BOOL
     user32.MapVirtualKeyW.argtypes = [wintypes.UINT, wintypes.UINT]
     user32.MapVirtualKeyW.restype = wintypes.UINT
-    user32.VkKeyScanW.argtypes = [wintypes.WCHAR]
-    user32.VkKeyScanW.restype = ctypes.c_short
+    # `SendMessageTimeoutW` 只用来发一条无副作用的 `WM_NULL` 同步屏障（`_flush`）：
+    # 目标仍然只有被测 HWND，不碰全局输入队列。最后一个参数是 `PDWORD_PTR`。
+    user32.SendMessageTimeoutW.argtypes = [
+        wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM,
+        wintypes.UINT, wintypes.UINT, ctypes.POINTER(ctypes.c_size_t)]
+    user32.SendMessageTimeoutW.restype = ctypes.c_ssize_t
 
     gdi32.CreateCompatibleDC.argtypes = [wintypes.HDC]
     gdi32.CreateCompatibleDC.restype = wintypes.HDC
@@ -262,10 +275,16 @@ def _check_windows() -> None:
         raise Win32Error("当前不是 Windows：Win32 窗口后端不可用")
 
 
+def _last_error_code() -> int:
+    """`GetLastError` 的快照；非 Windows 上 ctypes 没有这个接口，返回 0。"""
+    getter = getattr(ctypes, "get_last_error", None)
+    return int(getter()) if getter is not None else 0
+
+
 def _last_error() -> str:
     if not IS_WINDOWS:
         return "n/a"
-    return f"WinError {ctypes.get_last_error()}"
+    return f"WinError {_last_error_code()}"
 
 
 def _hwnd_value(hwnd) -> int:
@@ -304,17 +323,43 @@ def build_key_press_sequence(vk: int, scancode: int, extended: bool,
     return [(WM_KEYDOWN, int(vk), down), (WM_KEYUP, int(vk), up)]
 
 
-def build_text_key_sequence(vk: int, scancode: int, extended: bool,
-                            character: str) -> list[tuple[int, int, int]]:
-    """一个字符的定向消息序列：`WM_KEYDOWN` → `WM_CHAR` → `WM_KEYUP`。
+def build_text_messages(character: str) -> list[tuple[int, int, int]]:
+    """一个字符的定向消息序列：**只有**一条 `WM_KEYDOWN`（`VK_PACKET`）。
 
-    winit 的 `KeyEventBuilder` 只在 `WM_KEYDOWN` 之后紧跟 `WM_CHAR`
-    （或 `WM_DEADCHAR`）时才把字符挂到同一个按键事件上；`WM_CHAR` 的 lParam
-    对 winit 无意义，这里按惯例填 1（与最近一次 `WM_KEYDOWN` 相同）。
-    三个消息必须按这个顺序进目标 HWND 的队列，`WM_CHAR` 不能单独发。
+    wParam = `VK_PACKET`，lParam 的 bit16-31 放该字符的 UTF-16 码元（bit16-23
+    是“扫描码”字段，bit24-31 继续放码元高位）。字符消息 (`WM_CHAR`) 由被测
+    进程的消息循环自己生成：`TranslateMessage` 遇到 `VK_PACKET` 不查真实键盘
+    状态，直接把码元当字符投一条 `WM_CHAR`，并且是在 `DispatchMessage` **之前**
+    投进队列的，所以 winit 用 `PeekMessageW` 看下一条消息时必定能看见它。
+
+    为什么不再自己投 `WM_CHAR`（run 47043357661 的根因）：winit 的
+    `KeyEventBuilder` 只在 `WM_KEYDOWN` 之后紧跟 `WM_CHAR` 时把字符挂到该按键
+    事件上。如果 `WM_KEYDOWN` 与我们的 `WM_CHAR` 是两条分开投递的消息，被测
+    进程完全可能在两条之间取走 `WM_KEYDOWN`：此时它先看到自己
+    `TranslateMessage` 生成的那条 `WM_CHAR`（按**真实**键盘状态翻译，`_` 变
+    `-`、大写变小写），或者一个字符都收不到，而我们补的那条反倒被当成“没有
+    event_info 的 IME 消息”丢掉——密码于是少字 / 多字 / 变字符。
+
+    为什么也不紧跟着投 `WM_KEYUP`：`WM_KEYUP` 也在 `WM_KEYFIRST..WM_KEYLAST`
+    范围内，winit 的 `next_kbd_msg` 会先看到它，判定“下一条不属于这个按键”而
+    把字符挤掉。真实键盘的抬起晚几十毫秒才到，所以那条路径没事；用
+    `PostMessage` 贴着投就会出事。文字输入只需要按下 + 字符。
     """
-    down, up = build_key_press_sequence(vk, scancode, extended)
-    return [down, (WM_CHAR, ord(character), 1), up]
+    if len(character) != 1:
+        raise Win32Error("build_text_messages 只接受单个字符")
+    code = ord(character)
+    if code > 0xFFFF:
+        raise Win32Error("build_text_messages 只接受 BMP 字符")
+    # bit0-15 重复次数=1，bit16-31 字符码元；码元高位必须原样保留，
+    # 否则 CJK 会变成别的码元（bit30/31 不是“重复”标记，winit 只看字符）。
+    word = 1 | ((code & 0xFFFF) << 16)
+    lparam = word - (1 << 32) if word & 0x80000000 else word
+    return [(WM_KEYDOWN, VK_PACKET, lparam)]
+
+
+def character_lparam(character: str) -> int:
+    """字符 → `WM_KEYDOWN(VK_PACKET)` 的 lParam（测试与调试用）。"""
+    return build_text_messages(character)[0][2]
 
 
 def build_mouse_lparam(x: int, y: int) -> int:
@@ -353,42 +398,6 @@ def build_click_sequence(x: int, y: int) -> list[tuple[int, int, int]]:
     return [(WM_MOUSEMOVE, 0, lparam),
             (WM_LBUTTONDOWN, MK_LBUTTON, lparam),
             (WM_LBUTTONUP, 0, lparam)]
-
-
-def character_key(character: str, key_scan=None, to_scancode=None) -> tuple[int, int, bool]:
-    """把 BMP 字符映射成 `(vk, 扫描码, 扩展位)`；无映射时回退 `VK_PACKET`。
-
-    `key_scan` / `to_scancode` 是 `VkKeyScanW` / `MapVirtualKeyW` 的注入点
-    （Linux 上单测直接传桩）。winit 用 lParam 里的扫描码构造 `physical_key`，
-    拿不到映射时才退回 `VK_PACKET` + 扫描码 0。
-    """
-    if len(character) != 1:
-        raise Win32Error("character_key 只接受单个字符")
-    code = ord(character)
-    if code > 0xFFFF:
-        raise Win32Error("character_key 只接受 BMP 字符")
-    vk = 0
-    if key_scan is not None:
-        packed = int(key_scan(code))
-        # `VkKeyScanW` 返回 -1 = 当前布局没有这个字符；低字节是虚拟键码，
-        # 高字节是需要的 Shift 状态（我们不需要它：文字来自 WM_CHAR）。
-        if packed != -1:
-            vk = packed & 0xFF
-    if not vk:
-        return (VK_PACKET, 0, False)
-    scancode = int(to_scancode(vk)) if to_scancode is not None else 0
-    # `MAPVK_VK_TO_VSC_EX` 把扩展键标在 0xE0 高位上。
-    extended = (scancode & 0xE000) != 0
-    return (vk, scancode & 0xFF, extended)
-
-
-def vk_key_scan(function, code: int) -> int:
-    """以 `VkKeyScanW` 的原型（参数 `WCHAR`、返回 `SHORT`）调用 `function`。
-
-    ctypes 的 `wintypes.WCHAR` 参数只收长度为 1 的 `str`，传 `int` 会抛
-    `ArgumentError`（run 47033562088 就是这么失败的：桩化单测绕过了这一层）。
-    """
-    return int(function(chr(int(code))))
 
 
 def focus_allowed(state: dict, hwnd: int, pid: int) -> bool:
@@ -804,31 +813,48 @@ class Win32:
         except (AttributeError, OSError):
             return 0
 
-    def _char_key(self, character: str) -> tuple[int, int, bool]:
-        """字符 → `(vk, 扫描码, 扩展位)`，使用本机布局（`VkKeyScanW`）。"""
-        def key_scan(code: int) -> int:
-            return vk_key_scan(user32.VkKeyScanW, code)
+    def _flush(self, hwnd: int, pid: int) -> None:
+        """向目标 HWND 投一条 `WM_NULL` 同步屏障，等它把消息泵走一轮。
 
-        return character_key(character, key_scan=key_scan,
-                             to_scancode=lambda vk: user32.MapVirtualKeyW(
-                                 int(vk), MAPVK_VK_TO_VSC_EX))
+        安全边界不变：`SendMessageTimeoutW` 的目标仍然只有被测 HWND（消息体是
+        无副作用的 `WM_NULL`），不进入任何全局输入队列，也不抢焦点 / 不动键位
+        状态。它只用来**限流**：每投一个字符，让目标先把队列处理完再投下一个，
+        于是每个字符都对应一次独立的按键事件，不会因深队列把整串字符合并进同
+        一个事件。
+
+        正确性**不**依赖这个屏障：字符是“一条消息一个字符”，`WM_CHAR` 由目标
+        自己生成，乱序 / 合并 / 延迟都不会丢字。屏障超时按投递失败处理
+        （fail closed），不当成“大概成了”。
+        """
+        self._message_target(hwnd, pid)
+        result = ctypes.c_size_t(0)
+        ok = user32.SendMessageTimeoutW(
+            wintypes.HWND(hwnd), WM_NULL, 0, 0,
+            SMTO_ABORTIFHUNG | SMTO_BLOCK, FLUSH_TIMEOUT_MS,
+            ctypes.byref(result))
+        if not ok:
+            if _last_error_code() == ERROR_TIMEOUT:
+                raise FocusBlocked(
+                    f"目标窗口 {FLUSH_TIMEOUT_MS}ms 内没有处理完消息队列："
+                    "无法保证上一个字符已经被消费，已停止投递")
+            raise FocusBlocked(
+                f"SendMessageTimeoutW(WM_NULL) 失败（{_last_error()}）："
+                "无法同步目标窗口的消息队列，已停止投递")
 
     def post_text(self, hwnd: int, pid: int, text: str) -> None:
-        """逐字符定向发送 `WM_KEYDOWN` + `WM_CHAR` + `WM_KEYUP`。
+        """逐字符定向发送：一个字符一条 `WM_KEYDOWN(VK_PACKET)`。
 
-        不用 `SendInput`、不碰剪贴板；字符消息只进入目标 HWND 的消息队列。
-        winit 只在 `WM_KEYDOWN` 之后紧跟 `WM_CHAR` 时才把字符挂到该按键事件上
-        （`keyboard.rs` 的 `KeyEventBuilder::process_message`），所以三条必须成组、
-        按顺序投递；`WM_KEYDOWN` 的 lParam 必须带扫描码（`MapVirtualKeyW`），
-        否则 winit 只能拿 `VK_PACKET` 去反推物理键。
+        不用 `SendInput`、不碰剪贴板，也不自己投 `WM_CHAR` / `WM_KEYUP`：字符
+        由被测进程的 `TranslateMessage` 从 `VK_PACKET` 的码元生成（见
+        `build_text_messages`）。每发完一个字符用一个 `WM_NULL` 同步屏障让
+        目标先把队列抽干，再发下一个。
         """
         self._focus_messages(hwnd, pid)
         for character in text:
-            vk, scancode, extended = self._char_key(character)
             self._require_foreground(hwnd, pid)
-            for message, wparam, lparam in build_text_key_sequence(
-                    vk, scancode, extended, character):
+            for message, wparam, lparam in build_text_messages(character):
                 self._post(hwnd, pid, message, wparam, lparam)
+            self._flush(hwnd, pid)
 
     def _focus_messages(self, hwnd: int, pid: int) -> None:
         """先给目标 HWND 补一条 `WM_SETFOCUS`，再发键盘 / 鼠标消息。

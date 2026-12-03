@@ -9,9 +9,10 @@
    与内存凭据（`NOVA_CREDENTIALS=memory`），**不传** `--debug-socket`；
 2. 在 driver 进程的线程里起共享的 loopback Jellyfin 夹具（密码 / 令牌只在内存）；
 3. **不用全局键盘 / 鼠标 / 剪贴板**：所有输入都通过 `PostMessageW` 定向投递到
-   自己启动的 PID / HWND（`WM_KEYDOWN` / `WM_CHAR` / `WM_KEYUP` /
-   `WM_LBUTTONDOWN` / `WM_LBUTTONUP`）；密码逐字符 `WM_CHAR`，不经过
-   `SendInput`，也不会进入前台其他应用的输入队列；
+   自己启动的 PID / HWND（`WM_KEYDOWN` / `WM_KEYUP` / `WM_LBUTTONDOWN` /
+   `WM_LBUTTONUP`）；文字一个字符只投一条 `WM_KEYDOWN(VK_PACKET)`，字符消息由
+   被测进程自己的 `TranslateMessage` 生成（见 `win32.build_text_messages`），
+   不经过 `SendInput`，也不会进入前台其他应用的输入队列；
 4. 从产品界面完成登录 → 目录 → 搜索条目 → 打开详情 → 播放。打开登录框用
    **目标窗口画面里找到的红色主按钮**，搜索用目标窗口内计算的顶栏图标坐标；
    找不到就 blocked，不盲点、不退回全局键鼠；
@@ -21,6 +22,8 @@
    Stopped）+ 画面层三者交叉，缺一不可；
 7. 报告 fail closed：按显式白名单重建、序列化后自检；命中内存凭据 / 凭据形态
    就既不写 `--report` 也不打印原文。临时根目录总是删除，没有保留选项。
+8. 登录 401 后不再傻等：夹具记下“尝试数停滞”即收尾，并把只含形状的诊断
+   （用户名是否一致、密码长度差、首个不一致下标）写进 `run.failure.diagnostics`。
 
 退出码：0 通过 / 1 证据不通过 / 2 环境能力不足（blocked） / 3 装配错误。
 """
@@ -71,6 +74,16 @@ LIBRARY_ID = "smoke-lib-movies"
 WINDOW_TIMEOUT_S = 45
 CAPTURE_INTERVAL_S = 0.35
 CONTROL_HIDE_DELAY_S = 3.4
+LOGIN_TIMEOUT_S = 60
+# 登录失败后只等这么久再收尾：夹具一旦记下失败尝试、且尝试数不再增长，就说明
+# 产品不会自己再发一次，没必要干等到超时。
+LOGIN_FAILURE_GRACE_S = 3.0
+
+# 临时密码的字母表：小写字母 + 数字，**故意**不含 `-` / `_` 等需要 Shift 或
+# 与布局相关的字符。定向输入走 `VK_PACKET` 后字符已与 Shift 无关，但把字母表
+# 收窄能让“密码逐字不对”这类失败只剩输入通路一个问题，不再混进 Shift 歧义。
+PASSWORD_ALPHABET = "abcdefghijklmnopqrstuvwxyz0123456789"
+PASSWORD_LENGTH = 24
 
 _ACTIVE: dict = {"session": None}
 
@@ -318,7 +331,8 @@ class Session:
     def __init__(self, binary: pathlib.Path, workroot: pathlib.Path) -> None:
         self.binary = binary
         self.workroot = workroot
-        self.password = secrets.token_urlsafe(18)
+        self.password = "".join(secrets.choice(PASSWORD_ALPHABET)
+                                for _ in range(PASSWORD_LENGTH))
         self.token_value = ""
         self.base_url = ""
         self.fixture = None
@@ -483,7 +497,8 @@ def open_connect_dialog(backend: win32.Win32, hwnd: int, pid: int) -> None:
 #
 # 依据：`add_server.slint` 里 `focus-input()` 只把焦点交给地址框，但这个调用
 # 发生在 Rust 侧 `open_add_server`（`pages/app.rs`）里；自动化入口不会走到它。
-# 输入框没拿到焦点时 `TextInput` 不会把 `WM_CHAR` 收进内容，夹具就永远收不到登录请求。
+# 输入框没拿到焦点时 `TextInput` 不会把定向输入的字符收进内容，夹具就永远收不到
+# 登录请求。
 ADDRESS_CLICK_ATTEMPTS = 4
 
 # 对话框布局常数：直接复用 `win32.py` 的那一份（与 `components/add_server.slint` /
@@ -538,6 +553,13 @@ def focus_address_input(backend: win32.Win32, hwnd: int, pid: int) -> bool:
 
 def login(backend: win32.Win32, hwnd: int, pid: int, base_url: str,
           password: str, address_focused: bool = True) -> None:
+    """地址 → Tab → 用户名 → Tab → 密码 → Enter。
+
+    `base_url` 必须带 `http://`：产品的 `validate_address`
+    （`crates/nova-ui/src/viewmodel/add_server.rs`）要求 `://`，`can_submit()`
+    不合法就禁用“连接”，所以 `:` 必须能可靠输入——这一点由定向文字投递保证
+    （`VK_PACKET` 码元，不依赖宿主真实键盘的 Shift）。
+    """
     backend.post_text(hwnd, pid, base_url)
     time.sleep(0.2)
     backend.post_key(hwnd, pid, win32.VK_TAB)
@@ -549,6 +571,98 @@ def login(backend: win32.Win32, hwnd: int, pid: int, base_url: str,
     backend.post_text(hwnd, pid, password)
     time.sleep(0.2)
     backend.post_key(hwnd, pid, win32.VK_RETURN)
+
+
+# ---- 登录诊断（只留“形状”，不留密码内容）----
+#
+# 夹具能同时看到收到的密码与期望的密码，所以能算出：用户名是否一致（布尔）、
+# 密码长度差、首个不一致字符的下标。这三样不足以还原密码，也足以把故障归到
+# “字符丢了 / 多了 / 变成了别的字符”。**不**记录收到的密码、不记录字符类别
+# 序列（类别序列等于把字符集结构写进公开报告）。
+def login_progress(summary: dict) -> dict:
+    """从夹具 summary 取登录进度（只读计数与诊断）。"""
+    auth = summary.get("auth") or {}
+    return {
+        "attempts": int(auth.get("attempts") or 0),
+        "successes": int(auth.get("successes") or 0),
+        "failures": int(auth.get("failures") or 0),
+        "diagnostic": dict(auth.get("diagnostic") or {}),
+    }
+
+
+def login_diagnostic(progress: dict) -> dict:
+    """白名单诊断：计数 + 布尔 + 长度差 + 下标，全部不是密码内容。"""
+    diagnostic = progress.get("diagnostic") or {}
+    return {
+        "attempts": int(progress.get("attempts") or 0),
+        "successes": int(progress.get("successes") or 0),
+        "failures": int(progress.get("failures") or 0),
+        "user_match": diagnostic.get("user_match"),
+        "pw_length_match": diagnostic.get("pw_length_match"),
+        "pw_length_delta": diagnostic.get("pw_length_delta"),
+        "pw_first_mismatch": diagnostic.get("pw_first_mismatch"),
+    }
+
+
+def login_failure_reason(progress: dict) -> str:
+    """失败原因：只说结论与形状，不带任何密码 / 用户名原文。"""
+    diag = login_diagnostic(progress)
+    parts = [f"夹具收到 {diag['attempts']} 次登录尝试"
+             f"（成功 {diag['successes']} / 失败 {diag['failures']}）"]
+    if diag["user_match"] is True:
+        parts.append("收到的用户名与期望一致")
+    elif diag["user_match"] is False:
+        parts.append("收到的用户名与期望不一致")
+    if diag["pw_length_match"] is False and diag["pw_length_delta"] is not None:
+        parts.append(f"密码长度差 {diag['pw_length_delta']:+d}")
+    elif diag["pw_length_match"] is True:
+        parts.append("密码长度一致")
+    if diag["pw_first_mismatch"] is not None:
+        parts.append(f"首个不一致字符下标 {diag['pw_first_mismatch']}")
+    return ("界面登录：凭据被夹具拒绝（401）且产品不再重试；"
+            + "；".join(parts)
+            + "。诊断只含长度差与下标，不含密码内容。")
+
+
+def await_login(session: "Session", *, timeout: float = LOGIN_TIMEOUT_S,
+                grace: float = LOGIN_FAILURE_GRACE_S,
+                monotonic=time.monotonic, sleep=time.sleep) -> dict:
+    """等夹具记到一次认证成功；失败且尝试数停滞就**提前**收尾并给诊断。
+
+    失败后**不重试**：产品在 401 之后不会自己重发，重试也猜不出哪个字符错了；
+    重试只会把“输入通路不对”熬成“偶尔能过”，并且报告里的 attempts / failures
+    会被重试弄浑。超时（`timeout`）仍作为兵底：若一次尝试都没有，调用方会把它
+    判成 blocked。
+    """
+    deadline = monotonic() + float(timeout)
+    seen_attempts = 0
+    stall_deadline = None
+    progress = login_progress({})
+    while monotonic() < deadline:
+        if session.app_proc is not None and session.app_proc.poll() is not None:
+            detail = ""
+            if session.app_log is not None:
+                detail = isolation.mask(tail_text(session.app_log, 2500),
+                                        None, [])
+            raise StepError(
+                "界面登录：Nova 在步骤完成前退出"
+                f"（exit={session.app_proc.returncode}）"
+                + (f"；日志尾部：{detail}" if detail else ""))
+        if session.fixture is not None:
+            progress = login_progress(session.fixture.summary())
+        if progress["successes"] >= 1:
+            return progress
+        if progress["attempts"] != seen_attempts:
+            seen_attempts = progress["attempts"]
+            stall_deadline = (monotonic() + float(grace)
+                              if progress["failures"] >= 1 else None)
+        elif stall_deadline is not None and monotonic() >= stall_deadline:
+            raise StepError(login_failure_reason(progress))
+        sleep(0.2)
+    if progress["failures"] >= 1:
+        raise StepError(login_failure_reason(progress)
+                        + f"；等待 {timeout:.0f}s 后仍没有成功")
+    raise StepError(f"界面登录：{timeout:.0f}s 内没有完成")
 
 
 def search_item(backend: win32.Win32, hwnd: int, pid: int) -> None:
@@ -655,6 +769,8 @@ def run_smoke(args: argparse.Namespace) -> tuple[dict, str]:
         started = time.monotonic()
         failure: str | None = None
         failure_stage = ""
+        # 登录失败时的原始进度（计数 + 夹具的形状诊断）；写报告前再过白名单。
+        failure_progress: dict = {}
         samples: list[dict] = []
         capture_failures = 0
         capture_method = ""
@@ -738,26 +854,26 @@ def run_smoke(args: argparse.Namespace) -> tuple[dict, str]:
             login(backend, hwnd, pid, session.base_url, session.password,
                   address_focused)
             try:
-                wait_for(
-                    lambda: session.fixture.summary().get("auth", {}).get(
-                        "successes", 0) >= 1,
-                    60, "界面登录", interval=0.2, process=session.app_proc,
-                    log_path=session.app_log)
+                await_login(session)
             except StepError:
                 fixture_now = session.fixture.summary()
-                auth = fixture_now.get("auth", {})
+                progress = login_progress(fixture_now)
                 requests = fixture_now.get("requests") or {}
-                if int(auth.get("attempts") or 0) == 0:
+                if progress["attempts"] == 0:
                     raise Blocked(
-                        "定向输入（PostMessage WM_SETFOCUS + WM_KEYDOWN/WM_CHAR）"
+                        "定向输入（PostMessage WM_SETFOCUS + WM_KEYDOWN VK_PACKET）"
                         "没有到达产品：夹具收到 "
                         f"{sum(int(value) for value in requests.values())} 个请求、"
-                        "0 次登录尝试。winit 0.30.13 的 Windows 后端确实处理"
-                        "定向 WM_KEYDOWN/WM_CHAR（keyboard.rs 的 KeyEventBuilder），"
-                        "但文字要经 Slint 1.19 的 KeyboardInput.text 落到当前"
-                        "聚焦的输入框；地址输入框的聚焦边框"
+                        "0 次登录尝试。winit 0.30.13 的 Windows 后端会处理定向"
+                        " WM_KEYDOWN，并把 TranslateMessage 从 VK_PACKET 码元生成的"
+                        " WM_CHAR 挂到同一个按键事件上（keyboard.rs 的"
+                        " KeyEventBuilder）；文字最终要经 Slint 1.19 的"
+                        " KeyboardInput.text 落到当前聚焦的输入框，地址输入框的聚焦"
+                        "边框"
                         + ("已观察到" if address_focused else "没有观察到")
                         + "。不使用 SendInput / 剪贴板兜底。")
+                # 失败且不再重试：把只含形状的诊断带进报告（不含密码内容）。
+                failure_progress = progress
                 raise
             time.sleep(0.8)
 
@@ -915,8 +1031,8 @@ def run_smoke(args: argparse.Namespace) -> tuple[dict, str]:
         return _finalize(args, session, workroot, capability_info,
                          summary, samples, capture_failures, capture_method,
                          foreground_owned, window_info, failure,
-                         failure_stage, started, manifest, fixture_probe,
-                         report_path)
+                         failure_stage, failure_progress, started,
+                         manifest, fixture_probe, report_path)
     except (Blocked, SetupError) as error:
         # 在临时根 / 凭据还在作用域内先脱敏；main 的兜底脱敏拿不到 Session。
         if session is not None:
@@ -934,7 +1050,8 @@ def _finalize(args, session: Session, workroot: pathlib.Path,
               capability_info: dict, summary: dict, samples: list[dict],
               capture_failures: int, capture_method: str,
               foreground_owned: bool, window_info: dict,
-              failure: str | None, failure_stage: str, started: float,
+              failure: str | None, failure_stage: str,
+              failure_progress: dict, started: float,
               manifest: dict, fixture_probe: dict,
               report_path: pathlib.Path | None) -> tuple[dict, str]:
     secrets_ = [(label, value) for label, value in
@@ -992,7 +1109,9 @@ def _finalize(args, session: Session, workroot: pathlib.Path,
     }
     if failure:
         run["failure"] = {"stage": failure_stage or "drive",
-                          "reason": session.redact(report_failure(failure))}
+                          "reason": session.redact(report_failure(failure)),
+                          # 只含计数 / 布尔 / 长度差 / 下标（见 login_diagnostic）。
+                          "diagnostics": login_diagnostic(failure_progress)}
     expect = {
         "item_id": ITEM_ID,
         "library_id": LIBRARY_ID,

@@ -16,7 +16,8 @@
 - 请求日志（仅当调用方显式给 `--state-dir` 时）只记方法 / 端点名 / 状态 /
   字节数 / Range，**不记 query 串**（播放直链的 `api_key` 就在 query 里）；
 - summary 只有计数、覆盖度、素材 sha256 与会话位置，没有 URL、用户名以外的身份
-  信息，也没有任何凭据；
+  信息，也没有任何凭据；认证失败时另加一组**形状诊断**（用户名是否一致、密码
+  长度差、首个不一致下标），它们都不包含字符本身；
 - 手动模式（`python3 jellyfin_loopback.py --clip …`）只用 `getpass` 从终端读密码，
   不回显、不接受 argv / 环境变量；需要终端，否则直接拒绝。
 
@@ -69,6 +70,38 @@ SERVER_VERSION = "10.10.7"
 # Range 覆盖统计用位图粒度：字节。素材只有二十几 KB，逐字节记也无所谓。
 COVERAGE_CHUNK = 1
 
+# 认证诊断只允许导出这些「形状」信息：长度差、首个不一致位置、长度是否一致。
+# 绝不导出收到 / 期望的密码本身，也不导出字符类别序列（那等于把字符集结构
+# 写进公开报告）；用户名的逐字符比对只留布尔结论。
+AUTH_DIAGNOSTIC_KEYS = ("user_match", "pw_length_delta", "pw_first_mismatch",
+                        "pw_length_match")
+
+
+def _password_diagnostic(expect: str, got: str | None) -> dict:
+    """收到 vs 期望的密码差异，**只**用长度差与首个不一致下标描述。
+
+    - `pw_length_delta`：`len(收到) - len(期望)`；收不到密码时为 `None`；
+    - `pw_first_mismatch`：首个不一致字符的**下标**；完全一致为 `None`；
+    - `pw_length_match`：两侧长度是否一致。
+
+    这三个值都不足以还原密码：长度差不含字符信息，下标只在「已知期望密码」时
+    才有意义，而期望密码只在夹具内存里。
+    """
+    if not isinstance(got, str):
+        return {"pw_length_delta": None, "pw_first_mismatch": None,
+                "pw_length_match": False}
+    delta = len(got) - len(expect)
+    first = None
+    for index in range(min(len(got), len(expect))):
+        if got[index] != expect[index]:
+            first = index
+            break
+    if first is None and delta != 0:
+        # 前缀完全一致、只是多 / 少了一截（例如尾部字符丢了）。
+        first = min(len(got), len(expect))
+    return {"pw_length_delta": delta, "pw_first_mismatch": first,
+            "pw_length_match": delta == 0}
+
 
 def ms_now() -> int:
     return int(time.time() * 1000)
@@ -104,6 +137,11 @@ class FixtureState:
         self.auth_successes = 0
         self.auth_failures = 0
         self.token_rejections = 0
+        # 认证诊断：只留最近一次尝试的**形状**（见 `_password_diagnostic`）。
+        self.auth_diagnostic: dict = {"user_match": None,
+                                      "pw_length_delta": None,
+                                      "pw_first_mismatch": None,
+                                      "pw_length_match": None}
         self.session_started: list[dict] = []
         self.session_progress: list[dict] = []
         self.session_stopped: list[dict] = []
@@ -184,6 +222,8 @@ class FixtureState:
                     "failures": self.auth_failures,
                     "token_rejections": self.token_rejections,
                     "user": self.user,
+                    "diagnostic": {key: self.auth_diagnostic.get(key)
+                                   for key in AUTH_DIAGNOSTIC_KEYS},
                 },
                 "sessions": {
                     "started": list(self.session_started),
@@ -515,6 +555,12 @@ class Handler(BaseHTTPRequestHandler):
             self.state.auth_attempts += 1
         ok = name == self.state.user and isinstance(password, str) and \
             secrets.compare_digest(password, self.state.password)
+        # 诊断只记形状：用户名是否一致（布尔）、密码长度差、首个不一致下标。
+        # 不记收到的密码 / 用户名原文，也不记字符类别序列。
+        diagnostic = _password_diagnostic(self.state.password, password)
+        diagnostic["user_match"] = name == self.state.user
+        with self.state.lock:
+            self.state.auth_diagnostic = diagnostic
         # 无论成败都不记密码 / 用户名原文以外的东西；日志里只留计数。
         self.state.bump("authenticate")
         self.state.log("POST", "authenticate", 200 if ok else 401,

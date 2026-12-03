@@ -141,6 +141,43 @@ class FixtureCase(unittest.TestCase):
         self.assertEqual(self.state.auth_successes, 1)
         self.assertEqual(self.state.auth_failures, 1)
 
+    def test_failed_login_records_shape_only_diagnostics(self) -> None:
+        """401 之后只留“形状”：用户名是否一致、长度差、首个不一致下标。"""
+        wrong = self.password[:-1] + "X" * 1  # 同长度、最后一个字符不同
+        status, _ = self.post("/Users/AuthenticateByName",
+                              {"Username": "smoke-user", "Pw": wrong})
+        self.assertEqual(status, 401)
+        diagnostic = self.state.summary()["auth"]["diagnostic"]
+        self.assertTrue(diagnostic["user_match"])
+        self.assertTrue(diagnostic["pw_length_match"])
+        self.assertEqual(diagnostic["pw_length_delta"], 0)
+        self.assertEqual(diagnostic["pw_first_mismatch"], len(self.password) - 1)
+        # 诊断里不能出现密码本身，也不能出现收到的密码。
+        text = json.dumps(diagnostic)
+        self.assertNotIn(self.password, text)
+        self.assertNotIn(wrong, text)
+
+    def test_diagnostic_reports_a_short_password_and_a_wrong_username(self) -> None:
+        status, _ = self.post("/Users/AuthenticateByName",
+                              {"Username": "not-the-user",
+                               "Pw": self.password[:-3]})
+        self.assertEqual(status, 401)
+        diagnostic = self.state.summary()["auth"]["diagnostic"]
+        self.assertFalse(diagnostic["user_match"])
+        self.assertFalse(diagnostic["pw_length_match"])
+        self.assertEqual(diagnostic["pw_length_delta"], -3)
+        # 前缀一致、只是少了一截 => 下标落在较短的一侧。
+        self.assertEqual(diagnostic["pw_first_mismatch"], len(self.password) - 3)
+
+    def test_diagnostic_handles_missing_or_non_string_password(self) -> None:
+        status, _ = self.post("/Users/AuthenticateByName",
+                              {"Username": "smoke-user"})
+        self.assertEqual(status, 401)
+        diagnostic = self.state.summary()["auth"]["diagnostic"]
+        self.assertIsNone(diagnostic["pw_length_delta"])
+        self.assertIsNone(diagnostic["pw_first_mismatch"])
+        self.assertFalse(diagnostic["pw_length_match"])
+
     def test_api_key_query_authenticates_the_stream(self) -> None:
         status, headers, body = self.get(
             f"/Videos/smoke-item-0001/stream?Static=true&MediaSourceId=src"

@@ -48,6 +48,49 @@ class ShapeTests(unittest.TestCase):
             report.serialize(value, [])
 
 
+class FailureDiagnosticsTests(unittest.TestCase):
+    """登录失败诊断：只有计数 / 布尔 / 长度差 / 下标，没有密码内容。"""
+
+    DIAGNOSTIC = {
+        "attempts": 1,
+        "successes": 0,
+        "failures": 1,
+        "user_match": True,
+        "pw_length_match": False,
+        "pw_length_delta": -1,
+        "pw_first_mismatch": 7,
+    }
+
+    def test_diagnostic_is_whitelisted(self) -> None:
+        value = good_report()
+        value["run"]["failure"] = {"stage": "drive", "reason": "登录失败",
+                                   "diagnostics": dict(self.DIAGNOSTIC)}
+        public = report.public_report(value)
+        report.validate_shape(public)
+        serialized = report.serialize(value, [])
+        payload = json.loads(serialized)["run"]["failure"]["diagnostics"]
+        self.assertEqual(payload, self.DIAGNOSTIC)
+
+    def test_extra_diagnostic_field_is_rejected(self) -> None:
+        value = good_report()
+        value["run"]["failure"] = {
+            "stage": "drive", "reason": "登录失败",
+            "diagnostics": {**self.DIAGNOSTIC, "received_password": "abc"},
+        }
+        with self.assertRaises(report.ReportNotSafe):
+            report.serialize(value, [])
+
+    def test_diagnostic_never_carries_the_password(self) -> None:
+        password = "smoke-password-value"
+        value = good_report()
+        value["run"]["failure"] = {
+            "stage": "drive", "reason": "登录失败",
+            "diagnostics": dict(self.DIAGNOSTIC, pw_first_mismatch=len(password)),
+        }
+        serialized = report.serialize(value, [("fixture_password", password)])
+        self.assertNotIn(password, serialized)
+
+
 class SafetyTests(unittest.TestCase):
     def test_clean_report_writes(self) -> None:
         with tempfile.TemporaryDirectory() as temp:

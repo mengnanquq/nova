@@ -43,6 +43,13 @@ ALLOWED_WINDOW = {"pid_owned", "hwnd_is_desktop", "foreground_owned",
 ALLOWED_PROBE = {"rejected_unauthenticated"}
 ALLOWED_LEAKS = {"files", "scanned_files", "unreadable", "complete", "hits",
                  "artifacts_removed"}
+ALLOWED_FAILURE = {"stage", "reason", "diagnostics"}
+# 登录诊断只允许这几个字段：计数、布尔、长度差、首个不一致下标。
+# **没有**密码 / 用户名原文，也**没有**字符类别序列（那等于把字符集结构写进
+# 公开报告）。
+ALLOWED_DIAGNOSTICS = {"attempts", "successes", "failures", "user_match",
+                       "pw_length_match", "pw_length_delta",
+                       "pw_first_mismatch"}
 
 # 只对「带真实值」的凭据形态检查；不会把 `marker:api_key=` 标签当泄漏。
 _EXPORT_PATTERNS = (
@@ -110,6 +117,11 @@ def validate_shape(report: dict) -> None:
     _assert_subset(run.get("window") or {}, ALLOWED_WINDOW, "run.window")
     _assert_subset(run.get("fixture_probe") or {}, ALLOWED_PROBE, "run.fixture_probe")
     _assert_subset(run.get("leaks") or {}, ALLOWED_LEAKS, "run.leaks")
+    failure = run.get("failure")
+    if failure is not None:
+        _assert_subset(failure, ALLOWED_FAILURE, "run.failure")
+        _assert_subset(failure.get("diagnostics") or {}, ALLOWED_DIAGNOSTICS,
+                       "run.failure.diagnostics")
     _assert_subset(report.get("verdict") or {}, VERDICT_KEYS, "verdict")
     _assert_subset(report.get("expect") or {}, EXPECT_KEYS, "expect")
     for index, sample in enumerate(report.get("samples") or []):
