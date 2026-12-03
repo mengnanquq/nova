@@ -199,10 +199,12 @@ else
     VERSION_RC=$?
     if [ $VERSION_RC -ne 0 ]; then
         fail "--version 退出码 ${VERSION_RC}：${VERSION_OUT}"
-    elif printf '%s' "$VERSION_OUT" | grep -qF "Nova ${APP_VERSION}"; then
+    elif [ "$(printf '%s' "$VERSION_OUT" | tr -d '\r')" = "nova-desktop ${APP_VERSION}" ]; then
+        # 与 crates/nova-app/src/lib.rs（`nova-desktop {CARGO_PKG_VERSION}`）及
+        # linux-candidate/accept-appimage.sh 同一口径：整行精确相等。
         ok "--version → ${VERSION_OUT}"
     else
-        fail "--version 输出里没有 'Nova ${APP_VERSION}'：${VERSION_OUT}"
+        fail "--version 输出不是 'nova-desktop ${APP_VERSION}'：${VERSION_OUT}"
     fi
 fi
 
@@ -214,10 +216,12 @@ else
     USAGE_RC=$?
     if [ $USAGE_RC -eq 0 ]; then
         fail "未知参数竟然退出 0"
-    elif printf '%s' "$USAGE_OUT" | grep -q "USAGE"; then
-        ok "未知参数 → 退出 ${USAGE_RC}、输出 USAGE"
+    elif printf '%s' "$USAGE_OUT" | grep -qF "nova-desktop — Nova 桌面应用" \
+        && printf '%s' "$USAGE_OUT" | grep -qF "未知选项"; then
+        # 产品的 USAGE 文本（crates/nova-app/src/args.rs）首行 + 错误说明都要在。
+        ok "未知参数 → 退出 ${USAGE_RC}、打印用法与「未知选项」"
     else
-        fail "未知参数的输出里没有 USAGE：${USAGE_OUT}"
+        fail "未知参数的输出里没有用法文本或「未知选项」：${USAGE_OUT}"
     fi
 fi
 
@@ -237,58 +241,83 @@ if [ "$EXEC_GATE" -ne 1 ]; then
 elif [ "$DO_GUI" -eq 0 ]; then
     echo "跳过（--no-gui）"
 else
-    PID="$(powershell -NoProfile -Command \
-        "(Start-Process -FilePath '$(cygpath -w "$EXE")' -PassThru).Id" 2>/dev/null | tr -d '\r' | tail -n1 || true)"
-    if [ -z "$PID" ]; then
-        fail "起不了 nova-desktop 进程"
-    else
-        HANDLE=""
-        STARTED_AT="$(date +%s)"
-        while :; do
-            HANDLE="$(powershell -NoProfile -Command \
-                "(Get-Process -Id $PID -ErrorAction SilentlyContinue).MainWindowHandle" \
-                2>/dev/null | tr -d '\r' | tail -n1 || true)"
-            if [ -n "$HANDLE" ] && [ "$HANDLE" != "0" ]; then
-                break
-            fi
-            ALIVE="$(powershell -NoProfile -Command \
-                "if (Get-Process -Id $PID -ErrorAction SilentlyContinue) { 'yes' } else { 'no' }" \
-                2>/dev/null | tr -d '\r' | tail -n1 || true)"
-            if [ "$ALIVE" = "no" ]; then
-                break
-            fi
-            if [ $(( $(date +%s) - STARTED_AT )) -ge 120 ]; then
-                break
-            fi
-            sleep 1
-        done
-        if [ -n "$HANDLE" ] && [ "$HANDLE" != "0" ]; then
-            ok "窗口出现：HWND=${HANDLE}（pid ${PID}，$(( $(date +%s) - STARTED_AT ))s）"
-            sleep 5
-            ALIVE="$(powershell -NoProfile -Command \
-                "if (Get-Process -Id $PID -ErrorAction SilentlyContinue) { 'yes' } else { 'no' }" \
-                2>/dev/null | tr -d '\r' | tail -n1 || true)"
-            if [ "$ALIVE" = "yes" ]; then
-                ok "窗口进程 5s 后仍存活"
-            else
-                fail "窗口进程 5s 内退出了（启动后崩溃）"
-            fi
-        else
-            fail "120s 内没有出现原生窗口（pid ${PID}）"
-        fi
-        # 优雅关闭：先 CloseMainWindow，15s 没退再 Stop-Process；结果如实记录。
-        CLOSED="$(powershell -NoProfile -Command "
-\$p = Get-Process -Id $PID -ErrorAction SilentlyContinue
-if (-not \$p) { 'already-gone'; exit }
-try { \$null = \$p.CloseMainWindow() } catch { }
-Start-Sleep -Seconds 15
-if (Get-Process -Id $PID -ErrorAction SilentlyContinue) {
-  Stop-Process -Id $PID -Force
-  'force-killed'
+    # 整段在一个 PowerShell 里做：Start-Process 后立刻取 Handle（否则进程退出后
+    # ExitCode 读不到），stderr/stdout 落 $WORK，数据目录隔离到 $WORK/gui-data、
+    # 凭据只在内存——验收不碰 runner 用户的真实数据目录。输出只有 key=value 行。
+    GUI_DATA="$WORK/gui-data"
+    mkdir -p "$GUI_DATA"
+    GUI_ERR="$WORK/gui.stderr.txt"
+    GUI_OUT="$WORK/gui.stdout.txt"
+    GUI_PS="$WORK/gui.ps1"
+    cat >"$GUI_PS" <<'PS1'
+param([string]$Exe, [string]$DataDir, [string]$ErrFile, [string]$OutFile)
+$ErrorActionPreference = 'Stop'
+$env:NOVA_DATA_DIR = $DataDir
+$env:NOVA_CREDENTIALS = 'memory'
+$env:NOVA_LOG = 'info'
+$p = Start-Process -FilePath $Exe -PassThru -RedirectStandardError $ErrFile -RedirectStandardOutput $OutFile
+$null = $p.Handle
+"pid=$($p.Id)"
+$sw = [Diagnostics.Stopwatch]::StartNew()
+$h = 0
+while ($sw.Elapsed.TotalSeconds -lt 120) {
+  $p.Refresh()
+  if ($p.HasExited) { break }
+  if ($p.MainWindowHandle -ne 0) { $h = $p.MainWindowHandle; break }
+  Start-Sleep -Milliseconds 500
+}
+"window=$h"
+"window_after_s=$([int]$sw.Elapsed.TotalSeconds)"
+if ($h -ne 0) {
+  Start-Sleep -Seconds 5
+  $p.Refresh()
+  "alive_5s=$(if ($p.HasExited) { 'no' } else { 'yes' })"
+}
+if ($p.HasExited) {
+  "exit_code=$($p.ExitCode)"
+  "closed=already-gone"
 } else {
-  'graceful'
-}" 2>/dev/null | tr -d '\r' | tail -n1 || true)"
-        echo "关闭方式：${CLOSED:-（未知）}（强制关闭不算失败，记录在这里）"
+  try { $null = $p.CloseMainWindow() } catch { }
+  if ($p.WaitForExit(15000)) { "closed=graceful"; "exit_code=$($p.ExitCode)" }
+  else { Stop-Process -Id $p.Id -Force; "closed=force-killed" }
+}
+PS1
+    GUI_KV="$(powershell -NoProfile -ExecutionPolicy Bypass -File "$(cygpath -w "$GUI_PS")" \
+        -Exe "$(cygpath -w "$EXE")" -DataDir "$(cygpath -w "$GUI_DATA")" \
+        -ErrFile "$(cygpath -w "$GUI_ERR")" -OutFile "$(cygpath -w "$GUI_OUT")" 2>&1 | tr -d '\r' || true)"
+    kv() { printf '%s\n' "$GUI_KV" | sed -n "s/^$1=//p" | tail -n1; }
+    PID="$(kv pid)"
+    HANDLE="$(kv window)"
+    ALIVE="$(kv alive_5s)"
+    EXIT_CODE="$(kv exit_code)"
+    CLOSED="$(kv closed)"
+    GUI_OK=1
+    if [ -z "$PID" ]; then
+        fail "起不了 nova-desktop 进程：$(printf '%s' "$GUI_KV" | tail -n 5 | tr '\n' ' ')"
+        GUI_OK=0
+    elif [ -n "$HANDLE" ] && [ "$HANDLE" != "0" ]; then
+        ok "窗口出现：HWND=${HANDLE}（pid ${PID}，$(kv window_after_s)s）"
+        if [ "$ALIVE" = "yes" ]; then
+            ok "窗口进程 5s 后仍存活"
+        else
+            fail "窗口进程 5s 内退出了（退出码 ${EXIT_CODE:-未知}）"
+            GUI_OK=0
+        fi
+    else
+        fail "120s 内没有出现原生窗口（pid ${PID}，退出码 ${EXIT_CODE:-仍在运行}）"
+        GUI_OK=0
+    fi
+    echo "关闭方式：${CLOSED:-（未知）}；退出码：${EXIT_CODE:-（无）}（强制关闭不算失败，记录在这里）"
+    if [ "$GUI_OK" -ne 1 ]; then
+        # 诊断：产品自己的 stderr 尾部（隔离数据目录、无凭据、无 key）与本地崩溃报告
+        # （crash.rs 只写白名单字段）。只进 job 日志，不进 accept-summary / artifact。
+        echo "-- nova-desktop stderr 尾部 --" >&2
+        tail -n 40 "$GUI_ERR" 2>/dev/null >&2 || echo "（无 stderr）" >&2
+        for report in "$GUI_DATA"/crash/crash-*.txt; do
+            [ -f "$report" ] || continue
+            echo "-- 崩溃报告 $(basename "$report") --" >&2
+            cat "$report" >&2
+        done
     fi
 fi
 

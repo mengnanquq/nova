@@ -192,10 +192,12 @@ else
     VERSION_RC=$?
     if [ $VERSION_RC -ne 0 ]; then
         fail "--version 退出码 ${VERSION_RC}：${VERSION_OUT}"
-    elif printf '%s' "$VERSION_OUT" | grep -qF "Nova ${APP_VERSION}"; then
+    elif [ "$(printf '%s' "$VERSION_OUT" | tr -d '\r')" = "nova-desktop ${APP_VERSION}" ]; then
+        # 与 crates/nova-app/src/lib.rs（`nova-desktop {CARGO_PKG_VERSION}`）及
+        # linux-candidate/accept-appimage.sh 同一口径：整行精确相等。
         ok "--version → ${VERSION_OUT}"
     else
-        fail "--version 输出里没有 'Nova ${APP_VERSION}'：${VERSION_OUT}"
+        fail "--version 输出不是 'nova-desktop ${APP_VERSION}'：${VERSION_OUT}"
     fi
 fi
 
@@ -207,10 +209,12 @@ else
     USAGE_RC=$?
     if [ $USAGE_RC -eq 0 ]; then
         fail "未知参数竟然退出 0"
-    elif printf '%s' "$USAGE_OUT" | grep -q "USAGE"; then
-        ok "未知参数 → 退出 ${USAGE_RC}、输出 USAGE"
+    elif printf '%s' "$USAGE_OUT" | grep -qF "nova-desktop — Nova 桌面应用" \
+        && printf '%s' "$USAGE_OUT" | grep -qF "未知选项"; then
+        # 产品的 USAGE 文本（crates/nova-app/src/args.rs）首行 + 错误说明都要在。
+        ok "未知参数 → 退出 ${USAGE_RC}、打印用法与「未知选项」"
     else
-        fail "未知参数的输出里没有 USAGE：${USAGE_OUT}"
+        fail "未知参数的输出里没有用法文本或「未知选项」：${USAGE_OUT}"
     fi
 fi
 

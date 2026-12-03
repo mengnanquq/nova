@@ -41,8 +41,8 @@ make_script_exe() {
 #!/usr/bin/env bash
 printf 'ran:%s\\n' "\$*" >>"\${MARKER_PATH:?}"
 case "\${1:-}" in
---version) echo "Nova ${version}"; exit 0 ;;
-*) echo "USAGE: nova-desktop <flag>"; exit 2 ;;
+--version) echo "nova-desktop ${version}"; exit 0 ;;
+*) printf 'nova-desktop — Nova 桌面应用\\n错误：用法错误：未知选项 \`%s\`\\n' "\${1:-}" >&2; exit 2 ;;
 esac
 EOF
     chmod +x "$path"
