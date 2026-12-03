@@ -20,7 +20,7 @@ OTHER_COMMIT="$(printf 'b%.0s' {1..40})"
 VERSION="0.1.0"
 
 for bin in python3 zstd split tar sha256sum; do
-  command -v "$bin" >/dev/null 2>&1 || { echo "缺工具 $bin（测试需要真实 tar/zstd/split）" >&2; exit 77; }
+  command -v "$bin" >/dev/null 2>&1 || { echo "缺工具 ${bin}（测试需要真实 tar/zstd/split）" >&2; exit 77; }
 done
 
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/nova-release-assets-test.XXXXXX")"
@@ -38,7 +38,7 @@ expect() {
   out="$("$@" 2>&1)"
   rc=$?
   if [[ "$rc" != "$want" ]]; then
-    fail "$desc（期望 rc=$want，实际 rc=$rc）"
+    fail "${desc}（期望 rc=${want}，实际 rc=${rc}）"
     printf '%s\n' "$out" | tail -n 5 | sed 's/^/     /' >&2
     return 1
   fi

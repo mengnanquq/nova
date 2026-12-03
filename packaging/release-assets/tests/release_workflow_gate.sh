@@ -45,14 +45,14 @@ for job in preflight env-guard env-probe key-scope-audit build build-pkg native-
 done
 
 has() {
-  if grep -qF -- "$2" "$1"; then ok "$3"; else fail "$3（缺 $2）"; fi
+  if grep -qF -- "$2" "$1"; then ok "$3"; else fail "${3}（缺 ${2}）"; fi
 }
 hasnt() {
-  if grep -qE -- "$2" "$1"; then fail "$3（意外命中 $2）"; else ok "$3"; fi
+  if grep -qE -- "$2" "$1"; then fail "${3}（意外命中 ${2}）"; else ok "$3"; fi
 }
 hasnt_code() { # 忽略注释行，只看会执行的文本
   if grep -vE '^[[:space:]]*#' -- "$1" | grep -qE -- "$2"; then
-    fail "$3（意外命中 $2）"
+    fail "${3}（意外命中 ${2}）"
   else
     ok "$3"
   fi
