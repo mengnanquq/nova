@@ -924,6 +924,12 @@ def entry(argv: list[str]) -> int:
     未捕获的异常 Python 默认退出 1，会被调用方（packaging/windows/build.sh）误读成「只是
     源码侧阻塞」——所以任何意外都收成 2。
     """
+    # Windows runner 的控制台是 cp1252：打印中文会 UnicodeEncodeError（run 47119003353）。
+    # 与 pe.py / windows_smoke.py / check_smoke_report.py 同口径：不可编码字符转义，不崩。
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            reconfigure(errors="backslashreplace")
     try:
         return main(argv)
     except SystemExit:

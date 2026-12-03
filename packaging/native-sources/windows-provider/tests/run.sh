@@ -5,6 +5,6 @@ set -eu
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 python3 "$here/lock_invariants.py"
 "$here/fetch_guards.sh"
-for t in accepted_complete source_unarchived vcs_commit_mismatch status_not_accepted signature_fail gpg_import_fail; do
+for t in accepted_complete source_unarchived vcs_commit_mismatch status_not_accepted signature_fail gpg_import_fail console_cp1252; do
     bash "$here/$t.sh"
 done
