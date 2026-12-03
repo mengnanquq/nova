@@ -177,9 +177,9 @@ environment `TMDB key`（Settings → Environments）里的 `TMDB_KEY`。工作�
 调用 `build.sh`、复核解包后的二进制），不放 job / workflow 级别；缺失或只有空白时先一步
 `::error::`「environment TMDB key 缺少 TMDB_KEY」失败，不 echo 值、长度或前缀。
 
-> environment `TMDB key` 不配部署分支策略（所有者 2026-12-03 决定）。真实 key 只由
-> workflow 的 ref 限制（`env-probe` job：master / `v*` tag）约束；有仓库写权限的人仍
-> 可以改 workflow 读到它。key 随 builtin 包公开分发，泄露后在 TMDB 后台重新生成。
+> environment `TMDB key` 不配部署分支策略，workflow 也不按 ref 限制真实 key（所有者
+> 2026-12-03 决定）。有仓库写权限的人可以读到它；key 随 builtin 包公开分发，泄露后在
+> TMDB 后台重新生成。
 
 **为什么不缓存 `target/`**
 

@@ -165,26 +165,20 @@ environment；无密钥候选构建不能进正式草稿，缺失 marker 直接�
 
 ---
 
-## 5. 真实 key 的前提：ref 限制（environment 分支策略**未配置**）
+## 5. 真实 key：不做 environment 策略、不做 ref 限制
 
-**所有者决定（2026-12-03）：不给 environment `TMDB key` 配 deployment branch policy。**
-原来的 `env-guard`（匿名实时 GET environment 元数据、要求 selected branches/tags 恰好
-是 `master` + `v*`）因此移除。`release_assets.py env-probe` 子命令与它的红/绿测试保留，
-所有者日后若配置了策略，可以重新接回 workflow。
+**所有者决定（2026-12-03）**：environment `TMDB key` 不配 deployment branch policy，
+workflow 也不按 ref 限制真实 key。原来的 `env-guard`（实时核验 selected branches）与
+`env-probe`（master / `v*` 闸门）都已移除；任何 ref 上手动运行 release workflow 都会
+用真实 key 编正式包。`release_assets.py env-probe` 子命令与其测试保留，日后要恢复可接回。
 
-现在 `env-probe` job 只做 ref 级限制：
+**剩余风险（如实记录）**：有仓库写权限的人可以在任意分支运行或改 workflow 读到
+`TMDB_KEY`；外部 fork 的 PR 拿不到 secrets。key 随 builtin 包公开分发（二进制里可提取），
+泄露后在 TMDB 后台重新生成即可。
 
-- `if:` 只在 `refs/heads/master` 或 `v*` tag 上运行；步骤里再用 `github.ref` /
-  `github.ref_type` 核一次，不符就红；
-- 分支 / PR dry-run 跳过 `env-probe`，所以 `build`、`build-pkg`、`native-candidate`
-  （真实 key 的三个 job）也不会运行；
-- 不挂 environment、不引用 secrets、只有 `contents: read`。
-
-**剩余风险（如实记录）**：ref 限制写在 workflow 里，有仓库写权限的人可以在分支上
-改 workflow 读到 `TMDB_KEY`。外部 fork 的 PR 拿不到 secrets。TMDB key 本身随 builtin
-包公开分发（二进制里可提取），泄露后在 TMDB 后台重新生成即可。其余 key 卫生不变：
-不打印值或长度、不进 argv、内联 run 在首个外部命令前 `unset`、只交给
-`cargo build --offline --locked`、`key-scope-audit --strict` 阻塞。
+保留的 key 卫生：不打印值或长度、不进 argv、内联 run 在首个外部命令前 `unset`、只交给
+`cargo build --offline --locked`；`key-scope-audit --strict` 是阻塞 job，`build`、
+`build-pkg`、`native-candidate` 都要等它通过。真实 key 的 job 不读任何缓存。
 
 ### 5.2 Linux AppImage accept 的产物命名映射
 
@@ -224,7 +218,7 @@ build.sh 自身的隔离块审计。审计仍是纯静态读码，不执行 work
 
 ## 6. 当前状态
 
-原先列在这里的硬阻塞已逐项处理：environment 分支策略按所有者决定不配（见 §5）；
+原先列在这里的硬阻塞已逐项处理：environment 分支策略与 ref 限制按所有者决定不做（见 §5）；
 Windows libmpv 改用 MSYS2 UCRT64，`--require-proven` 在 CI 实跑通过；Windows/macOS
 `build.sh` 的 key 作用域已隔离，`audit_key_scope.py --strict` rc=0；Windows/macOS
 native-smoke 已在真实 runner 上跑通。正式 Release 是否交付，以 release workflow 在

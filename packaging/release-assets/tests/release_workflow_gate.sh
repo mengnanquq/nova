@@ -3,9 +3,9 @@
 # Copyright (C) 2026 Nova contributors
 #
 # 回归：release.yml 的**发布侧**门禁。
-#   - 真实 key 的 job（build / build-pkg / native-candidate）全部 needs env-probe，
-#     且分支 dry-run 进不去；env-probe 只做 ref 级限制（master / v*）。environment 的
-#     分支策略由所有者决定不配（2026-12-03），不再实时核验；剩余风险见 release-checklist；
+#   - 真实 key 的 job（build / build-pkg / native-candidate）全部 needs key-scope-audit；
+#     所有者决定（2026-12-03）不按 ref 限制真实 key、不配 environment 分支策略，
+#     env-guard / env-probe 均已移除；剩余风险见 release-checklist；
 #   - native-candidate 是正式 builtin 构建（不是无密钥候选）；验收/播放 job 不碰 key；
 #   - native-accept 对解包后的产物跑 windows-smoke / native-smoke，只收 JSON 报告；
 #   - native-source 用 --require-proven（Windows 缺口必须真实拒绝，不得加开关跳过）；
@@ -39,7 +39,7 @@ job_block() {
   ' "$WF"
 }
 
-for job in preflight env-probe key-scope-audit build build-pkg native-candidate \
+for job in preflight key-scope-audit build build-pkg native-candidate \
            native-accept native-source appimage-accept asset-gate release; do
   job_block "$job" >"$TMP/$job"
   [[ -s "$TMP/$job" ]] && ok "存在 job $job" || fail "缺 job $job"
@@ -59,21 +59,14 @@ hasnt_code() { # 忽略注释行，只看会执行的文本
   fi
 }
 
-# ---- 真实 key 的前提：ref 级限制（master / v*） -------------------------
-# 所有者 2026-12-03 决定不给 environment 配分支策略；这里钉住「只剩 ref 限制」这一层，
-# 别让它也悄悄消失。
-hasnt "$TMP/env-probe" 'environment:' "env-probe 自己不挂 environment"
-hasnt "$TMP/env-probe" 'secrets\.' "env-probe 不引用 secrets"
-hasnt "$TMP/env-probe" 'permissions: write' "env-probe 不拿写权限"
-has "$TMP/env-probe" "github.ref == 'refs/heads/master'" "env-probe 只在 master 上通过"
-has "$TMP/env-probe" "startsWith(github.ref_name, 'v')" "env-probe 只在 v* tag 上通过"
-has "$TMP/env-probe" 'branch:refs/heads/master)' "env-probe 步骤内再核一次 ref（master）"
-has "$TMP/env-probe" 'tag:refs/tags/v*)' "env-probe 步骤内再核一次 ref（v* tag）"
-if grep -qE '^  env-guard:' "$WF"; then
-  fail "env-guard 已按所有者决定移除，不应再出现"
-else
-  ok "env-guard 已移除（所有者决定不配 environment 分支策略）"
-fi
+# ---- 真实 key 不按 ref 限制（所有者 2026-12-03 决定）----------------------
+for gone in env-guard env-probe; do
+  if grep -qE "^  ${gone}:" "$WF"; then
+    fail "${gone} 已按所有者决定移除，不应再出现"
+  else
+    ok "${gone} 已移除（真实 key 不按 ref 限制）"
+  fi
+done
 
 has "$TMP/key-scope-audit" 'name: key scope audit (blocking)' "key-scope-audit 是阻塞 job"
 has "$TMP/key-scope-audit" 'audit_key_scope.py' "key-scope-audit 调静态审计脚本"
@@ -94,12 +87,12 @@ has "$TMP/native-source" 'NOVA_GITHUB_API_TOKEN: ${{ github.token }}' "native-so
 hasnt "$TMP/native-source" 'permissions: write|contents: write' "native-source 的 token 只读"
 hasnt "$TMP/native-source" 'secrets\.' "native-source 不引用 secrets"
 
-# ---- 真实 key 的 job 必须等 env-probe ------------------------------------
+# ---- 真实 key 的 job 必须等 key 作用域审计 -----------------------------
 for job in build build-pkg native-candidate; do
-  has "$TMP/$job" 'needs: [preflight, env-probe, key-scope-audit]' "$job 在真实 key 之前等 env-probe + key 审计"
-  has "$TMP/$job" "needs.env-probe.result == 'success'" "$job 只在 env-probe 通过后运行"
+  has "$TMP/$job" 'needs: [preflight, key-scope-audit]' "$job 在真实 key 之前等 key 审计"
   has "$TMP/$job" "needs.key-scope-audit.result == 'success'" "$job 只在 key 作用域审计通过后运行"
-  has "$TMP/$job" 'environment: TMDB key' "$job 挂受保护的 environment"
+  has "$TMP/$job" 'environment: TMDB key' "$job 挂 environment（取 secret）"
+  hasnt "$TMP/$job" 'refs/heads/master' "$job 不按 ref 限制"
 done
 
 # ---- native-candidate 是正式 builtin 构建 ---------------------------------
@@ -195,7 +188,6 @@ hasnt "$TMP/asset-gate" '\.dev/' "asset-gate artifact 里没有 .dev/"
 
 # ---- release：只挂扁平暂存目录、不覆盖已公开 Release ----------------------
 has "$TMP/release" 'asset-gate' "release 依赖 asset-gate"
-has "$TMP/release" 'env-probe' "release 依赖 env-probe（ref 限制）"
 has "$TMP/release" 'key-scope-audit' "release 依赖 key 作用域审计"
 hasnt "$TMP/release" 'env-protection' "release 不再依赖自报 attestation"
 hasnt "$TMP/release" 'actions/checkout' "release 不 checkout（不执行附件代码）"

@@ -56,45 +56,12 @@ jobs:
         run: python3 packaging/release-version.py Cargo.toml "$GITHUB_REF_NAME"
 
   # ---------------------------------------------------------------------------
-  # 真实 TMDB key 的前提：只在 master 或 v* tag 上进 environment `TMDB key`。
-  #
-  # 2026-12-03 项目所有者决定**不**给 environment 配 deployment branch policy
-  # （原来的 env-guard 实时核验 selected branches = master + v* 已移除）。剩余风险如实
-  # 记录在 docs/release-checklist.md：有仓库写权限的人可以在分支上改 workflow 读到
-  # secret；TMDB key 本身随 builtin 包公开分发，泄露后在 TMDB 后台重新生成即可。
-  #
-  # 本 job 只做 ref 级限制（防误用，不防恶意改 workflow）：
-  #   - 分支 / PR dry-run：被 if 跳过 → 所有真实 key job 随之跳过（不判红、不进 environment）；
-  #   - master 与 v* tag：通过。
-  # job 名保留 env-probe，下游 needs 不变。
+  # 真实 TMDB key 不做 ref 限制（项目所有者 2026-12-03 决定）：environment `TMDB key`
+  # 不配分支策略，workflow 也不再按 master / v* 拦截；任何 ref 上手动运行都会用真实 key
+  # 编正式包。剩余风险见 docs/release-checklist.md。key 卫生不变：不打印值或长度、
+  # 不进 argv、只交给 cargo build、key-scope-audit --strict 阻塞（它审的是 build 脚本
+  # 有没有把 key 漏给子进程，不限制在哪里运行）。
   # ---------------------------------------------------------------------------
-  env-probe:
-    name: TMDB key ref gate (master / v* only)
-    needs: preflight
-    if: >-
-      github.ref == 'refs/heads/master' ||
-      (github.ref_type == 'tag' && startsWith(github.ref_name, 'v'))
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    permissions:
-      contents: read
-    steps:
-      - name: Confirm ref is master or a v* tag
-        shell: bash
-        env:
-          REF: ${{ github.ref }}
-          REF_TYPE: ${{ github.ref_type }}
-          REF_NAME: ${{ github.ref_name }}
-        run: |
-          case "$REF_TYPE:$REF" in
-            branch:refs/heads/master) ;;
-            tag:refs/tags/v*) ;;
-            *)
-              echo "::error::真实 key 只在 master 或 v* tag 上使用，当前 ${REF_TYPE}:${REF}"
-              exit 1
-              ;;
-          esac
-          echo "ref ${REF_TYPE}:${REF_NAME} 允许使用真实 key（environment 未配分支策略，见 release-checklist）"
 
   # 阻塞门禁：静态审计哪些 build.sh 在下载/解压/验证阶段仍把
   # NOVA_TMDB_KEY 留在子进程环境里。新隔离模式（NOVA_KEY_SAVE / TMDB_KEY_RAW
@@ -137,9 +104,9 @@ jobs:
           if-no-files-found: warn
 
   build:
-    # 真实 key 只在 environment 实时核验通过之后才可用；分支 dry-run 不会到这里。
-    needs: [preflight, env-probe, key-scope-audit]
-    if: needs.env-probe.result == 'success' && needs.key-scope-audit.result == 'success'
+    # 真实 key 不按 ref 限制（所有者决定）；只等 key-scope-audit 通过。
+    needs: [preflight, key-scope-audit]
+    if: needs.key-scope-audit.result == 'success'
     name: build AppImage
     # 固定 ubuntu-24.04（noble，所有者已选方案 A）：AppImage 的 glibc 上限压到 2.39，
     # 同时保住项目下限 libmpv >= 0.37（noble 是 0.37.0）。不用 ubuntu-latest：镜像升级
@@ -746,8 +713,8 @@ jobs:
   build-pkg:
     # 同上：environment 实时核验 + key 作用域静态审计都通过才允许进入 environment
     # `TMDB key`。审计红时 keyed job 直接跳过，不会带着未隔离的 key 去构建。
-    needs: [preflight, env-probe, key-scope-audit]
-    if: needs.env-probe.result == 'success' && needs.key-scope-audit.result == 'success'
+    needs: [preflight, key-scope-audit]
+    if: needs.key-scope-audit.result == 'success'
     name: "build pkg: ${{ matrix.name }}"
     runs-on: ubuntu-26.04
     timeout-minutes: 90
@@ -982,14 +949,13 @@ jobs:
 
   # ---------------------------------------------------------------------------
   # 原生最终包（Windows x64 / macOS arm64）：**正式构建，内建 key**。
-  # 前置条件是 env-probe（environment 实时只读核验）成功；分支 dry-run 不会到这里。
   # key 只在 `Build package` 那一步经 env 传给 build.sh（--key-mode builtin），
   # 之后的验收/播放 job 不挂 environment、不引用 secrets。
   # ---------------------------------------------------------------------------
   native-candidate:
     name: "native build (builtin key): ${{ matrix.name }}"
-    needs: [preflight, env-probe, key-scope-audit]
-    if: needs.env-probe.result == 'success' && needs.key-scope-audit.result == 'success'
+    needs: [preflight, key-scope-audit]
+    if: needs.key-scope-audit.result == 'success'
     runs-on: ${{ matrix.runs_on }}
     timeout-minutes: 90
     environment: TMDB key
@@ -1345,7 +1311,7 @@ jobs:
   # ---------------------------------------------------------------------------
   appimage-accept:
     name: "AppImage accept + playback (final artifact)"
-    needs: [preflight, env-probe, build]
+    needs: [preflight, build]
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
@@ -1559,9 +1525,9 @@ jobs:
   release:
     name: draft GitHub Release
     # 发布阻塞项全部接在这里：Linux 源码/许可归档、native-source（--require-proven）、
-    # 三平台最终包的**实际运行报告**（asset-gate）、environment 实时核验（env-probe）。
+    # 三平台最终包的**实际运行报告**（asset-gate）、key 作用域审计（key-scope-audit）。
     # 任何一项红都不建草稿；这里仍然只是 draft，不自动发布。
-    needs: [build, build-pkg, verify-pkg, source-archive, asset-gate, env-probe, key-scope-audit]
+    needs: [build, build-pkg, verify-pkg, source-archive, asset-gate, key-scope-audit]
     if: github.ref_type == 'tag' && needs.key-scope-audit.result == 'success'
     runs-on: ubuntu-26.04
     timeout-minutes: 15

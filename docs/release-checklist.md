@@ -5,7 +5,7 @@
 ## 点 Publish 之前
 
 - [ ] **锁定版本。** 记录拟发 tag 对应的完整 commit、构建 run、Rust/Cargo 版本及构建容器版本。核对 tag 的 `Cargo.toml` 版本、`Cargo.lock` 与产物 `--version`。不要移动已发布标签。发布流程会在构建前检查 tag 必须精确等于 `v` 加工作区版本。
-- [ ] **确认真实 key 只在 master / `v*` tag 上使用。** 所有者 2026-12-03 决定**不**给 environment `TMDB key` 配部署分支策略；`env-probe` job 只做 ref 级限制（`build`、`build-pkg`、`native-candidate` 都要等它），分支/PR dry-run 会跳过。剩余风险：有仓库写权限的人可以改 workflow 读到 key；key 随 builtin 包公开分发，泄露后在 TMDB 后台重新生成。见 [release-assets/README](../packaging/release-assets/README.md) §5。
+- [ ] **知悉真实 key 不受限制。** 所有者 2026-12-03 决定：environment `TMDB key` 不配部署分支策略，workflow 也不按 ref 限制；任何 ref 上手动运行发布工作流都会用真实 key。剩余风险：有仓库写权限的人可以读到 key；key 随 builtin 包公开分发，泄露后在 TMDB 后台重新生成。`key-scope-audit` 仍是阻塞项。见 [release-assets/README](../packaging/release-assets/README.md) §5。
 - [ ] **逐一认领产物。** 对照当次 workflow 矩阵，确认 Linux 的 1 个 AppImage、8 个原生包，以及 Windows x64 zip 和 macOS arm64 tar.gz，每件都有 `.sha256`；缺任一平台不得当作三平台首发。产物必须来自同一个 commit：最终包/源码归档的 `commit.txt`、Linux `PACK-INFO.json`、原生 `PROVENANCE.json` 三者一致。在只含本次下载物的临时目录跑 `verify-release.sh`（或 `sha256sum -c SHA256SUMS.release`），并核对 `RELEASE-MANIFEST.json` 的 `counts`（AppImage 1、deb 3、rpm 4、arch 1、Windows 1、macOS 1）。把文件名、hash、run 和 commit 记在一起。
 - [ ] **扁平附件没有互相覆盖。** 两个源码归档的 `SHA256SUMS` / `verify.sh` / `PACK-INFO.json` 在 Release 里必须分别是 `Nova-<版本>-source.*` 与 `native-sources-<版本>.*`；下载后分别跑重命名后的 `*.verify.sh`，确认分卷、整包与逐文件 sha256 都能独立校验。任何 basename 冲突、缺件或重命名后脚本失效都不得发布。`packaging/release-assets/tests/red_green.sh` 覆盖这些红/绿用例。
 - [ ] **按产物写兼容范围。** 确认原生包的同发行版干净容器安装检查通过；AppImage 用本次 `abi-gate.sh` 的逐 ELF 读数和干净 `ubuntu:24.04` 容器的 `--version` 实测，不把 Arch 本机构建的数值当成 GitHub 产物数值。未验的桌面、声音和硬解不要写成支持证据。
@@ -25,7 +25,7 @@
 
 **当前状态（2026-12-03）：**
 
-- `TMDB key` environment 不配部署分支策略（所有者 2026-12-03 决定），真实 key 由 workflow 的 ref 限制（master / `v*`）约束，剩余风险见上。
+- `TMDB key` environment 不配部署分支策略，workflow 也不按 ref 限制真实 key（所有者 2026-12-03 决定），剩余风险见上。
 - Windows 原生 libmpv 的来源缺口**已解决**：改用 MSYS2 UCRT64（所有者 2026-12-03 接受），112 包 / 140 DLL / 374 个 source ref 已锁定，342 个应归档 ref 全量归档并核 hash，`--require-proven` 在真实归档上通过。残留偏差：构建时依赖 `ffmpeg 9.0.2` 已从仓库淘汰，归档对应随包 `9.1-1`（所有者接受“以实际分发的二进制为准提供源码”）；真实 Windows 上的渲染/硬解/播放验证仍未做，见 [native-sources.md](native-sources.md) §4.3。
 - `packaging/windows-smoke` 已合入 `origin/release/integration`，workflow 按 `windows-smoke.sh run --binary <解包 exe>` 的真实接口调用；真实 Windows runner 跑通前不得用 `accept.sh` 的 GUI 启动/窗口句柄替代。
 - `packaging/linux-candidate/accept-appimage.sh` 已合入，提供 AppImage 解包 + `native-smoke` + `hashes.json` 绑定；真实 Ubuntu runner 跑通前 `appimage-accept` 仍可能真实失败。
