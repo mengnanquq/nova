@@ -10,12 +10,17 @@
 #   2. 依赖闭包  包内 DLL + System32 全部解析得到（只读、不下载、不改系统） [门禁]
 #   3. 包内清单  SHA256SUMS 自校验（只读）                                  [门禁]
 #   4. 许可文件  LICENSE / NOTICE / SVG 齐全
+#   4b. 软件 GL  给了 --gl-shim 时：包（zip 与解包目录）里不得出现 opengl32.dll；
+#                shim 里必须有 pin 列出的 DLL；运行目录（= 包内文件 + shim DLL）
+#                必须能按包内 SHA256SUMS 原样复核通过                          [门禁]
+#                没给 --gl-shim 时什么都不注入（本机有真 GL 才可能过 GUI）。
 #   ─── 执行门禁：0~3 任一失败就**不执行被测二进制**（不跑 --version / 用法 /
 #       GUI / 播放冒烟）。哈希不通过不能只 fail++ 就继续往下跑。
 #   5. 版本      nova-desktop.exe --version 能出、含工作区版本              [执行]
 #   6. 用法错误  未知参数必须报 USAGE 且退出非 0（docs/testing.md 的用例）   [执行]
 #   7. 签名状态  只**报告**有没有 Authenticode 签名（我们不签，也不绕过校验）
 #   8. GUI 启动  起进程、等原生窗口句柄出现、确认还活着，再优雅关闭
+#                （有 --gl-shim 时从**运行目录**启动，子进程内 GALLIUM_DRIVER=llvmpipe）
 #                ——**这只是启动验收，不是播放证据**（窗口句柄 + --version 都不算）
 #   9. 播放证据  只认 packaging/windows-smoke/windows-smoke.sh：
 #                selftest → capability → run --binary <解包产物> --report <json>。
@@ -24,6 +29,11 @@
 #                才记绿。不创建任何调试端点，report 还要自证 debug_socket_used=false。
 #
 # 退出码：0 全过；1 有失败项。
+#
+# --gl-shim <dir>：把 Mesa llvmpipe 的 DLL 注入到**单独的运行副本**里（目录 = 包内
+#   文件 + shim DLL），GUI / 播放冒烟都从副本启动。软件 GL 只用于验收，**不随包
+#   分发**：包里有 opengl32.dll 直接判失败。没给这个选项、GUI 又因为
+#   「OpenGL 2.0 driver」退出时，结论记 blocked（本机无 OpenGL ≥ 2.0），仍计入失败。
 
 set -uo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
@@ -31,12 +41,15 @@ cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 usage() {
     cat <<'USAGE'
 usage: accept.sh [--dist <dir>] [--package <zip>] [--require-playback-smoke] [--no-gui]
+                 [--gl-shim <dir>]
 
   --dist <dir>               放包的目录，默认 dist（里面找唯一的 nova-*-windows-x64.zip）
   --package <zip>            直接指定要验的包
   --require-playback-smoke   要求播放证据（windows-smoke：selftest + capability + run，
                              缺脚本 / blocked / report 不合格都红）
   --no-gui                   跳过 GUI 启动检查（只在没有桌面会话时才允许用）
+  --gl-shim <dir>            软件 GL（Mesa llvmpipe）DLL 目录，见 packaging/windows/
+                             mesa-shim.sh；只在临时运行副本里注入，不随包分发
 USAGE
 }
 
@@ -44,6 +57,7 @@ DIST_DIR="dist"
 PACKAGE=""
 REQUIRE_SMOKE=0
 DO_GUI=1
+GL_SHIM=""
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -62,6 +76,10 @@ while [ $# -gt 0 ]; do
     --no-gui)
         DO_GUI=0
         shift
+        ;;
+    --gl-shim)
+        GL_SHIM="${2:?--gl-shim 需要一个目录}"
+        shift 2
         ;;
     -h | --help)
         usage
@@ -87,6 +105,46 @@ gate_fail() {
     fail "$1"
     EXEC_GATE=0
 }
+
+# ---- --gl-shim 校验（在动包之前）----
+# 不完整的 shim 不许静默降级成“没注入”：一次也不执行 GUI，直接红。
+# DLL 清单以 packaging/windows/mesa-pins.lock 的 mesa_dlls 为唯一事实来源
+# （mesa-shim.sh 取的也是那几个），这里不另外写一份。
+MESA_PINS="packaging/windows/mesa-pins.lock"
+GL_DLLS=""
+GL_VERSION=""
+GL_INJECT=0
+if [ -n "$GL_SHIM" ]; then
+    if [ ! -d "$GL_SHIM" ]; then
+        echo "错误：--gl-shim 的目录不存在：${GL_SHIM}" >&2
+        exit 1
+    fi
+    if [ ! -f "$MESA_PINS" ]; then
+        echo "错误：缺 ${MESA_PINS}，不知道软件 GL 该注入哪几个 DLL" >&2
+        exit 1
+    fi
+    GL_DLLS="$(awk '$1 == "mesa_dlls" { $1 = ""; sub(/^ /, ""); print; exit }' "$MESA_PINS")"
+    if [ -z "$GL_DLLS" ]; then
+        echo "错误：${MESA_PINS} 里没有 mesa_dlls，不知道软件 GL 该注入哪几个 DLL" >&2
+        exit 1
+    fi
+    GL_VERSION="$(head -n 1 "$GL_SHIM/mesa-version.txt" 2>/dev/null | tr -d '\r\n')"
+    if [ -z "$GL_VERSION" ]; then
+        echo "错误：${GL_SHIM} 缺 mesa-version.txt（mesa-shim.sh fetch 会写它）" >&2
+        echo "      没有版本就不注入：报告里说不清注入的是哪一版，不如不绿" >&2
+        exit 1
+    fi
+    GL_MISSING=""
+    for dll in $GL_DLLS; do
+        [ -f "$GL_SHIM/$dll" ] || GL_MISSING="${GL_MISSING} ${dll}"
+    done
+    if [ -n "$GL_MISSING" ]; then
+        echo "错误：--gl-shim 目录缺 DLL：${GL_MISSING# }（清单：${MESA_PINS} 的 mesa_dlls）" >&2
+        echo "      不注入不完整的 shim，也不假装“没传 --gl-shim”" >&2
+        exit 1
+    fi
+    GL_INJECT=1
+fi
 
 # 找命名最终包（只能有一个，多了就分不清在验哪份）。
 PKG_ZIP="$PACKAGE"
@@ -138,6 +196,22 @@ if [ ! -f "$EXE" ]; then
     exit 1
 fi
 
+echo "== 0b) 包本身不得含软件 GL（opengl32.dll 只许进运行副本） =="
+# 软件 GL 是**验收夹具**，不是产品依赖：它一旦进了发布包，就是在拿别人的渲染器
+# 顶替产品自己的产物。zip 条目与解包目录都查（大小写不敏感）。
+GL_IN_PKG=""
+if 7z l "$PKG_ZIP" 2>/dev/null | grep -qiF 'opengl32.dll'; then
+    GL_IN_PKG="zip 条目"
+fi
+if find "$PKG_DIR" -iname 'opengl32.dll' -print -quit 2>/dev/null | grep -q .; then
+    GL_IN_PKG="${GL_IN_PKG:-}${GL_IN_PKG:+、}解包目录"
+fi
+if [ -n "$GL_IN_PKG" ]; then
+    gate_fail "包里出现 opengl32.dll（${GL_IN_PKG}）——软件 GL 只许注入验收运行副本，绝不随包分发"
+else
+    ok "包（zip 条目 + 解包目录）不含 opengl32.dll"
+fi
+
 APP_VERSION="$(awk -F'"' '/^version/ { print $2; exit }' Cargo.toml)"
 PE_TOOL="packaging/windows/pe.py"
 
@@ -183,6 +257,41 @@ for f in LICENSE tmdb-logo.NOTICE tmdb-logo.svg; do
         fail "缺 $f"
     fi
 done
+
+echo "== 4b) 运行目录（软件 GL 注入，仅测试副本） =="
+# 运行目录 = **包内文件的副本** + shim DLL。复制完再按包内 SHA256SUMS 复核一遍：
+# 注入只能**新增** DLL，不能改动包内任何一个字节（否则包就不是刚验的那份了）。
+RUN_DIR="$PKG_DIR"
+RUN_EXE="$EXE"
+if [ "$GL_INJECT" -ne 1 ]; then
+    echo "未传 --gl-shim：不注入软件 GL（运行目录就是包内目录）"
+elif [ "$EXEC_GATE" -ne 1 ]; then
+    # 前置（含「包里不许有 opengl32.dll」）已经红了：不执行二进制，也就没必要注入。
+    echo "跳过（执行门禁关闭）"
+else
+    RUN_DIR="$WORK/run"
+    mkdir -p "$RUN_DIR"
+    cp -a "$PKG_DIR/." "$RUN_DIR/"
+    INJECTED=0
+    # 整个 shim 目录里的 DLL 都拷：mesa-shim.sh 已把 shim 做成“正好 pin 的那几份”，
+    # 但万一以后 shim 里多出同名的包内 DLL（比如 libmpv-2.dll），下面这次
+    # SHA256SUMS 复核会当场把它抓出来，不会默默用第三方字节顶替产品依赖。
+    for shim_dll in "$GL_SHIM"/*.dll; do
+        [ -f "$shim_dll" ] || continue
+        cp "$shim_dll" "$RUN_DIR/$(basename "$shim_dll")"
+        INJECTED=$((INJECTED + 1))
+    done
+    RUN_EXE="$RUN_DIR/nova-desktop.exe"
+    ok "运行目录 = 包内文件 + 软件 GL shim（${INJECTED} 个 DLL）: ${RUN_DIR}"
+    if [ ! -f "$RUN_DIR/SHA256SUMS" ]; then
+        gate_fail "运行目录里没有包内 SHA256SUMS，无法核对注入后的字节"
+    elif (cd "$RUN_DIR" && sha256sum -c SHA256SUMS >/dev/null 2>&1); then
+        ok "SHA256SUMS 在运行目录上复核通过（exe 与包内文件字节仍与包一致）"
+    else
+        gate_fail "运行目录 SHA256SUMS 复核失败（注入改动了包内文件？）"
+    fi
+    ok "GL：注入软件 GL（Mesa llvmpipe ${GL_VERSION}，仅测试副本，不随包分发）"
+fi
 
 echo "== 执行门禁 =="
 if [ "$EXEC_GATE" -eq 1 ]; then
@@ -250,12 +359,16 @@ else
     GUI_OUT="$WORK/gui.stdout.txt"
     GUI_PS="$WORK/gui.ps1"
     cat >"$GUI_PS" <<'PS1'
-param([string]$Exe, [string]$DataDir, [string]$ErrFile, [string]$OutFile)
+param([string]$Exe, [string]$DataDir, [string]$ErrFile, [string]$OutFile, [string]$WorkDir, [string]$Gallium)
 $ErrorActionPreference = 'Stop'
 $env:NOVA_DATA_DIR = $DataDir
 $env:NOVA_CREDENTIALS = 'memory'
 $env:NOVA_LOG = 'info'
-$p = Start-Process -FilePath $Exe -PassThru -RedirectStandardError $ErrFile -RedirectStandardOutput $OutFile
+# 软件 GL（Mesa llvmpipe）：只在**本进程（子进程树）**里生效，不污染调用方；
+# 包与运行目录里不放系统级注册，卸载就是删临时目录。
+if ($Gallium) { $env:GALLIUM_DRIVER = $Gallium }
+# 工作目录 = 运行目录：DLL 搜索顺序里 exe 所在目录优先，shim 才会被产品加载。
+$p = Start-Process -FilePath $Exe -WorkingDirectory $WorkDir -PassThru -RedirectStandardError $ErrFile -RedirectStandardOutput $OutFile
 $null = $p.Handle
 "pid=$($p.Id)"
 $sw = [Diagnostics.Stopwatch]::StartNew()
@@ -282,15 +395,34 @@ if ($p.HasExited) {
   else { Stop-Process -Id $p.Id -Force; "closed=force-killed" }
 }
 PS1
+    # GALLIUM_DRIVER 只在 GUI 子进程的 PowerShell 里设（见上面的 gui.ps1），
+    # accept.sh 自己的环境里不出现它——验收跑完不会留下任何 GL 相关的副作用。
+    GUI_GALLIUM=""
+    [ "$GL_INJECT" -eq 1 ] && GUI_GALLIUM="llvmpipe"
     GUI_KV="$(powershell -NoProfile -ExecutionPolicy Bypass -File "$(cygpath -w "$GUI_PS")" \
-        -Exe "$(cygpath -w "$EXE")" -DataDir "$(cygpath -w "$GUI_DATA")" \
-        -ErrFile "$(cygpath -w "$GUI_ERR")" -OutFile "$(cygpath -w "$GUI_OUT")" 2>&1 | tr -d '\r' || true)"
+        -Exe "$(cygpath -w "$RUN_EXE")" -DataDir "$(cygpath -w "$GUI_DATA")" \
+        -ErrFile "$(cygpath -w "$GUI_ERR")" -OutFile "$(cygpath -w "$GUI_OUT")" \
+        -WorkDir "$(cygpath -w "$RUN_DIR")" -Gallium "$GUI_GALLIUM" \
+        2>&1 | tr -d '\r' || true)"
     kv() { printf '%s\n' "$GUI_KV" | sed -n "s/^$1=//p" | tail -n1; }
     PID="$(kv pid)"
     HANDLE="$(kv window)"
     ALIVE="$(kv alive_5s)"
     EXIT_CODE="$(kv exit_code)"
     CLOSED="$(kv closed)"
+    # 先判断「是不是宿主没有 OpenGL ≥ 2.0」：产品的 FemtoVG 渲染器会明确报
+    # 「requires an OpenGL 2.0 driver」（GDI 只给 1.1）。这决定失败文案怎么写——
+    # 但**结论仍然是失败**，blocked 只是把原因说清楚，绝不当通过。
+    GL_BLOCKED=0
+    GL_CONCLUSION=""
+    if grep -qiF 'OpenGL 2.0 driver' "$GUI_ERR" "$GUI_OUT" 2>/dev/null; then
+        GL_BLOCKED=1
+        if [ "$GL_INJECT" -eq 1 ]; then
+            GL_CONCLUSION="已注入软件 GL（Mesa llvmpipe ${GL_VERSION}）仍报无 OpenGL ≥2.0——不算通过"
+        else
+            GL_CONCLUSION="blocked：本机无 OpenGL ≥2.0（不算通过）；用 --gl-shim 注入 Mesa llvmpipe 再验"
+        fi
+    fi
     GUI_OK=1
     if [ -z "$PID" ]; then
         fail "起不了 nova-desktop 进程：$(printf '%s' "$GUI_KV" | tail -n 5 | tr '\n' ' ')"
@@ -300,11 +432,11 @@ PS1
         if [ "$ALIVE" = "yes" ]; then
             ok "窗口进程 5s 后仍存活"
         else
-            fail "窗口进程 5s 内退出了（退出码 ${EXIT_CODE:-未知}）"
+            fail "窗口进程 5s 内退出了（退出码 ${EXIT_CODE:-未知}）${GL_CONCLUSION:+；${GL_CONCLUSION}}"
             GUI_OK=0
         fi
     else
-        fail "120s 内没有出现原生窗口（pid ${PID}，退出码 ${EXIT_CODE:-仍在运行}）"
+        fail "120s 内没有出现原生窗口（pid ${PID}，退出码 ${EXIT_CODE:-仍在运行}）${GL_CONCLUSION:+；${GL_CONCLUSION}}"
         GUI_OK=0
     fi
     echo "关闭方式：${CLOSED:-（未知）}；退出码：${EXIT_CODE:-（无）}（强制关闭不算失败，记录在这里）"
@@ -321,6 +453,9 @@ PS1
             echo "-- 崩溃报告 $(basename "$report") --" >&2
             cat "$report" >&2
         done
+        if [ "$GL_BLOCKED" -eq 1 ]; then
+            echo "结论：${GL_CONCLUSION}（上面已经计入失败项，不重复计数）" >&2
+        fi
     fi
 fi
 
@@ -339,6 +474,15 @@ else
     SMOKE="packaging/windows-smoke/windows-smoke.sh"
     SMOKE_REPORT="${RUNNER_TEMP:-${TMPDIR:-/tmp}}/windows-smoke.json"
     mkdir -p "$(dirname "$SMOKE_REPORT")" 2>/dev/null || true
+        # 注入软件 GL 时，GALLIUM_DRIVER 只作为**这一条子进程**（及其子进程树）的环境：
+        # bash 的 `VAR=… 命令` 前缀不会留在 accept.sh 自己的环境里；harness 的
+        # isolation.build_env 会照常透传非敏感变量（GALLIUM_DRIVER 不在黑名单），
+        # 所以被测 exe 拿到的是 llvmpipe。不改 harness 任何判定逻辑。
+        if [ "$GL_INJECT" -eq 1 ]; then
+            smoke() { GALLIUM_DRIVER=llvmpipe bash "$SMOKE" "$@"; }
+        else
+            smoke() { bash "$SMOKE" "$@"; }
+        fi
         echo "-- (a) selftest（纯函数单测：无窗口、无二进制、不联网） --"
         if bash "$SMOKE" selftest >"$WORK/windows-smoke-selftest.log" 2>&1; then
             ok "windows-smoke selftest 通过"
@@ -349,7 +493,10 @@ else
 
         echo "-- (b) capability（先探测能力，再决定实际执行） --"
         CAP_RC=0
-        CAP_OUT="$(bash "$SMOKE" capability --binary "$EXE" 2>&1)" || CAP_RC=$?
+        # 被测二进制一律用**运行目录里那份**（有 shim 时 = 运行副本，没 shim 时 = 包内目录）：
+        # harness 用 --binary 路径直接起 exe，所以 exe 旁边的 shim DLL 会被 Windows
+        # 按「exe 所在目录优先」的搜索顺序加载。harness 本身一行不改。
+        CAP_OUT="$(smoke capability --binary "$RUN_EXE" 2>&1)" || CAP_RC=$?
         if [ "$CAP_RC" -eq 0 ]; then
             ok "capability：这台机器能做真实验收"
         elif [ "$CAP_RC" -eq 2 ]; then
@@ -367,7 +514,7 @@ else
             rm -f "$SMOKE_REPORT"
             SMOKE_STARTED_AT="$(date +%s)"
             RUN_RC=0
-            bash "$SMOKE" run --binary "$EXE" --report "$SMOKE_REPORT" || RUN_RC=$?
+            smoke run --binary "$RUN_EXE" --report "$SMOKE_REPORT" || RUN_RC=$?
             case "$RUN_RC" in
             0)
                 if python3 packaging/windows/check_smoke_report.py \
@@ -396,6 +543,14 @@ if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
         echo "- 包 / sha256 / 架构 / 闭包 / SHA256SUMS / 许可：见报告"
         echo "- 执行门禁：$([ "$EXEC_GATE" -eq 1 ] && echo '开启（前置全过）' || echo '关闭（前置未过，未执行二进制）')"
         echo "- Authenticode：\`${SIG_LINE:-未读到}\`（不带发行者签名）"
+        if [ "$GL_INJECT" -eq 1 ]; then
+            echo "- GL：注入软件 GL（Mesa llvmpipe ${GL_VERSION}，仅测试副本，不随包分发；来源 packaging/windows/mesa-pins.lock）"
+        else
+            echo "- GL：未注入软件 GL（没传 --gl-shim；本机需自带 OpenGL ≥ 2.0）"
+        fi
+        if [ "${GL_BLOCKED:-0}" -eq 1 ]; then
+            echo "- GUI：blocked：本机无 OpenGL ≥2.0（不算通过）"
+        fi
         echo "- 播放证据：$([ "$REQUIRE_SMOKE" -eq 1 ] && echo '要求（windows-smoke，见报告）' || echo '未要求（窗口句柄/--version 只算启动验收）')"
         echo "- 失败项：${FAILURES}"
     } >>"$GITHUB_STEP_SUMMARY"
