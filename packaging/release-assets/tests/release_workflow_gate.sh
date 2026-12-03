@@ -148,6 +148,7 @@ hasnt "$TMP/native-accept" '^ *path:.*accept\.log' "native-accept 不传 accept.
 hasnt "$TMP/native-source" 'environment:' "native-source 不挂 environment"
 hasnt "$TMP/native-source" 'secrets\.' "native-source 不引用 secrets"
 has "$TMP/native-source" '--require-proven' "native-source 用 --require-proven"
+hasnt_code "$TMP/native-source" 'tar -t[a-z]* -? *\| *head' "native-source 不用 tar -t | head（SIGPIPE 让 pipefail 判红，run 47143810393）"
 has "$TMP/native-source" '--commit "$GITHUB_SHA"' "native-source 绑定同一个 commit"
 has "$TMP/native-source" 'Nova-native-source' "native-source 上传自己的 artifact"
 has "$TMP/native-source" 'PROVENANCE.json' "native-source 交出 PROVENANCE 供门禁核对"

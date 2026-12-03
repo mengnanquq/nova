@@ -1319,8 +1319,15 @@ jobs:
           printf '%s\n' "$GITHUB_SHA" > dist/native-sources/commit.txt
           # PROVENANCE.json 在归档内部；解出来单独随 artifact 交给草稿门禁核对 commit。
           # 用归档顶层目录名定位，避免 */PROVENANCE.json 把 windows/provider/ 的那份也匹上。
-          root=$(cat dist/native-sources/*.tar.zst.part-* \
-            | zstd -dc | tar -tf - | head -n 1 | cut -d/ -f1)
+          # 不用 `tar -tf | head -n 1`：head 读完一行就关管道，tar 收 SIGPIPE 报
+          # “stdout: write error”，pipefail 下整步红（run 47143810393）。列表全读完再取首行。
+          listing="$RUNNER_TEMP/native-sources.list"
+          cat dist/native-sources/*.tar.zst.part-* | zstd -dc | tar -tf - > "$listing"
+          root=$(awk -F/ 'NR==1 {print $1; exit}' "$listing")
+          if [ -z "$root" ]; then
+            echo "::error::原生源码归档是空的（列不出顶层目录）"
+            exit 1
+          fi
           cat dist/native-sources/*.tar.zst.part-* \
             | zstd -dc \
             | tar -xO "${root}/PROVENANCE.json" \

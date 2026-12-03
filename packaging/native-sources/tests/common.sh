@@ -58,6 +58,6 @@ archive_cat() {
 # 避免 `*/PROVENANCE.json` 把 `<platform>/provider/PROVENANCE.json` 也匹上。
 archive_root_cat() {
   local out=$1 rel=$2 root
-  root=$(cat "$out"/*.tar.zst.part-* | zstd -dc | tar -tf - | head -n 1 | cut -d/ -f1)
+  root=$(cat "$out"/*.tar.zst.part-* | zstd -dc | tar -tf - | awk -F/ 'NR == 1 { r = $1 } END { print r }')
   cat "$out"/*.tar.zst.part-* | zstd -dc | tar -xO "${root}/${rel}"
 }
