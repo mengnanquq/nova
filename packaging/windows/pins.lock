@@ -39,7 +39,7 @@
 #   source   = mpv 自己的源码标签与归档 sha256
 mpv_provider msys2-ucrt64
 mpv_provider_lock packaging/native-sources/windows-provider/provider.lock.json
-mpv_provider_lock_sha256 a02aee6cd9633c525e6c4acf0117da327ad6e20c7ca61b5fd0d63b2876fef601
+mpv_provider_lock_sha256 b4c4be9ad738af281c6a3d6608d586e2f2f896c890a6d7a6c1fd297d9f14ad9a
 # msys2-keyring 里 MSYS2 development key 的指纹（lock 的 candidate.keyring 同值）。
 # 这不是组织级 web-of-trust，只保证「验签用的公钥就是这一把」。
 mpv_provider_keyring_fingerprint 5F944B027F7FE2091985AA2EFA11531AA0AA7F57

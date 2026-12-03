@@ -1047,6 +1047,38 @@ jobs:
         with:
           persist-credentials: false
 
+      # Windows 包取 MSYS2 UCRT64 闭包：fetch.py 用 tarfile 读 .pkg.tar.zst，Python 3.14
+      # 起才原生支持 zstd；runner 预装 3.12 不行。macOS 那条不需要。
+      - name: Pin Python 3.14 (MSYS2 packages)
+        if: runner.os == 'Windows'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+
+      - name: Check python3 is 3.14 with zstd
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v python3
+          python3 -c 'import sys; assert sys.version_info[:2] >= (3, 14), sys.version'
+          python3 -c 'import compression.zstd; print("compression.zstd ok")'
+
+      # 验签是硬门：fetch.py 用 lock 里固定的 msys2-keyring 逐包验分离签名，不允许跳过。
+      - name: Check gpg (MSYS2 package signatures)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v gpg >/dev/null 2>&1; then
+            echo "::error::缺 gpg：fetch.py 必须用 msys2-keyring 验每个 MSYS2 包的分离签名"
+            exit 1
+          fi
+          gpg --version | head -n 1
+
+      # 不用 actions/cache：真实 key 的 job 不读任何可被别的 ref 写入的缓存（门禁见
+      # release_workflow_gate.sh）。每次从 repo.msys2.org 重新下载，fetch.py 逐包核 sha256 + 签名。
+
       # 只判断存在/非空，不打印值、长度、前缀（与 build.sh 同口径）。
       - name: Check TMDB key
         env:

@@ -18,7 +18,7 @@
                                   closure 未做 objdump 那一项）
     <dir>/pins.lock               指向 <dir>/provider.lock.json 与它的 sha256
     <dir>/fetch.py                **桩**：把 <dir>/out 拷到 --out，退出 1（与真实
-                                  fetch.py 在 CANDIDATE 状态下的退出码一致）
+                                  fetch.py 不带 --sources 时的退出码一致）
 
 DLL / import library 的内容是固定字节（不是真 PE）：provider.py 只做 sha256
 比对，不解 PE——PE 闭包由 build.sh 里的 pe.py closure 负责，那一段另有测试。
@@ -54,7 +54,6 @@ HEADERS = {
 
 BLOCKING_SOURCE_SIDE = [
     "未请求源码归档（--sources），不能证明源码对应关系",
-    "候选供应商未被发布接受（CANDIDATE_NOT_ACCEPTED）",
 ]
 
 
@@ -165,13 +164,13 @@ def main(argv: list[str]) -> int:
         },
     ]
     lock = {
-        "schema": 2,
+        "schema": 3,
         "tool": "windows-provider-fixture/1",
         "generated_at": "2026-12-03T00:00:00Z",
         "forensics": {},
         "candidate": {
             "provider": "msys2-ucrt64",
-            "status": "CANDIDATE_NOT_ACCEPTED",
+            "status": "ACCEPTED",
             "mpv_package": PKG_MPV,
             "mpv_version": "0.42.0-2",
             "mpv_sha256": packages[0]["sha256"],
@@ -205,7 +204,7 @@ def main(argv: list[str]) -> int:
         "lock": "provider.lock.json",
         "lock_sha256": lock_sha,
         "generated_at": "2026-12-03T00:00:00Z",
-        "candidate": {"provider": "msys2-ucrt64", "mpv_package": PKG_MPV, "status": "CANDIDATE_NOT_ACCEPTED"},
+        "candidate": {"provider": "msys2-ucrt64", "mpv_package": PKG_MPV, "status": "ACCEPTED"},
         "forensics": {},
         "packages": [{"package": p["package"], "version": p["version"], "sha256": p["sha256"], "signature_ok": True, "dlls": sorted(d["name"] for d in lock["closure"]["dlls"] if d["package"] == p["package"])} for p in packages],
         "source_gaps": [],

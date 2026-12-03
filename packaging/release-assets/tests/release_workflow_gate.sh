@@ -98,6 +98,9 @@ hasnt "$TMP/native-candidate" '--key-mode env' "native-candidate 不再是无密
 has "$TMP/native-candidate" 'dist/commit.txt' "native-candidate 写同一个 commit 标记"
 has "$TMP/native-candidate" 'dist/key-marker.txt' "native-candidate 交出 key marker（不伪造）"
 has "$TMP/native-candidate" 'windows-2025' "native-candidate 有 Windows x64 runner"
+has "$TMP/native-candidate" 'python-version: "3.14"' "native-candidate 的 Windows 固定 Python 3.14（fetch.py 读 .pkg.tar.zst）"
+has "$TMP/native-candidate" 'import compression.zstd' "native-candidate 断言 python3 能解 zstd"
+has "$TMP/native-candidate" 'command -v gpg' "native-candidate 先确认 gpg 可用（验签不可跳过）"
 has "$TMP/native-candidate" 'macos-15' "native-candidate 有 macOS arm64 runner"
 
 # step env 里的 NOVA_TMDB_KEY 是导出的：内联 run 必须在首个外部命令前 unset。

@@ -136,6 +136,21 @@ PY
 expect_fail "pins 的 mpv_package 与 lock 不一致" "mpv_package" \
     python3 "$TOOL" lock-gate --lock "$TMP/lg3/provider.lock.json" --pins "$TMP/lg3/pins.lock"
 
+# 供应商未被接受：即使 pins 跟着改成新 lock 的 sha256，也必须红（不是 sha 门挡住的）。
+fresh "$TMP/lg4"
+mutate_json "$TMP/lg4/provider.lock.json" 'doc["candidate"]["status"] = "CANDIDATE_NOT_ACCEPTED"'
+new_sha="$(sha256sum "$TMP/lg4/provider.lock.json" | cut -d' ' -f1)"
+sed -i "s/^mpv_provider_lock_sha256 .*/mpv_provider_lock_sha256 ${new_sha}/" "$TMP/lg4/pins.lock"
+expect_fail "lock 的供应商未被接受（status≠ACCEPTED）" "ACCEPTED" \
+    python3 "$TOOL" lock-gate --lock "$TMP/lg4/provider.lock.json" --pins "$TMP/lg4/pins.lock"
+
+fresh "$TMP/lg5"
+mutate_json "$TMP/lg5/provider.lock.json" 'doc["schema"] = 2'
+new_sha="$(sha256sum "$TMP/lg5/provider.lock.json" | cut -d' ' -f1)"
+sed -i "s/^mpv_provider_lock_sha256 .*/mpv_provider_lock_sha256 ${new_sha}/" "$TMP/lg5/pins.lock"
+expect_fail "lock 回退到旧 schema 2" "schema" \
+    python3 "$TOOL" lock-gate --lock "$TMP/lg5/provider.lock.json" --pins "$TMP/lg5/pins.lock"
+
 echo "== 2) 产物核对：包 sha256 / 签名 / DLL sha256 =="
 fresh "$TMP/v0"
 expect_ok "夹具产物通过（含 objdump 缺失的容忍）" "全部一致" \
@@ -171,6 +186,13 @@ mutate_json "$TMP/v6/out/PROVENANCE.json" \
     'doc["blocking_reasons"] = doc["blocking_reasons"] + ["mingw-w64-ucrt-x86_64-foo-1.0.0-1: 包签名验证失败"]'
 expect_fail "硬错误被塞进 release_blocking（不许当源码侧阻塞吞掉）" "签名验证失败" \
     python3 "$TOOL" verify --out "$TMP/v6/out" --lock "$TMP/v6/provider.lock.json"
+
+# 「候选未接受」不再是可放行的源码侧原因：fetch.py 报它就是硬错误。
+fresh "$TMP/v6b"
+mutate_json "$TMP/v6b/out/PROVENANCE.json" \
+    'doc["blocking_reasons"] = doc["blocking_reasons"] + ["候选供应商状态是 CANDIDATE_NOT_ACCEPTED，不是 ACCEPTED"]'
+expect_fail "release_blocking 报供应商未接受 → 硬红" "ACCEPTED" \
+    python3 "$TOOL" verify --out "$TMP/v6b/out" --lock "$TMP/v6b/provider.lock.json"
 
 fresh "$TMP/v7"
 mutate_json "$TMP/v7/out/PROVENANCE.json" 'doc["lock_sha256"] = "0" * 64'

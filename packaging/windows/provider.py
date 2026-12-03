@@ -45,12 +45,13 @@ from pathlib import Path
 # release_blocking 里**允许**出现的（源码线负责去掉的）原因。按前缀匹配：
 # 源码线改措辞不会把二进制侧搞红，但「签名失败 / 哈希不符 / 闭包不完整」这类
 # 硬错误永远不会落进这几个前缀里，所以不会被误吞。
-SOURCE_SIDE_BLOCKING = (
-    "未请求源码归档",
-    "候选供应商未被发布接受",
-    "源码归档有缺口",
-)
-SOURCE_SIDE_MARKER = "CANDIDATE_NOT_ACCEPTED"
+# 2026-12-03 所有者已接受 MSYS2 方案（lock status=ACCEPTED，schema 3）：build 不带
+# --sources 调 fetch.py，唯一合法的源码侧原因就是「未请求源码归档」——对应源码由
+# release.yml 的 native-source job 用 --require-proven 单独产出并核验。
+# 「候选未接受」不再放行：lock 不是 ACCEPTED 就是硬错误。
+SOURCE_SIDE_BLOCKING = ("未请求源码归档",)
+LOCK_SCHEMA = 3
+ACCEPTED = "ACCEPTED"
 
 LICENSE_PREFIX = "ucrt64/share/licenses/"
 NOTICE_NAME = "NO-LICENSE-FILES.txt"
@@ -129,9 +130,14 @@ def cmd_lock_gate(args: argparse.Namespace) -> int:
             "不是 pin 里那份 lock，拒绝继续（lock 被改过，或 pin 过期）"
         )
     lock = load_json(args.lock, "供应商 lock")
-    if lock.get("schema") != 2:
-        raise GateError(f"lock schema 应为 2，实际 {lock.get('schema')!r}")
+    if lock.get("schema") != LOCK_SCHEMA:
+        raise GateError(f"lock schema 应为 {LOCK_SCHEMA}，实际 {lock.get('schema')!r}")
     candidate = lock.get("candidate") or {}
+    if candidate.get("status") != ACCEPTED:
+        raise GateError(
+            f"lock 的 candidate.status={candidate.get('status')!r}，不是 {ACCEPTED}——"
+            "未被接受的供应商不得进发布包"
+        )
     provider = pin(pins, "mpv_provider")
     if candidate.get("provider") != provider:
         raise GateError(f"lock 的 provider={candidate.get('provider')!r}，pins 要求 {provider}")
@@ -288,7 +294,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
     hard_reasons = [
         reason
         for reason in reasons
-        if not (reason.startswith(SOURCE_SIDE_BLOCKING) or SOURCE_SIDE_MARKER in reason)
+        if not reason.startswith(SOURCE_SIDE_BLOCKING)
     ]
     if hard_reasons:
         errors.append(

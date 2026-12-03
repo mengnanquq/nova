@@ -16,8 +16,8 @@
 # provider.lock.json、fetch.py），那个目录归源码线维护；本脚本只读它的 lock、
 # 只调用它的 fetch.py，不改它一行。二进制侧只认三件事：
 #   **包 sha256 + OpenPGP 分离签名 + 抽出来的每个 DLL 的 sha256** 全部与 lock 一致。
-# `release_blocking`（候选未接受 / 未请求源码归档）由源码线负责去掉，本脚本不替它判，
-# 但也绝不把硬错误混进那两条里吞掉——见下面 fetch 退出码分段的注释。
+# `release_blocking`（构建不带 --sources，只剩「未请求源码归档」）由 native-source 负责，本脚本不替它判，
+# 但也绝不把硬错误混进「未请求源码归档」里吞掉——见下面 fetch 退出码分段的注释。
 #
 # 平台前提（x86_64 Windows 的 Git Bash，也就是 GitHub 的 windows-2025 runner）：
 #   7z（打 zip）、curl 不需要（下载走 fetch.py 的 urllib）、sha256sum、rustc/cargo
@@ -261,21 +261,21 @@ mkdir -p "$PROVIDER_CACHE"
 
 echo "== 取 MSYS2 UCRT64 闭包（fetch.py：包 sha256 + 分离签名 + 每个 DLL 的 sha256） =="
 # fetch.py 的退出码有三种，必须分开处理（README §6 的口径）：
-#   0 = 全部证明且候选已被接受（源码线完成改造后才会出现）；
-#   1 = **产物已完整生成**，但 release_blocking=true（当前默认：候选未被接受 /
-#       未请求源码归档）。这两条归源码线；二进制侧不替它判定，但也**不吞**这个 1——
+#   0 = 包、签名、闭包、对应源码全部证明（只有带 --sources 才可能；构建不带）；
+#   1 = **产物已完整生成**，但 release_blocking=true。供应商已于 2026-12-03 接受
+#       （lock status=ACCEPTED），构建不带 --sources，所以正常就是 1，且唯一合法原因是
+#       「未请求源码归档」——对应源码由 release.yml native-source 用 --require-proven
+#       单独产出与核验。二进制侧不替它判定，但也**不吞**这个 1——
 #       接着由 provider.py verify 独立判定「包 sha256 + 签名 + DLL sha256 三项全过」，
 #       并把 release_blocking 里任何**非**源码侧的原因（签名失败、哈希不符…）判成硬错误；
 #   2 = 硬错误（哈希/签名/闭包/下载失败），不产出——直接红。
-# 等源码线把 release_blocking 去掉、fetch.py 开始返回 0 之后，这里的 1 分支自然不再
-# 走到；不需要改口径，也不需要收紧代码。
 FETCH_RC=0
 python3 "$PROVIDER_FETCH" --lock "$PROVIDER_LOCK" --out "$PROVIDER_OUT" \
     --cache "$PROVIDER_CACHE" || FETCH_RC=$?
 case "$FETCH_RC" in
 0) echo "fetch.py 退出 0：没有 release_blocking" ;;
 1)
-    echo "fetch.py 退出 1：产物完整，但 release_blocking=true（候选状态/源码侧）——" \
+    echo "fetch.py 退出 1：产物完整，release_blocking 只应是「未请求源码归档」——" \
         "不吞这个 1，下一步独立判定二进制侧"
     ;;
 2)
