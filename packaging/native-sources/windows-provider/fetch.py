@@ -8,27 +8,31 @@
 source refs 并提取许可证正文。**不执行**包内脚本、不运行 PKGBUILD。
 
     ./fetch.py --lock provider.lock.json --packages-dir /path/to/pkgcache \
-        --out dist/windows-provider [--sources] [--smoke]
+        --out dist/windows-provider [--sources] [--smoke] [--require-proven]
 
 输出：
     runtime/*.dll, runtime/mpv.exe   可运行闭包（非系统 DLL 全在 runtime/）
     sdk/libmpv.dll.a, sdk/include/mpv/*.h
     packages/<pkg>.pkg.tar.zst       实际分发的包（已核 sha256/签名）
-    sources/<pkg>/...                源码 tarball / patch（显式给出 sha 的才收）
-    PROVENANCE.json                  逐项证据、缺口、release_blocking
+    sources/<pkg>/...                源码 tarball / patch / `git archive` 的源码树
+    PROVENANCE.json                  逐项证据、事实清单、release_blocking
     SOURCES.tsv / PACKAGES.tsv / LICENSES.tsv
     verify.sh                        对 runtime/sdk/packages 再跑一遍校验
 
-失败时不会留下半个 `--out`。默认只要有一项未证明就 exit 1，但不阻止
-`--sources` 失败项被逐条写进 `PROVENANCE.json`（`--require-sources` 才硬失败）。
+`overall.release_blocking` **只由事实决定**（`facts` 字段）：候选已被发布接受（
+lock 的 `candidate.status == "ACCEPTED"`）、全部包签名通过、闭包 sha 与 lock 一致、
+全部 source ref 已归档并核过 hash。任何一项不成立就是 blocking；`known_deviations`
+是所有者接受并记录的已知偏差，写进 PROVENANCE，但**不参与**这个判定。
 
-⚠ 这是候选供应商，不是已接受的发布来源。`PROVENANCE.json` 的
-`overall.release_blocking` 为 true 时，pack 工位不得把它当成完整对应源码。
+失败时不会留下半个 `--out`。默认只要有一项未证明就 exit 1，但不阻止
+`--sources` 失败项被逐条写进 `PROVENANCE.json`（`--require-sources` /
+`--require-proven` 才硬失败）。
 """
 
 from __future__ import annotations
 
 import argparse
+import collections
 import hashlib
 import json
 import os
@@ -44,6 +48,8 @@ import urllib.request
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
+ARCHIVE_KINDS = ("url", "recipe_file", "vcs")
 sys.path.insert(0, str(HERE.parent))
 try:
     from collect import content_sha256  # 同一内容摘要算法
@@ -66,6 +72,10 @@ def log(msg: str) -> None:
     print(msg, flush=True)
 
 
+def warn(msg: str) -> None:
+    print(f"!! {msg}", file=sys.stderr, flush=True)
+
+
 def die(msg: str) -> "NoReturn":  # type: ignore[name-defined]
     print(f"xx {msg}", file=sys.stderr, flush=True)
     raise SystemExit(2)
@@ -81,6 +91,48 @@ def sha256_file(path: Path) -> str:
 
 def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def git(args: list[str], *, timeout: int = 3600) -> subprocess.CompletedProcess:
+    """跑 git；失败时把 stderr 尾部带进异常（不静默）。"""
+    r = subprocess.run(["git", *args], capture_output=True, text=True, timeout=timeout)
+    if r.returncode != 0:
+        raise RuntimeError(f"git {' '.join(args)} 失败：{(r.stderr or r.stdout).strip()[:400]}")
+    return r
+
+
+def archive_content_sha256(path: Path, workdir: Path) -> str | None:
+    """源码归档的规范化内容摘要；tarfile 读不了的压缩（lzip）先解成 tar。
+
+    无法计算时返回 None：调用方必须把「只有字节 sha256」这件事写进证据，
+    不能假装算过内容摘要。
+    """
+    candidate = path
+    converted: Path | None = None
+    if path.name.endswith((".lz", ".lzip", ".tlz")):
+        converted = _decompress_lzip(path, workdir)
+        if converted is not None:
+            candidate = converted
+    try:
+        return content_sha256(candidate)
+    except Exception:  # noqa: BLE001 - 内容摘要不可得时降级为「只有字节 hash」
+        return None
+    finally:
+        if converted is not None:
+            converted.unlink(missing_ok=True)
+
+
+def _decompress_lzip(path: Path, workdir: Path) -> Path | None:
+    """lzip 压缩的 tar（例如 gettext-*.tar.lz）：tarfile 不支持，用 lzip 转成 tar。"""
+    if not shutil.which("lzip"):
+        return None
+    out = workdir / (re.sub(r"[^A-Za-z0-9._-]", "_", path.name) + ".tar")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    r = subprocess.run(["lzip", "-dc", "--", str(path)], capture_output=True, timeout=1800)
+    if r.returncode != 0 or not r.stdout:
+        return None
+    out.write_bytes(r.stdout)
+    return out
 
 
 def fetch(url: str, dest: Path, *, sha256: str | None = None, optional: bool = False, timeout: int = 180) -> Path | None:
@@ -223,8 +275,14 @@ def verify_closures(runtime: Path, dlls: list[dict]) -> dict:
     }
 
 
-def license_files_from_archive(path: Path) -> dict[str, bytes]:
+def license_files_from_archive(path: Path, workdir: Path | None = None) -> dict[str, bytes]:
     out: dict[str, bytes] = {}
+    tmp: Path | None = None
+    if workdir is not None and path.name.endswith((".lz", ".lzip", ".tlz")):
+        tmp = _decompress_lzip(path, workdir)
+        if tmp is None:
+            return out
+        path = tmp
     try:
         if path.suffix in (".zip",):
             import zipfile
@@ -249,6 +307,9 @@ def license_files_from_archive(path: Path) -> dict[str, bytes]:
                     out[m.name] = f.read()
     except Exception:
         return out
+    finally:
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
     return out
 
 
@@ -281,28 +342,166 @@ def set_version_hints(pkgver: str) -> None:
     _VAR_HINTS.update({"pkgver": pkgver, "pkgrel": "1", "source": "", "_sourcedir": ""})
 
 
-_GITLAB_HOSTS: dict[str, bool] = {}
+def expected_source_refs(lock: dict) -> int:
+    """lock 里应当归档的 source ref 总数（signature/skip 不算）。"""
+    return sum(
+        1
+        for p in lock["closure"]["packages"]
+        for r in p.get("sources", [])
+        if r.get("kind") in ARCHIVE_KINDS
+    )
 
 
-def is_gitlab(host: str) -> bool:
-    """探测 host 是否提供 GitLab 的 archive API（只发一次 HEAD，结果缓存）。"""
-    if host in _GITLAB_HOSTS:
-        return _GITLAB_HOSTS[host]
-    ok = False
-    try:
-        req = urllib.request.Request("https://" + host + "/api/v4/version", headers={"User-Agent": "nova-native-sources-provider"})
-        with urllib.request.urlopen(req, timeout=30) as r:
-            ok = r.status in (200, 401)
-    except urllib.error.HTTPError as e:
-        ok = e.code in (401, 403)
-    except Exception:
-        ok = False
-    _GITLAB_HOSTS[host] = ok
-    return ok
+def _git_slug(ref: dict) -> str:
+    slug = ref.get("filename") or (ref.get("repo") or "repo").rstrip("/").rsplit("/", 1)[-1]
+    return re.sub(r"[^A-Za-z0-9._-]", "_", slug) or "repo"
+
+
+def _git_repo(ref: dict, cache: Path) -> Path:
+    return cache / "git" / f"{_git_slug(ref)}-{ref['commit'][:12]}.git"
+
+
+def _git_try(args: list[str], attempts: int = 3) -> None:
+    """网络抖动重试；最终失败抛出带原因的错误（不静默跳过）。"""
+    last: object = None
+    for i in range(attempts):
+        try:
+            git(args)
+            return
+        except Exception as exc:  # noqa: BLE001
+            last = exc
+            time.sleep(1 + i)
+    raise RuntimeError(str(last))
+
+
+def ensure_git_commit(ref: dict, cache: Path) -> tuple[Path, dict]:
+    """把 VCS ref 解析到本地裸库里的 40 位提交；返回 (repo, 解析结果)。
+
+    没有 archive API 的 host（SourceForge、git.ffmpeg.org）也能用：先用
+    `--depth=1` 只取该 ref，取不到再退回全量 fetch。任何一步失败都是错误，
+    不会返回「跳过」。
+    """
+    commit = ref.get("commit") or ""
+    if not COMMIT_RE.match(commit):
+        raise RuntimeError("VCS ref 没写完整 40 位 commit（短 SHA 不足以定位源码）")
+    refkind = ref.get("refkind") or "commit"
+    refname = ref.get("refname") or ""
+    if refkind not in ("commit", "tag") or not refname:
+        raise RuntimeError(f"只支持 #commit=/#tag= 的 git source（当前 refkind={refkind!r}）")
+    url = ref.get("url") or ""
+    if not url.startswith(("https://", "http://", "file://", "/")):
+        raise RuntimeError(f"不支持的 VCS URL：{url!r}")
+
+    repo = _git_repo(ref, cache)
+    if not (repo / "HEAD").exists():
+        repo.mkdir(parents=True, exist_ok=True)
+        git(["init", "--quiet", "--bare", str(repo)])
+    remotes = subprocess.run(
+        ["git", "-C", str(repo), "remote"], capture_output=True, text=True
+    ).stdout.split()
+    if "origin" in remotes:
+        git(["-C", str(repo), "remote", "set-url", "origin", url])
+    else:
+        git(["-C", str(repo), "remote", "add", "origin", url])
+
+    def present() -> bool:
+        r = subprocess.run(
+            ["git", "-C", str(repo), "cat-file", "-e", commit + "^{commit}"],
+            capture_output=True,
+            text=True,
+        )
+        return r.returncode == 0
+
+    if not present():
+        src = f"refs/tags/{refname}" if refkind == "tag" else refname
+        dst = f"refs/tags/{refname}" if refkind == "tag" else ""
+        spec = f"{src}:{dst}" if dst else src
+        try:
+            _git_try(["-C", str(repo), "fetch", "--quiet", "--depth=1", "origin", spec])
+        except Exception:  # noqa: BLE001 - 有些 host 不允许按 SHA 取，退回全量 refs
+            _git_try(
+                [
+                    "-C",
+                    str(repo),
+                    "fetch",
+                    "--quiet",
+                    "origin",
+                    "+refs/heads/*:refs/heads/*",
+                    "+refs/tags/*:refs/tags/*",
+                ]
+            )
+
+    info: dict = {"refkind": refkind, "refname": refname}
+    if refkind == "tag":
+        tag_obj = git(["-C", str(repo), "rev-parse", "--verify", f"refs/tags/{refname}"]).stdout.strip()
+        resolved = git(
+            ["-C", str(repo), "rev-parse", "--verify", f"refs/tags/{refname}^{{commit}}"]
+        ).stdout.strip()
+        info["tag_object"] = tag_obj
+        info["tag_type"] = git(["-C", str(repo), "cat-file", "-t", tag_obj]).stdout.strip()
+        if resolved != commit:
+            raise RuntimeError(f"tag {refname} 解析到 {resolved}，lock 写的是 {commit}")
+    else:
+        resolved = git(
+            ["-C", str(repo), "rev-parse", "--verify", f"{commit}^{{commit}}"]
+        ).stdout.strip()
+        if resolved != commit:
+            raise RuntimeError(f"{refname} 解析到 {resolved}，lock 写的是 {commit}")
+    tree = git(["-C", str(repo), "rev-parse", "--verify", f"{commit}^{{tree}}"]).stdout.strip()
+    info["commit"] = resolved
+    info["tree"] = tree
+    if ref.get("tree") and ref["tree"] != tree:
+        raise RuntimeError(f"{commit} 的 tree 是 {tree}，lock 写的是 {ref['tree']}")
+    return repo, info
+
+
+def git_archive_source(ref: dict, repo: Path, dest: Path) -> dict:
+    """按 makepkg 的方式生成并校验确定性源码 tarball。
+
+    pacman 6.x/7.x 的 `libmakepkg/source/git.sh:calc_checksum_git` 是
+
+        git -c core.abbrev=no -C <mirror> archive --format tar <fragval> | sha256sum
+
+    在镜像（裸库）里运行、**不加 `--prefix`**。要复现 PKGBUILD 声明的 sha256
+    就必须完全照这个字节流；加前缀会立刻对不上。这里保存的正是这份 tar 的原始
+    字节，所以归档里的文件 sha256 与声明值可以直接对账。
+    """
+    name = (ref.get("archive") or {}).get("name") or (f"{_git_slug(ref)}-{ref['commit'][:12]}.tar")
+    if "/" in name or "\\" in name or name in ("", ".", ".."):
+        raise RuntimeError(f"archive.name 必须是纯文件名：{name!r}")
+    dest = dest / name
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    part = dest.with_name(dest.name + ".part")
+    with open(part, "wb") as f:
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(repo),
+                "-c",
+                "core.abbrev=no",
+                "archive",
+                "--format",
+                "tar",
+                ref["commit"],
+            ],
+            stdout=f,
+            check=True,
+        )
+    got = sha256_file(part)
+    want = (ref.get("archive") or {}).get("sha256") or ""
+    if want and got != want:
+        part.unlink(missing_ok=True)
+        raise RuntimeError(f"git archive sha256 不符（lock {want}，实际 {got}）")
+    if ref.get("declared_sha256") and got != ref["declared_sha256"]:
+        pass  # 由调用方记 VERIFIED_COMMIT 并写明理由，不是「未归档」
+    part.replace(dest)
+    return {"name": name, "sha256": got, "size": dest.stat().st_size}
 
 
 def download_sources(lock: dict, out: Path, cache: Path, report: dict, only: set[str] | None = None) -> tuple[list[dict], list[dict]]:
     rows, lic_rows = [], []
+    recipe_raw_base = lock.get("recipe_raw_base") or "https://raw.githubusercontent.com"
     packages = [p for p in lock["closure"]["packages"] if not only or p["package"] in only]
     for i, pkg in enumerate(packages):
         name = pkg["package"]
@@ -316,7 +515,6 @@ def download_sources(lock: dict, out: Path, cache: Path, report: dict, only: set
             if "$" in rref and ref.get("declared_sha256") and not _resolved(rref):
                 # 展开后的 URL 已知（例如 ${pkgver//./_} → 9.1），只是 PKGBUILD 原文里带变量
                 rref = _resolved(rref) or rref
-            label = f"{name}:{rref}"
             if kind in ("signature", "skip"):
                 continue
             if "$" in rref or "$(" in rref:
@@ -327,10 +525,26 @@ def download_sources(lock: dict, out: Path, cache: Path, report: dict, only: set
                     dest = base / os.path.basename(rref.split("?")[0] or f"source-{ref.get('index')}")
                     fetch(rref, dest, sha256=ref.get("declared_sha256"))
                     actual = sha256_file(dest)
-                    row = {"package": name, "kind": kind, "ref": rref, "file": str(dest.relative_to(out)), "sha256": actual, "declared_sha256": ref.get("declared_sha256", "")}
+                    row = {
+                        "package": name,
+                        "kind": kind,
+                        "ref": rref,
+                        "file": str(dest.relative_to(out)),
+                        "sha256": actual,
+                        "declared_sha256": ref.get("declared_sha256", ""),
+                        "verification": "VERIFIED_HASH" if ref.get("declared_sha256") else "VERIFIED_BYTES",
+                        "verification_note": (
+                            "下载字节 sha256 与 PKGBUILD 声明值一致"
+                            if ref.get("declared_sha256")
+                            else "PKGBUILD 未声明 sha256；只记录本次下载字节的 sha256"
+                        ),
+                    }
                     if dest.suffix in (".tar", ".xz", ".gz", ".bz2", ".zst", ".zip") or ".tar." in dest.name:
-                        row["content_sha256"] = content_sha256(dest)
-                        for lname, body in license_files_from_archive(dest).items():
+                        digest = archive_content_sha256(dest, cache / "lzip")
+                        row["content_sha256"] = digest or ""
+                        if digest is None:
+                            row["verification_note"] += "；内容摘要不可得（不支持的压缩），只有字节 hash"
+                        for lname, body in license_files_from_archive(dest, cache / "lzip").items():
                             lic = out / "licenses" / name / Path(lname).name
                             lic.parent.mkdir(parents=True, exist_ok=True)
                             lic.write_bytes(body)
@@ -339,34 +553,58 @@ def download_sources(lock: dict, out: Path, cache: Path, report: dict, only: set
                 elif kind == "recipe_file":
                     if not recipe.get("commit"):
                         raise RuntimeError("没有 recipe 提交，无法取 recipe_file")
-                    url = f"https://raw.githubusercontent.com/{recipe['repo']}/{recipe['commit']}/{recipe['path'].rsplit('/', 1)[0]}/{ref['path']}"
+                    url = f"{recipe_raw_base.rstrip('/')}/{recipe['repo']}/{recipe['commit']}/{recipe['path'].rsplit('/', 1)[0]}/{ref['path']}"
                     dest = base / os.path.basename(ref["path"])
                     fetch(url, dest, sha256=ref.get("declared_sha256"))
-                    rows.append({"package": name, "kind": kind, "ref": url, "file": str(dest.relative_to(out)), "sha256": sha256_file(dest), "declared_sha256": ref.get("declared_sha256", "")})
+                    rows.append({
+                        "package": name,
+                        "kind": kind,
+                        "ref": url,
+                        "file": str(dest.relative_to(out)),
+                        "sha256": sha256_file(dest),
+                        "declared_sha256": ref.get("declared_sha256", ""),
+                        "verification": "VERIFIED_HASH" if ref.get("declared_sha256") else "VERIFIED_BYTES",
+                        "verification_note": "recipe 文件字节与 PKGBUILD 声明 sha256 一致",
+                    })
                 elif kind == "vcs":
-                    import urllib.parse as up
-                    host = ref.get("host", "") or (up.urlsplit(ref.get("url", "")).hostname or "")
-                    repo = ref.get("repo", "")
-                    if not repo and ref.get("url"):
-                        repo = re.sub(r"\.git$", "", up.urlsplit(ref["url"]).path.strip("/"))
-                    if not ref.get("repo") and host and repo:
-                        ref = dict(ref, host=host, repo=repo)
-                    refname = ref.get("refname") or ref.get("refkind") or ""
-                    if host == "github.com" and repo and refname:
-                        url = f"https://codeload.github.com/{repo}/tar.gz/{refname}"
-                    elif repo and refname and is_gitlab(host):
-                        gl = "https://" + host
-                        url = f"{gl}/api/v4/projects/{up.quote(repo, safe='')}/repository/archive.tar.gz?sha={refname}"
+                    repo, info = ensure_git_commit(ref, cache)
+                    arch = git_archive_source(ref, repo, base)
+                    declared = ref.get("declared_sha256") or ""
+                    if not declared:
+                        level = "VERIFIED_COMMIT"
+                        note = (
+                            "PKGBUILD 的 sha256sums 对这条 git 源是 SKIP；"
+                            "40 位 commit 已在上游解析，tarball 由 git archive 生成并锁 sha256"
+                        )
+                    elif declared == arch["sha256"]:
+                        level = "VERIFIED_HASH"
+                        note = (
+                            "git archive 的 sha256 与 PKGBUILD 声明值一致"
+                            "（makepkg 6.x/7.x calc_checksum_git 同一算法）"
+                        )
                     else:
-                        report["source_gaps"].append({"package": name, "ref": rref, "reason": f"VCS host={host or '未知'} 不支持自动归档；需人工补 source tarball 与 commit"})
-                        continue
-                    dest = base / (re.sub(r"[^A-Za-z0-9._-]", "_", repo.rsplit("/", 1)[-1] or "repo") + "-" + re.sub(r"[^A-Za-z0-9._-]", "_", refname) + ".tar.gz")
-                    fetch(url, dest, optional=True)
-                    if not dest.exists():
-                        report["source_gaps"].append({"package": name, "ref": rref, "reason": "VCS archive 取不到"})
-                        continue
-                    row = {"package": name, "kind": kind, "ref": url, "file": str(dest.relative_to(out)), "sha256": sha256_file(dest), "declared_sha256": "", "content_sha256": content_sha256(dest)}
-                    for lname, body in license_files_from_archive(dest).items():
+                        level = "VERIFIED_COMMIT"
+                        note = (
+                            f"PKGBUILD 声明 sha256 {declared} 与本次 git archive {arch['sha256']} 不符；"
+                            "commit 已在上游解析，源码字节以本次归档的 sha256 为准"
+                        )
+                    row = {
+                        "package": name,
+                        "kind": kind,
+                        "ref": ref.get("url", rref),
+                        "file": str((base / arch["name"]).relative_to(out)),
+                        "sha256": arch["sha256"],
+                        "declared_sha256": declared,
+                        "content_sha256": archive_content_sha256(base / arch["name"], cache / "lzip") or "",
+                        "commit": info["commit"],
+                        "tree": info["tree"],
+                        "refkind": info["refkind"],
+                        "refname": info["refname"],
+                        "tag_object": info.get("tag_object", ""),
+                        "verification": level,
+                        "verification_note": note,
+                    }
+                    for lname, body in license_files_from_archive(base / arch["name"], cache / "lzip").items():
                         lic = out / "licenses" / name / Path(lname).name
                         lic.parent.mkdir(parents=True, exist_ok=True)
                         lic.write_bytes(body)
@@ -377,7 +615,13 @@ def download_sources(lock: dict, out: Path, cache: Path, report: dict, only: set
             except BaseException as e:  # noqa: BLE001 - 单条 source 失败不中断整包
                 if isinstance(e, KeyboardInterrupt):
                     raise
-                report["source_gaps"].append({"package": name, "ref": rref, "reason": str(e)[:200]})
+                # die() 的 SystemExit 只有退出码；真正原因已经打印在 stderr，别把 "2" 当说明。
+                reason = (
+                    "下载/校验失败（原因见本次运行的 stderr）"
+                    if isinstance(e, SystemExit)
+                    else str(e)[:300]
+                )
+                report["source_gaps"].append({"package": name, "ref": rref, "reason": reason})
         if i % 10 == 0:
             log(f"   源码 {i + 1}/{len(packages)}")
     return rows, lic_rows
@@ -392,12 +636,17 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--sources", action="store_true", help="下载 source refs 并提取许可证")
     ap.add_argument("--source-package", action="append", default=[], help="只处理指定包（可重复；调试用）")
     ap.add_argument("--require-sources", action="store_true", help="任何 source ref 未归档就失败")
+    ap.add_argument("--require-proven", action="store_true", help="任何事实未证明就失败，不产出 --out")
     ap.add_argument("--skip-signature", action="store_true", help="仅调试；正式消费不得使用")
     ap.add_argument("--smoke", action="store_true", help="用 wine 跑 mpv.exe --version")
     ap.add_argument("--allow-nonempty", action="store_true")
     a = ap.parse_args(argv)
 
     lock = json.loads(a.lock.read_text(encoding="utf-8"))
+    cand = lock["candidate"]
+    status = cand.get("status") or ""
+    decision = cand.get("decision") or {}
+    known_deviations = list(cand.get("known_deviations") or [])
     if a.out.exists() and any(a.out.iterdir()) and not a.allow_nonempty:
         die(f"--out 非空：{a.out}")
     if a.out.exists() and not any(a.out.iterdir()):
@@ -408,23 +657,32 @@ def main(argv: list[str]) -> int:
     cache = a.cache or (a.out.parent / (a.out.name + ".cache"))
     cache.mkdir(parents=True, exist_ok=True)
     report: dict = {
-        "tool": "windows-provider/1",
+        "tool": "windows-provider/2",
         "lock": str(a.lock),
         "lock_sha256": sha256_file(a.lock),
         "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "candidate": {
-            "provider": lock["candidate"]["provider"],
-            "mpv_package": lock["candidate"]["mpv_package"],
-            "status": "CANDIDATE_NOT_ACCEPTED",
+            "provider": cand["provider"],
+            "mpv_package": cand["mpv_package"],
+            "status": status,
+            "decision": decision,
         },
+        "known_deviations": known_deviations,
         "forensics": lock.get("forensics", {}),
         "packages": [],
         "source_gaps": [],
         "signature_ok": False,
         "source_rows": 0,
+        "expected_source_refs": expected_source_refs(lock),
+        "source_verifications": {},
+        "facts": {},
         "release_blocking": True,
+        "hard_errors": [],
         "blocking_reasons": [],
-        "note": "候选供应商不是已接受的发布来源；release_blocking=true 时不得宣称完整对应源码。",
+        "note": (
+            "release_blocking 只由 facts 决定（候选已被接受、包签名、闭包 sha、source ref 全部归档）。"
+            "known_deviations 是所有者已接受并记录的偏差，不参与该判定。"
+        ),
     }
     try:
         keyring_home: Path | None = None
@@ -457,14 +715,14 @@ def main(argv: list[str]) -> int:
                 v = gpg_verify(keyring_home, sig, path)
                 sig_ok = bool(v["ok"])
                 if not sig_ok:
-                    report["blocking_reasons"].append(f"{pkgname}: 包签名验证失败")
+                    report["hard_errors"].append(f"{pkgname}: 包签名验证失败")
             for dll in needed_by[pkgname]:
                 body = extract_member(path, dll)
                 if body is None:
-                    report["blocking_reasons"].append(f"{pkgname}: 找不到 {dll}")
+                    report["hard_errors"].append(f"{pkgname}: 找不到 {dll}")
                     continue
                 if sha256_bytes(body) != next(d["sha256"] for d in lock["closure"]["dlls"] if d["name"] == dll):
-                    report["blocking_reasons"].append(f"{dll}: 内容 sha256 与 lock 不符")
+                    report["hard_errors"].append(f"{dll}: 内容 sha256 与 lock 不符")
                 (rt / dll).write_bytes(body)
             report["packages"].append(
                 {"package": pkgname, "version": pkg["version"], "sha256": pkg["sha256"], "signature_ok": sig_ok, "dlls": sorted(needed_by[pkgname])}
@@ -479,7 +737,7 @@ def main(argv: list[str]) -> int:
                 (sdk / name).write_bytes(body)
                 want = lock.get("consumer_artifacts", {}).get(name, {}).get("sha256")
                 if want and sha256_bytes(body) != want:
-                    report["blocking_reasons"].append(f"{name}: sha256 与 lock 不符")
+                    report["hard_errors"].append(f"{name}: sha256 与 lock 不符")
         mpv_exe = extract_member(mpv_path, "mpv.exe")
         if mpv_exe:
             (rt / "mpv.exe").write_bytes(mpv_exe)
@@ -491,17 +749,29 @@ def main(argv: list[str]) -> int:
 
         closure = verify_closures(rt, lock["closure"]["dlls"])
         if not closure["ok"]:
-            report["blocking_reasons"].append(f"闭包不完整：{closure}")
+            report["hard_errors"].append(f"闭包不完整：{closure}")
         report["closure"] = closure
         report["signature_ok"] = bool(report["packages"]) and all(p["signature_ok"] for p in report["packages"])
 
         if a.sources:
             rows, lics = download_sources(lock, tmp, cache, report, set(a.source_package) or None)
             report["source_rows"] = len(rows)
+            counter = collections.Counter(r.get("verification", "") for r in rows)
+            report["source_verifications"] = {
+                "total": len(rows),
+                "expected": report["expected_source_refs"],
+                "by_level": dict(sorted(counter.items())),
+                "by_kind": dict(sorted(collections.Counter(r.get("kind", "") for r in rows).items())),
+            }
+            src_fields = (
+                "package", "kind", "ref", "file", "sha256", "declared_sha256",
+                "content_sha256", "commit", "tree", "refkind", "refname",
+                "tag_object", "verification", "verification_note",
+            )
             if rows:
                 (tmp / "SOURCES.tsv").write_text(
-                    "\t".join(["package", "kind", "ref", "file", "sha256", "declared_sha256", "content_sha256"]) + "\n"
-                    + "\n".join("\t".join(str(r.get(k, "")) for k in ("package", "kind", "ref", "file", "sha256", "declared_sha256", "content_sha256")) for r in rows)
+                    "\t".join(src_fields) + "\n"
+                    + "\n".join("\t".join(str(r.get(k, "")) for k in src_fields) for r in rows)
                     + "\n",
                     encoding="utf-8",
                 )
@@ -512,24 +782,64 @@ def main(argv: list[str]) -> int:
                     + "\n",
                     encoding="utf-8",
                 )
-            if report["source_gaps"]:
-                report["blocking_reasons"].append(f"{len(report['source_gaps'])} 个 source ref 未归档/未验证（见 source_gaps）")
-                if a.require_sources:
-                    raise SystemExit("--require-sources: 有未归档源码")
+            if report["source_gaps"] and a.require_sources:
+                detail = "; ".join(
+                    f"{g.get('package')}:{g.get('ref')}: {g.get('reason')}"
+                    for g in report["source_gaps"][:3]
+                )
+                die(
+                    f"--require-sources: {len(report['source_gaps'])} 个 source ref "
+                    f"未归档/未验证（{detail}）"
+                )
 
-        if not report["signature_ok"] and not a.skip_signature:
-            report["blocking_reasons"].append("有包签名未通过")
-        report["source_complete"] = bool(a.sources) and not report["source_gaps"] and not a.source_package
-        if not a.sources:
-            report["blocking_reasons"].append("未请求源码归档（--sources），不能证明源码对应关系")
-        elif report["source_gaps"]:
-            report["blocking_reasons"].append("源码归档有缺口，不能证明完整对应关系")
-        if not report["source_complete"]:
-            report["blocking_reasons"].append("候选供应商未被发布接受（CANDIDATE_NOT_ACCEPTED）")
-        else:
-            report["blocking_reasons"].append("候选供应商未被发布接受（CANDIDATE_NOT_ACCEPTED）")
-        report["release_blocking"] = bool(report["blocking_reasons"])
-        report["overall"] = {"release_blocking": report["release_blocking"], "blocking_reasons": report["blocking_reasons"]}
+        # ---- 事实 → release_blocking（不看开关、不看 allow_incomplete_source） ----
+        facts = {
+            "candidate_accepted": status == "ACCEPTED",
+            "packages_signed": bool(report["packages"]) and bool(report["signature_ok"]),
+            "closure_hashes": bool(report.get("closure", {}).get("ok")),
+            "sources_archived": (
+                bool(a.sources)
+                and not a.source_package
+                and not report["source_gaps"]
+                and report["source_rows"] == report["expected_source_refs"]
+            ),
+        }
+        reasons: list[str] = []
+        if not facts["candidate_accepted"]:
+            reasons.append(
+                f"候选供应商状态是 {status or '缺失'}，不是 ACCEPTED；"
+                "接受 MSYS2 方案的决定必须写进 provider.lock.json"
+            )
+        if not facts["packages_signed"]:
+            reasons.append("不是所有包的分离签名都通过（见 packages[].signature_ok）")
+        if not facts["closure_hashes"]:
+            reasons.append(f"闭包 sha/导入表核对未通过：{report.get('closure')}")
+        if not facts["sources_archived"]:
+            if not a.sources:
+                reasons.append("未请求源码归档（--sources），不能证明源码对应关系")
+            elif a.source_package:
+                reasons.append("只跑了 --source-package 子集，不能代表全部 source ref")
+            elif report["source_gaps"]:
+                reasons.append(f"{len(report['source_gaps'])} 个 source ref 未归档/未验证（见 source_gaps）")
+            else:
+                reasons.append(
+                    f"源码条数 {report['source_rows']} ≠ 应归档 {report['expected_source_refs']}"
+                )
+        # 硬错误（hash/签名/闭包/consumer artifact 不符）不会被任何 fact 覆盖，必须单独算。
+        for r in report["hard_errors"]:
+            if r not in reasons:
+                reasons.append(r)
+        report["facts"] = facts
+        report["blocking_reasons"] = reasons
+        report["source_complete"] = facts["sources_archived"]
+        report["release_blocking"] = (not all(facts.values())) or bool(report["hard_errors"])
+        report["overall"] = {
+            "release_blocking": report["release_blocking"],
+            "facts": facts,
+            "hard_errors": report["hard_errors"],
+            "blocking_reasons": reasons,
+            "known_deviations_non_blocking": [d.get("id") for d in known_deviations],
+        }
         report["consumer_artifacts"] = {}
         for f in sorted(rt.iterdir()):
             if f.is_file():
@@ -547,6 +857,10 @@ def main(argv: list[str]) -> int:
                 report["smoke"] = {"skipped": "runtime/mpv.exe 或 wine 不存在"}
 
         shutil.copy2(a.lock, tmp / "provider.lock.json")
+        if a.require_proven and report["release_blocking"]:
+            for r in report["blocking_reasons"][:12]:
+                warn(f"   {r}")
+            die("--require-proven：事实未全部成立，不产出 --out")
         (tmp / "PROVENANCE.json").write_text(json.dumps(report, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
         (tmp / "PACKAGES.tsv").write_text(
             "\t".join(["package", "version", "sha256", "signature_ok", "dlls"]) + "\n"

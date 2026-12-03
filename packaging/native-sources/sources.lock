@@ -19,105 +19,24 @@ tool_version = "1"
 archive_name = "nova-native-sources"
 
 # ---------------------------------------------------------------------------
-# Windows x86_64：zhongfly/mpv-winbuild 的 mpv-dev-x86_64（GPL 版 libmpv）
+# Windows x86_64：MSYS2 UCRT64（2026-12-03 项目所有者接受，取代 zhongfly/mpv-winbuild）
 # ---------------------------------------------------------------------------
 [platforms.windows]
-label = "Windows x86_64 libmpv (zhongfly/mpv-winbuild, GPL build)"
-release_tag = "2026-12-01-6a98198312"
-release_json_url = "https://api.github.com/repos/zhongfly/mpv-winbuild/releases/tags/2026-12-01-6a98198312"
-run_url = "https://github.com/zhongfly/mpv-winbuild/actions/runs/46641997545"
+label = "Windows x86_64 libmpv (MSYS2 UCRT64, mingw-w64-ucrt-x86_64-mpv 0.42.0-2)"
+release_tag = "msys2-ucrt64-mpv-0.42.0-2"
 
-# 本平台是否允许在「源码不完整」的情况下产出归档。Windows 现在是 true：
-# 上游没有公开 mpv-winbuild-cmake 的提交，静态链接的其余库无法逐一定位到源码，
-# PROVENANCE.json 里逐条列明缺什么；--require-proven 会直接失败。
-allow_incomplete_source = true
+# 供应商锁定包（事实来源）：112 个实际分发的 MSYS2 包、140 个非系统 DLL、374 个
+# source ref，逐包分离签名 + recipe 40 位提交 + PKGBUILD 声明的 sha256。
+# 路径相对仓库根；provider_sha256 与文件逐字节绑定，防止「归档了 A、审计看的是 B」。
+provider = "packaging/native-sources/windows-provider/provider.lock.json"
+provider_sha256 = "b4c4be9ad738af281c6a3d6608d586e2f2f896c890a6d7a6c1fd297d9f14ad9a"
 
-[platforms.windows.binary]
-name = "mpv-dev-x86_64-20261201-git-6a98198312.7z"
-url = "https://github.com/zhongfly/mpv-winbuild/releases/download/2026-12-01-6a98198312/mpv-dev-x86_64-20261201-git-6a98198312.7z"
-size = 33230715
-sha256 = "2d34512097c473685d5fc7d0188a1eaaffbef27a33320bf2b59d64e75dba6152"
-note = "libmpv-2.dll + libmpv.dll.a + include/mpv；未使用 -lgpl / -v3 变体"
-
-# 上游同一发布里自己发布的 sha256.txt：与 binary.sha256 独立交叉核对。
-[platforms.windows.published_checksums]
-name = "sha256.txt"
-url = "https://github.com/zhongfly/mpv-winbuild/releases/download/2026-12-01-6a98198312/sha256.txt"
-size = 1907
-sha256 = "0c9404eef47f567679c677e771f71999ce64d37b76432fd81c67c5f04f1166a3"
-
-# GitHub Actions 的 build provenance attestation（SLSA v1）。本工具下载并解析
-# DSSE payload（subject digest / workflow / builder commit），bundle 原样归档。
-# 签名验证属于发布门禁：gh attestation verify <asset> -R zhongfly/mpv-winbuild。
-[platforms.windows.attestation]
-url = "https://api.github.com/repos/zhongfly/mpv-winbuild/attestations/sha256:2d34512097c473685d5fc7d0188a1eaaffbef27a33320bf2b59d64e75dba6152"
-subject_name = "mpv-dev-x86_64-20261201-git-6a98198312.7z"
-subject_sha256 = "2d34512097c473685d5fc7d0188a1eaaffbef27a33320bf2b59d64e75dba6152"
-workflow_path = ".github/workflows/mpv.yml"
-workflow_ref = "refs/heads/main"
-builder_commit = "afac330aa7ef39b43defd36bf288e8d4b90873b4"
-
-# 构建脚本本体（不是可执行的上游安装脚本；只归档、只做静态核对）。
-[platforms.windows.build_record]
-repo = "zhongfly/mpv-winbuild"
-commit = "afac330aa7ef39b43defd36bf288e8d4b90873b4"
-url = "https://codeload.github.com/zhongfly/mpv-winbuild/tar.gz/afac330aa7ef39b43defd36bf288e8d4b90873b4"
-sha256 = "bae004446c9c19e52c9b0bd4019ad02338dd085ea1e3d23fecae5a6860ef862a"
-required_files = [".github/workflows/mpv.yml", "build.sh", "LICENSE"]
-
-# 只归档能证明对应关系的两个上游源。其余静态链接成分见 [[platforms.windows.gaps]]。
-[[platforms.windows.components]]
-name = "mpv"
-version = "0.42.0"
-commit = "6a981983120a7008d206bfd754837749ab8ea128"
-url = "https://github.com/mpv-player/mpv/archive/6a981983120a7008d206bfd754837749ab8ea128.tar.gz"
-sha256 = "2be7bdff35903dd20e050b4ece4a31eb301f746c543238ef8fb5219bd2d70142"
-content_sha256 = "2f351a95f01de5599a199f52d35c8c16d5e78b53311cf988db8a2dd75dc9385e"
-role = "distributed"
-license_required = true
-provenance = "ATTESTED_RELEASE_METADATA"
-note = "release body 给出完整 40 位提交；同一 run 的 attestation 绑定二进制"
-
-[[platforms.windows.components]]
-name = "ffmpeg"
-version = "git-f45a79f62"
-commit = "f45a79f62997ee2ee23611a121ec67325e8a7395"
-short_commit = "f45a79f62"
-url = "https://github.com/FFmpeg/FFmpeg/archive/f45a79f62997ee2ee23611a121ec67325e8a7395.tar.gz"
-sha256 = "92c1cb25a2b2aaa4539b021f97f35b0dae087f7487a6a60fa0872ac49c99b7dc"
-content_sha256 = "f06d5492195c82728be32b2046af6868c75bbcafda023fa05fdc01df79549605"
-role = "distributed-static"
-license_required = true
-provenance = "ATTESTED_RELEASE_METADATA"
-note = "同一 release 的 ffmpeg-*-git-f45a79f62.7z 资产名给出短提交；collect 会解析为完整 SHA 并核对"
-
-# 从锁定的源推导出「二进制里应出现的版本串」，再在真实 DLL 里核对。
-[[platforms.windows.derived]]
-id = "ffmpeg-libavformat-version"
-component = "ffmpeg"
-files = ["libavformat/version_major.h", "libavformat/version.h"]
-defines = ["LIBAVFORMAT_VERSION_MAJOR", "LIBAVFORMAT_VERSION_MINOR", "LIBAVFORMAT_VERSION_MICRO"]
-join = "."
-scan_asset = "mpv-dev-x86_64-20261201-git-6a98198312.7z"
-scan_member_suffix = "/libmpv-2.dll"
-regex = "libavformat (\\d+)\\.(\\d+)\\.(\\d+)"
-join_regex = "."
-note = "libavformat 63.21.100 ↔ FFmpeg f45a79f62 的 version.h"
-
-# 具体缺什么、为什么阻塞、可行的替代。不是法律结论，只是可核对的事实清单。
-[[platforms.windows.gaps]]
-id = "unpinned-mpv-winbuild-cmake"
-components = ["mpv-winbuild-cmake"]
-what_missing = "workflow 里 `actions/checkout` 拉 shinchiro/mpv-winbuild-cmake 的默认分支，没有 ref/pin；release 与 attestation 只记录 zhongfly/mpv-winbuild 的提交 afac330，不记录 cmake 仓库提交。"
-why_blocking = "没有这次构建实际使用的包定义/patch 集合，无法证明 DLL 里静态链接的库来自哪一份构建脚本。"
-alternatives = ["请上游把 mpv-winbuild-cmake 提交写进 release body 或 attestation（workflow summary 里已有，但 summary 不随 release 保存）", "我方 fork：把 mpv-winbuild-cmake 固定到 40 位提交，并把每个 package 的 git commit 固定后自建 libmpv，附 SBOM 与 build log", "改用能提供 SBOM/源码包与商业支持的 libmpv 供应商"]
-
-[[platforms.windows.gaps]]
-id = "unarchived-static-dependencies"
-components = ["dav1d", "libass", "libplacebo", "harfbuzz", "freetype", "fribidi", "libpng", "libxml2", "libcurl", "libarchive", "libbluray", "libdvdnav", "uchardet", "lcms2", "rubberband", "openal", "spirv-cross", "vulkan", "vapoursynth", "shaderc", "luajit", "mujs", "angle"]
-what_missing = "除 mpv 与 FFmpeg 外，其余静态链接进 libmpv-2.dll 的第三方库没有版本/SHA/源码 tarball、没有对应 patch 列表，也没有该次构建的 build log。"
-why_blocking = "GPL/LGPL 发布需要**所有**随二进制分发的成分的对应源码；只归档 mpv+FFmpeg 不构成完整对应源码。DLL 的 Configuration 串证明了这些 feature 确实被编进去（例如 -Duchardet=enabled、-Dlibarchive=enabled、-Dlibcurl=enabled、-Dvapoursynth=enabled）。"
-alternatives = ["向上游索取该 run 的 logs.7z / packages version 表与全部 package 提交，然后按本文件同样格式逐项补 pin", "改用 -lgpl 变体并核对 LGPL 允许的动态链接方式（仍需 libmpv 自身与允许的 LGPL 依赖源码）", "自建 Windows libmpv（固定工具链 + 全依赖 commit），发布时同时产出 SBOM 与 source bundle"]
+# 阻塞只由事实决定（见 windows-provider/fetch.py 的 facts）：候选已被接受、全部包签名
+# 通过、闭包 sha 一致、全部 source ref 已归档并核过 hash。任何一项缺失就阻塞；
+# 不允许用本开关或别的方式跳过。
+allow_incomplete_source = false
+provenance = "VERIFIED_PROVIDER_FACTS"
+note = "binary/published_checksums/attestation/build_record 都在 provider.lock.json 里；本文件不再重复 zhongfly 条目。已知偏差（构建时 ffmpeg 9.0.2 / 随包 9.1）记在 candidate.known_deviations，non-blocking。"
 
 # ---------------------------------------------------------------------------
 # macOS universal：labyrinth-apps/libmpv-builds 的 video-default xcframeworks

@@ -129,6 +129,22 @@ def validate_platform(name: str, p: dict) -> None:
     for key in ("label", "release_tag"):
         if not p.get(key):
             die(f"platforms.{name}: 缺 {key}")
+    if p.get("provider"):
+        # 供应商模式：二进制/构建记录都在 provider lock 里，本文件不再重复。
+        check_sha(p.get("provider_sha256"), f"{name}.provider_sha256")
+        if not p["provider"]:
+            die(f"platforms.{name}: provider 不能为空")
+        if p.get("binary") or p.get("assets") or p.get("build_record"):
+            die(
+                f"platforms.{name}: 已声明 provider，就不要同时写 binary/assets/build_record"
+                "（否则两套事实会漂移）"
+            )
+        if p.get("allow_incomplete_source") is not False:
+            die(
+                f"platforms.{name}: provider 平台必须显式写 allow_incomplete_source = false"
+                "（阻塞只由事实决定，开关不能放行）"
+            )
+        return
     binary = p.get("binary")
     assets = p.get("assets") or []
     if not binary and not assets:
@@ -343,15 +359,18 @@ def verify_release_json(name: str, p: dict, path: Path) -> dict:
         if digest.startswith("sha256:") and digest.split(":", 1)[1] != b["sha256"]:
             die(f"{name}: release API digest 与锁文件不一致：{b['name']}")
     body = rel.get("body") or ""
-    if name == "windows":
+    release_based = bool(p.get("attestation")) or any(
+        c.get("short_commit") for c in p.get("components") or []
+    )
+    if release_based:
+        # GitHub artifact attestation 的发布（例如以前的 zhongfly 构建）
         mpv = next((c for c in p.get("components") or [] if c["name"] == "mpv"), None)
         if not mpv or mpv.get("commit") not in body:
             die(f"{name}: release body 没有 mpv 完整提交 {mpv and mpv.get('commit')}")
         ff = next((c for c in p.get("components") or [] if c["name"] == "ffmpeg"), None)
-        if not ff or not ff.get("short_commit"):
-            die(f"{name}: 缺 ffmpeg 短提交记录")
-        if not any(ff["short_commit"] in asset_name for asset_name in assets):
-            die(f"{name}: release 资产名里找不到 ffmpeg 短提交 {ff['short_commit']}")
+        if ff and ff.get("short_commit"):
+            if not any(ff["short_commit"] in asset_name for asset_name in assets):
+                die(f"{name}: release 资产名里找不到 ffmpeg 短提交 {ff['short_commit']}")
     else:
         br = p["build_record"]["commit"]
         if br not in (body or ""):
@@ -1364,6 +1383,255 @@ def collect_platform(
     }
 
 
+def read_tsv(path: Path) -> list[dict]:
+    if not path.is_file():
+        return []
+    lines = path.read_text(encoding="utf-8").splitlines()
+    if not lines:
+        return []
+    head = lines[0].split("\t")
+    rows = []
+    for line in lines[1:]:
+        if not line.strip():
+            continue
+        rows.append(dict(zip(head, line.split("\t"))))
+    return rows
+
+
+def provider_path(p: dict) -> Path:
+    raw = Path(p["provider"])
+    return raw if raw.is_absolute() else (ROOT / raw)
+
+
+def collect_provider_platform(name: str, p: dict, root: Path, work: Path) -> dict:
+    """供应商模式（MSYS2）：事实与取源都交给 provider 的 fetch.py，这里只对账与暂存。
+
+    不做「再来一套下载器」：provider.lock.json 是唯一事实来源，fetch.py 的
+    `facts` 决定 release_blocking。这里重算 provider lock 的 sha256、检查
+    PROVENANCE 与 sources.lock 一致，再把 sources/licenses/packages 与逐项表
+    一起放进归档。
+    """
+    plat = root / name
+    plat.mkdir(parents=True, exist_ok=True)
+
+    lock_path = provider_path(p)
+    if not lock_path.is_file():
+        die(f"{name}: provider 锁文件不存在：{lock_path}")
+    got = sha256_file(lock_path)
+    if got != p["provider_sha256"]:
+        die(
+            f"{name}: provider 锁文件 sha256 与 sources.lock 不一致\n"
+            f"  实际 {got}\n  sources.lock {p['provider_sha256']}"
+        )
+    provider = json.loads(lock_path.read_text(encoding="utf-8"))
+    # 工具是仓库的一部分（不是锁文件旁边的附件）；锁文件只当数据。
+    fetch_py = ROOT / "packaging/native-sources/windows-provider/fetch.py"
+    if not fetch_py.is_file():
+        die(f"{name}: 找不到 {fetch_py}")
+
+    provdir = plat / "provider"
+    cmd = [
+        sys.executable,
+        str(fetch_py),
+        "--lock",
+        str(lock_path),
+        "--out",
+        str(provdir),
+        "--sources",
+        "--require-sources",
+        "--cache",
+        str(work / "provider-cache"),
+    ]
+    log(f"   调用 {fetch_py.parent.name}/fetch.py --sources --require-sources")
+    # 直接继承 stdin/stdout/stderr：这条命令要跑很多分钟，CI 日志必须能看到进度。
+    r = subprocess.run(cmd)
+    prov_file = provdir / "PROVENANCE.json"
+    if not prov_file.is_file():
+        die(f"{name}: provider 取源失败（rc={r.returncode}），没有 PROVENANCE（原因见上面输出）")
+    prov = json.loads(prov_file.read_text(encoding="utf-8"))
+    if prov.get("lock_sha256") != got:
+        die(f"{name}: provider PROVENANCE.lock_sha256 与 sources.lock 不一致")
+    overall = prov.get("overall") or {}
+    facts = overall.get("facts") or {}
+    blocking = bool(overall.get("release_blocking", True))
+
+    gaps: list[dict] = []
+    if blocking:
+        for reason in overall.get("blocking_reasons") or []:
+            gaps.append(
+                {
+                    "id": "provider-fact-unproven",
+                    "what_missing": reason,
+                    "why_blocking": "provider 的事实清单里有一项不为 true；不能用开关放行",
+                    "alternatives": ["补齐该项事实（签名/闭包 sha/全部 source ref 归档/接受决定）后重跑"],
+                }
+            )
+        for gap in prov.get("source_gaps") or []:
+            gaps.append(
+                {
+                    "id": "provider-source-gap",
+                    "components": [gap.get("package", "")],
+                    "what_missing": f"{gap.get('package')}: {gap.get('ref')} — {gap.get('reason')}",
+                    "why_blocking": "对应源码未归档就不能声称完整对应关系",
+                    "alternatives": ["修好该 source ref（可用 git archive 重取）后重跑"],
+                }
+            )
+
+    packages = {pkg["package"]: pkg for pkg in provider["closure"]["packages"]}
+    src_in = read_tsv(provdir / "SOURCES.tsv")
+    lic_in = read_tsv(provdir / "LICENSES.tsv")
+    pkg_in = read_tsv(provdir / "PACKAGES.tsv")
+
+    license_count: dict[str, int] = {}
+    for row in lic_in:
+        license_count[row.get("package", "")] = license_count.get(row.get("package", ""), 0) + 1
+    ref_count: dict[str, int] = {}
+    for row in src_in:
+        ref_count[row.get("package", "")] = ref_count.get(row.get("package", ""), 0) + 1
+
+    src_out = []
+    for row in src_in:
+        pkg = packages.get(row.get("package", ""), {})
+        src_out.append(
+            {
+                "platform": name,
+                "package": row.get("package", ""),
+                "version": pkg.get("version", ""),
+                "recipe_commit": (pkg.get("recipe") or {}).get("commit", ""),
+                "ref_kind": row.get("kind", ""),
+                "ref": row.get("ref", ""),
+                "file": row.get("file", ""),
+                "declared_sha256": row.get("declared_sha256", ""),
+                "sha256": row.get("sha256", ""),
+                "content_sha256": row.get("content_sha256", ""),
+                "commit": row.get("commit", ""),
+                "tree": row.get("tree", ""),
+                "refname": row.get("refname", ""),
+                "verification": row.get("verification", ""),
+                "verification_note": row.get("verification_note", ""),
+            }
+        )
+    write_tsv(
+        plat / "SOURCES.tsv",
+        [
+            "platform", "package", "version", "recipe_commit", "ref_kind", "ref", "file",
+            "declared_sha256", "sha256", "content_sha256", "commit", "tree", "refname",
+            "verification", "verification_note",
+        ],
+        src_out,
+    )
+    write_tsv(
+        plat / "LICENSES.tsv",
+        ["platform", "package", "file", "sha256", "source", "source_path"],
+        [{"platform": name, **row} for row in lic_in],
+    )
+    write_tsv(
+        plat / "PACKAGES.tsv",
+        ["platform", "package", "version", "sha256", "signature_ok", "dlls", "license_files", "source_refs"],
+        [
+            {
+                "platform": name,
+                "package": row.get("package", ""),
+                "version": row.get("version", ""),
+                "sha256": row.get("sha256", ""),
+                "signature_ok": row.get("signature_ok", ""),
+                "dlls": row.get("dlls", ""),
+                "license_files": license_count.get(row.get("package", ""), 0),
+                "source_refs": ref_count.get(row.get("package", ""), 0),
+            }
+            for row in pkg_in
+        ],
+    )
+
+    verif = prov.get("source_verifications") or {}
+    deviations = provider.get("candidate", {}).get("known_deviations") or prov.get("known_deviations") or []
+    limitations = [
+        g for g in provider.get("gaps") or [] if g.get("status") in (None, "NOT_A_SOURCE_GAP")
+    ]
+    evidence: list[dict] = [
+        {
+            "level": "VERIFIED_PROVIDER_LOCK",
+            "claim": "provider 锁文件与 sources.lock 的 provider_sha256 逐字节一致，且 PROVENANCE 记录同一 hash",
+            "detail": {"provider": p["provider"], "provider_sha256": got},
+        },
+        {
+            "level": "VERIFIED_PACKAGE_SIGNATURE",
+            "claim": f"{len(prov.get('packages') or [])} 个分发包的 MSYS2 分离签名全部通过（facts.packages_signed={facts.get('packages_signed')}）",
+            "detail": {"facts": facts},
+        },
+        {
+            "level": "VERIFIED_CLOSURE_HASH",
+            "claim": f"{len(provider['closure']['dlls'])} 个非系统 DLL 的 sha256 与 lock 一致，导入表闭包完整",
+            "detail": prov.get("closure", {}),
+        },
+        {
+            "level": "VERIFIED_SOURCE_ARCHIVE",
+            "claim": (
+                f"{verif.get('total', 0)}/{verif.get('expected', 0)} 个 source ref 已归档："
+                + ", ".join(f"{k}={v}" for k, v in (verif.get("by_level") or {}).items())
+            ),
+            "detail": {"source_verifications": verif, "source_gaps": prov.get("source_gaps") or []},
+        },
+        {
+            "level": "ACCEPTED_PROVIDER",
+            "claim": "项目所有者 2026-12-03 接受 MSYS2 UCRT64 方案",
+            "detail": provider.get("candidate", {}).get("decision", {}),
+        },
+    ]
+    for dev in deviations:
+        evidence.append(
+            {
+                "level": "ACCEPTED_DEVIATION",
+                "claim": f"{dev.get('id')}：{dev.get('deviation') or dev.get('summary')}",
+                "detail": dev,
+            }
+        )
+    for gap in gaps:
+        evidence.append({"level": "UNPROVEN", "claim": gap["id"], "detail": gap})
+
+    status = "COMPLETE" if not gaps else "INCOMPLETE"
+    return {
+        "platform": name,
+        "label": p.get("label"),
+        "release_tag": p.get("release_tag"),
+        "status": status,
+        "source_complete": not gaps,
+        "release_blocking": bool(gaps),
+        "legal_review_required": True,
+        "provider": {
+            "lock": p["provider"],
+            "lock_sha256": got,
+            "status": provider.get("candidate", {}).get("status"),
+            "decision": provider.get("candidate", {}).get("decision", {}),
+            "facts": facts,
+            "release_blocking": blocking,
+            "blocking_reasons": overall.get("blocking_reasons") or [],
+        },
+        "distributed_packages": {
+            "packages": len(provider["closure"]["packages"]),
+            "dlls": len(provider["closure"]["dlls"]),
+            "runtime_dll_count": provider.get("candidate", {}).get("runtime_dll_count"),
+            "runtime_bytes": provider.get("candidate", {}).get("runtime_bytes"),
+            "mpv_package": provider.get("candidate", {}).get("mpv_package"),
+            "mpv_sha256": provider.get("candidate", {}).get("mpv_sha256"),
+        },
+        "source_refs": verif,
+        "accepted_deviations": deviations,
+        "known_limitations": limitations,
+        "components": [
+            {
+                "name": pkg["package"],
+                "version": pkg.get("version", ""),
+                "commit": (pkg.get("recipe") or {}).get("commit", ""),
+                "sha256": pkg.get("sha256", ""),
+            }
+            for pkg in provider["closure"]["packages"]
+        ],
+        "evidence": evidence,
+        "gaps": gaps,
+    }
+
+
 def asset_path(plat: Path, name: str) -> Path:
     p = plat / "binaries" / name
     if not p.is_file():
@@ -1411,6 +1679,16 @@ def main(argv: list[str] | None = None) -> int:
 
     lock_path = args.lock.resolve()
     lock = load_lock(lock_path)
+    # provider 平台的 sha256 在 sources.lock 里钉住；这里先验，免得后面「归档了 A、审计看 B」。
+    for name, platform in lock["platforms"].items():
+        if not platform.get("provider"):
+            continue
+        prov = provider_path(platform)
+        if prov.is_file() and sha256_file(prov) != platform.get("provider_sha256"):
+            warn(
+                f"{name}: provider 锁文件 sha256 与 sources.lock 不同"
+                f"（{prov}）；归档会在处理该平台时失败"
+            )
     platforms = list(lock["platforms"])
     if args.platform != "all":
         platforms = [args.platform]
@@ -1455,9 +1733,13 @@ def main(argv: list[str] | None = None) -> int:
         reports = {}
         for name in platforms:
             log(f"处理 {name} …")
-            reports[name] = collect_platform(
-                name, lock["platforms"][name], root, work, fetcher, args.require_proven
-            )
+            platform = lock["platforms"][name]
+            if platform.get("provider"):
+                reports[name] = collect_provider_platform(name, platform, root, work)
+            else:
+                reports[name] = collect_platform(
+                    name, platform, root, work, fetcher, args.require_proven
+                )
             log(f"{name}: {reports[name]['status']}，缺口 {len(reports[name]['gaps'])} 项")
 
         blocking = [r for r in reports.values() if r["release_blocking"]]
@@ -1487,7 +1769,7 @@ def main(argv: list[str] | None = None) -> int:
             for r in blocking:
                 warn(f"{r['platform']}: 源码不完整（{len(r['gaps'])} 个缺口）")
                 for g in r["gaps"]:
-                    warn(f"  - {g.get('id')}: {g.get('what_missing')}")
+                    warn(f"  - {g.get('id')}: {g.get('what_missing') or g.get('reason')}")
             die("--require-proven：存在未证明的对应关系，拒绝产出归档")
         info = pack_archive(root, args.out.resolve(), volume)
         log(
@@ -1513,30 +1795,41 @@ def readme_text(prov: dict) -> str:
         f"生成：{prov['generated_at']}，工具 {prov['tool']}，Nova {prov['nova_version']}（{prov['nova_commit']}）。",
         "",
         "本归档包含：",
-        "  <platform>/binaries/       本次随包分发的精确二进制（未修改）",
+        "  <platform>/binaries/       本次随包分发的精确二进制（未修改；供应商平台见下）",
         "  <platform>/build-record/   上游构建脚本/构建记录的 tarball 与解包树（只归档，不执行）",
-        "  <platform>/sources/        每个组件的原始源码 tarball（按上游发布的字节，不重新打包）",
+        "  <platform>/sources/        每个组件的原始源码 tarball / git archive 源码树（上游字节，不重打包）",
         "  <platform>/patches/        构建实际使用的补丁原文",
         "  <platform>/licenses/       从上述源码 tarball 内提取的许可证正文",
         "  <platform>/SOURCES.tsv     组件→版本/提交/tarball hash/许可证文件 的逐项清单",
         "  <platform>/LICENSES.tsv    每个许可证正文的 sha256 与在源码中的路径",
         "  <platform>/BINARY-ASSETS.tsv 二进制资产 hash 与上游 checksums 复核结果",
+        "  <platform>/PACKAGES.tsv    供应商平台：实际分发的包/签名/DLL/许可证数",
+        "  <platform>/provider/       供应商平台：fetch.py 的完整产物（含自己的 PROVENANCE/SHA256SUMS/verify.sh）",
         "  PROVENANCE.json            逐项证据等级、未证明项与可行替代",
         "",
         "校验：sh verify.sh  （检查分卷 sha256、重组整包 sha256、解包后逐文件 sha256）",
+        "供应商平台可再跑：sh <platform>/provider/verify.sh  （对 provider 自己的产物）",
         "",
         "重要：",
         "  - 本归档不构成法律意见，也不替代发布前的许可证审核。",
         "  - PROVENANCE.json 的 source_complete=false 表示**仍有未证明的对应关系**；",
         "    不得把本归档当作完整 LGPL/GPL 对应源码。",
-        "  - Windows attestation 的签名验证：gh attestation verify <asset> -R zhongfly/mpv-winbuild",
-        "    （或用 sigstore/cosign 验证 evidence/attestation.json 里的 bundle）。",
+        "  - Windows 供应商是 MSYS2 UCRT64（2026-12-03 项目所有者接受）；已知偏差（构建时",
+        "    ffmpeg 9.0.2 / 随包 9.1）记在 PROVENANCE.json 的 accepted_deviations，",
+        "    口径是「以实际分发的二进制为准提供源码」，不是逐字节可复现构建。",
         "",
     ]
     for name, r in prov["platforms"].items():
         lines.append(f"[{name}] {r['status']}  release_blocking={str(r['release_blocking']).lower()}")
+        if r.get("provider"):
+            lines.append(f"  供应商：{r['provider']['lock']}  status={r['provider']['status']}")
+            facts = r["provider"].get("facts") or {}
+            if facts:
+                lines.append("  事实：" + ", ".join(f"{k}={str(v).lower()}" for k, v in facts.items()))
+        for dev in r.get("accepted_deviations") or []:
+            lines.append(f"  已知偏差（已接受，不阻塞）：{dev.get('id')} — {dev.get('deviation') or dev.get('summary')}")
         for g in r["gaps"]:
-            lines.append(f"  - 缺口 {g.get('id')}: {g.get('what_missing')}")
+            lines.append(f"  - 缺口 {g.get('id')}: {g.get('what_missing') or g.get('reason')}")
             for alt in g.get("alternatives") or []:
                 lines.append(f"      替代：{alt}")
     lines.append("")

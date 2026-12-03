@@ -253,3 +253,7 @@ packaging/source/tests/collect_e2e.sh            # docker+cargo 端到端：归�
 9. **上游 URL 只作为线索**：`docs/packaging.md` 里的 mpv/FFmpeg 上游链接不能代替本
    工具产出的 `.dsc`/tarball/补丁/copyright；正式归档以 `sources.json` 与
    `SOURCE-MANIFEST.tsv` 为准。
+10. **Windows / macOS 原生 libmpv 不在本工具范围**：由 `packaging/native-sources/`
+    负责，接口见 [native-sources.md](native-sources.md)。Windows 已于 2026-12-03 改用
+    MSYS2 UCRT64（项目所有者接受），其 342 个 source ref 归档与 `--require-proven`
+    门禁见该页 §4；本页只覆盖 Linux AppImage 的 dpkg/cargo 来源。

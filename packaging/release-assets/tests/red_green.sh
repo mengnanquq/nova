@@ -208,6 +208,30 @@ python3 "$FIXTURE" --root "$FX" --commit "$COMMIT" --version "$VERSION" --native
 expect 1 "原生源码归档 release_blocking=true（Windows 缺口未补）必须拒绝" \
   assemble "$FX" "$WORK/out-blocking-native"
 
+FX="$WORK/bad-deviation"
+fresh "$FX"
+python3 - "$FX/native-source/PROVENANCE.json" <<'PY'
+import json, sys
+p = sys.argv[1]
+d = json.load(open(p, encoding="utf-8"))
+d["platforms"]["windows"]["accepted_deviations"][0]["blocking"] = True
+json.dump(d, open(p, "w", encoding="utf-8"), indent=2)
+PY
+expect 1 "known_deviation 被标成 blocking 必须拒绝（偏差不能当豁免）" \
+  assemble "$FX" "$WORK/out-bad-deviation"
+
+FX="$WORK/provider-facts"
+fresh "$FX"
+python3 - "$FX/native-source/PROVENANCE.json" <<'PY'
+import json, sys
+p = sys.argv[1]
+d = json.load(open(p, encoding="utf-8"))
+d["platforms"]["windows"]["provider"]["facts"]["sources_archived"] = False
+json.dump(d, open(p, "w", encoding="utf-8"), indent=2)
+PY
+expect 1 "provider facts 有一项 false 必须拒绝（release_blocking 不能自报 false）" \
+  assemble "$FX" "$WORK/out-provider-facts"
+
 FX="$WORK/short-commit"
 fresh "$FX"
 expect 1 "短 commit 必须拒绝" assemble "$FX" "$WORK/out-short-commit" --commit "${COMMIT:0:12}"

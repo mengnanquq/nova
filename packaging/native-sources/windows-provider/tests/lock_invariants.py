@@ -16,8 +16,19 @@ def check(cond, msg):
         fail.append(msg)
 
 
-check(lock.get("schema") == 2, "schema 必须为 2")
-check(lock.get("candidate", {}).get("status") == "CANDIDATE_NOT_ACCEPTED", "候选状态必须显式")
+check(lock.get("schema") == 3, "schema 必须为 3")
+cand = lock.get("candidate", {})
+check(cand.get("status") == "ACCEPTED", "候选状态必须是 ACCEPTED（项目所有者 2026-12-03 的决定）")
+decision = cand.get("decision") or {}
+check(decision.get("decided_by") == "项目所有者", "接受决定必须写决策人（项目所有者）")
+check(decision.get("decided_on") == "2026-12-03", "接受决定必须写日期 2026-12-03")
+check("MSYS2" in (decision.get("statement") or ""), "接受决定的表述必须写明 MSYS2")
+deviations = cand.get("known_deviations") or []
+check(any(d.get("id") == "build-time-deps-not-shipped" for d in deviations), "必须保留构建时依赖偏差（ffmpeg 9.0.2 / 9.1）")
+for d in deviations:
+    check(d.get("blocking") is False, f"known_deviations[{d.get('id')}] 必须是 non-blocking")
+    check(d.get("accepted_by") == "项目所有者", f"known_deviations[{d.get('id')}] 缺接受人")
+    check(d.get("accepted_on") == "2026-12-03", f"known_deviations[{d.get('id')}] 缺接受日期")
 check(lock["forensics"]["run"]["run_id"] == 46641997545, "zhongfly run id 变了")
 check(lock["forensics"]["run"]["conclusion"] == "success", "run 结论变了")
 check("insufficient" in lock["forensics"]["conclusion"], "取证结论必须明确 insufficient")
@@ -72,6 +83,31 @@ for s in refs:
         check(bool(s.get("declared_sha256")) or s["kind"] == "vcs", f"{s['ref']}: URL source 缺声明 sha256")
 vcs = [s for s in refs if s.get("kind") == "vcs"]
 check(len(vcs) == 7, f"VCS ref 应为 7，实际 {len(vcs)}")
+for s in vcs:
+    name = s.get("filename") or s.get("url")
+    check(bool(re.fullmatch(r"[0-9a-f]{40}", s.get("commit") or "")), f"{name}: VCS commit 必须是完整 40 位")
+    check(bool(re.fullmatch(r"[0-9a-f]{40}", s.get("tree") or "")), f"{name}: VCS tree 必须是完整 40 位")
+    check(s.get("refkind") in ("commit", "tag"), f"{name}: refkind 必须是 commit/tag")
+    arch = s.get("archive") or {}
+    check(HEX.match(arch.get("sha256") or ""), f"{name}: archive sha256 缺失")
+    check(bool(arch.get("name")) and "/" not in arch.get("name", "/"), f"{name}: archive 名必须是纯文件名")
+    check((arch.get("size") or 0) > 0, f"{name}: archive size 必须 > 0")
+    check(s.get("verification") in ("VERIFIED_HASH", "VERIFIED_COMMIT"), f"{name}: verification 级别异常")
+    if s.get("declared_sha256"):
+        same = s["declared_sha256"] == arch.get("sha256")
+        check(
+            (same and s["verification"] == "VERIFIED_HASH")
+            or (not same and s["verification"] == "VERIFIED_COMMIT"),
+            f"{name}: verification 与声明 sha256 不一致",
+        )
+        check(bool(s.get("verification_note")), f"{name}: 缺 verification 说明")
+    else:
+        check(s["verification"] == "VERIFIED_COMMIT", f"{name}: 没有声明 sha256 时必须记 VERIFIED_COMMIT")
+        check("SKIP" in (s.get("verification_note") or ""), f"{name}: 缺 SKIP 说明")
+    if s.get("refkind") == "tag":
+        check(bool(re.fullmatch(r"[0-9a-f]{40}", s.get("tag_object") or "")), f"{name}: tag 对象必须是 40 位")
+check(sum(1 for s in vcs if s["verification"] == "VERIFIED_HASH") == 6, "应有 6 个 VERIFIED_HASH 的 VCS 源")
+check(sum(1 for s in vcs if s["verification"] == "VERIFIED_COMMIT") == 1, "应有 1 个 VERIFIED_COMMIT 的 VCS 源（libsoxr）")
 
 if fail:
     print("FAIL")

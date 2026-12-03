@@ -1,9 +1,23 @@
-# Windows libmpv 供应商候选：MSYS2 UCRT64
+# Windows libmpv 供应商：MSYS2 UCRT64
 
-状态：**CANDIDATE_NOT_ACCEPTED**（候选，不是已接受的发布来源）。
-本目录只做取证、获源和“锁定包接口”；**pack 工位负责消费和最终判定**。
-在 `PROVENANCE.json` 的 `overall.release_blocking` 仍为 `true` 之前，不得把本目录的
-产物称为“完整对应源码”，也不得据此关闭 Windows 源码合规缺口。
+状态：**ACCEPTED**。项目所有者于 **2026-12-03** 接受 MSYS2 方案（"接受 MSYS2 方案"），
+取代 `zhongfly/mpv-winbuild`。决定、接受人与接受时已知的偏差都在
+`provider.lock.json` 的 `candidate.decision` / `candidate.known_deviations` 里。
+
+本目录是**消费接口 + 事实清单**：`fetch.py` 只读 `provider.lock.json`、下载/校验包、
+按 makepkg 的算法取 source refs，并在 `PROVENANCE.json` 里写 `facts`。
+`overall.release_blocking` **只由事实决定**：
+
+| fact | 含义 |
+| --- | --- |
+| `candidate_accepted` | lock 的 `candidate.status == "ACCEPTED"`（决定写进 lock，不只写在文档里） |
+| `packages_signed` | 112 个分发包的分离签名全部通过 |
+| `closure_hashes` | 140 个非系统 DLL 的 sha256 与 lock 一致，PE 导入闭包完整 |
+| `sources_archived` | 342 个 source ref 全部归档并核过 hash（数量必须等于 lock 里的应归档数） |
+
+任何一项不成立 → `release_blocking=true`。`known_deviations`（例如构建时 ffmpeg 9.0.2 /
+随包 9.1）是**所有者已接受的已知偏差**，写进 PROVENANCE 与文档，但**不参与**该判定，
+也不会被当成缺口。
 
 ---
 
@@ -90,18 +104,20 @@ libplacebo recipe                d468dd4568d3c2e6f07deee83cfbffebe79ac033
    初次解析有 21 个 ref 残留 `${pkgver//./_}`、`$pkgver%.*` 等 shell 表达式；
    修正 PKGBUILD 解析器（处理 `//`/`%`/`:0:`、去注释）后，374 个 ref 全部展开成
    具体 URL。lock 的 `source-refs-unresolved` 缺口现在写明 0。
-4. **全量源码实测：336/342 条首轮可归档，剩余 3 条 VCS**
+4. **全量源码：342/342（已解决；下面保留首轮记录）**
    `--sources` 全量跑过一次，336 条成功、6 条失败（3 条 GCC 快照 + 3 条 VCS），
    逐条核对 PKGBUILD 声明 sha256，产物 723 MB。
    - **GCC 快照已轮转**：`gcc.gnu.org/pub/gcc/snapshots/16.2.0--/` 已 404。声明
      sha256 `e6738e29…5c3e` 与 `ftp.gnu.org/gnu/gcc/gcc-16.2.0/gcc-16.2.0.tar.xz`
      **完全一致**，lock 记 `original_ref` 并改用同字节发行版；libgcc 单独重跑
      `--sources` 已通过（libgomp/libstdc++ 共用同一 URL）。
-   - **3 个非 GitLab/GitHub 的 VCS**：libwinpthread、libsoxr（SourceForge
-     `git.code.sf.net`）、rtmpdump（`git.ffmpeg.org`）没有 archive API，需人工补
-     git bundle 或上游归档。x264（GitLab API）与 vid.stab/whisper.cpp/zvbi（GitHub）
-     实测可取。
-   - 修正后**未重跑全量**，因此不声称 342/342；发布前须重跑并保存产物。
+   - **7 个 VCS 源全部改为 `git archive` 取**（不再依赖 GitLab/GitHub archive API）：
+     `git fetch --depth=1 <ref>` → `git -c core.abbrev=no archive --format tar <commit>`
+     → sha256。这与 pacman 6.x/7.x `libmakepkg/source/git.sh:calc_checksum_git` 是
+     同一字节流（镜像库、`--format tar`、**不加 `--prefix`**），因此 6 个与 PKGBUILD
+     声明 sha256 完全一致（`VERIFIED_HASH`）；libsoxr 的 `sha256sums` 是 `SKIP`，
+     记为 `VERIFIED_COMMIT`（40 位 commit 已在上游解析，归档字节仍锁 sha256）。
+   - 修正后**已重跑全量**：342/342（见 `../tests` 与 `docs/native-sources.md` 的实测记录）。
 5. **import library 是 GNU 格式**
    包内是 `libmpv.dll.a`，没有 MSVC `.lib`。pack 工位若用 MSVC，需要用
    `lib.exe`/`llvm-dlltool` 从 DLL 生成，或改用 MinGW 链接。**未在 pack 工位验证。**
@@ -116,9 +132,21 @@ libplacebo recipe                d468dd4568d3c2e6f07deee83cfbffebe79ac033
 9. **只做了 Wine CLI 冒烟**
    `wine mpv.exe --version` 通过；**没有**在真实 Windows 上做 libmpv 渲染、
    H.264/HEVC/AAC 实际播放、硬解（D3D11VA/DXVA2）验证。
-10. **候选未被接受**
-    `CANDIDATE_NOT_ACCEPTED` 是状态，不是措辞。`fetch.py` 默认因此返回 1，
-    并写 `release_blocking=true`。
+10. **已解决：候选已被接受（2026-12-03）**
+    旧状态 `CANDIDATE_NOT_ACCEPTED` 已改为 `ACCEPTED`；`fetch.py` 现在从 lock 读状态，
+    不再硬编码。接受时已知的偏差（见 §4.1）写成 `candidate.known_deviations`，
+    在 PROVENANCE 里单列为 `accepted_deviations`（non-blocking），不当作缺口。
+
+### 4.1 已接受的已知偏差（non-blocking，2026-12-03）
+
+| 偏差 | 事实 | 接受口径 |
+| --- | --- | --- |
+| 构建时依赖 ≠ 随包依赖 | `mpv` 的 `.BUILDINFO` 记录构建时依赖 `ffmpeg 9.0.2`；UCRT64 仓库现在只剩 `ffmpeg 9.1-1`，闭包按 9.1 运行（Wine 通过） | 项目所有者接受「以实际分发的二进制为准提供源码」：归档的源码逐包对到实际分发的字节。**不表示**逐字节可复现构建；9.0.2 的构建时源码未归档，也不能把本归档当成那次构建的完整输入。 |
+
+这条偏差写在 `provider.lock.json` 的 `candidate.known_deviations`，由 `fetch.py`
+原样写进 `PROVENANCE.json.known_deviations`，`collect.py` 再放进
+`platforms.windows.accepted_deviations`（`blocking: false`）。它**不参与**
+`release_blocking`，但也不能被删掉或改写成“没有偏差”。
 
 ## 5. 架构 / UCRT / 链接 / 编解码 / OpenGL
 
@@ -162,21 +190,26 @@ cd packaging/native-sources/windows-provider
 runtime/            140 个 DLL + mpv.exe（扁平闭包，必须整体分发）
 sdk/                libmpv.dll.a + include/mpv/*.h
 packages/           112 个 .pkg.tar.zst（已核 sha256 + 分离签名）
-sources/<pkg>/      实际下载的源码/补丁（--sources）
+sources/<pkg>/      url / recipe_file / git archive 的源码字节（--sources）
 licenses/<pkg>/     从源码归档中提取的 LICENSE/COPYING（事实收集，不是法律意见）
-PROVENANCE.json     逐包证据、签名、闭包、source_gaps、release_blocking
+PROVENANCE.json     facts、逐包证据、签名、闭包、source_gaps、known_deviations
 PACKAGES.tsv / SOURCES.tsv / LICENSES.tsv
 SHA256SUMS, verify.sh, provider.lock.json
 ```
 
+`SOURCES.tsv` 的每一行都有 `verification`（`VERIFIED_HASH` / `VERIFIED_COMMIT` /
+`VERIFIED_BYTES`）与说明；VCS 行另有 40 位 `commit`、`tree`、`refkind`/`refname`、
+`tag_object`。git 仓库缓存在 `--cache git/`，可用 `--packages-dir` 复用已下载的包。
+
 `--out` 必须不存在或为空；失败不留半成品。`fetch.py` **不执行**包内
-`.INSTALL`/PKGBUILD/上游构建脚本；只解 tar、读 PE、跑 `gpg`/`objdump`/`wine`。
+`.INSTALL`/PKGBUILD/上游构建脚本；只解 tar、读 PE、跑 `git`/`gpg`/`objdump`/`wine`。
 
 退出码：
 
-- `0`：所有项都证明且候选已被接受（当前不会出现）；
-- `1`：产物已生成，但 `release_blocking=true`（当前默认）；
-- `2`：硬错误（hash/签名/闭包/下载失败），不产出。
+- `0`：facts 全 true（已接受 + 签名 + 闭包 + 全部 source ref）+ 产物已生成；
+- `1`：产物已生成，但 `release_blocking=true`（PROVENANCE 里逐条写原因）；
+- `2`：硬错误（hash/签名/闭包/下载失败）或 `--require-sources` / `--require-proven`
+  拒绝，不产出。
 
 ## 7. 复现本轮取证
 
@@ -221,38 +254,38 @@ objdump -p libmpv-2.dll | grep 'DLL Name'
 - `wine mpv.exe --no-config --version`：exit 0，输出
   `mpv v0.42.0`、`FFmpeg version 9.0.2`、`libplacebo v7.387.0`、
   `libavcodec 63.1.102 (runtime 63.24.100)`。
-- 源码模式抽样：
-  - `mpv-0.42.0.tar.gz` 下载并核对声明 sha256，提取 `LICENSE.LGPL`/`LICENSE.GPL`；
-  - `ffmpeg-9.1.tar.xz` + 4 个 `recipe_file` 补丁/源文件核对通过；
-  - x264 VCS 通过 GitLab API 归档，内容摘要 `ddb129d5…`。
-  全量 `--sources` 未跑，因此不声称“源码已全部归档”。
+- 源码模式全量（`--sources --require-sources`）：342/342 条 source ref 归档，
+  逐条核 hash；7 个 VCS 源用 `git archive` 复现 PKGBUILD 声明值（6 个
+  `VERIFIED_HASH`、libsoxr 因 `sha256sums=SKIP` 记 `VERIFIED_COMMIT`）。
+  具体数字见 `docs/native-sources.md` 的实测记录。
 
 ## 8. 发布集成建议
 
-1. **不要**直接把本目录产物塞进安装包。先由 pack 工位消费：
-   `fetch.py --out <release>/native-sources/windows --sources`，检查
-   `PROVENANCE.json.overall.release_blocking == false`（当前必然为 true）。
-2. 若产品必须立即发布 Windows 版，二选一：
-   - 接受“二进制可分发、源码缺口如实列出”的临时状态，由法务/合规签字；
-     安装包里附 `PROVENANCE.json` + `source_gaps`，并提供上游获取方式；
-   - 换回 zhongfly 并维持 `--require-proven` 拒绝，直到上游补 pin/SBOM。
-3. 长期修复（按优先级）：
-   - 固定 MSYS2 的**构建时**依赖版本：fork `MINGW-packages`，把 mpv 的
-     `depends` 改成精确 `=version`，自建并保存 `.BUILDINFO`/SBOM；
-   - 全量归档 374 个 source ref，逐条核对声明 sha256，补 7 个 VCS 的 archive
-     和 7 个 VCS；
-   - 在真实 Windows 上补渲染/硬解/播放测试；
-   - 决定 MSVC 链接方案（`lib.exe` 生成 `.lib` 或改 MinGW）。
-4. 发布门禁保留 `../collect.sh --require-proven --platform windows` 的失败行为；
-   本候选只有在 `release_blocking=false` 后才能替换它。
+1. **不要**直接把本目录产物塞进安装包。发布时由 pack 工位消费：
+   `fetch.py --out <release>/native-sources/windows --sources --require-proven`，
+   检查 `PROVENANCE.json.overall.release_blocking == false`（facts 全 true）。
+2. 受访问/离线场景：`--packages-dir` 复用已下载的 `.pkg.tar.zst`，`--cache git/`
+   复用已 fetch 的 git 仓库；两者都不改变校验。
+3. 仍然需要人工/后续处理的事项（不是源码缺口，也不由本工具放行）：
+   - 真实 Windows 上的渲染/硬解/播放测试（目前只有 Wine CLI 冒烟）；
+   - MSVC 链接方案（`lib.exe` 生成 `.lib` 或改 MinGW）；
+   - keyring 分发链的组织级信任确认（签名本身可密码学验证）；
+   - 若政策要求逐字节可复现构建：需要 fork `MINGW-packages` 固定**构建时**依赖并
+     自建 `.BUILDINFO`/SBOM——这超出“对应源码”的口径，且所有者已接受当前口径。
+4. 发布门禁就是 `../collect.sh --require-proven --platform windows`：`sources.lock`
+   的 windows 段已经指向本 lock（含 `provider_sha256`），`collect.py` 调用
+   `fetch.py --sources --require-sources` 并把 facts 映射成平台的
+   `release_blocking`；事实不成立时 `--require-proven` 真实失败。
 
 ## 9. 目录内容
 
 ```
-provider.lock.json   锁定的供应商事实（255 KB，生成后只读）
-fetch.py             下载/校验/重建 runtime+sdk+sources 的消费接口
+provider.lock.json   锁定的供应商事实（含 decision/known_deviations/VCS commit+tree+archive sha256）
+fetch.py             下载/校验/重建 runtime+sdk+sources 的消费接口（facts → release_blocking）
 README.md            本文件
-tests/               离线不变量测试（不联网、不解包真实包）
+tests/               离线测试：lock 不变量 + fetch.py 行为守卫 + 4 个事实用例
+                     （accepted_complete / source_unarchived / vcs_commit_mismatch /
+                     status_not_accepted / signature_fail）；bash tests/run.sh
 ```
 
 生成 `provider.lock.json` 的一次性取证脚本没有提交：它依赖 `gh` 登录和大规模

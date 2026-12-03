@@ -393,7 +393,7 @@ def validate_source_group(
             if overall.get("release_blocking") is not False:
                 die(
                     "原生源码归档 PROVENANCE.overall.release_blocking 不是 false："
-                    "Windows 来源/驱动缺口未补齐时，硬阻塞必须真实拒绝，不得补假数据"
+                    "Windows（MSYS2）/macOS 的来源事实未全部成立时，硬阻塞必须真实拒绝，不得补假数据"
                 )
             platforms = prov.get("platforms") or {}
             for name in ("windows", "macos"):
@@ -405,6 +405,13 @@ def validate_source_group(
                 gaps = report.get("gaps") or []
                 if gaps:
                     die(f"原生源码归档 {name} 仍有 {len(gaps)} 个 gap")
+                facts = (report.get("provider") or {}).get("facts")
+                if facts is not None and not all(facts.values()):
+                    die(f"原生源码归档 {name} 的 provider facts 不是全 true：{facts}")
+                for dev in report.get("accepted_deviations") or []:
+                    # 已知偏差写在 accepted_deviations 里，但不得被拿来当阻塞豁免：必须显式 non-blocking
+                    if dev.get("blocking") is not False:
+                        die(f"原生源码归档 {name} 的 accepted_deviations 里 {(dev.get('id'))!r} 不是 non-blocking")
         else:
             log("（assemble 未要求 PROVENANCE；gate 会再拒绝无证据的源码归档）")
 

@@ -236,6 +236,25 @@ def build(root: Path, commit: str, version: str, *, native_blocking: bool = Fals
                 "release_blocking": bool(native_blocking),
                 "gaps": ([{"id": "winbuild-script", "what_missing": "驱动阶段未提供"}]
                          if native_blocking else []),
+                # MSYS2 供应商事实（2026-12-03 接受）：facts 全 true 才允许进草稿。
+                "provider": {
+                    "lock": "packaging/native-sources/windows-provider/provider.lock.json",
+                    "lock_sha256": "4" * 64,
+                    "status": "ACCEPTED",
+                    "facts": {
+                        "candidate_accepted": not native_blocking,
+                        "packages_signed": not native_blocking,
+                        "closure_hashes": not native_blocking,
+                        "sources_archived": not native_blocking,
+                    },
+                },
+                "accepted_deviations": ([{
+                    "id": "build-time-deps-not-shipped",
+                    "blocking": False,
+                    "accepted_by": "项目所有者",
+                    "accepted_on": "2026-12-03",
+                    "deviation": "源码对应实际分发的二进制（构建时 ffmpeg 9.0.2 / 随包 9.1）",
+                }] if not native_blocking else []),
             },
             "macos": {"platform": "macos", "status": "proven", "release_blocking": False, "gaps": []},
         },

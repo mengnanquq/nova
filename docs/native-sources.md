@@ -7,12 +7,16 @@
 CI 预编译，FFmpeg 等还是**静态链接**进 libmpv 的，所以必须从「精确二进制发行包 +
 上游构建记录」反推，而不能只写一个短 SHA 和仓库首页。
 
-> 当前结论（2026-12-02 核验）：
-> - **macOS：源码与许可证可以完整归档**（15 个 lock 条目 + 8 个补丁），但**不是**
->   法律意见，正式发布仍需所有者/律师审核。
-> - **Windows：硬阻塞未解除**。只证明了 mpv 与 FFmpeg 两个源；statically linked 的
->   其余依赖没有可核对的构建记录/SBOM，`PROVENANCE.json` 会写
->   `source_complete=false`、`release_blocking=true`，`--require-proven` 拒绝产出。
+> 当前结论（2026-12-03）：
+> - **Windows：供应商换成 MSYS2 UCRT64，项目所有者已接受**（“接受 MSYS2 方案”）。
+>   112 个分发包 / 140 个非系统 DLL / 374 个 source ref 全部锁定；342 个应归档的
+>   source ref 已全量归档并核过 hash，`--require-proven` 在真实归档上通过。
+> - **macOS：源码与许可证可以完整归档**（15 个 lock 条目 + 8 个补丁），与本次
+>   Windows 改动无关，回归通过。
+> - 两者都**不是**法律意见；正式发布仍需所有者/律师审核。
+> - **已知偏差（已接受、non-blocking）**：mpv 构建时依赖 `ffmpeg 9.0.2`，随包闭包是
+>   `9.1-1`；归档按“以实际分发的二进制为准提供源码”的口径，**不**声称逐字节可复现
+>   构建。详见 §4.3。
 > - 本工具在任何 hash/记录不一致时 fail closed，不会把「一个短 SHA + 上游 URL」
 >   当成对应关系。
 
@@ -79,6 +83,15 @@ verify.sh                                                   分卷→整包→�
 <base>/<platform>/SOURCES.tsv        组件→版本/提交/tarball hash/角色/来源
 <base>/<platform>/LICENSES.tsv       每个许可证正文的 sha256 与源码内路径
 <base>/<platform>/BINARY-ASSETS.tsv  二进制 hash 与上游 checksums 复核
+<base>/<platform>/PACKAGES.tsv       供应商平台：实际分发的包/签名/DLL/许可证数
+<base>/<platform>/provider/          供应商平台：fetch.py 的完整产物
+  sources/<pkg>/                       url / recipe_file / git archive 的源码字节
+  licenses/<pkg>/                      提取到的许可证正文
+  packages/<pkg>.pkg.tar.zst           实际随包分发的二进制包（逐包对账用）
+  runtime/ sdk/                        扁平 DLL 闭包与 libmpv.dll.a/头文件
+  PROVENANCE.json                      facts、逐包证据、source_gaps
+  SOURCES.tsv / LICENSES.tsv / PACKAGES.tsv
+  SHA256SUMS / verify.sh / provider.lock.json   可在原地独立校验
 ```
 
 `verify.sh` 先逐卷 `sha256sum -c SHA256SUMS`，再按文件名顺序 `cat` 重组比对
@@ -89,7 +102,11 @@ verify.sh                                                   分卷→整包→�
 
 `packaging/native-sources/sources.lock` 是 TOML，每个平台包含：
 
-- `binary` / `assets`：**精确二进制**的 URL、字节数、sha256；
+- `provider` + `provider_sha256`（Windows）：供应商锁文件的仓库内路径与**逐字节**
+  sha256；`collect.py` 先核这个 hash，再调用 `windows-provider/fetch.py`。声明了
+  `provider` 的平台不许再写 `binary`/`assets`/`build_record`（两套事实会漂移），
+  且必须显式 `allow_incomplete_source = false`；
+- `binary` / `assets`：**精确二进制**的 URL、字节数、sha256（macOS 走这条）；
 - `published_checksums`：上游同一发布自己发布的 `sha256.txt` / `checksums.txt`，
   连这个文件本身的 sha256 也锁；
 - `attestation`：GitHub build provenance 的查询 URL、subject 名/digest、workflow
@@ -122,21 +139,21 @@ verify.sh                                                   分卷→整包→�
 2. **上游 checksums**：下载 `sha256.txt`/`checksums.txt` → 校验该文件自身 sha256 →
    逐行解析 → 每个二进制的 sha256 必须与锁文件**和**上游文件都相等；
 3. **release 元数据**：GitHub Releases API 的 `digest` 必须等于锁文件；body 里
-   必须出现锁定的 mpv 完整提交（Windows）或构建提交与版本（macOS）；
-4. **attestation（Windows）**：解析 DSSE payload，核对 subject name/digest、
-   workflow path/ref、`resolvedDependencies[].gitCommit`；bundle 原样归档。签名验证
-   不在本工具内执行，发布门禁用
-   `gh attestation verify <asset> -R zhongfly/mpv-winbuild`；
-5. **短提交解析（Windows）**：release 资产名里的 FFmpeg 短提交 `f45a79f62` 通过
-   GitHub API 解析成完整 SHA 并核对；
+   必须出现锁定的构建提交与版本（macOS）；
+4. **attestation**：解析 DSSE payload，核对 subject name/digest、workflow
+   path/ref、`resolvedDependencies[].gitCommit`；bundle 原样归档。签名验证不在
+   本工具内执行（Windows 当前走 MSYS2，没有 GitHub attestation）；
+5. **短提交解析**：release 资产名里的短提交通过 API 解析成完整 SHA 并核对；
 6. **构建记录**：下载 → sha256 → 解包 → 必须文件存在；
    - macOS：重新解析 `darwin/packages.lock.nix`，与锁文件逐项比对
      version/url/sha256；从 `mk-out-archive` 做**可达性分析**，构建未引用的条目
      （如仍留在 lock 里的 mbedtls）不要求归档，引用了而锁文件缺的则失败；
      构建脚本引用的 patch 集合必须与 `patches[]` **完全相等**，且记录里的补丁
      sha256 与锁文件一致；
-   - Windows：检查 workflow 是否把 `mpv-winbuild-cmake` 固定到提交；未固定的
-     事实会写成 gap；
+   - Windows（供应商模式）：不在这里重做一套下载器。`collect.py` 核
+     `provider_sha256` → 跑 `fetch.py --sources --require-sources` → 读它的
+     `facts`/`source_gaps` 并映射成平台结论（见 §4.1）。`fetch.py` 内部再做：
+     包 sha256 + 分离签名、DLL 闭包、逐 ref 取源与 hash（VCS 见 §4.2）；
 7. **源码**：每个 tarball 下载 → 字节 sha256；若锁文件有 `content_sha256`，
    再按「相对路径 + 类型 + 可执行位 + 文件内容/symlink 目标」算规范化内容摘要，
    字节 hash 变了而内容摘要一致时接受（记录实际字节 hash，证据级别降为
@@ -165,95 +182,120 @@ verify.sh                                                   分卷→整包→�
 | `OBSERVED_BINARY` | 仅字符串观察（如 FFmpeg 的 configure 串） |
 | `UNPROVEN` | 只写在 `gaps[]` 里，不能当完成 |
 
-## 4. Windows：具体缺什么，为什么是硬阻塞
+## 4. Windows：MSYS2 UCRT64（2026-12-03 已接受）
 
-已核验的事实（2026-12-02）：
+Windows 的 libmpv 来自 MSYS2 UCRT64 的 `mingw-w64-ucrt-x86_64-mpv 0.42.0-2`。
+`sources.lock` 的 `[platforms.windows]` 不再内联 zhongfly 的二进制/attestation，而是
+引用供应商锁文件：
 
-- 二进制：`mpv-dev-x86_64-20261201-git-6a98198312.7z`，33 230 715 字节，
-  sha256 `2d34512097c473685d5fc7d0188a1eaaffbef27a33320bf2b59d64e75dba6152`；
-  `libmpv-2.dll` 解包后 123 847 168 字节。
-- Release body 给出 mpv 完整提交
-  `6a981983120a7008d206bfd754837749ab8ea128`；同一次 release 的
-  `ffmpeg-x86_64-git-f45a79f62.7z` 资产名给出 FFmpeg 短提交，解析为
-  `f45a79f62997ee2ee23611a121ec67325e8a7395`。
-- GitHub attestation 覆盖 **18 个资产**，subject digest 与上述 DLL 包一致；
-  workflow `.github/workflows/mpv.yml`（`refs/heads/main`），builder commit
-  `afac330aa7ef39b43defd36bf288e8d4b90873b4`。
-- `libmpv-2.dll` 内嵌 `libavformat 63.21.100`，与 FFmpeg
-  `f45a79f6…` 的 `libavformat/version*.h` 完全一致——这是内容级对账，不是
-  逐字节可复现构建。
+```toml
+[platforms.windows]
+provider = "packaging/native-sources/windows-provider/provider.lock.json"
+provider_sha256 = "b4c4be9a…ad9a"   # 与文件逐字节绑定（换 lock 必须同时改这里）
+allow_incomplete_source = false
+```
 
-**缺什么：**
+`collect.py` 处理该平台时调用
+`windows-provider/fetch.py --lock <provider.lock.json> --sources --require-sources`，
+并把它的 `facts` 映射成平台的 `release_blocking`；`sources/`、`licenses/`、
+`packages/`（实际分发的 `.pkg.tar.zst`，便于逐包对账）、`PROVENANCE.json`、
+`SOURCES.tsv`、`LICENSES.tsv`、`PACKAGES.tsv`、`provider.lock.json` 与它自己的
+`verify.sh`/`SHA256SUMS` 一起进 `<platform>/provider/`。
 
-1. **mpv-winbuild-cmake 的提交没有记录**。workflow 用
-   `actions/checkout` 拉 `shinchiro/mpv-winbuild-cmake` 的默认分支，没有
-   `ref`/pin；release body 与 attestation 只记录 `zhongfly/mpv-winbuild` 的
-   `afac330…`。workflow 的 summary 里其实打印了该仓库的 local/remote 提交，
-   但 summary 不随 release 保存。于是无法知道这次构建用了哪一套 package 定义、
-   哪些 patch、哪个工具链。
-2. **静态链接的其余依赖没有版本/SHA/源码**。mpv 的 configure 串证明这些
-   feature 被编进了 DLL：`-Dlibarchive=enabled -Dlibbluray=enabled
-   -Ddvdnav=enabled -Duchardet=enabled -Drubberband=enabled -Dlcms2=enabled
-   -Dopenal=enabled -Dspirv-cross=enabled -Dvulkan=enabled -Dvapoursynth=enabled
-   -Dsubrandr=enabled -Dsixel=enabled -Dgl=enabled -Degl-angle=enabled
-   -Dlibcurl=enabled -Dlua=enabled -Djavascript=enabled`。对应至少 dav1d、
-   libass、libplacebo、harfbuzz、freetype、fribidi、libpng、libxml2、libcurl、
-   libarchive、libbluray、libdvdnav、uchardet、lcms2、rubberband、openal、
-   spirv-cross、vulkan-loader、vapoursynth、shaderc、luajit、mujs、ANGLE 等。
-   这些既没有锁定的 commit，也没有源码 tarball。
-3. **没有该次构建的 build log / SBOM**。workflow 会生成 `logs.7z` artifact
-   （含 `ffbuild/config.log`），但 artifact 需要认证、且上游只保留 30 天；
-   本次发布已经无法从公开渠道取得。
-4. **不是逐字节可复现构建**。即使拿到上述记录，也只能做到「记录级对应」，
-   不能证明二进制由该源码逐字节重建。
+### 4.1 `release_blocking` 只由事实决定
 
-因此本工具只归档 mpv 与 FFmpeg 两份源（并给出各自的许可证正文），在
-`PROVENANCE.json` 里明确 `source_complete=false`。**不能用这份归档宣称
-Windows 二进制已满足 GPL/LGPL 的完整对应源码义务。**
+`fetch.py` 不再硬编码候选状态，也不读任何“允许不完整”的开关。它把四个事实写进
+`PROVENANCE.json.facts`，`overall.release_blocking = not all(facts.values())`：
 
-**可行替代（按代价从低到高）：**
+| fact | 判定依据 |
+| --- | --- |
+| `candidate_accepted` | `provider.lock.json` 的 `candidate.status == "ACCEPTED"`（决定写进 lock） |
+| `packages_signed` | 112 个包的分离签名逐个用 `msys2-keyring` 验证通过 |
+| `closure_hashes` | 140 个非系统 DLL 的 sha256 与 lock 一致、PE 是 x86-64、导入闭包无未解析项 |
+| `sources_archived` | 归档条数 == lock 里应归档的 source ref 数（342），且 `source_gaps` 为空 |
 
-1. 请上游把该 run 的 `mpv-winbuild-cmake` 提交、各 package 提交、`logs.7z` /
-   packages version 表随 release 发布（workflow 已经生成，只需保存/附上）；
-   拿到后按本锁文件同样格式逐项补 pin，`--require-proven` 即可作为门禁。
-2. 我方 fork 一份固定版：把 `mpv-winbuild-cmake` 固定到 40 位提交，把每个
-   package 的 git commit/补丁固定，用同一 workflow 自建 libmpv，发布时同时产出
-   SBOM 与 source bundle。这是最干净的长期方案。
-3. 换供应商：选能提供逐库 SBOM、源码包、构建日志与商业支持的 libmpv 构建。
-4. 若只发布 LGPL 变体（`mpv-dev-lgpl-*`）并动态链接 libmpv，仍需 libmpv 自身与
-   允许的 LGPL 依赖源码；不能因此跳过对应源码归档。**是否满足 LGPL 由律师判断，
-   本工具不做结论。**
+`--require-sources` 让任何未归档的 ref 变成硬失败（rc=2，不产出）；
+`--require-proven` 让任一事实不成立时拒绝产出。`collect.sh --require-proven` 是发布门禁。
 
-### 4.1 后续取证：MSYS2 UCRT64 候选（见 `packaging/native-sources/windows-provider/`）
+### 4.2 342 个 source ref 怎么取，VCS 怎么核
 
-2026-12-03 追加调查，结论仍是缺口未解除，但把「不可枚举」缩小成「可枚举 + 明确缺口」：
+`provider.lock.json` 的 374 个 ref 里，32 个是 `signature`（makepkg 对签名文件记
+`SKIP`，不收），其余 342 个是：219 个 `recipe_file`（PKGBUILD 旁的文件/补丁，
+从该包的 recipe 40 位提交的 raw 地址取）、116 个 `url`、7 个 `vcs`。
+每条都核 PKGBUILD 声明的 sha256；归档时写 `SOURCES.tsv`，每行带
+`verification`（`VERIFIED_HASH` / `VERIFIED_COMMIT` / `VERIFIED_BYTES`）与说明。
 
-- **run 的 logs.7z 实际可以取得**：`64_logs` artifact 343 091 B（需已登录 `gh`，
-  直接 curl 是 401），sha256 `788742d9…2d89`；内层 `logs.7z` 342 858 B，
-  sha256 `65e2af94…cca59`。解出 1260 文件 / 447 非空。
-- **但 logs 不含静态组件的 commit**：`*-check-git-out.log` 全空；
-  `download-out.log` 多为“Avoiding repeated git clone, stamp file is up to date”
-  （build64 缓存复用了 2026-11-27 的 checkout）。因此第 4 节「缺什么」第 1 条
-  可进一步精确为：构建脚本提交能从 run 日志事后读出
-  `shinchiro/mpv-winbuild-cmake@7e36e1eab5094a642c5a3c1771551f06b5ec3224`，
-  但 95 个 git package 里 92 个只写 `master`/`main`/`dev`，日志没有这些 clone 的
-  rev，仍无法逐库定位源码。
-- **候选替代**：MSYS2 UCRT64 的 `mingw-w64-ucrt-x86_64-mpv 0.42.0-2` 有分离签名
-  （`msys2-keyring` 可验证）、`libmpv-2.dll`、GNU import library、头文件；从 DLL
-  导入表推出 112 包 / 140 个非系统 DLL（约 188 MiB），已用 Wine 跑通
-  `mpv.exe --version`（mpv v0.42.0 / FFmpeg 9.0.2 / libplacebo v7.387.0）。每个包
-  用 `.BUILDINFO.pkgbuild_sha256sum` 反查到 40 位 recipe 提交，并解析 PKGBUILD
-  `source` 数组得到 374 个 source ref（URL + 声明 sha256）。
-- **仍未解决**：构建时依赖（ffmpeg 9.0.2）已从仓库淘汰，实际闭包用 9.1；
-  source ref 已全部展开（374 个）；全量 `--sources` 首轮 336 条成功、6 条失败
-  （GCC 快照已轮转，改用同字节发行版后单独重跑通过；剩余 3 条 SourceForge/
-  ffmpeg.org VCS 无 archive API），修正后未重跑全量；
-  `libmpv.dll.a` 不是 MSVC `.lib`；只有 Wine CLI 冒烟，没有真实 Windows
-  渲染/硬解/播放测试。候选状态是 `CANDIDATE_NOT_ACCEPTED`，
-  `fetch.py` 默认写 `release_blocking=true` 并返回 1。
+7 个 VCS 源（libwinpthread→mingw-w64、libsoxr、x264、rtmpdump、vid.stab、
+whisper.cpp、zvbi）没有 archive API 也没关系：按 pacman 6.x/7.x
+`libmakepkg/source/git.sh:calc_checksum_git` 的做法取源——
 
-详细证据、锁文件、消费接口与缺口清单见
-[`../packaging/native-sources/windows-provider/README.md`](../packaging/native-sources/windows-provider/README.md)。
+```sh
+git init --bare repo && git -C repo remote add origin <url>
+git -C repo fetch --depth=1 origin <commit>            # 或 refs/tags/<tag>:refs/tags/<tag>
+git -C repo -c core.abbrev=no archive --format tar <commit> | sha256sum
+```
+
+注意 **不加 `--prefix`**：makepkg 的 VCS 校验和就是对镜像库里这份无前缀 tar 求的
+（源码读作 `git -c core.abbrev=no ... archive --format tar "$fragval" | sha256sum`）。
+加前缀会立刻对不上声明值。归档里保存的就是这份 tar 的原始字节，所以：
+
+- 6 个 ref 的 sha256 与 PKGBUILD 声明值**完全一致** → `VERIFIED_HASH`
+  （mingw-w64 `adcf8329…`、x264 `e92edc35…`、rtmpdump `0cba5d49…`、
+  vid.stab `fa083365…`、whisper.cpp `1f92bac3…`、zvbi `6bfa25de…`）；
+- libsoxr 的 PKGBUILD 写的是 `sha256sums=('SKIP' …)` → `VERIFIED_COMMIT`
+  （40 位 commit `945b592b…` 在上游解析，tar 的 sha256 仍锁进 lock）；
+- 每个 VCS 行同时记录 40 位 `commit`、`tree` 与（tag 的）`tag_object`，
+  可在不依赖 tarball 字节的情况下复核源码树身份。
+
+tag 必须解析到 40 位 commit；解析结果与 lock 不一致、或 commit/tree 不是 40 位，
+都是失败（`windows-provider/tests/vcs_commit_mismatch.sh`）。上游暂时不可用时
+`git fetch` 会重试 3 次，最终仍失败 = `source_gaps` = blocking。
+
+另外两类历史问题也已解决：GCC 快照目录 `gcc.gnu.org/…/16.2.0--/` 已被上游轮转
+（404），lock 记 `original_ref` 并改用 `ftp.gnu.org` 上**同字节**的发行版
+（声明 sha256 一致）；`gettext-1.0.tar.lz` 是 lzip，Python 的 `tarfile` 不支持，
+归档时用 `lzip -dc` 转成 tar 再算内容摘要/提取许可证（CI 装 `lzip`）。
+
+### 4.3 已接受的已知偏差与仍然存在的限制
+
+**已接受（non-blocking，2026-12-03，项目所有者）**
+
+| 偏差 | 事实 | 接受口径 |
+| --- | --- | --- |
+| 构建时依赖 ≠ 随包依赖 | `mpv` 的 `.BUILDINFO` 记录构建时依赖 `ffmpeg 9.0.2`；UCRT64 仓库现在只剩 `ffmpeg 9.1-1`，闭包按 9.1 运行（Wine 通过） | 接受「以实际分发的二进制为准提供源码」：源码逐包对到实际分发的字节。**不表示**逐字节可复现构建；9.0.2 的构建时源码未归档，也不声称本归档等于那次构建的完整输入。 |
+
+记录位置：`provider.lock.json` 的 `candidate.known_deviations` →
+`PROVENANCE.json.known_deviations` → `PROVENANCE.json.platforms.windows.accepted_deviations`
+（`blocking: false`）。它不参与 `release_blocking`，但**不得删除或改写**。
+
+**仍然是事实、但不算源码缺口的限制**（写在 `known_limitations`）：
+
+- `libmpv.dll.a` 是 GNU import library，pack 工位若用 MSVC 需 `lib.exe`/`llvm-dlltool`；
+- 运行时 112 包 / 140 DLL / 约 188 MiB，必须整包分发 `runtime/`；
+- UCRT 要求 Windows 10+；
+- 分离签名可密码学验证，但组织级 web-of-trust/keyring 分发链仍需安全团队确认；
+- **只做了 Wine CLI 冒烟**（`wine mpv.exe --version`）；没有真实 Windows 上的
+  libmpv 渲染、H.264/HEVC/AAC 播放、硬解验证。这条不会被写成“已通过播放验证”。
+
+### 4.4 历史：为什么换掉 zhongfly/mpv-winbuild
+
+原方案（GPL 静态构建）的证据链（2026-12-01 run，均为可复核事实）说明它**无法**
+产出可逐库对账的源码归档：
+
+| 事实 | 结果 |
+| --- | --- |
+| run | `zhongfly/mpv-winbuild` run 46641997545，`success`，head_sha `afac330a…3b4` |
+| 二进制 | `mpv-dev-x86_64-20261201-git-6a98198312.7z`，33 230 715 B，sha256 `2d345120…6152` |
+| logs | `64_logs` artifact 可取（需登录 gh）；内层 `logs.7z` 447 个非空文件 |
+| 组件 commit | **拿不到**。`*-check-git-out.log` 全空，`download-out.log` 多为缓存复用提示 |
+| recipe pin | 95 个 git package 里 92 个只写 `master`/`main`/`dev`，同一提交重跑会 clone 到不同源码 |
+| SBOM | release 只有 7z + sha256.txt，没有 SBOM/spdx/cyclonedx |
+
+于是 `sources.lock` 的 `allow_incomplete_source=true` 与 `--require-proven` 拒绝产出
+是当时唯一诚实的做法。MSYS2 把“不可枚举”缩小成“可枚举 + 可核”：每个包有 recipe
+提交、`.BUILDINFO.pkgbuild_sha256sum`、PKGBUILD `source` 数组与声明 sha256，以及
+可密码学验证的分离签名。历史取证脚本没有提交（依赖 `gh` 登录与大下载），可复核
+命令见 `windows-provider/README.md` §7。
 
 ## 5. macOS：可以完整归档的部分
 
@@ -289,27 +331,41 @@ release body/tag + 构建记录 + 逐项 hash，属于 `ATTESTED_RELEASE_METADAT
 ## 6. 测试（离线红/绿）
 
 ```bash
+# collect.py 侧（macOS 引擎 + Windows 供应商接入）
 for t in packaging/native-sources/tests/*.sh; do
   [ "$(basename "$t")" = common.sh ] || bash "$t"
 done
+
+# windows-provider 侧（lock 不变量 + fetch.py 的事实判定）
+bash packaging/native-sources/windows-provider/tests/run.sh
 ```
 
 `tests/make_fixture.py` 生成**假**二进制/源码/构建记录（版本号故意不真实），
-每个用例先让正确 fixture 通过（绿），再注入一个缺陷让它失败（红）：
+`tests/provider_fixture.py` 生成离线 provider（假 `.pkg.tar.zst` + 真 gpg 签名 +
+本地 git 仓库 + 只含该公钥的 keyring 包）。每个用例先让正确 fixture 通过（绿），
+再注入一个缺陷让它失败（红）：
 
 | 用例 | 证明 |
 | --- | --- |
-| `hash_fail_closed.sh` | 二进制、上游 checksums、源码 tarball 任一 hash 不符 → 失败且不产出 `--out` |
+| `hash_fail_closed.sh` | 二进制、上游 checksums、源码 tarball 任一 hash 不符 → 失败且不产出 `--out`；Windows provider 的包 hash / 未归档 source 同样 fail closed |
 | `missing_license.sh` | 源码里没有许可证正文 → 失败（不接受 SPDX/URL） |
 | `short_commit_rejected.sh` | 12 位短 SHA 作为源码定位符 → 失败 |
-| `windows_provenance_gap.sh` | 源码不完整时归档照实标 `release_blocking`；`--require-proven` 拒绝产出 |
 | `mac_reconcile.sh` | 构建记录版本/URL/hash、补丁集合逐项对账；不可达 lock 条目不误收 |
 | `binary_marker_mismatch.sh` | 二进制内嵌版本与锁定源码推导值不一致 → 失败 |
 | `content_digest.sh` | 同一源码重新打包（字节变、内容不变）→ 绿并记 `VERIFIED_CONTENT_HASH`；`content_sha256` 不符 → 红 |
 | `split_verify_tamper.sh` | 分卷/整包/逐文件校验：正常绿；截断、缺卷、改字节全红 |
 | `work_out_scope.sh` | `--work`/`--out` 父目录 sentinel 不被删；失败不留下 out/work；非空 `--out` 拒绝 |
+| `windows_provider_complete.sh` | 已接受的 provider 上 `--require-proven` **真的通过**；归档含 sources/licenses/packages/逐项表/provider verify.sh；已知偏差单列不进 gaps |
+| `windows_provider_blocking.sh` | source 未归档 / 候选不是 ACCEPTED → `--require-proven` 拒绝产出 |
+| `accepted_complete.sh`（provider） | facts 全 true、`release_blocking=false`、rc=0、VCS 行有 40 位 commit/tree |
+| `source_unarchived.sh`（provider） | 任一 source ref 未归档 → `release_blocking=true`、`--require-proven`/`--require-sources` 不产出 |
+| `vcs_commit_mismatch.sh`（provider） | tag 解析出的 commit 与 lock 不符 → 失败，不产出 |
+| `status_not_accepted.sh`（provider） | lock 的 status 不是 ACCEPTED → blocking + 拒绝产出 |
+| `signature_fail.sh`（provider） | 包签名失败 → `packages_signed=false` → blocking + 拒绝产出 |
+| `lock_invariants.py`（provider） | schema=3、status=ACCEPTED、decision/known_deviations 齐全、7 个 VCS 有 commit/tree/archive sha/verification |
 
-测试只使用 `file://` 与 `7z`/`tar`/`zstd`，不访问网络、不执行上游脚本、不读凭据。
+测试只使用 `file://`、本地 git 与 `tar`/`zstd`/`gpg`/`objdump`，不访问网络、
+不执行上游脚本、不读真实凭据。
 
 ## 7. 发布集成（最小接口）
 
@@ -326,24 +382,26 @@ packaging/native-sources/collect.sh \
 
 必须做的最小动作：
 
-1. **同一二进制**：打包脚本（`packaging/windows/pins.lock`、
-   `packaging/macos/pins.lock`）下载的资产 sha256 必须与
-   `sources.lock` 的 `binary/assets` 一致。发布前用
-   `sha256sum` 对一次；不一致就先 re-pin，不能归档 A 却发布 B。
+1. **同一二进制**：Windows 的 `packaging/windows/**` 必须按
+   `provider.lock.json` 的闭包平铺 **140 个 DLL**（112 个包）；包 sha256 与
+   `provider.lock.json` 一致。macOS 的 `packaging/macos/pins.lock` 资产 sha256 必须与
+   `sources.lock` 的 `assets` 一致。发布前对一次；不一致就先 re-pin，不能归档 A
+   却发布 B。
 2. 上传 `dist/native-sources/*` 作为 Release 附件；
 3. 在 Release notes / `docs/release-checklist.md` 记录
    `PACK-INFO.json` 的整包 sha256、每卷 sha256、`PROVENANCE.json` 的
-   `source_complete`/`release_blocking`，以及核验日期与执行人；
-4. Windows 发布门禁：先跑 `--require-proven`。它现在会失败并列出缺口——这是
-   **预期行为**。未解除前不能把归档标成「完整对应源码」；若所有者决定带披露
-   发布，必须在 Release notes 明文写出缺哪些源码、获取方式与替代方案。
-5. Windows attestation 签名验证（需要已登录的 `gh`，本工具不代替）：
-   `gh attestation verify <asset>.7z -R zhongfly/mpv-winbuild`；
+   `overall.release_blocking`、Windows 的 `provider.facts` 与
+   `accepted_deviations`，以及核验日期与执行人；
+4. Windows 发布门禁：`--require-proven` 必须在 facts 全 true 时**通过**；任一事实
+   不成立就真实失败、不产出。**不得**用开关、白名单或补数据绕过。已知偏差
+   （构建时 ffmpeg 9.0.2 / 随包 9.1）随归档与 Release notes 一起如实披露，
+   **不得**写成“完整复现构建”。
+5. Windows 签名：分离签名已在 `fetch.py` 里用 `msys2-keyring` 逐个验证
+   （`facts.packages_signed`）；组织级 keyring 信任链由安全团队确认，不由本工具放行。
 6. 归档不放进 git；`dist/` 已被忽略。
-7. （可选，候选）Windows 若改用 MSYS2 UCRT64，先跑
-   `packaging/native-sources/windows-provider/fetch.py --sources --out <release>/native-sources/windows`，
-   检查 `PROVENANCE.json.overall.release_blocking`。当前该值必然为 `true`
-   （候选未接受 + 源码缺口），不能代替第 4 步的 `--require-proven` 门禁。
+7. 需要在离线环境复跑时：`fetch.py --packages-dir <缓存> --cache <缓存>` 复用
+   已下载的包与 git 仓库，校验不变；`collect.py` 每次都会重算 provider lock 的
+   sha256 并读同一份 `facts`。
 
 ## 8. 维护：换二进制 = 人工复核
 
@@ -364,13 +422,23 @@ packaging/native-sources/collect.sh \
 
 - **不是法律意见**：`licenses/` 是许可证正文与来源的实物归档；是否满足 GPL/LGPL、
   是否需要 written offer、静态链接的边界，必须由所有者/律师判断。
-- **Windows 不是完整对应源码**（见 §4），且本工具不伪造完整性。
-- **不是逐字节可复现构建**：只做到记录级 + 二进制内嵌版本/配置串级对账。
-- **不验证 attestation 签名**：bundle 只归档；发布门禁要另跑 `gh attestation verify`。
-- **不归档工具链**：Nix/Xcode/MSVC/rustc 不随产物分发；Rust 工具链另见
+- **Windows（MSYS2）是「以实际分发的二进制为准」的对应源码**：112 个包、342 个
+  source ref 全部归档并核 hash；但构建时依赖（ffmpeg 9.0.2）已被仓库淘汰，归档的
+  是随包 9.1-1 的源码（已接受的偏差，见 §4.3）。本工具不把它称作“完整构建输入”。
+- **不是逐字节可复现构建**：只做到包/recipe/source ref/声明 sha256 与二进制内嵌
+  版本/配置串级对账。
+- **不验证 GitHub attestation 签名**：bundle 只归档（macOS 没有 attestation）。
+  Windows 的 MSYS2 分离签名在 `fetch.py` 内验证（`facts.packages_signed`）。
+- **不归档工具链**：Nix/Xcode/MSVC/gcc 不随产物分发；Rust 工具链另见
   [`release-sources.md`](release-sources.md)。
-- **需要 `7z`**：检查 Windows DLL 时需要解包 7z；没有则失败而不是跳过。
-- **网络**：默认需要访问 GitHub / 上游下载站；`--offline` 仅用于测试 fixture。
+- **Windows 需要 `git`/`gpg`/`objdump`/`zstd`/`lzip`**：git 用于 VCS 源，gpg 验证
+  分离签名，objdump 核 PE 导入闭包，zstd 读 `.pkg.tar.zst`/分卷，lzip 处理
+  `gettext-*.tar.lz`。缺任何一个都失败而不是跳过。
+- **Python ≥ 3.14（或等价的 zstd 支持）**：`fetch.py` 用 `tarfile` 直接读
+  `.pkg.tar.zst`；发布 job 用 `actions/setup-python` 装 3.14，Ubuntu 自带的 3.12
+  不支持。缺 zstd 支持时工具会报错而不是静默跳过包。
+- **网络**：默认需要访问 GitHub / SourceForge / VideoLAN / ffmpeg.org / MSYS2；
+  `--offline` 只用于 macOS 侧的 `file://` 测试 fixture，provider 侧测试用本地 git。
 - **字节 hash 与内容摘要**：GitHub/GitLab 的 `archive/<rev>.tar.gz` 是按需生成的，
   同一提交的字节 sha256 可能因压缩实现/缓存后端变化（本任务实测遇到过一次，
   重试即恢复）。因此这些组件的对应关系以 `content_sha256` 为准，`sha256` 只记录

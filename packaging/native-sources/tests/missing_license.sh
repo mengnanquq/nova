@@ -3,9 +3,9 @@
 source "$(dirname "$0")/common.sh"
 
 d="$TMP/nolic"
-python3 "$FIXTURE" --dir "$d" --platform windows --no-license
+python3 "$FIXTURE" --dir "$d" --platform macos --no-license
 expect_fail "缺许可证正文必须失败" \
-  --lock "$d/sources.lock" --platform windows --out "$d/out" --version 0.1.0
+  --lock "$d/sources.lock" --platform macos --out "$d/out" --version 0.1.0
 grep_last '许可证|license|LICENSE'
 
 printf '\n全部通过\n'

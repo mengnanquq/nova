@@ -1219,14 +1219,17 @@ jobs:
 
   # ---------------------------------------------------------------------------
   # Windows / macOS 的 libmpv 对应源码 + 许可证归档：**无 secret job**。
-  # `--require-proven` 是硬门：Windows 的构建记录/驱动阶段仍有未证明项时它会
-  # 真实失败、不产出归档；不许补假数据，也不许加开关跳过。
+  # Windows 供应商是 MSYS2 UCRT64（2026-12-03 项目所有者接受），对应源码按
+  # provider.lock.json 的 112 个包 + 374 个 source ref 逐条归档。
+  # `--require-proven` 是硬门：release_blocking 只由事实决定（候选已被接受、包签名、
+  # 闭包 sha、全部 source ref 已归档）。任何一项不成立就真实失败、不产出归档；
+  # 不许补假数据，也不许加开关跳过。
   # ---------------------------------------------------------------------------
   native-source:
     name: native sources (licenses + corresponding sources)
     needs: preflight
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 120
     permissions:
       contents: read
     steps:
@@ -1234,20 +1237,30 @@ jobs:
         with:
           persist-credentials: false
 
+      # fetch.py 要用 tarfile 直接读 .pkg.tar.zst（zstd）。ubuntu-24.04 自带的
+      # python3.12 的 tarfile 不支持 zst，会直接报错；这里装 3.14 并把 python3 放到 PATH 前面。
+      # （备选是先把 .zst 交给 zstd CLI 解包，但那要改工具的输出格式，不如装官方解释器干净。）
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+
       - name: Install archive tools
         shell: bash
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends zstd
+          # zstd: 分卷归档；binutils: objdump 核 PE 导入闭包；
+          # lzip: gettext-*.tar.lz 的内容摘要与许可证提取（tarfile 不支持 lzip）。
+          sudo apt-get install -y -qq --no-install-recommends zstd binutils lzip
+          python3 --version
 
       - name: Check disk space
         shell: bash
         run: |
           avail_kb="$(df -Pk . | awk 'NR==2 {print $4}')"
-          need_kb=$((6 * 1024 * 1024))
+          need_kb=$((10 * 1024 * 1024))
           df -h .
           if [ "$avail_kb" -lt "$need_kb" ]; then
-            echo "::error::原生源码归档至少需要 6 GiB 空闲磁盘，当前 ${avail_kb} KiB"
+            echo "::error::原生源码归档至少需要 10 GiB 空闲磁盘（MSYS2 源码树 + 112 个包 + git 缓存），当前 ${avail_kb} KiB"
             exit 1
           fi
 
@@ -1268,16 +1281,29 @@ jobs:
               --out dist/native-sources \
               --volume-size 1900M \
               --require-proven; then
-            echo "::error::原生源码归档未通过 --require-proven：Windows 来源/驱动缺口未补齐时不得产出，也不得用开关跳过"
+            echo "::error::原生源码归档未通过 --require-proven：Windows（MSYS2）或 macOS 的事实未全部成立时不得产出，也不得用开关跳过"
             exit 1
           fi
           printf '%s\n' "$GITHUB_SHA" > dist/native-sources/commit.txt
           # PROVENANCE.json 在归档内部；解出来单独随 artifact 交给草稿门禁核对 commit。
+          # 用归档顶层目录名定位，避免 */PROVENANCE.json 把 windows/provider/ 的那份也匹上。
+          root=$(cat dist/native-sources/*.tar.zst.part-* \
+            | zstd -dc | tar -tf - | head -n 1 | cut -d/ -f1)
           cat dist/native-sources/*.tar.zst.part-* \
             | zstd -dc \
-            | tar -xOf - --wildcards '*/PROVENANCE.json' \
+            | tar -xO "${root}/PROVENANCE.json" \
             > dist/native-sources/PROVENANCE.json
           test -s dist/native-sources/PROVENANCE.json
+          python3 - <<'PY'
+          import json
+          d = json.load(open("dist/native-sources/PROVENANCE.json", encoding="utf-8"))
+          assert d["overall"]["release_blocking"] is False, d["overall"]
+          for name in ("windows", "macos"):
+              p = d["platforms"][name]
+              assert p["release_blocking"] is False, (name, p.get("gaps"))
+              assert not p.get("gaps"), (name, p["gaps"])
+          print("OK: native-sources PROVENANCE release_blocking=false，两平台无 gaps")
+          PY
 
       # 白名单：分卷、校验文件、PACK-INFO 与 PROVENANCE；不传工作目录与上游 tarball。
       - uses: actions/upload-artifact@v4

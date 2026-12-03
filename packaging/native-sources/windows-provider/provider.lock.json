@@ -1,5 +1,5 @@
 {
- "schema": 2,
+ "schema": 3,
  "tool": "windows-provider/1",
  "generated_at": "2026-12-03T00:00:00Z",
  "source_commit": null,
@@ -61,7 +61,7 @@
  },
  "candidate": {
   "provider": "msys2-ucrt64",
-  "status": "CANDIDATE_NOT_ACCEPTED",
+  "status": "ACCEPTED",
   "mpv_package": "mingw-w64-ucrt-x86_64-mpv-0.42.0-2",
   "mpv_version": "0.42.0-2",
   "mpv_url": "https://repo.msys2.org/mingw/ucrt64/mingw-w64-ucrt-x86_64-mpv-0.42.0-2-any.pkg.tar.zst",
@@ -134,7 +134,37 @@
   "mpv_binary_sha256": {
    "libmpv-2.dll": "d23909f9cde783edfabd630ee01ae711d4b96840d23f623b263ba6645bc15ac1",
    "libmpv.dll.a": "147c27eea5b9a6b901d01f2eb39ad8c417f0e212a41d8c3f709c247dfbaaec0f"
-  }
+  },
+  "status_note": "2026-12-03 项目所有者接受 MSYS2 UCRT64 方案，取代 zhongfly/mpv-winbuild；接受时已知并认可的偏差见 candidate.known_deviations。",
+  "decision": {
+   "decided_by": "项目所有者",
+   "decided_on": "2026-12-03",
+   "statement": "接受 MSYS2 方案：Windows 版 libmpv 的二进制与对应源码改为 MSYS2 UCRT64（mingw-w64-ucrt-x86_64-mpv 0.42.0-2），取代 zhongfly/mpv-winbuild。",
+   "accepted_deviations": [
+    "build-time-deps-not-shipped"
+   ],
+   "explicitly_not_accepted": [
+    "逐字节可复现构建（本 lock 只做到逐包 recipe + source ref + 声明 sha256 的对应关系）",
+    "真实 Windows 上的渲染/硬解/播放验证（只做了 Wine CLI 冒烟）",
+    "组织级 web-of-trust（分离签名可密码学验证，但 keyring 分发链仍需安全团队确认）"
+   ]
+  },
+  "known_deviations": [
+   {
+    "id": "build-time-deps-not-shipped",
+    "blocking": false,
+    "accepted_by": "项目所有者",
+    "accepted_on": "2026-12-03",
+    "summary": "mpv 0.42.0-2 的 .BUILDINFO 记录构建时依赖 ffmpeg 9.0.2；UCRT64 仓库现在只剩 ffmpeg 9.1-1，随包闭包按 9.1 运行（Wine 通过）。",
+    "deviation": "归档的源码对应「实际随包分发的二进制及其依赖」，而不是「libmpv 构建那一刻用的依赖」。",
+    "why_accepted": "所有者接受「以实际分发的二进制为准提供源码」的口径：分发义务的对象是随包二进制，源码归档必须能逐包对到实际分发的字节。",
+    "what_it_does_not_mean": "不表示 libmpv 可逐字节复现构建；ffmpeg 9.0.2 的构建时源码未归档，也不声称本归档等于那次构建的完整输入。",
+    "evidence": [
+     "gaps#msys2-build-time-deps-not-retained",
+     "PACKAGES.tsv 里的 ffmpeg 9.1-1"
+    ]
+   }
+  ]
  },
  "closure": {
   "dlls": [
@@ -3747,6 +3777,7 @@
     "sources": [
      {
       "ref": "git+https://git.code.sf.net/p/soxr/code#commit=945b592b70470e29f917f4de89b4281fbbd540c0",
+      "filename": "soxr",
       "kind": "vcs",
       "vcs": "git",
       "url": "https://git.code.sf.net/p/soxr/code",
@@ -3754,7 +3785,17 @@
       "repo": "p/soxr/code",
       "refkind": "commit",
       "refname": "945b592b70470e29f917f4de89b4281fbbd540c0",
-      "index": 0
+      "commit": "945b592b70470e29f917f4de89b4281fbbd540c0",
+      "tree": "985943d6bf2fcc6a18375dee7140488e1659eef9",
+      "index": 0,
+      "archive": {
+       "name": "soxr-945b592b7047.tar",
+       "sha256": "cff7e2b6427b01a5f73b32175153d38a919941052ea0e52f1992d196e46493ce",
+       "size": 675840,
+       "method": "git -c core.abbrev=no archive --format tar <commit>（makepkg calc_checksum_git 的同一字节流）"
+      },
+      "verification": "VERIFIED_COMMIT",
+      "verification_note": "PKGBUILD 的 sha256sums 对这条 git 源是 SKIP；40 位 commit 已在上游解析，tarball 由 git archive 生成并锁 sha256"
      },
      {
       "ref": "0001-libsoxr-fix-pkgconfig-file.patch",
@@ -4486,8 +4527,18 @@
       "repo": "p/mingw-w64/mingw-w64",
       "refkind": "commit",
       "refname": "7e515116e12194c0417cd80a51a52c1c60fcbb63",
+      "commit": "7e515116e12194c0417cd80a51a52c1c60fcbb63",
+      "tree": "dcc1708e6699e52766d4e057b7bd467f46c195ca",
       "index": 0,
-      "declared_sha256": "adcf8329c306a0e402bc3befc006ab076f50f74017a9a4a79cd3a1b184eea0c9"
+      "declared_sha256": "adcf8329c306a0e402bc3befc006ab076f50f74017a9a4a79cd3a1b184eea0c9",
+      "archive": {
+       "name": "mingw-w64-7e515116e121.tar",
+       "sha256": "adcf8329c306a0e402bc3befc006ab076f50f74017a9a4a79cd3a1b184eea0c9",
+       "size": 141025280,
+       "method": "git -c core.abbrev=no archive --format tar <commit>（makepkg calc_checksum_git 的同一字节流）"
+      },
+      "verification": "VERIFIED_HASH",
+      "verification_note": "git archive sha256 与 PKGBUILD 声明值一致（makepkg 6.x/7.x calc_checksum_git 同一算法）"
      }
     ],
     "recipe": {
@@ -4525,8 +4576,18 @@
       "repo": "videolan/x264",
       "refkind": "commit",
       "refname": "b35605ace3ddf7c1a5d67a2eb553f034aef41d55",
+      "commit": "b35605ace3ddf7c1a5d67a2eb553f034aef41d55",
+      "tree": "0700538866963f968154ea768289bf100350e84e",
       "index": 0,
-      "declared_sha256": "e92edc35efe3f8c3effb0c04854de0f8428cc09a218b2062ec3fe44f8ad2aa4e"
+      "declared_sha256": "e92edc35efe3f8c3effb0c04854de0f8428cc09a218b2062ec3fe44f8ad2aa4e",
+      "archive": {
+       "name": "x264-b35605ace3dd.tar",
+       "sha256": "e92edc35efe3f8c3effb0c04854de0f8428cc09a218b2062ec3fe44f8ad2aa4e",
+       "size": 6133760,
+       "method": "git -c core.abbrev=no archive --format tar <commit>（makepkg calc_checksum_git 的同一字节流）"
+      },
+      "verification": "VERIFIED_HASH",
+      "verification_note": "git archive sha256 与 PKGBUILD 声明值一致（makepkg 6.x/7.x calc_checksum_git 同一算法）"
      },
      {
       "ref": "0001-beautify-pc.all.patch",
@@ -5603,8 +5664,19 @@
       "repo": "rtmpdump",
       "refkind": "tag",
       "refname": "v2.6",
+      "commit": "138fdb258d9fc26f1843fd1b891180416c9dc575",
+      "tree": "a5aa1e06fc638dddba9ca15aee5ac54e1d89735a",
+      "tag_object": "ac15ca4886752fc1937c7f2b45398d573edf2af8",
       "index": 0,
-      "declared_sha256": "0cba5d49d41b5e35a34ea8230124ed853eeeac19091d17a4188a47c31a17d352"
+      "declared_sha256": "0cba5d49d41b5e35a34ea8230124ed853eeeac19091d17a4188a47c31a17d352",
+      "archive": {
+       "name": "rtmpdump-138fdb258d9f.tar",
+       "sha256": "0cba5d49d41b5e35a34ea8230124ed853eeeac19091d17a4188a47c31a17d352",
+       "size": 583680,
+       "method": "git -c core.abbrev=no archive --format tar <commit>（makepkg calc_checksum_git 的同一字节流）"
+      },
+      "verification": "VERIFIED_HASH",
+      "verification_note": "git archive sha256 与 PKGBUILD 声明值一致（makepkg 6.x/7.x calc_checksum_git 同一算法）"
      },
      {
       "ref": "0001-mingw.mingw.patch",
@@ -5957,7 +6029,7 @@
     "sources": [
      {
       "ref": "git+https://github.com/georgmartius/vid.stab.git#commit=2d82492533bf5004bc2c4f8213a1b622c45f6a44",
-      "filename": "vid.stab-1.1.2",
+      "filename": "vid.stab",
       "kind": "vcs",
       "vcs": "git",
       "url": "https://github.com/georgmartius/vid.stab.git",
@@ -5965,8 +6037,18 @@
       "repo": "georgmartius/vid.stab",
       "refkind": "commit",
       "refname": "2d82492533bf5004bc2c4f8213a1b622c45f6a44",
+      "commit": "2d82492533bf5004bc2c4f8213a1b622c45f6a44",
+      "tree": "419d0780f746d1e4ff00cdec049672876af58789",
       "index": 0,
-      "declared_sha256": "fa083365228201372c1728f502c12ba1b6183f0d0e5571061925cf6d530080c2"
+      "declared_sha256": "fa083365228201372c1728f502c12ba1b6183f0d0e5571061925cf6d530080c2",
+      "archive": {
+       "name": "vid.stab-2d82492533bf.tar",
+       "sha256": "fa083365228201372c1728f502c12ba1b6183f0d0e5571061925cf6d530080c2",
+       "size": 419840,
+       "method": "git -c core.abbrev=no archive --format tar <commit>（makepkg calc_checksum_git 的同一字节流）"
+      },
+      "verification": "VERIFIED_HASH",
+      "verification_note": "git archive sha256 与 PKGBUILD 声明值一致（makepkg 6.x/7.x calc_checksum_git 同一算法）"
      },
      {
       "ref": "0001-OpenMP.patch",
@@ -6049,6 +6131,7 @@
     "sources": [
      {
       "ref": "git+https://github.com/ggml-org/whisper.cpp#commit=79b11911d9d38c4be2fc7dc8b4efeff3324c090f",
+      "filename": "whisper.cpp",
       "kind": "vcs",
       "vcs": "git",
       "url": "https://github.com/ggml-org/whisper.cpp",
@@ -6056,8 +6139,18 @@
       "repo": "ggml-org/whisper.cpp",
       "refkind": "commit",
       "refname": "79b11911d9d38c4be2fc7dc8b4efeff3324c090f",
+      "commit": "79b11911d9d38c4be2fc7dc8b4efeff3324c090f",
+      "tree": "850edcd15becfc67ddea48e50c1b325a850caa15",
       "index": 0,
-      "declared_sha256": "1f92bac3a3f1160697206b7cd69d9f366986a98f1baa93ddcc4086bd494da001"
+      "declared_sha256": "1f92bac3a3f1160697206b7cd69d9f366986a98f1baa93ddcc4086bd494da001",
+      "archive": {
+       "name": "whisper.cpp-79b11911d9d3.tar",
+       "sha256": "1f92bac3a3f1160697206b7cd69d9f366986a98f1baa93ddcc4086bd494da001",
+       "size": 45916160,
+       "method": "git -c core.abbrev=no archive --format tar <commit>（makepkg calc_checksum_git 的同一字节流）"
+      },
+      "verification": "VERIFIED_HASH",
+      "verification_note": "git archive sha256 与 PKGBUILD 声明值一致（makepkg 6.x/7.x calc_checksum_git 同一算法）"
      }
     ],
     "recipe": {
@@ -6358,6 +6451,7 @@
     "sources": [
      {
       "ref": "git+https://github.com/zapping-vbi/zvbi.git#tag=v0.2.46",
+      "filename": "zvbi",
       "kind": "vcs",
       "vcs": "git",
       "url": "https://github.com/zapping-vbi/zvbi.git",
@@ -6365,8 +6459,19 @@
       "repo": "zapping-vbi/zvbi",
       "refkind": "tag",
       "refname": "v0.2.46",
+      "commit": "34bb6f660c5c1bacd4a66cc7b22311e4ca3c1ab5",
+      "tree": "4d4e6b2fbbe65fab975ccca267938134f2068311",
+      "tag_object": "3c5df8e0de773220361a541f4d29e4f0171ff469",
       "index": 0,
-      "declared_sha256": "6bfa25de6d2aa560dd52cb48ee0a12562597e441e4de33752016a6852c9a8601"
+      "declared_sha256": "6bfa25de6d2aa560dd52cb48ee0a12562597e441e4de33752016a6852c9a8601",
+      "archive": {
+       "name": "zvbi-34bb6f660c5c.tar",
+       "sha256": "6bfa25de6d2aa560dd52cb48ee0a12562597e441e4de33752016a6852c9a8601",
+       "size": 4239360,
+       "method": "git -c core.abbrev=no archive --format tar <commit>（makepkg calc_checksum_git 的同一字节流）"
+      },
+      "verification": "VERIFIED_HASH",
+      "verification_note": "git archive sha256 与 PKGBUILD 声明值一致（makepkg 6.x/7.x calc_checksum_git 同一算法）"
      },
      {
       "ref": "0001-zvbi-no-undefined.patch",
@@ -6388,62 +6493,85 @@
   {
    "id": "msys2-build-time-deps-not-retained",
    "what": "当前 UCRT64 仓库里 mpv 0.42.0-2 的 BUILDINFO 记录构建时依赖（例如 ffmpeg 9.0.2），但仓库只保留最新 ffmpeg 9.1-1；闭包用 9.1 运行（Wine 通过），源码只能对应到实际分发的 9.1，而不是构建 libmpv 时的 9.0.2。",
-   "impact": "源码对应的是「随包分发的依赖」，不是「libmpv 构建时的依赖」；对 GPL/LGPL 分发通常以随包二进制为准，但需律师确认。"
+   "impact": "源码对应的是「随包分发的依赖」，不是「libmpv 构建时的依赖」；对 GPL/LGPL 分发通常以随包二进制为准，但需律师确认。",
+   "status": "ACCEPTED_DEVIATION",
+   "resolution": "所有者 2026-12-03 接受「以实际分发的二进制为准提供源码」的口径；记为 candidate.known_deviations[build-time-deps-not-shipped]，不参与 release_blocking。"
   },
   {
    "id": "codec-library-licenses",
    "what": "ffmpeg 包 license=GPL-3.0-or-later，依赖含 x264/x265（GPL）；闭包另含 OpenSSL/GnuTLS 等。",
-   "impact": "分发义务按实际闭包逐包判定；本文件不提供法律结论。"
+   "impact": "分发义务按实际闭包逐包判定；本文件不提供法律结论。",
+   "status": "NOT_A_SOURCE_GAP",
+   "resolution": "保留为事实说明：许可义务按实际闭包逐包判定，本清单不提供法律结论。"
   },
   {
    "id": "importlib-msvc",
    "what": "MSYS2 提供 libmpv.dll.a（GNU import library），没有 MSVC .lib；pack 工位用 MSVC 时需要 lib.exe/llvm-dlltool 从 DLL 生成 .lib，或改用 MinGW 链接。",
-   "impact": "链接方式变化，需 pack 工位验证。"
+   "impact": "链接方式变化，需 pack 工位验证。",
+   "status": "NOT_A_SOURCE_GAP",
+   "resolution": "保留为 pack 工位事项（GNU import library）；不属于源码对应缺口。"
   },
   {
    "id": "runtime-closure-size",
    "what": "140 个非系统 DLL，约 183 MiB。",
-   "impact": "需要 pack 工位接受体积与 DLL 升级策略；不能静默只拷 libmpv-2.dll。"
+   "impact": "需要 pack 工位接受体积与 DLL 升级策略；不能静默只拷 libmpv-2.dll。",
+   "status": "NOT_A_SOURCE_GAP",
+   "resolution": "保留为 pack 工位事项；不属于源码对应缺口。"
   },
   {
    "id": "windows-version",
    "what": "UCRT + api-ms-win-crt-* 要求 Windows 10+；不再支持 Win7/8。",
-   "impact": "与产品最低系统要求冲突时要换 provider。"
+   "impact": "与产品最低系统要求冲突时要换 provider。",
+   "status": "NOT_A_SOURCE_GAP",
+   "resolution": "保留为产品支持范围事项；不属于源码对应缺口。"
   },
   {
    "id": "wine-only-smoke",
    "what": "本机只做了 wine mpv.exe CLI 启动；没有在真实 Windows 上跑 libmpv 渲染/硬解/H.264/HEVC/AAC 播放。",
-   "impact": "不能声称已通过真实播放验证。"
+   "impact": "不能声称已通过真实播放验证。",
+   "status": "NOT_A_SOURCE_GAP",
+   "resolution": "保留为验证限制：没有真实 Windows 渲染/硬解/播放证据。"
   },
   {
    "id": "signature-trust",
    "what": "MSYS2 分离签名用 msys2-keyring 公钥验证（cryptographically valid），但本地没有跑 web-of-trust/trustedkeys 设置；签名者指纹与 keyring 可复核。",
-   "impact": "发布门禁仍需安全团队确认 keyring 分发链；本清单不把“签名有效”扩大成“发布者身份已被组织信任”。"
+   "impact": "发布门禁仍需安全团队确认 keyring 分发链；本清单不把“签名有效”扩大成“发布者身份已被组织信任”。",
+   "status": "NOT_A_SOURCE_GAP",
+   "resolution": "保留为发布门禁事项：指纹可复核，组织信任链需安全团队确认。"
   },
   {
    "id": "source-refs-unresolved",
    "what": "0 个：374 个 ref 全部展开成具体 URL。",
-   "impact": "无未展开项。"
+   "impact": "无未展开项。",
+   "status": "RESOLVED",
+   "resolution": "已解决：374 个 ref 全部展开成具体 URL。"
   },
   {
    "id": "gcc-snapshot-rot",
    "what": "GCC 源 URL 原指向 gcc.gnu.org 每日快照目录 16.2.0--，该目录已被上游轮转清空（404）。声明 sha256 e6738e29…5c3e 与 ftp.gnu.org 正式发行版 gcc-16.2.0.tar.xz 完全一致，因此 lock 记 original_ref 并改用同字节发行版；libgcc 单独 --sources 已验证通过。",
-   "impact": "来源由“快照”变为“同字节发行版”，可核对；仍应在上游确认 MSYS2 构建时用的确实是该字节。"
+   "impact": "来源由“快照”变为“同字节发行版”，可核对；仍应在上游确认 MSYS2 构建时用的确实是该字节。",
+   "status": "RESOLVED",
+   "resolution": "lock 记 original_ref 并改用 ftp.gnu.org 的同字节发行版；声明 sha256 一致，libgcc/libgomp/libstdc++ 三个包的全量归档已通过。"
   },
   {
    "id": "vcs-hosts",
    "what": "7 个 VCS 源中，x264（GitLab API）、vid.stab/whisper.cpp/zvbi（GitHub）实测可取；libwinpthread、libsoxr（SourceForge git.code.sf.net）与 rtmpdump（git.ffmpeg.org）没有 archive API，实测报缺口。",
-   "impact": "这 3 个需人工补 git bundle 或上游归档；fetch.py 不会静默跳过。"
+   "impact": "这 3 个需人工补 git bundle 或上游归档；fetch.py 不会静默跳过。",
+   "status": "RESOLVED",
+   "resolution": "7 个 VCS source 全部改为按 makepkg 的算法取：git fetch 指定 ref → `git -c core.abbrev=no archive --format tar <commit>` → sha256。6 个与 PKGBUILD 声明 sha256 完全一致（VERIFIED_HASH），libsoxr 的 sha256sums 是 SKIP（VERIFIED_COMMIT）。"
   },
   {
    "id": "sources-not-archived",
-   "what": "全量 --sources 首轮实测下载 336 条并逐条核对声明 sha256（含源码 tarball 与逐包补丁），产物 723 MB；GCC 快照修正为同字节发行版后单独重跑通过，剩余 3 条 SourceForge/ffmpeg.org VCS 未归档（未重跑全量）。lock 本身只记录 URL，不含源码字节；正式发布仍需把源码树作为归档附件。",
-   "impact": "发布前需在目标环境重跑 --sources 并保存产物；源码归档体积约 0.7 GB（实测），远小于 1.9 GB 分卷上限。"
+   "what": "2026-12-03 全量实跑：342/342 条应归档 source ref 全部落盘并核 hash（341 VERIFIED_HASH + 1 VERIFIED_COMMIT）；provider 内 sources/ 866 MiB、packages/ 151 MiB（112 个 .pkg.tar.zst）、runtime/ 188 MiB、licenses/ 275 份。",
+   "impact": "源码树已随 native-sources 归档一起发布（整包 905.5 MiB / 1 卷，--volume-size 1900M）；不再需要人工补 archive。",
+   "status": "RESOLVED",
+   "resolution": "见 full-source-run 的实测记录（本提交随附）。"
   },
   {
    "id": "full-source-run",
-   "what": "2026-12-03 全量 --sources 跑过一次：336 条成功、6 条失败（3 条 GCC 快照 + 3 条 VCS）；GCC URL 修正后单独重跑通过。产物 723 MB，含 runtime 188 MB、packages 151 MB、sources/licenses。",
-   "impact": "该实测目录 /tmp/fullsrc 属临时取证，不进 git；发布时需重跑。"
+   "what": "2026-12-03 本机全量跑 packaging/native-sources/collect.sh --platform windows --require-proven：`facts` 全 true、release_blocking=false、342/342 条 source ref、824 个归档条目、整包 949 501 487 字节、耗时约 16 分钟。",
+   "impact": "实测目录属临时取证（不在仓库内），发布时仍需重跑；gcc 快照与 .tar.lz 两个历史问题都已解决。",
+   "status": "RESOLVED"
   }
  ],
  "consumer_artifacts": {
@@ -6455,5 +6583,7 @@
    "sha256": "147c27eea5b9a6b901d01f2eb39ad8c417f0e212a41d8c3f709c247dfbaaec0f",
    "size": 36834
   }
- }
+ },
+ "revised_at": "2026-12-03",
+ "revision_note": "候选被接受（candidate.status=ACCEPTED）；7 个 VCS source 全部用 git archive 归档并核 commit/tree/sha256；release_blocking 只由事实决定。"
 }

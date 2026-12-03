@@ -47,8 +47,17 @@ grep_last() {
   }
 }
 
-# 从分卷归档里读一个文件（不需要解包整包到磁盘）
+# 从分卷归档里读一个文件（不需要解包整包到磁盘）。`*` 可以跨 `/`，
+# 所以 `SOURCES.tsv` 会命中 `<base>/<platform>/SOURCES.tsv`。
 archive_cat() {
   local out=$1 rel=$2
   cat "$out"/*.tar.zst.part-* | zstd -dc | tar -xO --wildcards "*/$rel"
+}
+
+# 精确读归档根目录下的文件（用顶层目录名做前缀）。
+# 避免 `*/PROVENANCE.json` 把 `<platform>/provider/PROVENANCE.json` 也匹上。
+archive_root_cat() {
+  local out=$1 rel=$2 root
+  root=$(cat "$out"/*.tar.zst.part-* | zstd -dc | tar -tf - | head -n 1 | cut -d/ -f1)
+  cat "$out"/*.tar.zst.part-* | zstd -dc | tar -xO "${root}/${rel}"
 }
