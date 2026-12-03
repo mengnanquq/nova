@@ -178,12 +178,28 @@ jobs:
       # squashfs-tools 不用装：appimagetool 的 AppRun 把自带的**静态** mksquashfs 前置到
       # PATH（build.sh 就是走 AppRun 调它），desktop-file-validate 同样自带。
       - name: Install system packages
+        shell: bash
         run: |
+          pkgs="pkg-config libmpv-dev libclang-dev libdbus-1-dev
+                libfontconfig1-dev libxkbcommon-dev libwayland-dev
+                file ocl-icd-libopencl1 binutils"
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            pkg-config libmpv-dev libclang-dev libdbus-1-dev \
-            libfontconfig1-dev libxkbcommon-dev libwayland-dev \
-            file ocl-icd-libopencl1 binutils
+          # shellcheck disable=SC2086
+          sudo apt-get install -y --no-install-recommends $pkgs
+          # runner 镜像预装的库可能落后于归档：run 47175451872 里 AppImage 捆了
+          # libssl3t64 3.0.13-0ubuntu3.16 / libexpat1 2.6.1-2ubuntu0.7 / libicu74 74.2-1ubuntu3.1，
+          # 归档里已只剩 .18 / 0.8 / 3.2，source-archive 按精确版本取源码必然失败。
+          # 只把构建依赖闭包里可升级的包升到归档当前版本（不做全盘升级）。
+          # shellcheck disable=SC2086
+          closure="$(apt-cache depends --recurse --no-recommends --no-suggests \
+            --no-conflicts --no-breaks --no-replaces --no-enhances $pkgs \
+            | grep -E '^[a-z0-9]' | sort -u)"
+          upgradable="$(apt list --upgradable 2>/dev/null | awk -F/ 'NR>1 && NF>1 {print $1}' | sort -u)"
+          targets="$(comm -12 <(printf '%s\n' "$closure") <(printf '%s\n' "$upgradable"))"
+          if [ -n "$targets" ]; then
+            echo "==> 构建依赖闭包里升级到归档当前版本：$(printf '%s' "$targets" | tr '\n' ' ')"
+            printf '%s\n' "$targets" | xargs sudo apt-get install -y --only-upgrade --no-install-recommends
+          fi
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -308,6 +324,19 @@ jobs:
               assert (pkg, ver) in lic, f"捆绑库 {pkg} {ver} 没有逐库许可记录"
           print(f"==> 最终产物许可复核：{len(manifest)} 个捆绑库，{len(lic)} 条许可记录")
           PY
+
+          # (c3) 捆绑库的精确版本必须仍在 apt 索引里（apt-cache madison 只列仓库索引，
+          #      不含本机 dpkg status）：否则 source-archive 取不到对应源码。在这里先红，
+          #      不让一个注定拿不到对应源码的包往下走。
+          missing=0
+          while IFS=$'\t' read -r _file _sha pkg ver; do
+            if ! apt-cache madison "$pkg" | awk -F'|' -v v="$ver" '{gsub(/ /,"",$2); if ($2 == v) f=1} END {exit !f}'; then
+              echo "::error::捆绑库 $pkg $ver 不在 apt 索引里（归档已删该版本），取不到对应源码"
+              missing=1
+            fi
+          done < <(grep -v '^#' "$manifest")
+          [ "$missing" = 0 ] || exit 1
+          echo "==> 捆绑库精确版本均在 apt 索引里（source-archive 可取对应源码）"
 
       # 解包后的二进制里必须含当前 key：沿用 build.sh 的做法，key 只经进程替换喂给
       # grep（文件描述符），不进 argv、不回显。
@@ -1243,6 +1272,11 @@ jobs:
       # 同一个 GITHUB_SHA；--require-proven 让“Windows 来源不完整”成为硬失败。
       - name: Collect native sources (--require-proven)
         shell: bash
+        env:
+          # 只读 job token（本 job permissions 只有 contents: read），只用来抬高
+          # api.github.com 的限流额度（匿名 60 次/小时按共享出口 IP 计，run 47175451872
+          # 403）。collect.py 启动即从环境 pop，只给 https://api.github.com 加、不随重定向。
+          NOVA_GITHUB_API_TOKEN: ${{ github.token }}
         run: |
           version="$(awk -F'"' '/^\[workspace\.package\]$/{f=1} f && /^version = /{print $2; exit}' Cargo.toml)"
           if [ -z "$version" ]; then

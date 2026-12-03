@@ -83,6 +83,17 @@ hasnt "$TMP/key-scope-audit" 'environment:' "key-scope-audit 不挂 environment"
 hasnt "$TMP/key-scope-audit" 'secrets\.' "key-scope-audit 不接触 secret"
 hasnt "$TMP/key-scope-audit" 'build\.sh' "key-scope-audit 不执行 build.sh"
 
+# ---- AppImage 捆绑库版本必须仍在归档（run 47175451872）---------------
+has "$TMP/build" 'apt list --upgradable' "build 把构建依赖闭包升到归档当前版本"
+has "$TMP/build" '--only-upgrade' "build 只升级闭包内包（不全盘 dist-upgrade）"
+has "$TMP/build" 'apt-cache madison' "build 核对捆绑库精确版本仍在 apt 索引"
+hasnt "$TMP/build" 'dist-upgrade' "build 不做全盘 dist-upgrade"
+
+# ---- native-source 用只读 token 访问 GitHub API（run 47175451872 限流）---
+has "$TMP/native-source" 'NOVA_GITHUB_API_TOKEN: ${{ github.token }}' "native-source 用只读 job token 访问 GitHub API"
+hasnt "$TMP/native-source" 'permissions: write|contents: write' "native-source 的 token 只读"
+hasnt "$TMP/native-source" 'secrets\.' "native-source 不引用 secrets"
+
 # ---- 真实 key 的 job 必须等 env-probe ------------------------------------
 for job in build build-pkg native-candidate; do
   has "$TMP/$job" 'needs: [preflight, env-probe, key-scope-audit]' "$job 在真实 key 之前等 env-probe + key 审计"

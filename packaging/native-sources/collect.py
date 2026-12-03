@@ -24,6 +24,7 @@ import tarfile
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -209,6 +210,22 @@ def all_binaries(p: dict) -> list[dict]:
 # ---------------------------------------------------------------------------
 
 
+# GitHub REST API 对匿名请求按来源 IP 限流（60 次/小时）；GitHub-hosted runner 的出口 IP
+# 共享，run 47175451872 里 release.json / tag-ref.json 直接 403 rate limit exceeded。
+# 只读 job token 经 NOVA_GITHUB_API_TOKEN 传入：main() 一开始就从环境里 pop 掉（子进程
+# 拿不到），只给 https://api.github.com 的请求加，且用 unredirected header（跟随重定向
+# 到别的 host 时不带）。没有 token 时照旧匿名。
+_GITHUB_API_TOKEN: str | None = None
+
+
+def http_request(url: str) -> urllib.request.Request:
+    req = urllib.request.Request(url, headers={"User-Agent": "nova-native-sources/1"})
+    parts = urllib.parse.urlsplit(url)
+    if _GITHUB_API_TOKEN and parts.scheme == "https" and parts.hostname == "api.github.com":
+        req.add_unredirected_header("Authorization", f"Bearer {_GITHUB_API_TOKEN}")
+    return req
+
+
 # Nix fetchurl 的内容寻址镜像：按 sha256 取同一份字节（hashed mirror）。只当上游失败后的
 # 回退，且只用于构建记录里本来就由 Nix fetchurl 按同一 sha256 取的源码组件。
 NIX_TARBALLS_MIRROR = "https://tarballs.nixos.org/sha256"
@@ -258,7 +275,7 @@ class Fetcher:
                 die(f"{job['label']}: 不支持的 URL {url}")
             if self.offline:
                 die(f"{job['label']}: --offline 但需要下载 {url}")
-            req = urllib.request.Request(url, headers={"User-Agent": "nova-native-sources/1"})
+            req = http_request(url)
             with urllib.request.urlopen(req, timeout=180) as r, open(part, "wb") as f:
                 shutil.copyfileobj(r, f, 1 << 20)
 
@@ -469,7 +486,7 @@ def resolve_short_commit(short: str, full: str, work: Path, comp: dict) -> dict:
         if url.startswith("file://"):
             shutil.copyfile(url[len("file://") :], dest)
         else:
-            req = urllib.request.Request(url, headers={"User-Agent": "nova-native-sources/1"})
+            req = http_request(url)
             with urllib.request.urlopen(req, timeout=60) as r, open(dest, "wb") as f:
                 shutil.copyfileobj(r, f)
     except Exception as exc:  # noqa: BLE001
@@ -1683,6 +1700,8 @@ def write_tsv(path: Path, fields: list[str], rows: list[dict]) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    global _GITHUB_API_TOKEN
+    _GITHUB_API_TOKEN = os.environ.pop("NOVA_GITHUB_API_TOKEN", "").strip() or None
     if argv is None:
         argv = sys.argv[1:]
     if argv and argv[0] == "digest":
