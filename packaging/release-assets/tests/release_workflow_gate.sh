@@ -100,6 +100,32 @@ has "$TMP/native-candidate" 'dist/key-marker.txt' "native-candidate 交出 key m
 has "$TMP/native-candidate" 'windows-2025' "native-candidate 有 Windows x64 runner"
 has "$TMP/native-candidate" 'macos-15' "native-candidate 有 macOS arm64 runner"
 
+# step env 里的 NOVA_TMDB_KEY 是导出的：内联 run 必须在首个外部命令前 unset。
+# build 有 Check + Verify 两处；build-pkg / native-candidate 各有 Check 一处。
+for job in build build-pkg native-candidate; do
+  has "$TMP/$job" 'unset NOVA_TMDB_KEY' "$job 的内联 key 步骤先摘掉导出的环境变量"
+done
+for pair in build:2 build-pkg:1 native-candidate:1; do
+  job="${pair%%:*}" want="${pair##*:}"
+  got=$(grep -cF 'unset NOVA_TMDB_KEY' "$TMP/$job" || true)
+  if [ "$got" -ge "$want" ]; then
+    ok "$job 有 $got 处 unset（至少 $want 处）"
+  else
+    fail "$job 只有 $got 处 unset（至少 $want 处）"
+  fi
+done
+if awk '
+  /- name: Verify key in AppImage/ {f=1}
+  !f || /^[[:space:]]*#/ {next}
+  /unset NOVA_TMDB_KEY/ {u=NR}
+  /grep -qF/ {g=NR; exit}
+  END {exit !(u && g && u < g)}
+' "$WF"; then
+  ok "Verify key 在 grep 前 unset（grep 环境无 key）"
+else
+  fail "Verify key 没有在 grep 前 unset"
+fi
+
 hasnt "$TMP/native-accept" 'environment:' "native-accept 不挂 environment"
 hasnt "$TMP/native-accept" 'secrets\.' "native-accept 不引用 secrets"
 has "$TMP/native-accept" 'windows-smoke/windows-smoke.sh run' "native-accept 对解包 exe 跑 windows-smoke"

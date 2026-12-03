@@ -522,6 +522,69 @@ rm -rf "$AUD/packaging/bad" "$AUD/packaging/conditional" "$AUD/packaging/comment
 expect 0 "清理 key 后再下载 + NOVA_KEY_SAVE 隔离的 build.sh 审计通过" \
   python3 "$HERE/../audit_key_scope.py" --root "$AUD" --strict
 
+# workflow 内联 run：step env 的 NOVA_TMDB_KEY 是导出的，grep 等子进程会继承。
+mkdir -p "$AUD/.github/workflows"
+cat >"$AUD/.github/workflows/release.yml" <<'YAML'
+name: fixture
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check TMDB key (missing env unset)
+        env:
+          NOVA_TMDB_KEY: ${{ secrets.TMDB_KEY }}
+        run: |
+          key="${NOVA_TMDB_KEY:-}"
+          if [ -z "$key" ]; then
+            exit 1
+          fi
+      - name: Verify key (grep before unset)
+        env:
+          NOVA_TMDB_KEY: ${{ secrets.TMDB_KEY }}
+        run: |
+          key="${NOVA_TMDB_KEY:-}"
+          if ! grep -qF -f <(printf '%s' "$key") dist/bin; then
+            exit 1
+          fi
+          unset NOVA_TMDB_KEY
+YAML
+expect 1 "workflow 内联 run 未在首个外部命令前 unset 必须红" \
+  python3 "$HERE/../audit_key_scope.py" --root "$AUD" --strict
+
+cat >"$AUD/.github/workflows/release.yml" <<'YAML'
+name: fixture
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check TMDB key (builtins only, still unset)
+        env:
+          NOVA_TMDB_KEY: ${{ secrets.TMDB_KEY }}
+        run: |
+          key="${NOVA_TMDB_KEY:-}"
+          unset NOVA_TMDB_KEY
+          if [ -z "$key" ]; then
+            exit 1
+          fi
+      - name: Verify key (grep after unset)
+        env:
+          NOVA_TMDB_KEY: ${{ secrets.TMDB_KEY }}
+        run: |
+          key="${NOVA_TMDB_KEY:-}"
+          unset NOVA_TMDB_KEY
+          if ! grep -qF -f <(printf '%s' "$key") dist/bin; then
+            exit 1
+          fi
+      - name: Build (env passed to build.sh, audited there)
+        env:
+          NOVA_TMDB_KEY: ${{ secrets.TMDB_KEY }}
+        run: packaging/appimage/build.sh
+YAML
+expect 0 "workflow 内联 run 先 unset 后 grep 通过，build.sh 步骤交给脚本审计" \
+  python3 "$HERE/../audit_key_scope.py" --root "$AUD" --strict
+
 echo
 if [[ "$FAILS" -ne 0 ]]; then
   printf '%d 项不符\n' "$FAILS" >&2

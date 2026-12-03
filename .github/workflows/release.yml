@@ -254,6 +254,9 @@ jobs:
           # 只去首尾空白，与 build.sh / Rust `str::trim()` 同口径。
           key="${key#"${key%%[![:space:]]*}"}"
           key="${key%"${key##*[![:space:]]}"}"
+          # step env 里的 NOVA_TMDB_KEY 是导出的；先摘掉，后续子进程（grep 等）
+          # 都继承不到。下面只用内建命令时也照样 unset。
+          unset NOVA_TMDB_KEY
           if [ -z "$key" ]; then
             echo "::error::environment TMDB key 缺少 TMDB_KEY"
             exit 1
@@ -372,6 +375,9 @@ jobs:
           key="${NOVA_TMDB_KEY:-}"
           key="${key#"${key%%[![:space:]]*}"}"
           key="${key%"${key##*[![:space:]]}"}"
+          # 先摘掉导出的 step env；grep 的进程环境里没有 key。key 只经
+          # 进程替换的 FD 作为 pattern，不进 argv、不回显。
+          unset NOVA_TMDB_KEY
           if ! grep -qF -f <(printf '%s' "$key") squashfs-root/usr/bin/nova-desktop; then
             echo "::error::解包后的二进制里没有当前的 TMDB_KEY"
             exit 1
@@ -852,6 +858,7 @@ jobs:
           key="${NOVA_TMDB_KEY:-}"
           key="${key#"${key%%[![:space:]]*}"}"
           key="${key%"${key##*[![:space:]]}"}"
+          unset NOVA_TMDB_KEY
           if [ -z "$key" ]; then
             echo "::error::environment TMDB key 缺少 TMDB_KEY"
             exit 1
@@ -1049,6 +1056,7 @@ jobs:
           key="${NOVA_TMDB_KEY:-}"
           key="${key#"${key%%[![:space:]]*}"}"
           key="${key%"${key##*[![:space:]]}"}"
+          unset NOVA_TMDB_KEY
           if [ -z "$key" ]; then
             echo "::error::environment TMDB key 缺少 TMDB_KEY"
             exit 1

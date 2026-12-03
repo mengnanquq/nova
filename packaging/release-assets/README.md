@@ -253,6 +253,16 @@ packaging/linux-candidate/accept-appimage.sh appimage \
 | `native-smoke.json` | `evidence/Nova-x86_64.AppImage.native-smoke.json` |
 | `hashes.json` | `evidence/Nova-x86_64.AppImage.accept.json` |
 
+### 5.3 workflow 内联 run 的 key 作用域
+
+`audit_key_scope.py --strict` 除了 7 个 `build.sh`/`common.sh`，还会静态扫描
+`.github/workflows/*.yml`：凡是 step `env` 里挂了
+`NOVA_TMDB_KEY: ${{ secrets.TMDB_KEY }}` 且 `run:` 是内联脚本的步骤，必须在
+**首个非内建命令**（grep/curl/awk 等）之前 `unset NOVA_TMDB_KEY`。只含 bash
+内建的 “Check TMDB key” 也必须 unset，避免后续子进程继承。
+`run: .../build.sh` 或 `${{ matrix.build }}` 的步骤不在这里判断，由
+build.sh 自身的隔离块审计。审计仍是纯静态读码，不执行 workflow/附件。
+
 ---
 
 ## 6. 当前硬阻塞（如实拒绝，不补假数据）
