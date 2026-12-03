@@ -59,6 +59,58 @@ def expected_quadrants(phase: int, palette: list[dict]) -> dict[str, str]:
     }
 
 
+def color_verified(samples: list[dict],
+                   expect: dict) -> tuple[list[dict], list[str]]:
+    """筛出「四象限颜色与引擎位置对应的相位一致」的样本。
+
+    返回 `(verified, rejected)`：`verified` 每项是
+    `{position_ms, phase, want, got, margins, colors}`，`rejected` 是给人看的
+    「为什么不算」。判定口径只此一份：
+
+    - `evaluate` 用它算 `expected_color_phases`；
+    - driver 用它数「可判定样本」决定要不要从头再放一次（`nova_smoke.py` 的
+      `capture_samples`）。driver **不能**另写一套更松的口径来凑样本数，
+      所以这里必须是同一个函数。
+
+    契合 `position` 的相位边界不足 `PHASE_GUARD_MS` 的样本不作颜色判定（H.264 帧边界
+    + 回读时刻抖动），但会把 `phase_boundary_distance_ms` 写回样本文本（诊断用）。
+    """
+    palette = expect.get("palette") or []
+    phase_ms = int(expect.get("phase_ms") or 2000)
+    verified: list[dict] = []
+    rejected: list[str] = []
+    for sample in samples:
+        position = int(sample.get("position_ms") or 0)
+        distance_to_boundary = min(position % phase_ms,
+                                   phase_ms - (position % phase_ms))
+        sample["phase_boundary_distance_ms"] = distance_to_boundary
+        if distance_to_boundary < PHASE_GUARD_MS:
+            rejected.append(f"pos={position}ms 贴近相位边界（{distance_to_boundary}ms）")
+            continue
+        colors = sample.get("colors") or {}
+        classified = sample.get("classified") or {}
+        if set(classified) != {"TL", "TR", "BL", "BR"}:
+            rejected.append(f"pos={position}ms 四象限分类不完整")
+            continue
+        phase = (position // phase_ms) % 4
+        want = expected_quadrants(phase, palette)
+        verdicts = {name: quadrant_verdict(classified, name) for name in want}
+        got = {name: verdicts[name][0] for name in want}
+        margins = {name: verdicts[name][3] - verdicts[name][2] for name in want}
+        if not all(verdicts[name][1] for name in want):
+            rejected.append(f"pos={position}ms 有象限颜色模糊或偏离调色板：" + str(dict(
+                (name, {"got": verdicts[name][0],
+                        "best": round(verdicts[name][2], 1),
+                        "second": round(verdicts[name][3], 1)}) for name in want)))
+            continue
+        if got != want:
+            rejected.append(f"pos={position}ms 期望 {want} 实际 {got}")
+            continue
+        verified.append({"position_ms": position, "phase": phase, "want": want,
+                         "got": got, "margins": margins, "colors": colors})
+    return verified, rejected
+
+
 def evaluate(run: dict, fixture: dict, samples: list[dict], expect: dict) -> dict:
     checks: list[dict] = []
     reasons: list[str] = []
@@ -199,39 +251,7 @@ def evaluate(run: dict, fixture: dict, samples: list[dict], expect: dict) -> dic
         fail(f"媒体位置只推进了 {advance}ms（需要 ≥{MIN_ADVANCE_MS}ms）：不能证明在播放")
 
     # ---- 10. 画面层：四象限色块与引擎位置对应的相位一致 ----
-    palette = expect.get("palette") or []
-    phase_ms = int(expect.get("phase_ms") or 2000)
-    verified: list[dict] = []
-    rejected: list[str] = []
-    for sample in usable:
-        position = int(sample.get("position_ms") or 0)
-        distance_to_boundary = min(position % phase_ms,
-                                   phase_ms - (position % phase_ms))
-        sample["phase_boundary_distance_ms"] = distance_to_boundary
-        if distance_to_boundary < PHASE_GUARD_MS:
-            rejected.append(f"pos={position}ms 贴近相位边界（{distance_to_boundary}ms）")
-            continue
-        colors = sample.get("colors") or {}
-        classified = sample.get("classified") or {}
-        if set(classified) != {"TL", "TR", "BL", "BR"}:
-            rejected.append(f"pos={position}ms 四象限分类不完整")
-            continue
-        phase = (position // phase_ms) % 4
-        want = expected_quadrants(phase, palette)
-        verdicts = {name: quadrant_verdict(classified, name) for name in want}
-        got = {name: verdicts[name][0] for name in want}
-        margins = {name: verdicts[name][3] - verdicts[name][2] for name in want}
-        if not all(verdicts[name][1] for name in want):
-            rejected.append(f"pos={position}ms 有象限颜色模糊或偏离调色板：" + str(dict(
-                (name, {"got": verdicts[name][0],
-                        "best": round(verdicts[name][2], 1),
-                        "second": round(verdicts[name][3], 1)}) for name in want)))
-            continue
-        if got != want:
-            rejected.append(f"pos={position}ms 期望 {want} 实际 {got}")
-            continue
-        verified.append({"position_ms": position, "phase": phase, "want": want,
-                         "got": got, "margins": margins, "colors": colors})
+    verified, rejected = color_verified(usable, expect)
     # 冻结帧 / 静态图的显式判据：位置在推进，但四象限颜色**完全不变化**。
     # 这比「对不上期望相位」更早、更准确地把「界面/静态图」与「视频」分开。
     observed = []

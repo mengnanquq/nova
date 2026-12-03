@@ -275,6 +275,19 @@ class RedCase(unittest.TestCase):
         self.assertFalse(verdict["passed"])
         self.assertIn("相位", " ".join(verdict["reasons"]))
 
+    def test_color_verified_is_the_same_rule_as_evaluate(self) -> None:
+        """driver 数「可判定样本」用的就是这一份：口径不能比 verdict 松。"""
+        samples = [make_sample(1300), make_sample(2000), make_sample(5300)]
+        verified, rejected = evidence.color_verified(samples, expect())
+        self.assertEqual([item["position_ms"] for item in verified],
+                         [1300, 5300])
+        self.assertTrue(any("相位边界" in text for text in rejected))
+        self.assertEqual(samples[1]["phase_boundary_distance_ms"], 0)
+        verdict = evaluate(samples=samples)  # 只有 2 个可判定样本 → 红
+        self.assertFalse(verdict["passed"])
+        self.assertEqual(verdict["summary"]["verified_color_samples"],
+                         len(verified))
+
 
 if __name__ == "__main__":
     unittest.main()

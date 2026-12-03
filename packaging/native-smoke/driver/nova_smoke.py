@@ -376,6 +376,19 @@ def build_console(public: dict) -> str:
         lines.append(f"  [{mark}] {item.get('id')}: {item.get('detail')}")
     for reason in verdict.get("reasons") or []:
         lines.append(f"  reason: {reason}")
+    # 采样时间线：控制层多久才隐藏 / 每遍几张 / 是否补播过。这几项直接决定
+    # 样本够不够（CI run 47047289886 只拿到 2 张），打在 job 日志里比翻 JSON 快。
+    sampling = run.get("sampling") or {}
+    for pass_index, item in enumerate(sampling.get("passes") or []):
+        controls = item.get("controls") or {}
+        lines.append(
+            f"  sampling[{pass_index}]: controls_hidden={controls.get('hidden')} "
+            f"waited_ms={controls.get('waited_ms')} samples={item.get('samples')} "
+            f"color_verified={item.get('color_verified')} "
+            f"positions_ms={item.get('positions_ms')}")
+    if sampling.get("replayed"):
+        lines.append(f"  sampling: 已补播一次（{sampling.get('replay_reason')}）:"
+                     f" {sampling.get('replay')}")
     tail = public.get("app_log_tail") or ""
     if tail:
         lines.append("  app log (last lines, 已脱敏)：")
@@ -695,6 +708,9 @@ class Session:
         self.app_exit_code: int | None = None
         # 本次已经拿到的部分样本：失败报告里会带上（不含密码 / 令牌 / 路径）。
         self.samples: list[dict] = []
+        # 采样时间线的现场：控制层多久才隐藏 / 每遍拿到几张 / 是否补播过。
+        # 进报告的 `run.sampling`（白名单里的 `run` 整体导出）。
+        self.sampling: dict = {}
         self._closed = False
         _ACTIVE["session"] = self
 
@@ -946,33 +962,226 @@ def probe_fixture_auth(base_url: str) -> dict:
             "status": status}
 
 
-def capture_samples(session: "Session", manifest: dict) -> list[dict]:
+# ---- 采样时间线（背景见 `capture_samples` 的文档串） ----
+
+# 控制层自动隐藏是产品行为：3s 无输入（`crates/nova-ui/src/viewmodel/player.rs` 的
+# `AUTO_HIDE_DELAY`），由播放页的 250ms `Timer` 推进 idle；缓冲 / 暂停 / 错误卡 /
+# 菜单展开时不隐藏（`PlayerView::can_auto_hide`）。所以这里**轮询**而不是死等一个
+# 常数：能隐藏就立刻开始采样，隐藏不了就留下「为什么没隐藏」的现场。
+CONTROLS_HIDE_TIMEOUT_S = 8.0
+# 轮询间隔只影响「从隐藏到第一张样本」的抖动（0.1s 量级）：`view` 是本地 socket 的
+# 只读命令，比一次窗口回读（实测 ~1.1s）便宜两个数量级。
+CONTROLS_POLL_INTERVAL_S = 0.1
+# `capture` 的 `seconds` 是「首帧之后**又**播了多少秒才回读」——判定用的是
+# `first_frame_at_ms`（见 `crates/nova-app/src/ui.rs` 的 `FrameKind::Capture`），
+# 不是从命令发出算起。起播慢的机器上首帧早就在几秒之前，0.5 已经是「立刻回读」，
+# 再大只会白等。`max_first_frame` 保持 10s（首帧预算，只进 capture 自己的判定）。
+CAPTURE_SECONDS = 0.5
+CAPTURE_MAX_FIRST_FRAME_S = 10.0
+# 一遍采样最多取几张；位置过了「片尾 - 800ms」就停（给回读延迟留余量）。
+MAX_SAMPLES_PER_PASS = 6
+TAIL_MARGIN_MS = 800
+# 补播次数上限：**只能补一次**（并且必须如实写进 `run.sampling`）。
+MAX_REPLAYS = 1
+# `view.player` 里与「控制层到底在不在」相关的字段。
+CONTROLS_FIELDS = ("playing", "paused", "buffering", "controls_visible")
+
+
+def read_controls(client) -> dict | None:
+    """读播放页探针 `view.player`（`docs/debugging.md` §1.1.8：release 开放）。
+
+    取不到（通道报错 / 回包里没有 `player`）就返回 `None`，**不抛**：控制层可见性
+    只是采样的前提条件，不是证据本身；真有问题时 `capture` 会自己报错。
+    """
+    try:
+        reply = client.call({"cmd": "view"}, timeout=15)
+    except debug_client.DebugError:
+        return None
+    player = reply.get("player") if isinstance(reply, dict) else None
+    if not isinstance(player, dict):
+        return None
+    probe = {name: player.get(name) for name in CONTROLS_FIELDS}
+    probe["has_error"] = bool(player.get("error"))
+    return probe
+
+
+def wait_controls_hidden(client, *, now=time.monotonic, sleep=time.sleep,
+                         timeout: float = CONTROLS_HIDE_TIMEOUT_S,
+                         interval: float = CONTROLS_POLL_INTERVAL_S) -> dict:
+    """等控制层自动隐藏（底部渐变 + 标题带会盖住画面下半部）。
+
+    返回 `{"hidden", "waited_ms", "polls", "last", "reason"}`。超时不抛错：
+    照样往下采样，让证据（以及 `reason`）说清楚当时控制层在不在。
+    """
+    began = now()
+    polls = 0
+    probe: dict | None = None
+    while True:
+        probe = read_controls(client)
+        polls += 1
+        waited_ms = int((now() - began) * 1000)
+        if probe is not None and probe.get("controls_visible") is False:
+            return {"hidden": True, "waited_ms": waited_ms, "polls": polls,
+                    "last": probe, "reason": None}
+        if waited_ms >= timeout * 1000:
+            if probe is None:
+                reason = ("`view` 回包里没有播放页探针（player 为空）："
+                          "无法确认控制层是否隐藏；按未隐藏继续采样。")
+            else:
+                reason = (
+                    f"控制层在 {waited_ms / 1000:.1f}s 内没有隐藏"
+                    f"（playing={probe.get('playing')} paused={probe.get('paused')}"
+                    f" buffering={probe.get('buffering')}"
+                    f" has_error={probe.get('has_error')}）：缓冲 / 暂停 / 错误卡"
+                    "都会阻止自动隐藏（can_auto_hide）；下半部可能被 UI 盖住。"
+                )
+            return {"hidden": False, "waited_ms": waited_ms, "polls": polls,
+                    "last": probe, "reason": reason}
+        sleep(interval)
+
+
+def palette_expect(manifest: dict) -> dict:
+    """`evidence.color_verified` 只需要调色板与相位长度。"""
+    return {"palette": manifest["palette"], "phase_ms": manifest["phase_ms"]}
+
+
+def capture_pass(session: "Session", manifest: dict, *,
+                 first_index: int = 0) -> list[dict]:
+    """连续 `capture`（一次窗口回读 ≈ 一帧 + PNG 写盘，不能再省）。
+
+    每张样本额外记下**取这张之前**控制层是否可见：如果中途又弹出来（任何输入都会
+    唤醒控制层），报告里能直接看出下半部为什么暗。
+    """
     client = session.client
     assert client is not None
     shots = session.shots
     palette = manifest["palette"]
     duration_ms = int(manifest["duration_ms"])
-    # 直接用会话里的列表：中途失败时这些样本要进失败报告。
-    samples = session.samples
+    samples: list[dict] = []
     failures = 0
-    # 控制层在起播后 3 秒内是可见的（底部渐变 + 简介面板会盖住画面下半部）。
-    # 先等它自动隐藏，再开始采样——否则下两个象限取到的是 UI 而不是视频。
-    time.sleep(3.2)
-    for index in range(len(samples), 6):
-        path = shots / f"sample{index}.png"
-        reply = client.call({"cmd": "capture", "seconds": 1.0,
-                             "path": str(path), "max_first_frame": 10},
+    for offset in range(MAX_SAMPLES_PER_PASS):
+        controls = read_controls(client)
+        path = shots / f"sample{first_index + offset}.png"
+        reply = client.call({"cmd": "capture", "seconds": CAPTURE_SECONDS,
+                             "path": str(path),
+                             "max_first_frame": CAPTURE_MAX_FIRST_FRAME_S},
                             timeout=60)
-        if isinstance(reply, dict):
-            session.last_metrics = reply
+        if not isinstance(reply, dict):
+            break
+        session.last_metrics = reply
         sample = build_sample(reply, path, palette)
+        sample["controls_visible"] = (None if controls is None
+                                      else controls.get("controls_visible"))
         samples.append(sample)
         if not reply.get("ok"):
             failures += 1
             if failures >= 2:
                 break
-        if sample["position_ms"] >= duration_ms - 800:
+        if sample["position_ms"] >= duration_ms - TAIL_MARGIN_MS:
             break
+    return samples
+
+
+def wait_restarted(session: "Session", video: list[int], duration_ms: int, *,
+                   now=time.monotonic, sleep=time.sleep,
+                   timeout: float = 45.0, interval: float = 0.25) -> dict:
+    """等**新**会话真的从头出画（旧会话还停在片尾，位置 > 0 说明不了问题）。"""
+    client = session.client
+    assert client is not None
+    deadline = now() + timeout
+    last: int | None = None
+    while True:
+        metrics = session.metrics_reply(client)
+        last = int(metrics.get("position_ms") or 0)
+        if metrics.get("session") \
+                and [metrics.get("width"), metrics.get("height")] == video \
+                and 0 < last < max(duration_ms - 1000, 1):
+            return metrics
+        if now() >= deadline:
+            raise TimeoutError(
+                f"补播后 {timeout:.0f}s 内没有回到开头"
+                f"（最后 position_ms={last}）：产品拒绝了 resume=0 的重新起播")
+        sleep(interval)
+
+
+def restart_playback(session: "Session", manifest: dict, *,
+                     now=time.monotonic, sleep=time.sleep) -> dict:
+    """从头再放一次：走产品自己的起播入口 `play`（`resume: 0`），不新增任何入口。"""
+    client = session.client
+    assert client is not None
+    client.must({"cmd": "play", "item": ITEM_ID, "resume": 0}, timeout=30)
+    metrics = wait_restarted(session, [manifest["width"], manifest["height"]],
+                             int(manifest["duration_ms"]), now=now, sleep=sleep)
+    session.sampling["replay"] = {"cmd": "play resume=0",
+                                 "position_ms": int(metrics.get("position_ms") or 0)}
+    return metrics
+
+
+def capture_samples(session: "Session", manifest: dict, *,
+                    now=time.monotonic, sleep=time.sleep) -> list[dict]:
+    """起播 → 等控制层隐藏 → 连续 `capture`；样本不足时**只补播一次**。
+
+    时间线（CI run 47047289886，macOS arm64，10s 素材）：
+
+    * `wait_playing` 只要求「位置 > 0 且拿到视频尺寸」，返回时位置已经到了几秒
+      （那次运行产品自己上报的 Started 就是 `position_ms=2300`）；
+    * `capture` 的 `seconds` 是「首帧之后又播了多少秒才回读」，**不给**采样留时间；
+      每次调用的真实成本是一次窗口回读（那次运行两张样本的墙钟差 1127ms，
+      位置前进 1200ms）；
+    * 旧逻辑先 `sleep(3.2)` 死等控制层自动隐藏，于是第一张样本落在 8.1s、第二张
+      9.3s，`position >= duration-800` 就把采样停掉 —— 只有 2 个样本，
+      `position_advance=1200 < 2000`、`window_pixels=2 < 3` 全红。
+
+    现在的顺序：一拿到播放就轮询 `view.player.controls_visible`（只读命令）直到
+    它**真的**隐藏，立刻开始采样；一遍下来 `evidence.color_verified` 数出的可判定
+    样本仍不足 `MIN_VERIFIED_SAMPLES` 时，用 `play ... resume=0` 从头再放一次，
+    **最多一次**。补播会清掉上一遍的样本（`position_advance` 要求位置单调），但
+    上一遍的统计如实写进 `run.sampling`，报告不隐瞒。
+    """
+    client = session.client
+    assert client is not None
+    # 直接用会话里的列表：中途失败时这些样本要进失败报告。
+    samples = session.samples
+    sampling = session.sampling
+    passes: list[dict] = sampling.setdefault("passes", [])
+    sampling.setdefault("replayed", False)
+    expect = palette_expect(manifest)
+    index = 0
+    replays = 0
+    while True:
+        controls = wait_controls_hidden(client, now=now, sleep=sleep)
+        collected = capture_pass(session, manifest, first_index=index)
+        index += len(collected)
+        samples.extend(collected)
+        verified, rejected = evidence.color_verified(collected, expect)
+        enough = len(verified) >= evidence.MIN_VERIFIED_SAMPLES
+        # 补播只在「同一条件下可能变好」时做：控制层确实隐藏过（否则第二遍面对的
+        # 是完全一样的遮挡），且还没补过。
+        replay_now = (replays < MAX_REPLAYS
+                      and bool(controls.get("hidden")) and not enough)
+        passes.append({
+            "controls": controls,
+            "samples": len(collected),
+            "positions_ms": [sample["position_ms"] for sample in collected],
+            "color_verified": len(verified),
+            "phases": sorted({item["phase"] for item in verified}),
+            "rejected": rejected[:4],
+            "kept": not replay_now,
+        })
+        if not replay_now:
+            break
+        replays += 1
+        sampling["replayed"] = True
+        sampling["replay_reason"] = (
+            f"第 {len(passes)} 遍只拿到 {len(verified)} 个四象限可判定样本"
+            f"（需要 ≥{evidence.MIN_VERIFIED_SAMPLES}，素材只有 "
+            f"{int(manifest['duration_ms']) / 1000:.0f}s）；用产品自己的起播入口"
+            f"从头再放一次（`play` + `resume: 0`），以补 {MAX_REPLAYS} 次为限。")
+        # 位置必须单调（`position_advance` 判据）：上一遍的样本不进最终证据，
+        # 它们的统计已经写进 `sampling.passes`。
+        del samples[:]
+        restart_playback(session, manifest, now=now, sleep=sleep)
+    sampling["samples"] = len(samples)
     return samples
 
 
@@ -1056,6 +1265,7 @@ def failure_report(session: "Session", reason: str, capability_info: dict,
             "platform": platform_section(),
             "isolation": isolation_section(session),
             "elapsed_s": round(time.monotonic() - started, 1),
+            "sampling": session.sampling,
             "failure": {"stage": session.stage, "reason": reason},
         },
         "fixture": session.collect_fixture_summary(),
@@ -1213,6 +1423,7 @@ def run_smoke(args: argparse.Namespace) -> tuple[dict, str]:
             "isolation": isolation_section(session),
             "fixture_probe": fixture_probe,
             "leaks": leaks,
+            "sampling": session.sampling,
             "elapsed_s": round(time.monotonic() - started, 1),
         }
         expect = expect_section(manifest)

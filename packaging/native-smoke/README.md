@@ -94,8 +94,11 @@ packaging/native-smoke/
 4. 起被测二进制 `--debug-socket <workroot>/s`，等 socket 出现并确认 `0600`。
 5. 走**产品界面入口**登录：`key Ctrl+N` → 填地址 / 用户名 / 密码 → 点「连接」。
 6. 等媒体库与条目同步完成，`play` 夹具条目。
-7. 等控制层自动隐藏（3.2s）后连续 `capture`：每次拿到引擎位置、视频尺寸、
-   窗口尺寸与一张 Nova 自己的窗口 PNG。
+7. 轮询 `view.player.controls_visible`（只读命令）直到控制层**真的**隐藏，然后立刻
+   连续 `capture`：每次拿到引擎位置、视频尺寸、窗口尺寸与一张 Nova 自己的窗口 PNG。
+   一遍下来四象限可判定的样本不足 3 个时，用产品自己的起播入口 `play`（`resume: 0`）
+   从头再放一次，**最多一次**；补播如实写进报告的 `run.sampling`。采样时间线见
+   「§3.1 采样时间线」，较真的单测在 `tests/test_sampling.py`（模拟时钟 + 真 PNG）。
 8. `Escape` 结束会话、`quit` 退出；停夹具，**从内存**取 summary。
 9. 扫整个临时根目录里的凭据痕迹（内存里的密码 / 令牌 + 标记）；命中就整目录删除。
    按 `driver/evidence.py` 判定；清理：杀进程、**总是删除**临时根目录。
@@ -156,12 +159,14 @@ best effort）。产品里「设置 x 失败 / 命令 x 失败」这类只在 de
                        "evidence": "nova-window-readback"},
           "isolation": {"socket_mode": "0600", "credentials": "memory", …},
           "fixture_probe": {"rejected_unauthenticated": true},
-          "leaks": {"files": ["app.log"], "hits": []}},
+          "leaks": {"files": ["app.log"], "hits": []},
+          "sampling": {"passes": [{…}], "samples": 4, "replayed": false}},
   "fixture": {"clip": {"coverage": 1.0, "sha256": "…", "auth_header_requests": 1},
               "auth": {"successes": 1, …},
               "sessions": {"started": [...], "progress": [...], "stopped": [...]}},
   "samples": [{"position_ms": 3700, "video": [640,360], "window": [1280,720],
-               "png": [1280,720], "colors": {"TL": [..], …}, "classified": {…}}],
+               "png": [1280,720], "colors": {"TL": [..], …}, "classified": {…},
+               "controls_visible": false}],
   "expect": {"video": [640,360], "phase_ms": 2000, "palette": [...]}
 }
 ```
@@ -201,6 +206,57 @@ best effort）。产品里「设置 x 失败 / 命令 x 失败」这类只在 de
 - **导出 fail closed**：报告先按白名单重建、再对序列化结果自检；发现内存里的
   密码 / 令牌原值或 `api_key=…` / `Token="…"` / `Bearer …` / `password=…` 形态，
   就既不写 `--report` 也不打印原文（退出码 1，只输出类别标签）。
+
+### 3.1 采样时间线（为什么不能“先 sleep 3.2s 再拍”）
+
+两件事叠在一起会吃掉采样窗口（实测：CI run 47047289886，macOS arm64，10s 素材）：
+
+1. `wait_playing` 只要求「位置 > 0 且视频尺寸已知」——那次运行返回时位置已经在
+   2.3s 以上（产品自己上报的 Started 就是 `position_ms=2300`）；
+2. `capture` 的 `seconds` 是**首帧之后又播了多少秒才回读**（依据 `first_frame_at_ms`，
+   见 `crates/nova-app/src/ui.rs` 的 `FrameKind::Capture`），**不**给采样留时间；每次调用
+   的真实成本是一次窗口回读：那次运行两张样本的墙钟差 1127ms、位置前进 1200ms。
+
+旧顺序（固定 `sleep(3.2)` + `seconds=1.0`）在这个时间线上的推演：
+`3.7s`（wait_playing 返回）`+ 3.2s` 睡完 `≈6.9s`，两张样本落在 `8.1s` / `9.3s`，
+第二张已经过了 `duration-800` → 只剩 **2 个样本**：`position_advance=1200 < 2000`、
+`window_pixels=2 < 3`，全红（与 CI 报告一致）。
+
+现在的顺序：
+
+- **轮询** `view.player.controls_visible`（release 开放的只读命令）直到它真的隐藏，
+  而不是死等一个常数。控制层隐藏是产品行为：3s 无输入（`AUTO_HIDE_DELAY`），
+  缓冲 / 暂停 / 错误卡 / 菜单展开时**不**隐藏（`can_auto_hide`）；超时 8s 后照常
+  采样，但把当时的 `playing/paused/buffering/has_error` 写进 `run.sampling`——
+  下半部被底部渐变盖住时，报告里能直接看出原因。
+- `capture` 的 `seconds` 取 `0.5`（已是「立刻回读」），`max_first_frame` 保持 10s
+  （首帧预算，只进 capture 自己的判定，语义不变）。
+- 一遍下来 `evidence.color_verified` 数出的可判定样本仍不足 3 个时，用产品自己的
+  起播入口 `play`（`resume: 0`，播完再播同一条也是新会话、从 0 开始）**从头再放一次，
+  以补一次为限**。补播会清掉上一遍的样本（`position_advance` 要求位置单调），
+  上一遍的统计照样写进 `run.sampling.passes`，报告不隐矞。
+
+报告里的现场（`run.sampling`）：
+
+```jsonc
+"sampling": {
+  "passes": [{"controls": {"hidden": true, "waited_ms": 1699, "polls": 17,
+                          "last": {"playing": true, "buffering": false, …},
+                          "reason": null},
+              "samples": 4, "positions_ms": [6527, 7654, 8781, 9908],
+              "color_verified": 3, "phases": [3, 4], "rejected": [],
+              "kept": true}],
+  "samples": 4,
+  "replayed": false
+}
+```
+
+补播过时额外有 `replayed: true`、`replay_reason`、`replay: {"cmd": "play resume=0",
+"position_ms": …}`，控制台摘要也会打一行 `sampling[...]`。
+
+> 已知余量：10s 素材 + 2s 相位 + 慢机 ≈1.1s 回读，一遍只够 4–6 张样本，而相守卫
+> （±250ms）会吃掉边界附近的样本。所以「不足就补一次」不是锦上添花，而是这个
+> 时间线上补足样本的必要手段；它不会降低判定口径（仍要 ≥3 个可判定样本、≥2 个相位）。
 
 ---
 
@@ -378,7 +434,7 @@ best effort）。产品里「设置 x 失败 / 命令 x 失败」这类只在 de
 ## 8. 独立单测（红 / 绿都必跑）
 
 ```bash
-packaging/native-smoke/native-smoke.sh selftest      # 78 个用例，< 1s
+packaging/native-smoke/native-smoke.sh selftest      # 96 个用例，~3s
 ```
 
 | 文件 | 钉住什么 |
@@ -388,6 +444,7 @@ packaging/native-smoke/native-smoke.sh selftest      # 78 个用例，< 1s
 | `tests/test_fixture_server.py` | 真 HTTP：公开信息免令牌、缺令牌 401、错密码 401、Range 206 精确切片、416 越界、完整字节 sha256、认证头 / `api_key` 两种来源、会话上报（位置 ticks→ms）、日志无 query 串 / 用户名 / 凭据、summary 无凭据；**凭据只在内存**：无 `state_dir` 时零文件、有目录时也找不到令牌 / 密码 / `token` 文件 / `http://`；手动模式不接受 `--password`、无 tty 时拒绝、不读环境变量 |
 | `tests/test_isolation.py` | 子进程环境全在临时目录；临时根走符号链接（macOS `/var` → `/private/var`）时 env 里不留符号链接路径；`NOVA_*` / 代理不被继承；脱敏；泄漏扫描只报相对文件名与标签（不报原值 / 绝对路径）；**整目录扫描**（嵌套 DB、跨分块大文件、不可读文件 → 扫描不完整判负）；**导出闸门**（白名单字段、原值 / 凭据样式拒绝写与打印、标签不误伤）；**端到端负例**（假二进制把 sentinel 写进日志 + `--report`，磁盘 / 输出 / 临时目录都不得残留 sentinel；`--keep` 已移除）；**Wayland 严格**（无 Wayland blocked、仅 X11 blocked 且不提 X11 方案、socket 不存在 blocked、真实 socket 通过）；socket 路径长度校验（macOS `sun_path`）；错误路径脱敏（假二进制在日志尾部写 `api_key=` / `Token="…"`，stderr 必须看不到原值）；**失败诊断**（`Engine` 分类抽取、metrics 白名单、日志 / 路径 / 密码脱敏；端到端：假产品真的起调试通道、真的播放失败 → stderr 与 `--report` 都要有脱敏诊断且不残留临时根） |
 | `tests/test_clip_asset.py` | 素材 sha256 / 尺寸 / 时长与 manifest 一致（最小 MP4 解析，不需要 ffmpeg）；相位覆盖 ≥4；manifest 不含个人信息 |
+| `tests/test_sampling.py` | 采样时间线（模拟时钟 + 真 PNG，无窗口 / 无二进制）：按 CI 实测时间线重建旧逻辑，复现 `[8100, 9300]` 与三条红因；同一时间线新逻辑 ≥3 个四象限可判定样本、≥2 相位且 verdict 通过；`seconds` / `max_first_frame` 语义不变；控制层不隐藏时写清原因且**不**补播；样本不足时**只补播一次**且 `run.sampling` 如实记录；`wait_controls_hidden` 的隐藏 / 探针缺失 / 通道报错三个边界 |
 
 单测不建窗口、不碰外网（只连本机回环临时 HTTP 服务）、不需要被测二进制，
 所以可以在任何机器上跑；它们失败意味着**证据口径本身**坏了，此时冒烟的
