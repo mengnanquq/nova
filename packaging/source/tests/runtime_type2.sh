@@ -59,7 +59,7 @@ pathlib.Path(dst).write_bytes(data)
 PY
 normalized=$(sha256sum -- "$TMP/runtime.normalized" | awk '{print $1}')
 [[ "$normalized" == "$want" ]] && ok "shipped 去掉 .digest_md5 后等于 raw pin" ||
-  fail "shipped 归零 .digest_md5 后与 raw pin 不一致：pin $want，实际 $normalized"
+  fail "shipped 归零 .digest_md5 后与 raw pin 不一致：pin ${want}，实际 $normalized"
 
 shipped=$(sha256sum -- "$TMP/runtime" | awk '{print $1}')
 if [[ "$shipped" == "$want" ]]; then

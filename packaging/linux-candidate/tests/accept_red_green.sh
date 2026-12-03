@@ -201,24 +201,24 @@ expect_ok() {
   if [[ $STATUS -eq 0 ]]; then
     ok "$label"
   else
-    fail "$label：应当通过，实际 rc=$STATUS：$(printf '%s' "$OUT" | tail -n 20)"
+    fail "${label}：应当通过，实际 rc=${STATUS}：$(printf '%s' "$OUT" | tail -n 20)"
   fi
 }
 
 expect_fail() { # $1=label $2=期望码（1/2） $3=提示里必须出现
   local label="$1" want="$2" needle="$3"
   if [[ $STATUS -eq 0 ]]; then
-    fail "$label：应当失败（rc=$want），实际通过"
+    fail "${label}：应当失败（rc=${want}），实际通过"
     return
   fi
   if [[ $STATUS -ne "$want" ]]; then
-    fail "$label：期望 rc=$want，实际 $STATUS：$(printf '%s' "$OUT" | tail -n 10)"
+    fail "${label}：期望 rc=${want}，实际 ${STATUS}：$(printf '%s' "$OUT" | tail -n 10)"
     return
   fi
   if [[ "$OUT" == *"$needle"* ]]; then
-    ok "$label（rc=$STATUS，提示含「$needle」）"
+    ok "${label}（rc=${STATUS}，提示含「${needle}」）"
   else
-    fail "$label：失败了（rc=$STATUS）但提示里没有「$needle」：$(printf '%s' "$OUT" | tail -n 20)"
+    fail "${label}：失败了（rc=${STATUS}）但提示里没有「${needle}」：$(printf '%s' "$OUT" | tail -n 20)"
   fi
 }
 

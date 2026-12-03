@@ -31,10 +31,10 @@ expect_fail() {
     if [[ "${args[i]}" == "--out" ]]; then out="${args[i + 1]}"; fi
   done
   if collect "${args[@]}" >"$TMP/last.out" 2>&1; then
-    fail "$label：命令意外成功"
+    fail "${label}：命令意外成功"
   fi
   if [[ -n "$out" && -e "$out" ]]; then
-    fail "$label：失败后仍留下 --out"
+    fail "${label}：失败后仍留下 --out"
   fi
   ok "$label"
 }

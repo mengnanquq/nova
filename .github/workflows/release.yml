@@ -442,7 +442,7 @@ jobs:
           want_runtime="$(awk -F '\t' '$1 == "type2-runtime" {print $5; exit}' packaging/source/tools.lock)"
           got_runtime="$(sha256sum "$runtime" | awk '{print $1}')"
           if [ "$got_runtime" != "$want_runtime" ]; then
-            echo "::error::raw runtime sha256 与 tools.lock 不一致（$got_runtime != $want_runtime）"
+            echo "::error::raw runtime sha256 与 tools.lock 不一致（$got_runtime != ${want_runtime}）"
             exit 1
           fi
           app_sha="$(awk '{print $1}' dist/Nova-x86_64.AppImage.sha256)"

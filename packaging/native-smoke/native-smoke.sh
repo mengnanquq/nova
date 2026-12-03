@@ -27,7 +27,7 @@ case "$command" in
     exit 64
     ;;
   *)
-    echo "未知子命令：$command（用 --help 看用法）" >&2
+    echo "未知子命令：${command}（用 --help 看用法）" >&2
     exit 64
     ;;
 esac

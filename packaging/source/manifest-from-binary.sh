@@ -69,12 +69,12 @@ while IFS= read -r line; do
 
   real=$(readlink -f -- "$path")
   pkg=$(dpkg -S -- "$real" 2>/dev/null | head -n1 | cut -d: -f1) || pkg=""
-  [[ -n "$pkg" ]] || die "$base（$real）查不到发行版包"
+  [[ -n "$pkg" ]] || die "${base}（${real}）查不到发行版包"
   ver=$(dpkg-query -W -f='${Version}' "$pkg" 2>/dev/null) || ver=""
   [[ -n "$ver" ]] || die "$pkg 查不到版本"
   if [[ "$REQUIRE_INSTALLED" == "1" ]]; then
     status=$(dpkg-query -W -f='${db:Status-Abbrev}' "$pkg" 2>/dev/null || true)
-    [[ "$status" == "ii " || "$status" == "ii" ]] || die "$pkg 未安装（状态 $status）"
+    [[ "$status" == "ii " || "$status" == "ii" ]] || die "$pkg 未安装（状态 ${status}）"
   fi
   sha=$(sha256sum -- "$real" | awk '{print $1}')
 
@@ -86,7 +86,7 @@ while IFS= read -r line; do
   else
     case "$real" in
       /usr/lib/*|/usr/lib64/*|/lib/*|/lib64/*) ;;
-      *) die "$base 来自非系统路径 $real；build.sh 也不会捆它，清单无法严格归档" ;;
+      *) die "$base 来自非系统路径 ${real}；build.sh 也不会捆它，清单无法严格归档" ;;
     esac
     bundled=$((bundled + 1))
     printf '%s\t%s\t%s\t%s\n' "$base" "$sha" "$pkg" "$ver" >>"$manifest_tmp"

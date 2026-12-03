@@ -320,7 +320,7 @@ run_flavor() {
 assert_rc() {
   local want="$1" got="$2" tag="$3"
   [[ "$got" == "$want" ]] ||
-    { cat "$LOGDIR/$tag.err" >&2; die "$tag：退出码期望 $want，实际 $got"; }
+    { cat "$LOGDIR/$tag.err" >&2; die "${tag}：退出码期望 ${want}，实际 $got"; }
 }
 
 # 断言替身记录里某形态恰好出现 $2 次。
@@ -328,7 +328,7 @@ assert_log_count() {
   local tag="$1" want="$2" pat="$3" got
   got=$("$REAL_GREP" -c -- "$pat" "$LOGDIR/$tag.log" || true)
   [[ "$got" == "$want" ]] ||
-    die "$tag：替身记录里 '$pat' 期望 $want 次，实际 $got（记录：
+    die "${tag}：替身记录里 '$pat' 期望 $want 次，实际 ${got}（记录：
 $(cat "$LOGDIR/$tag.log")）"
 }
 
@@ -341,7 +341,7 @@ assert_absent() {
   local f
   for f in "$@"; do
     if [[ -e "$f" ]] && "$REAL_GREP" -rFq --exclude=nova-desktop -- "$needle" "$f" 2>/dev/null; then
-      die "$tag：$f 里出现了『$needle』（key 泄漏面没关干净）"
+      die "${tag}：$f 里出现了『${needle}』（key 泄漏面没关干净）"
     fi
   done
 }
@@ -349,8 +349,8 @@ assert_absent() {
 assert_dist_file() {
   local tag="$1" root="$2" glob="$3" msg="$4" got
   got=$(find "$root/dist" -maxdepth 1 -name "$glob" -type f | head -n 1)
-  [[ -n "$got" ]] || { cat "$LOGDIR/$tag.err" >&2; die "$tag：$msg（dist/ 里没有 $glob）"; }
-  [[ -f "$got.sha256" ]] || die "$tag：$msg 缺少随包的 $got.sha256"
+  [[ -n "$got" ]] || { cat "$LOGDIR/$tag.err" >&2; die "${tag}：${msg}（dist/ 里没有 ${glob}）"; }
+  [[ -f "$got.sha256" ]] || die "${tag}：$msg 缺少随包的 $got.sha256"
 }
 
 # 断言 fetch 记录先于 build 记录（先无 key 拉依赖，随后才带 key 编译）。
@@ -359,7 +359,7 @@ assert_fetch_before_build() {
   fline=$("$REAL_GREP" -n 'subcmd=fetch' "$LOGDIR/$tag.log" | head -n 1 | cut -d: -f1)
   bline=$("$REAL_GREP" -n 'subcmd=build' "$LOGDIR/$tag.log" | head -n 1 | cut -d: -f1)
   [[ -n "$fline" && -n "$bline" && "$fline" -lt "$bline" ]] ||
-    die "$tag：cargo fetch 必须先于 cargo build（fetch=$fline build=$bline）"
+    die "${tag}：cargo fetch 必须先于 cargo build（fetch=$fline build=${bline}）"
 }
 
 # ---------------------------------------------------------------------------
@@ -387,9 +387,9 @@ assert_log_count "$TAG" 3 'dpkg-deb keyenv=false'
 assert_fetch_before_build "$TAG"
 assert_dist_file "$TAG" "$ROOT" "nova_${VERSION}_amd64-novatest.deb" "应产出 .deb + .sha256"
 "$REAL_GREP" -q 'libmpv2 (>= 0.37)' "$LOGDIR/$TAG.err" ||
-  die "$TAG：stderr 里没有 libmpv2 (>= 0.37)（dpkg-shlibdeps 依赖改写没跑）"
+  die "${TAG}：stderr 里没有 libmpv2 (>= 0.37)（dpkg-shlibdeps 依赖改写没跑）"
 assert_absent "$TAG" "$SENTINEL" "$LOGDIR/$TAG.log" "$LOGDIR/$TAG.out" "$LOGDIR/$TAG.err" "$ROOT/.dev"
-ok "$TAG：deb 全流程出包，keyenv=true 只在 cargo build；记录/输出/.dev 无哨兵"
+ok "${TAG}：deb 全流程出包，keyenv=true 只在 cargo build；记录/输出/.dev 无哨兵"
 
 # ---------------------------------------------------------------------------
 # 绿 2：冷启动。PATH 里没有 cargo / rustup（也不给系统真 cargo 可乘之机：
@@ -421,14 +421,14 @@ cold_status=0
   nova_ensure_rust
 ) || cold_status=$?
 [[ $cold_status == 0 ]] ||
-  { cat "$LOGDIR/$TAG.err" >&2; die "$TAG：nova_ensure_rust 冷启动应成功，退出码 $cold_status"; }
+  { cat "$LOGDIR/$TAG.err" >&2; die "${TAG}：nova_ensure_rust 冷启动应成功，退出码 $cold_status"; }
 assert_log_count "$TAG" 1 'curl keyenv=false'
 assert_log_count "$TAG" 1 'sh keyenv=false'
 assert_log_count "$TAG" 0 'rustup'
 assert_log_count "$TAG" 1 'cargo keyenv=false subcmd=--version'
 assert_log_count "$TAG" 0 'keyenv=true'
 assert_absent "$TAG" "$SENTINEL" "$LOGDIR/$TAG.log"
-ok "$TAG：curl | sh 装 rustup 的分支不带 key"
+ok "${TAG}：curl | sh 装 rustup 的分支不带 key"
 
 # ---------------------------------------------------------------------------
 # 绿 3：NOVA_SKIP_BUILD=1 复用二进制。整条路径没有任何 cargo 调用，所有子
@@ -457,9 +457,9 @@ assert_log_count "$TAG" 0 'subcmd=build'
 assert_log_count "$TAG" 0 'keyenv=true'
 assert_log_count "$TAG" 1 'grep keyenv=false keymatch=true'
 assert_dist_file "$TAG" "$ROOT" "nova_${VERSION}_amd64-novatest.deb" "应产出 .deb + .sha256"
-"$REAL_GREP" -q '跳过编译' "$LOGDIR/$TAG.err" || die "$TAG：stderr 里没有『跳过编译』提示"
+"$REAL_GREP" -q '跳过编译' "$LOGDIR/$TAG.err" || die "${TAG}：stderr 里没有『跳过编译』提示"
 assert_absent "$TAG" "$SENTINEL" "$LOGDIR/$TAG.log" "$LOGDIR/$TAG.err" "$ROOT/.dev"
-ok "$TAG：NOVA_SKIP_BUILD=1 无 cargo 调用，所有子进程见不到 key"
+ok "${TAG}：NOVA_SKIP_BUILD=1 无 cargo 调用，所有子进程见不到 key"
 
 # ---------------------------------------------------------------------------
 # 绿 4：调用方预 export 了同名杂值变量（已 export 的临时变量）——收块必须先
@@ -481,7 +481,7 @@ assert_log_count "$TAG" 1 'keyenv=true'
 assert_absent "$TAG" "$JUNK_SAVE" "$LOGDIR/$TAG.log" "$LOGDIR/$TAG.err" "$ROOT/.dev"
 assert_absent "$TAG" "$JUNK_KEY" "$LOGDIR/$TAG.log" "$LOGDIR/$TAG.err" "$ROOT/.dev"
 assert_absent "$TAG" "$SENTINEL" "$LOGDIR/$TAG.log" "$LOGDIR/$TAG.err" "$ROOT/.dev"
-ok "$TAG：预 export 的 NOVA_KEY_SAVE / NOVA_KEY 杂值被收块 unset，cargo build 拿到哨兵本身"
+ok "${TAG}：预 export 的 NOVA_KEY_SAVE / NOVA_KEY 杂值被收块 unset，cargo build 拿到哨兵本身"
 
 # ---------------------------------------------------------------------------
 # 绿 5：xtrace + allexport 下同样全绿，且 xtrace 输出（stderr）里搜不到哨兵。
@@ -500,7 +500,7 @@ assert_rc 0 "$rc" "$TAG"
 assert_log_count "$TAG" 1 'cargo keyenv=true subcmd=build keymatch=true'
 assert_log_count "$TAG" 1 'keyenv=true'
 assert_absent "$TAG" "$SENTINEL" "$LOGDIR/$TAG.log" "$LOGDIR/$TAG.out" "$LOGDIR/$TAG.err" "$ROOT/.dev"
-ok "$TAG：bash -x + allexport 下全流程通过，xtrace 输出无哨兵值"
+ok "${TAG}：bash -x + allexport 下全流程通过，xtrace 输出无哨兵值"
 
 # ---------------------------------------------------------------------------
 # 绿 6/7：rpm 与 arch 走到各自的打包步（rpmbuild / makepkg 替身），key 作用
@@ -522,7 +522,7 @@ assert_log_count "$TAG" 2 '^rpm keyenv=false'   # rpm -qp --requires 与 rpm -ql
 assert_fetch_before_build "$TAG"
 assert_dist_file "$TAG" "$ROOT" '*.rpm' "应产出 .rpm + .sha256"
 assert_absent "$TAG" "$SENTINEL" "$LOGDIR/$TAG.log" "$LOGDIR/$TAG.err" "$ROOT/.dev"
-ok "$TAG：rpm 走到 rpmbuild 出包，keyenv=true 只在 cargo build"
+ok "${TAG}：rpm 走到 rpmbuild 出包，keyenv=true 只在 cargo build"
 
 TAG=arch-green
 ROOT="$TMP/repo-$TAG"
@@ -540,7 +540,7 @@ assert_log_count "$TAG" 2 'pacman keyenv=false'
 assert_fetch_before_build "$TAG"
 assert_dist_file "$TAG" "$ROOT" '*.pkg.tar.zst' "应产出 .pkg.tar.zst + .sha256"
 assert_absent "$TAG" "$SENTINEL" "$LOGDIR/$TAG.log" "$LOGDIR/$TAG.err" "$ROOT/.dev"
-ok "$TAG：arch 走到 makepkg/pacman 出包，keyenv=true 只在 cargo build"
+ok "${TAG}：arch 走到 makepkg/pacman 出包，keyenv=true 只在 cargo build"
 
 # ---------------------------------------------------------------------------
 # 红 1：缺 key 必须在任何外部命令之前就失败——替身记录必须为空（收块与
@@ -557,11 +557,11 @@ for flavor in deb rpm arch; do
     -u NOVA_TMDB_KEY -u NOVA_KEY_SAVE -u NOVA_KEY
   assert_rc 1 "$rc" "$TAG"
   "$REAL_GREP" -q 'NOVA_TMDB_KEY 未设置' "$LOGDIR/$TAG.err" ||
-    die "$TAG：失败信息里没有『NOVA_TMDB_KEY 未设置』（stderr：
+    die "${TAG}：失败信息里没有『NOVA_TMDB_KEY 未设置』（stderr：
 $(cat "$LOGDIR/$TAG.err")）"
-  [[ ! -s "$LOGDIR/$TAG.log" ]] || die "$TAG：缺 key 失败前就有外部命令被调用（记录：$(cat "$LOGDIR/$TAG.log")）"
+  [[ ! -s "$LOGDIR/$TAG.log" ]] || die "${TAG}：缺 key 失败前就有外部命令被调用（记录：$(cat "$LOGDIR/$TAG.log")）"
   assert_absent "$TAG" "$SENTINEL" "$LOGDIR/$TAG.err" "$ROOT/.dev"
-  ok "$TAG：缺 key 在任何外部命令之前失败（替身记录为空）"
+  ok "${TAG}：缺 key 在任何外部命令之前失败（替身记录为空）"
 done
 
 # ---------------------------------------------------------------------------
@@ -580,9 +580,9 @@ run_flavor "$TAG" deb "$ROOT" \
   CARGO_TARGET_DIR="$TMP/target-$TAG" \
   NOVA_SKIP_BUILD=1 \
   NOVA_TMDB_KEY="$SENTINEL"
-[[ "$rc" != 0 ]] || die "$TAG：复用不含当前 key 的二进制应当失败"
+[[ "$rc" != 0 ]] || die "${TAG}：复用不含当前 key 的二进制应当失败"
 "$REAL_GREP" -q '二进制里没有当前的 NOVA_TMDB_KEY' "$LOGDIR/$TAG.err" ||
-  die "$TAG：失败信息里没有『二进制里没有当前的 NOVA_TMDB_KEY』（stderr：
+  die "${TAG}：失败信息里没有『二进制里没有当前的 NOVA_TMDB_KEY』（stderr：
 $(cat "$LOGDIR/$TAG.err")）"
 # 替身的 keymatch 记的是「模式是不是哨兵」（核对模式没串）；红在这里体现为
 # 包含判定失败：脚本退出非零、dpkg 一族根本没被调到。
@@ -590,7 +590,7 @@ assert_log_count "$TAG" 1 'grep keyenv=false keymatch=true'
 assert_log_count "$TAG" 0 '^dpkg '
 assert_log_count "$TAG" 0 'keyenv=true'
 assert_absent "$TAG" "$SENTINEL" "$LOGDIR/$TAG.log" "$LOGDIR/$TAG.err" "$ROOT/.dev"
-ok "$TAG：复用错 key 二进制在打包前失败（dpkg 一族没被调到）"
+ok "${TAG}：复用错 key 二进制在打包前失败（dpkg 一族没被调到）"
 
 # ---------------------------------------------------------------------------
 # 收尾：测试全程不得弄脏真仓库（不碰 target/、dist/、.dev/、packaging/）。

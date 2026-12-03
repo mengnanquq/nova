@@ -459,11 +459,11 @@ if [[ ${#BUNDLED_SRCS[@]} -eq 0 ]]; then
 fi
 if [[ "$LICENSE_MISSING" -gt 0 ]]; then
   if [[ "${NOVA_REQUIRE_LICENSE_FILES:-0}" == "1" ]]; then
-    die "有 $LICENSE_MISSING 个第三方库没有可随包的版权/许可文本（见 $LICENSE_TABLE）；发布构建要求逐库许可随包"
+    die "有 $LICENSE_MISSING 个第三方库没有可随包的版权/许可文本（见 ${LICENSE_TABLE}）；发布构建要求逐库许可随包"
   fi
-  warn "有 $LICENSE_MISSING 个第三方库没有可随包的版权/许可文本（见 $LICENSE_TABLE；本地构建不阻断）"
+  warn "有 $LICENSE_MISSING 个第三方库没有可随包的版权/许可文本（见 ${LICENSE_TABLE}；本地构建不阻断）"
 fi
-log "第三方库版权/许可文本：$LICENSE_TABLE（missing $LICENSE_MISSING）"
+log "第三方库版权/许可文本：${LICENSE_TABLE}（missing ${LICENSE_MISSING}）"
 
 # ---------------------------------------------------------------------------
 # 4) AppRun
@@ -500,35 +500,35 @@ file_sha256() { sha256sum -- "$1" | awk '{print $1}'; }
 tool_pin() { # $1=名字；设置 TOOL_REF / TOOL_SHA
   local name="$1" line kind src_url note
   [[ -r "$TOOLS_LOCK" ]] ||
-    die "缺工具来源锁 $TOOLS_LOCK（打包前必须核对 appimagetool/type2-runtime 的 sha256）"
+    die "缺工具来源锁 ${TOOLS_LOCK}（打包前必须核对 appimagetool/type2-runtime 的 sha256）"
   line=$(awk -F '\t' -v n="$name" '$1 == n {print; c++} END {if (c > 1) exit 2}' "$TOOLS_LOCK") ||
     die "tools.lock 里 $name 的条目重复"
   [[ -n "$line" ]] || die "tools.lock 缺 $name 条目"
   IFS=$'\t' read -r _ kind src_url TOOL_REF TOOL_SHA note <<<"$line"
-  [[ "$kind" == "git" ]] || die "tools.lock 里 $name 的 kind 必须是 git（实际 $kind）"
+  [[ "$kind" == "git" ]] || die "tools.lock 里 $name 的 kind 必须是 git（实际 ${kind}）"
   [[ "$TOOL_REF" =~ ^[0-9a-f]{40}$ ]] || die "tools.lock 里 $name 的 ref 不是 40 位 commit"
   [[ "$TOOL_SHA" =~ ^[0-9a-f]{64}$ ]] || die "tools.lock 里 $name 的 binary_sha256 不是 64 位 sha256"
 }
 
 verify_pin() { # $1=文件 $2=pin $3=标签
   local file="$1" want="$2" label="$3" got
-  [[ -f "$file" ]] || die "找不到 $label：$file"
+  [[ -f "$file" ]] || die "找不到 ${label}：$file"
   got=$(file_sha256 "$file")
   if [[ "$got" != "$want" ]]; then
-    die "$label 的 sha256 与 tools.lock 不一致（pin $want，实际 $got）。上游 continuous 可能已移动：复核来源后更新 tools.lock，不能跳过。"
+    die "$label 的 sha256 与 tools.lock 不一致（pin ${want}，实际 ${got}）。上游 continuous 可能已移动：复核来源后更新 tools.lock，不能跳过。"
   fi
 }
 
 download_pinned() { # $1=标签 $2=URL $3=目标 $4=pin
   local label="$1" url="$2" dest="$3" want="$4" got
   mkdir -p "$(dirname -- "$dest")"
-  log "下载 $label（按 tools.lock 核对 sha256）"
+  log "下载 ${label}（按 tools.lock 核对 sha256）"
   curl -fL --retry 3 --connect-timeout 20 -o "$dest.part" "$url" ||
     die "$label 下载失败：$url"
   got=$(file_sha256 "$dest.part")
   if [[ "$got" != "$want" ]]; then
     rm -f -- "$dest.part"
-    die "$label 下载文件的 sha256 与 tools.lock 不一致（pin $want，实际 $got）：复核后更新 tools.lock，不能跳过。"
+    die "$label 下载文件的 sha256 与 tools.lock 不一致（pin ${want}，实际 ${got}）：复核后更新 tools.lock，不能跳过。"
   fi
   mv -- "$dest.part" "$dest"
   chmod 0755 "$dest"
@@ -541,7 +541,7 @@ ensure_appimagetool() {
     got=$(file_sha256 "$APPIMAGETOOL_APPIMAGE")
     if [[ "$got" != "$want" ]]; then
       if [[ -n "${NOVA_APPIMAGETOOL_APPIMAGE:-}" ]]; then
-        die "NOVA_APPIMAGETOOL_APPIMAGE 指向的文件 sha256 与 tools.lock 不一致（pin $want，实际 $got）"
+        die "NOVA_APPIMAGETOOL_APPIMAGE 指向的文件 sha256 与 tools.lock 不一致（pin ${want}，实际 ${got}）"
       fi
       warn "本地 appimagetool 缓存与 tools.lock 不符，删除后按 pin 重新下载"
       rm -f -- "$APPIMAGETOOL_APPIMAGE"
@@ -582,7 +582,7 @@ ensure_runtime() {
 
 ensure_appimagetool
 ensure_runtime
-log "本次 type2-runtime：$RUNTIME_ELF（tools.lock commit $TOOL_REF，sha256 $(file_sha256 "$RUNTIME_ELF")）"
+log "本次 type2-runtime：${RUNTIME_ELF}（tools.lock commit ${TOOL_REF}，sha256 $(file_sha256 "$RUNTIME_ELF")）"
 
 # ---------------------------------------------------------------------------
 # 6) 产出 AppImage

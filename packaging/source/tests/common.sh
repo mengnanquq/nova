@@ -27,7 +27,7 @@ expect_fail() {
   local label="$1"
   shift
   if "$@" >"$TMP/last.out" 2>&1; then
-    fail "$label：命令意外成功（$*）"
+    fail "${label}：命令意外成功（$*）"
     sed 's/^/      /' "$TMP/last.out" >&2 || true
     return 1
   fi
@@ -38,7 +38,7 @@ expect_success() {
   local label="$1"
   shift
   if ! "$@" >"$TMP/last.out" 2>&1; then
-    fail "$label：命令失败（$*）"
+    fail "${label}：命令失败（$*）"
     sed 's/^/      /' "$TMP/last.out" >&2 || true
     return 1
   fi

@@ -46,10 +46,10 @@ done
   fail "没有 source-archive job（源码/许可归档没接入发布链）"
 
 has() { # $1=文件 $2=固定串 $3=标签
-  if grep -qF -- "$2" "$1"; then ok "$3"; else fail "$3（缺 $2）"; fi
+  if grep -qF -- "$2" "$1"; then ok "$3"; else fail "${3}（缺 ${2}）"; fi
 }
 hasnt() { # $1=文件 $2=ERE $3=标签
-  if grep -qE -- "$2" "$1"; then fail "$3（意外命中 $2）"; else ok "$3"; fi
+  if grep -qE -- "$2" "$1"; then fail "${3}（意外命中 ${2}）"; else ok "$3"; fi
 }
 
 # ---- build：先核磁盘、发布模式、传工具、strict artifact ---------------------

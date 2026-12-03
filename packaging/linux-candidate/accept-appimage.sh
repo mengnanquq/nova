@@ -187,13 +187,13 @@ add_scope() {
   if [[ "$COMMAND" == "appimage" ]]; then
     add "- AppImage 的 type2 runtime 前缀与 tools.lock 的 raw runtime 逐字节一致（只允许 .digest_md5 变化）。"
   fi
-  add "- 在 Wayland（$DISPLAY_SOURCE）下，Nova 自己的窗口回读给出了播放证据（native-smoke 的传输层 +"
+  add "- 在 Wayland（${DISPLAY_SOURCE}）下，Nova 自己的窗口回读给出了播放证据（native-smoke 的传输层 +"
   add "  会话层 + 画面层三项交叉）；blocked/证据不通过都不会被写成通过。"
   add ""
   add "== 本报告不能证明（只报真实范围） =="
   add "- 真实显示器上的上屏 / vsync / 撕裂；本验收是 headless 合成器（Weston headless）。"
   add "- 硬件解码、零拷贝上屏、真实音频输出、音画同步、HDR 上屏：runner 没有 GPU / 声卡。"
-  add "- GL 实现：$LLVMPIPE；即使本报告说通过，结论也只覆盖这次 headless 合成器 + 这台 runner 的 GL 栈。"
+  add "- GL 实现：${LLVMPIPE}；即使本报告说通过，结论也只覆盖这次 headless 合成器 + 这台 runner 的 GL 栈。"
   add "- 干净宿主能否运行：本脚本的 --check-runtime 在**构建机**上跑（构建依赖齐全），"
   add "  干净 ubuntu-24.04 容器验证由 release.yml 负责，不在本验收内。"
   add "- 其他发行版 / 其他合成器（KWin / GNOME）/ 真实片源 / 长时间稳定性。"
@@ -395,7 +395,7 @@ PY
   ( cd "$WORK_ROOT/extract" && timeout 300 "$APPIMAGE" --appimage-extract ) \
     >"$WORK_ROOT/extract.log" 2>&1 || extract_rc=$?
   if [[ $extract_rc -ne 0 ]]; then
-    die "AppImage 解包失败（退出码 $extract_rc）：$(tail -n 5 "$WORK_ROOT/extract.log" | san | tr '\n' ' ')"
+    die "AppImage 解包失败（退出码 ${extract_rc}）：$(tail -n 5 "$WORK_ROOT/extract.log" | san | tr '\n' ' ')"
   fi
   ROOT="$WORK_ROOT/extract/squashfs-root"
   [[ -d "$ROOT" ]] || die "解包后没有 squashfs-root"
@@ -404,7 +404,7 @@ PY
   # runtime 前缀：raw runtime 必须等于 tools.lock 的 pin；最终 AppImage 只允许改
   # .digest_md5（16 字节）。helper 独立解析 ELF、独立复算 MD5，不执行产物。
   [[ -n "$RUNTIME" ]] || RUNTIME="$REPO/.dev/cache/type2-runtime-x86_64"
-  [[ -f "$RUNTIME" ]] || die "缺 raw type2-runtime：$RUNTIME（build.sh 会把按 tools.lock 核对过的文件放在 .dev/cache/；用 --runtime 指定）"
+  [[ -f "$RUNTIME" ]] || die "缺 raw type2-runtime：${RUNTIME}（build.sh 会把按 tools.lock 核对过的文件放在 .dev/cache/；用 --runtime 指定）"
   [[ -r "$TOOLS_LOCK" ]] || die "缺工具来源锁：$TOOLS_LOCK"
   RUNTIME_PIN=$(tool_pin_sha type2-runtime)
   [[ "$RUNTIME_PIN" =~ ^[0-9a-f]{64}$ ]] || die "tools.lock 里 type2-runtime 的 sha256 不是 64 位"
@@ -432,9 +432,9 @@ PY
   [[ "$RUNTIME_SHA" == "$RUNTIME_PIN" ]] ||
     die "runtime 记录的 sha256 与 tools.lock pin 不一致"
   section "type2 runtime 前缀"
-  add "- raw runtime sha256：$RUNTIME_SHA（== tools.lock pin）"
+  add "- raw runtime sha256：${RUNTIME_SHA}（== tools.lock pin）"
   add "- shipped prefix sha256：$RUNTIME_PREFIX_SHA"
-  add "- .digest_md5（shipped）：$DIGEST_SHIPPED（上游算法复算一致）"
+  add "- .digest_md5（shipped）：${DIGEST_SHIPPED}（上游算法复算一致）"
 else
   [[ -d "$ROOT" ]] || die "--root 不是目录：$ROOT"
   ROOT=$(cd -- "$ROOT" && pwd)
@@ -501,7 +501,7 @@ else
       ;;
   esac
 
-  log "启动 Weston headless（$WESTON_VERSION）"
+  log "启动 Weston headless（${WESTON_VERSION}）"
   # 只给 weston 自己强制软件渲染；Nova 进程不会继承这个变量（native-smoke 只保留
   # 显示相关变量），因此报告不会声称“Nova 被强制 llvmpipe”。
   LIBGL_ALWAYS_SOFTWARE=1 weston \
@@ -525,8 +525,8 @@ else
     sleep 0.1
   done
   [[ "$ready" == "1" ]] ||
-    blocked "Weston headless 在 ${WESTON_TIMEOUT}s 内没有建出 Wayland socket（$WAYLAND_DISPLAY）"
-  DISPLAY_SOURCE="Weston headless（$WESTON_VERSION，backend=headless-backend.so）"
+    blocked "Weston headless 在 ${WESTON_TIMEOUT}s 内没有建出 Wayland socket（${WAYLAND_DISPLAY}）"
+  DISPLAY_SOURCE="Weston headless（${WESTON_VERSION}，backend=headless-backend.so）"
 
   # llvmpipe：只在 Weston 自己的日志里看到才算确认；看不到就写“未确认”，不猜。
   gl_lines=$(grep -aiE 'llvmpipe|GL_RENDERER|GL renderer|renderer:' "$WORK_ROOT/weston.log" 2>/dev/null |
@@ -537,7 +537,7 @@ else
     LLVMPIPE="未确认（Weston 日志里没有 llvmpipe/GL renderer 读数；不声称）"
   fi
   add "- 显示：$DISPLAY_SOURCE"
-  add "- weston 版本：$WESTON_VERSION（本验收的已验证基线是 13.x）"
+  add "- weston 版本：${WESTON_VERSION}（本验收的已验证基线是 13.x）"
   add "- GL 实现：$LLVMPIPE"
   if [[ -n "$gl_lines" ]]; then
     while IFS= read -r line; do add "  weston 日志：$line"; done <<<"$gl_lines"
@@ -785,7 +785,7 @@ add "- 逐 ELF 报告：appimage-abi.tsv（不含路径前缀与凭据）"
 # ---------------------------------------------------------------------------
 section "Nova 自身窗口回读的播放证据（native-smoke）"
 [[ -x "$SMOKE_SCRIPT" ]] ||
-  die "缺可执行的 native-smoke 入口：$SMOKE_SCRIPT（不会静默跳过播放证据）"
+  die "缺可执行的 native-smoke 入口：${SMOKE_SCRIPT}（不会静默跳过播放证据）"
 add "- 被测入口：<root>/AppRun（解包后的最终产物；AppRun 负责把 LD_LIBRARY_PATH 指向包内 usr/lib）"
 
 smoke_log="$WORK_ROOT/smoke.log"
@@ -798,7 +798,7 @@ smoke_rc=0
     --work-dir "$WORK_ROOT/smoke"
 ) >"$smoke_log" 2>&1 || smoke_rc=$?
 SMOKE_RC="$smoke_rc"
-add "- native-smoke 退出码：$smoke_rc（0=通过；1=证据不通过；2=blocked；3=装配）"
+add "- native-smoke 退出码：${smoke_rc}（0=通过；1=证据不通过；2=blocked；3=装配）"
 
 smoke_tail=$(tail -n 40 "$smoke_log" | san)
 
@@ -865,7 +865,7 @@ PY
       SMOKE_RESULT="失败（报告口径不一致）"
       add "- native-smoke 报告复核：$verify_out"
       add "$smoke_tail"
-      die "native-smoke 报告与本次产物/证据口径不一致（$verify_out）"
+      die "native-smoke 报告与本次产物/证据口径不一致（${verify_out}）"
     fi
     SMOKE_RESULT="通过（必需检查全部为真，证据来自 Nova 自己的窗口回读）"
     add "- 报告复核：binary_identity / Wayland / nova-window-readback / 版本 / sha256 全部吻合"
@@ -897,7 +897,7 @@ PY
       [[ -n "$reasons" ]] && add "- report reasons：$reasons"
     fi
     add "$smoke_tail"
-    die "native-smoke 证据不通过（退出码 $smoke_rc）"
+    die "native-smoke 证据不通过（退出码 ${smoke_rc}）"
     ;;
 esac
 

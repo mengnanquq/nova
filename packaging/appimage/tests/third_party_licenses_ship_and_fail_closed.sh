@@ -147,7 +147,7 @@ LIC_DIR="$TMP/work/AppDir/usr/share/licenses/nova/third-party"
 status=0
 run_build good NOVA_REQUIRE_LICENSE_FILES=1 || status=$?
 if [[ $status -ne 0 ]]; then
-  fail "有版权文件时发布模式应当成功（实际 $status）：$(cat "$TMP/out-good" 2>/dev/null)"
+  fail "有版权文件时发布模式应当成功（实际 ${status}）：$(cat "$TMP/out-good" 2>/dev/null)"
 else
   ok "有版权文件时发布模式成功"
 fi
@@ -201,7 +201,7 @@ run_build missing-lax FAKE_LICENSE_FILE="" || status=$?
 if [[ $status -eq 0 ]]; then
   ok "本地模式缺版权文本不阻断"
 else
-  fail "本地模式缺版权文本却失败（$status）：$(cat "$TMP/out-missing-lax" 2>/dev/null)"
+  fail "本地模式缺版权文本却失败（${status}）：$(cat "$TMP/out-missing-lax" 2>/dev/null)"
 fi
 if grep -q $'^fakepkg\t1.0-1\t-\t-\tmissing$' "$TSV" 2>/dev/null; then
   ok "缺版权文本时索引写 missing（不伪装成 ok）"
@@ -218,7 +218,7 @@ if [[ $status -eq 0 && -f "$LIC_DIR/common/GPL-3.txt" ]] &&
    cmp -s "$LIC_DIR/common/GPL-3.txt" "$COMMON_DIR/GPL-3"; then
   ok "GPL-3.0 映射到 Debian 的 GPL-3 正文并随包"
 else
-  fail "GPL-3.0 没有映射成 GPL-3 正文（status=$status）：$(cat "$TMP/out-spdx-mapped" 2>/dev/null)"
+  fail "GPL-3.0 没有映射成 GPL-3 正文（status=${status}）：$(cat "$TMP/out-spdx-mapped" 2>/dev/null)"
 fi
 if grep -q $'common/GPL-3.txt' "$TSV" 2>/dev/null; then
   ok "索引里记的是映射后的 common/GPL-3.txt"
@@ -270,7 +270,7 @@ if [[ -f "$APTSRC" ]]; then
       want=$(source_common_license_name "$alias")
       if [[ "$got" != "$want" ]]; then
         map_ok=0
-        fail "映射与 source/apt-source.sh 不一致：$alias -> $got（source $want）"
+        fail "映射与 source/apt-source.sh 不一致：$alias -> ${got}（source ${want}）"
       fi
     done
     [[ "$map_ok" == "1" ]] && ok "已知 SPDX 别名与 source/apt-source.sh 的 Noble 口径一致"
@@ -278,7 +278,7 @@ if [[ -f "$APTSRC" ]]; then
     fail "抽不出 build.sh 或 apt-source.sh 的 common_license_name"
   fi
 else
-  skip "没有 $APTSRC，跳过映射一致性检查"
+  skip "没有 ${APTSRC}，跳过映射一致性检查"
 fi
 
 # ---- 6) 真实 Noble（只读、不联网、不编译）：真实 copyright 解析 -------------
@@ -353,9 +353,9 @@ done
       noble_status=$(sed -n 's/^STATUS=//p' "$noble_out" | head -n 1)
       noble_files=$(sed -n 's/^FILES=//p' "$noble_out" | head -n 1)
       if [[ "$noble_status" == "ok" ]]; then
-        ok "Noble 真实 copyright（$noble_pkg）解析出许可正文，状态 ok"
+        ok "Noble 真实 copyright（${noble_pkg}）解析出许可正文，状态 ok"
       else
-        fail "Noble 真实 copyright（$noble_pkg）被标成 $noble_status：$(cat "$noble_out")"
+        fail "Noble 真实 copyright（${noble_pkg}）被标成 ${noble_status}：$(cat "$noble_out")"
       fi
       case ",$noble_files," in
         *,common/GPL-2.txt,*) ok "Noble 真实数据：GPL-2 正文随包（映射到 short name）" ;;
@@ -370,7 +370,7 @@ done
         *) fail "Noble 真实数据：没有 GFDL-1.3 正文：$noble_files" ;;
       esac
     else
-      skip "Noble 真实数据：docker run ubuntu:24.04 不可用（见 $noble_out）"
+      skip "Noble 真实数据：docker run ubuntu:24.04 不可用（见 ${noble_out}）"
       tail -20 "$noble_out" >&2 || true
     fi
   fi

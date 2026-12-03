@@ -25,7 +25,7 @@ FAILED=0
 fail() { printf '红   %s\n' "$*" >&2; FAILED=1; }
 ok() { printf '绿   %s\n' "$*"; }
 need() { # $1=label $2=file
-  if [[ -f "$2" ]]; then ok "存在 $1"; else fail "缺 $1（$2）"; fi
+  if [[ -f "$2" ]]; then ok "存在 $1"; else fail "缺 ${1}（${2}）"; fi
 }
 
 need "workflow 文件" "$WF"
@@ -43,8 +43,8 @@ not_contains() { ! grep -qF -- "$2" "$CODE"; }
 contains_re() { grep -qE -- "$2" "$CODE"; }
 not_contains_re() { ! grep -qE -- "$2" "$CODE"; }
 
-check_contains() { if contains "$1" "$2"; then ok "$3"; else fail "$3（缺「$2」）"; fi; }
-check_absent() { if not_contains "$2" "$1"; then ok "$3"; else fail "$3（出现了「$2」）"; fi; }
+check_contains() { if contains "$1" "$2"; then ok "$3"; else fail "${3}（缺「${2}」）"; fi; }
+check_absent() { if not_contains "$2" "$1"; then ok "$3"; else fail "${3}（出现了「${2}」）"; fi; }
 
 check_contains "release/integration" "release/integration" "push 触发包含 release/integration"
 check_contains "workflow_dispatch" "workflow_dispatch" "支持手动 dispatch"

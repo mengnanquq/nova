@@ -51,7 +51,7 @@ if [[ ! -f "$AT_IMG" ]]; then
 fi
 got_at="$(sha256sum "$AT_IMG" | awk '{print $1}')"
 if [[ "$got_at" != "$AT_PIN" ]]; then
-  fail "appimagetool sha256 与 tools.lock 不一致（pin $AT_PIN，实际 $got_at）"
+  fail "appimagetool sha256 与 tools.lock 不一致（pin ${AT_PIN}，实际 ${got_at}）"
   exit 1
 fi
 ok "appimagetool sha256 与 tools.lock 一致"
@@ -65,7 +65,7 @@ fi
 RT_SHA="$(sha256sum "$RT" | awk '{print $1}')"
 rt_pin="$(awk -F '\t' '$1 == "type2-runtime" {print $5; exit}' "$ROOT/packaging/source/tools.lock")"
 if [[ "$RT_SHA" != "$rt_pin" ]]; then
-  fail "runtime sha256 与 tools.lock 不一致（pin $rt_pin，实际 $RT_SHA）"
+  fail "runtime sha256 与 tools.lock 不一致（pin ${rt_pin}，实际 ${RT_SHA}）"
   exit 1
 fi
 ok "raw runtime：$RT_SHA"
@@ -85,7 +85,7 @@ import json, sys
 print(json.load(open(sys.argv[1], encoding="utf-8"))["digest_md5"]["offset"])
 PY
 )"
-ok "raw runtime 的 .digest_md5 在 offset $DIGEST_OFF（16 字节，全零）"
+ok "raw runtime 的 .digest_md5 在 offset ${DIGEST_OFF}（16 字节，全零）"
 
 make_appdir() { # $1=目录 $2=payload
   local dir="$1" payload="$2"
@@ -155,7 +155,7 @@ print(json.load(open(sys.argv[1], encoding="utf-8"))["digest_md5"]["shipped_hex"
 PY
 )"
 if [[ "$digest_one" != "$digest_two" ]]; then
-  ok "不同 payload 的 .digest_md5 不同（$digest_one vs $digest_two）"
+  ok "不同 payload 的 .digest_md5 不同（$digest_one vs ${digest_two}）"
 else
   fail "不同 payload 的 .digest_md5 竟然相同"
 fi
@@ -170,10 +170,10 @@ PY
 )
   actual_sha="$(sha256sum "$img" | awk '{print $1}')"
   prefix_sha="$(head -c "$(stat -c %s "$RT")" "$img" | sha256sum | awk '{print $1}')"
-  [[ "$rec_sha" == "$actual_sha" ]] && ok "$n：完整 AppImage sha256 记录一致" ||
-    fail "$n：完整 AppImage sha256 记录不一致"
-  [[ "$rec_prefix" == "$prefix_sha" ]] && ok "$n：shipped-prefix hash 记录一致" ||
-    fail "$n：shipped-prefix hash 记录不一致"
+  [[ "$rec_sha" == "$actual_sha" ]] && ok "${n}：完整 AppImage sha256 记录一致" ||
+    fail "${n}：完整 AppImage sha256 记录不一致"
+  [[ "$rec_prefix" == "$prefix_sha" ]] && ok "${n}：shipped-prefix hash 记录一致" ||
+    fail "${n}：shipped-prefix hash 记录不一致"
 done
 
 tamper_outside() { # $1=源 $2=偏移 $3=标签

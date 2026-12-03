@@ -112,7 +112,7 @@ ensure_deb_src() {
   if apt-cache showsrc mpv >/dev/null 2>&1; then
     return 0
   fi
-  log "配置 deb-src（从现有二进制源派生，suite=$SUITE）"
+  log "配置 deb-src（从现有二进制源派生，suite=${SUITE}）"
   local list=/etc/apt/sources.list.d/nova-source-deb-src.list
   : >"$list"
   while IFS='|' read -r ident site release component; do
@@ -127,7 +127,7 @@ ensure_deb_src() {
   sort -u -o "$list" "$list"
   [[ -s "$list" ]] || die "无法从现有 apt 源派生 deb-src"
   apt-get update -qq
-  apt-cache showsrc mpv >/dev/null 2>&1 || die "deb-src 已配置但仍读不到 Sources 索引（suite=$SUITE）"
+  apt-cache showsrc mpv >/dev/null 2>&1 || die "deb-src 已配置但仍读不到 Sources 索引（suite=${SUITE}）"
 }
 
 check_apt_hosts() {
@@ -194,7 +194,7 @@ check_installed() {
   local pkg="$1" ver="$2" status
   status=$(installed_status "$pkg")
   if [[ "$status" != $'ii \t'"$ver" && "$status" != $'ii\t'"$ver" ]]; then
-    die "包 $pkg 未安装或版本不是 $ver（实际：${status:-未安装}）"
+    die "包 $pkg 未安装或版本不是 ${ver}（实际：${status:-未安装}）"
   fi
   return 0
 }
@@ -451,7 +451,7 @@ json.dump({
 }, open(out, "w", encoding="utf-8"), indent=2, ensure_ascii=False)
 open(out, "a", encoding="utf-8").write("\n")
 PY
-  log "源码就绪：$src=$srcver（补丁 $patch_count 个）"
+  log "源码就绪：$src=${srcver}（补丁 $patch_count 个）"
 }
 
 for key in "${SOURCE_KEYS[@]}"; do
@@ -501,7 +501,7 @@ fetch_git_tool() {
   fi
   local got tree
   got=$(git_safe rev-parse FETCH_HEAD)
-  [[ "$got" == "$ref" ]] || die "$name 的 commit 不符：pin $ref，实际 $got"
+  [[ "$got" == "$ref" ]] || die "$name 的 commit 不符：pin ${ref}，实际 $got"
   tree=$(git_safe rev-parse "$ref^{tree}")
   git_safe archive "$ref" | tar -x -C "$dest/source"
   local bin
@@ -510,7 +510,7 @@ fetch_git_tool() {
   local gotsha
   gotsha=$(sha256sum -- "$bin" | awk '{print $1}')
   [[ "$gotsha" == "$digest" ]] ||
-    die "$name 的工具 sha256 不匹配（pin $digest，实际 $gotsha）；更新 tools.lock 前先复核"
+    die "$name 的工具 sha256 不匹配（pin ${digest}，实际 ${gotsha}）；更新 tools.lock 前先复核"
   if [[ "$name" == "type2-runtime" ]]; then
     # runtime 是真正随 AppImage 分发的 ELF；源码/许可证之外保留实际二进制供核对。
     install -m 0755 -- "$bin" "$dest/runtime"
@@ -648,7 +648,7 @@ if [[ -n "$RUNTIME_BINARY" ]]; then
     if [[ "$is_host" == "1" ]]; then
       real=$(readlink -f -- "$path")
       pkg=$(dpkg -S -- "$real" 2>/dev/null | head -n1 | cut -d: -f1) || pkg=""
-      [[ -n "$pkg" ]] || die "宿主运行时库 $base（$real）查不到发行版包"
+      [[ -n "$pkg" ]] || die "宿主运行时库 ${base}（${real}）查不到发行版包"
       ver=$(dpkg-query -W -f='${Version}' "$pkg") || die "查不到 $pkg 版本"
       sha=$(sha256sum -- "$real" | awk '{print $1}')
       printf '%s\t%s\t%s\t%s\n' "$base" "$pkg" "$ver" "$sha" >>"$STAGE/runtime-libraries.tsv"

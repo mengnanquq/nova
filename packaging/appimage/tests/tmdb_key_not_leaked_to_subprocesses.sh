@@ -126,45 +126,45 @@ run_case() { # $1=label  $2=normal|allexport
   fi
   ( cd "$TMP/repo" && env "${envargs[@]}" "$BUILD_SH" ) >"$OUT" 2>&1 || status=$?
   if [[ $status -ne 0 ]]; then
-    fail "$label：build.sh 退出 $status"
+    fail "${label}：build.sh 退出 $status"
     tail -20 "$OUT" >&2 || true
     return
   fi
   if grep -q '^LEAK ' "$PROBE_LOG"; then
-    fail "$label：有外部子进程看到 key/私有变量"
+    fail "${label}：有外部子进程看到 key/私有变量"
     grep '^LEAK ' "$PROBE_LOG" >&2 || true
   else
-    ok "$label：所有探针子进程都没有看到 key"
+    ok "${label}：所有探针子进程都没有看到 key"
   fi
   if grep -qF -- "$SENTINEL" "$PROBE_LOG"; then
-    fail "$label：探针日志里出现了 key 明文"
+    fail "${label}：探针日志里出现了 key 明文"
   else
-    ok "$label：探针日志没有 key 明文"
+    ok "${label}：探针日志没有 key 明文"
   fi
   if grep -qF -- "$SENTINEL" "$OUT"; then
-    fail "$label：build.sh 输出里出现了 key 明文"
+    fail "${label}：build.sh 输出里出现了 key 明文"
   else
-    ok "$label：build.sh 输出没有 key 明文"
+    ok "${label}：build.sh 输出没有 key 明文"
   fi
   if ! grep -q '^PROBE cmd=dirname$' "$PROBE_LOG"; then
-    fail "$label：没有探测到首个 dirname 子进程"
+    fail "${label}：没有探测到首个 dirname 子进程"
   else
-    ok "$label：dirname 子进程已被探测"
+    ok "${label}：dirname 子进程已被探测"
   fi
   if ! grep -qx 'CARGO argv=\[fetch --locked\] nova=absent trimmed=absent raw=absent' "$PROBE_LOG"; then
-    fail "$label：cargo fetch 不是无 key 的 cargo fetch --locked"
+    fail "${label}：cargo fetch 不是无 key 的 cargo fetch --locked"
   else
-    ok "$label：cargo fetch --locked 在无 key 环境执行"
+    ok "${label}：cargo fetch --locked 在无 key 环境执行"
   fi
   if ! grep -qx 'CARGO argv=\[build --release --offline --locked -p nova-app\] nova=present trimmed=absent raw=absent' "$PROBE_LOG"; then
-    fail "$label：cargo build 不是 --offline --locked 且只拿到 key"
+    fail "${label}：cargo build 不是 --offline --locked 且只拿到 key"
   else
-    ok "$label：只有 cargo build --release --offline --locked 拿到 key"
+    ok "${label}：只有 cargo build --release --offline --locked 拿到 key"
   fi
   if [[ ! -x "$BIN" ]] || ! grep -qF -- "$SENTINEL" "$BIN"; then
-    fail "$label：假 cargo 没有生成含 key 的二进制"
+    fail "${label}：假 cargo 没有生成含 key 的二进制"
   else
-    ok "$label：假 cargo 生成含 key 的二进制足够供 FD 核对"
+    ok "${label}：假 cargo 生成含 key 的二进制足够供 FD 核对"
   fi
 }
 

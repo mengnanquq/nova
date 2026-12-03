@@ -167,7 +167,7 @@ rm -rf -- "$TREE" "$WORK/apt-out"
 mkdir -p "$TREE" "$WORK/apt-work"
 
 cp -p "$MANIFEST" "$WORK/manifest.raw"
-log "版本 $VERSION，commit $COMMIT"
+log "版本 ${VERSION}，commit $COMMIT"
 log "工作目录：$WORK"
 
 # ---------------------------------------------------------------------------
@@ -337,7 +337,7 @@ case "$APT_MODE" in
       die "没有 apt-get 也没有 docker，无法收集 dpkg 源码"
     fi
     ;;
-  *) die "未知 --apt-mode $APT_MODE（auto|native|docker）" ;;
+  *) die "未知 --apt-mode ${APT_MODE}（auto|native|docker）" ;;
 esac
 
 [[ -d "$WORK/apt-out" ]] || die "apt-source 没有产出目录"

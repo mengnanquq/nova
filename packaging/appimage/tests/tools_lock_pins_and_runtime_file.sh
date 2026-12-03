@@ -216,9 +216,9 @@ run_build() { # $1=lock 路径  $2=日志标签
 
 assert_no_output() { # $1=标签
   if [[ -e "$TMP/dist/$OUT_NAME" ]]; then
-    fail "$1：pin 不匹配却产出了 $OUT_NAME"
+    fail "${1}：pin 不匹配却产出了 $OUT_NAME"
   else
-    ok "$1：没有留下产物"
+    ok "${1}：没有留下产物"
   fi
 }
 
@@ -237,7 +237,7 @@ rm -f "$STALE_MARKER"
 status=0
 FAKE_STALE_MARKER="$STALE_MARKER" run_build "$GOOD_LOCK" good || status=$?
 if [[ $status -ne 0 ]]; then
-  fail "pin 正确时 build.sh 应当成功（实际 $status）：$(cat "$TMP/out-good" 2>/dev/null)"
+  fail "pin 正确时 build.sh 应当成功（实际 ${status}）：$(cat "$TMP/out-good" 2>/dev/null)"
 else
   ok "pin 正确时 build.sh 成功"
 fi
@@ -263,19 +263,19 @@ PY
   if [[ "$rec_runtime_sha" == "$RUNTIME_SHA" ]]; then
     ok "记录里的 raw runtime sha256 等于本次 pin"
   else
-    fail "记录里的 raw runtime sha256 不对（$rec_runtime_sha != $RUNTIME_SHA）"
+    fail "记录里的 raw runtime sha256 不对（$rec_runtime_sha != ${RUNTIME_SHA}）"
   fi
   shipped=$(head -c "$RUNTIME_SIZE" -- "$TMP/dist/$OUT_NAME" | sha256sum | awk '{print $1}')
   if [[ "$shipped" == "$rec_prefix_sha" ]]; then
     ok "记录的 shipped-prefix hash 与产物头部一致"
   else
-    fail "shipped-prefix hash 不一致（期望 $rec_prefix_sha，实际 $shipped）"
+    fail "shipped-prefix hash 不一致（期望 ${rec_prefix_sha}，实际 ${shipped}）"
   fi
   actual_app_sha=$(sha256sum -- "$TMP/dist/$OUT_NAME" | awk '{print $1}')
   if [[ "$rec_app_sha" == "$actual_app_sha" ]]; then
     ok "记录里的完整 AppImage sha256 与实际一致"
   else
-    fail "完整 AppImage sha256 不一致（期望 $rec_app_sha，实际 $actual_app_sha）"
+    fail "完整 AppImage sha256 不一致（期望 ${rec_app_sha}，实际 ${actual_app_sha}）"
   fi
   if [[ "$(tail -c 13 -- "$TMP/dist/$OUT_NAME")" == "FAKE-PAYLOAD" ]]; then
     ok "产物包含 appimagetool 写出的 payload"
@@ -299,7 +299,7 @@ FAKE_STALE_MARKER="$STALE_MARKER" run_build "$GOOD_LOCK" good2 || status=$?
 if [[ $status -eq 0 && ! -e "$STALE_MARKER" ]]; then
   ok "第二次运行仍重新解包，未复用毒药 AppRun"
 else
-  fail "第二次运行复用了旧解包目录（status=$status）"
+  fail "第二次运行复用了旧解包目录（status=${status}）"
 fi
 
 # ---- 3) appimagetool pin 不匹配 -------------------------------------------
