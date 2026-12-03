@@ -1,0 +1,60 @@
+# 固定可信依赖核哈希（Windows x64）——软件 GL（Mesa llvmpipe），**只用于验收**
+#
+# 为什么需要这份 pin：GitHub 的 `windows-2025` runner 没有 GPU，系统里只有 GDI 提供
+# 的 OpenGL 1.1；而产品的渲染器（FemtoVG）要求 OpenGL ≥ 2.0，于是窗口刚出来就以
+# 退出码 1 结束，stderr 是
+#     ​错误：界面错误：The FemtoVG renderer requires an OpenGL 2.0 driver
+# 验收要真的把 GUI 跑起来，就必须在**运行副本**里放一份软件 OpenGL（Mesa llvmpipe）。
+# 这份文件锁住的就是那份归档的字节：URL 用固定 tag、sha256 逐字节比对，不符就失败。
+#
+# ⚠ 它**只进验收运行副本**：`accept.sh --gl-shim <dir>` 把 DLL 复制到临时运行目录，
+#   随 tmpdir 一起删掉。发布包（zip 与解包目录）里不得出现 `opengl32.dll`，
+#   accept.sh 会把这个当门禁检查——软件 GL 不随包分发。
+#
+# 格式：`键 值`（值不含空白），`#` 开头是注释；mesa-shim.sh 用 `pin <键>` 读取。
+#
+# 版本与来源（2026-12-03 核验）：
+#   - GitHub Releases API `repos/pal1000/mesa-dist-win/releases/latest` → tag `26.3.1`;
+#     同仓库 26.2.x 系列最新的点是 26.2.8（2026-11-29），本 pin 取 latest 指向的 26.3.1。
+#   - 资产必须用 **release-msvc**：MinGW 版的 `opengl32.dll` 运行时依赖
+#     `libvulkan-1.dll`（见上游 readme「libvulkan-1.dll missing error」），
+#     MSVC 版不需要；这里不引入 Vulkan，只用 llvmpipe。
+#   - sha256 两处互证：
+#       ① GitHub Releases API 的 `assets[].digest` = `sha256:64e84cf1…`；
+#       ② 本地 `sha256sum` 下载件（66 270 373 字节）算出来同值。
+#     URL 用固定 tag 而不是 `releases/latest`，上游发新版不会悄悄换字节。
+#
+# 重新固定（re-pin）步骤：
+#   1. 取 https://github.com/pal1000/mesa-dist-win/releases 的
+#      `mesa3d-<版本>-release-msvc.7z`（x64 桌面 GL 需要的那份）；
+#   2. `sha256sum` 并与 Releases API 的 `digest` 对一遍，两边都要一致；
+#   3. 更新下面的 mesa_version / mesa_release / mesa_asset / mesa_url / mesa_sha256，
+#      提交信息里写清核验日期与两处来源的比对结果；
+#   4. 跑 `bash packaging/windows/tests/gl_shim.sh`（pin 形状 + 注入链路红/绿）。
+#   重新固定 = 换了一份第三方二进制，必须人工复核，脚本只比对、绝不放宽。
+#   归档里仍然只应取 `mesa_dlls` 列出的这两个 DLL，多取就等于扩大注入面。
+
+mesa_version 26.3.1
+mesa_release 26.3.1
+mesa_asset mesa3d-26.3.1-release-msvc.7z
+mesa_url https://github.com/pal1000/mesa-dist-win/releases/download/26.3.1/mesa3d-26.3.1-release-msvc.7z
+mesa_sha256 64e84cf13d67dd354640bf443ed0445e6a83afd06a5729f0750b3744d633b3f1
+
+# 归档内 x64 的目录名：真实布局是 `<root>/x64/`、`<root>/x86/`、`<root>/modules/`。
+mesa_archive_dir x64
+
+# llvmpipe 桌面 GL 需要的 DLL —— 只有这两个：
+#   出处 1（上游 readme「Desktop OpenGL drivers」/「Mesa3D WGL runtime」，
+#   https://github.com/pal1000/mesa-dist-win/blob/master/readme.md）：
+#     `opengl32.dll` 自 21.3.0 起只是 WGL 运行时/加载器，桌面 GL 驱动全在
+#     `libgallium_wgl.dll`（Gallium 巨型驱动，llvmpipe 在里面）；
+#     `GALLIUM_DRIVER=llvmpipe` 选中软件渲染（默认会先试 GLonD3D12）。
+#   出处 2（归档内 `perappdeploy.cmd` 的 desktopgl 分支，L64-68 / L140-151）：
+#     只 dump `opengl32.dll` + `libgallium_wgl.dll`；`dxil.dll` 只被 GLonD3D12
+#     驱动需要，用 llvmpipe 时不需要，故不取。
+#   出处 3（本地读 PE 导入表 `python3 packaging/windows/pe.py closure …`，
+#     对 26.3.1 的 x64 目录实测）：
+#       opengl32.dll → libgallium_wgl.dll + GDI32/KERNEL32；
+#       libgallium_wgl.dll → SHELL32/ole32/ADVAPI32/ntdll/KERNEL32/USER32/
+#       GDI32/VERSION（全是 System32，不需要额外随行 DLL）。
+mesa_dlls opengl32.dll libgallium_wgl.dll
