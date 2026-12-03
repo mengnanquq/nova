@@ -425,12 +425,23 @@ def validate_source_group(
     }
 
 
-def rewrite_verify_sh(text: str, *, sums_name: str, whole_name: str | None) -> str:
+def rewrite_verify_sh(
+    text: str, *, sums_name: str, whole_name: str | None, part_prefix: str | None = None
+) -> str:
     """把生成的 verify.sh 内部引用改到重命名后的 sidecar。
 
     只做**精确**的文本替换；找不到原文就失败（避免悄悄生成一个不能用的脚本）。
+
+    part_prefix：把通配的 `./*.tar.zst.part-*` 收窄成 `./<part_prefix>.tar.zst.part-*`。
+    扁平 Release 目录里两组源码归档的分卷并排放着，通配会把另一组的分卷一起 cat 进来，
+    整包 sha256 必然不符（v0.1.0 草稿实测）。
     """
     original = text
+    if part_prefix is not None:
+        wide = "./*.tar.zst.part-*"
+        if wide not in text:
+            die("verify.sh 里找不到 `./*.tar.zst.part-*`，无法收窄到本组分卷")
+        text = text.replace(wide, f"./{part_prefix}.tar.zst.part-*")
     if "sha256sum -c SHA256SUMS" in text:
         text = text.replace("sha256sum -c SHA256SUMS", f"sha256sum -c '{sums_name}'")
     elif f"sha256sum -c {sums_name}" not in text:
@@ -616,10 +627,16 @@ def _assemble_into(out: Path, args: argparse.Namespace) -> int:
         add(inputs["native-source"] / src_name, release_name, role, "native", src_name)
     for part in native_group["parts"]:
         add(inputs["native-source"] / part, part, "native-source-part", "native", part)
+    native_archive = str(native_group.get("whole_name") or "")
+    if not native_archive.endswith(".tar.zst") or "/" in native_archive or "*" in native_archive:
+        die(f"native-source WHOLE.sha256 的文件名不是 *.tar.zst：{native_archive!r}")
+    if not all(part.startswith(native_archive + ".part-") for part in native_group["parts"]):
+        die(f"native-source 分卷名与整包名 {native_archive} 对不上：{native_group['parts']}")
     text = rewrite_verify_sh(
         (inputs["native-source"] / "verify.sh").read_text(encoding="utf-8"),
         sums_name=f"{native_prefix}.SHA256SUMS",
         whole_name=f"{native_prefix}.WHOLE.sha256",
+        part_prefix=native_archive[: -len(".tar.zst")],
     )
     native_verify_name = f"{native_prefix}.verify.sh"
     (out / native_verify_name).write_text(text, encoding="utf-8")
@@ -814,6 +831,25 @@ def verify_flat_dir(dir_path: Path, manifest: dict[str, Any], *, run_verify: boo
                     failures.append(
                         f"{script.name} 在重命名后的副本里失败："
                         + (proc.stderr or proc.stdout).strip().splitlines()[-1]
+                    )
+            # 再按接收者的真实用法跑一次：整个扁平 Release 目录下载到一处、两组分卷
+            # 并排放着（v0.1.0 草稿：原生 verify.sh 的 ./*.tar.zst.part-* 把 Linux
+            # 分卷一起 cat 进来，整包 sha256 不符）。复制全部附件到临时目录里跑。
+            with tempfile.TemporaryDirectory(prefix="nova-release-verify-flat.") as tmp:
+                tmp_path = Path(tmp)
+                for entry in files:
+                    shutil.copy2(dir_path / entry["release_name"], tmp_path / entry["release_name"])
+                proc = subprocess.run(
+                    ["bash", script.name, *(["out"] if kind == "linux" else [])],
+                    cwd=tmp_path,
+                    capture_output=True,
+                    text=True,
+                    timeout=300,
+                )
+                if proc.returncode != 0:
+                    failures.append(
+                        f"{script.name} 在完整扁平目录（两组分卷并排）里失败："
+                        + ((proc.stderr or proc.stdout).strip().splitlines() or ["(无输出)"])[-1]
                     )
 
     if failures:
