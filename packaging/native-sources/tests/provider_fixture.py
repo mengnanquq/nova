@@ -161,6 +161,7 @@ def build(
     *,
     status: str = "ACCEPTED",
     missing_source: bool = False,
+    source_package: str = "none",
     vcs_commit_mismatch: bool = False,
     bad_signature: bool = False,
     bad_package_sha: bool = False,
@@ -210,6 +211,18 @@ def build(
     src_sha = sha256_file(src_tar)
     src_url = f"file://{root / 'url-src' / ('missing-1.0.tar.gz' if missing_source else 'fixture-1.0.tar.gz')}"
 
+    # MSYS2 自己发布的源码包（.src.tar.zst）：上游 url 取不到时的回退来源。
+    # none = 不存在；good = 含与声明一致的 tarball；bad = 同名但字节不同。
+    srcpkg_dir = root / "srcpkg"
+    srcpkg_dir.mkdir(parents=True, exist_ok=True)
+    if source_package != "none":
+        upstream_name = "missing-1.0.tar.gz" if missing_source else "fixture-1.0.tar.gz"
+        body = src_tar.read_bytes() if source_package == "good" else b"tampered upstream tarball"
+        write_tar_zst(
+            srcpkg_dir / f"mingw-w64-fixture-{VERSION}.src.tar.zst",
+            {f"mingw-w64-fixture/{upstream_name}": body, "mingw-w64-fixture/PKGBUILD": b"# fixture\n"},
+        )
+
     patch = b"--- a\n+++ b\n"
     raw = root / "raw" / "msys2" / "MINGW-packages" / RECIPE_COMMIT / "mingw-w64-fixture"
     raw.mkdir(parents=True, exist_ok=True)
@@ -247,6 +260,7 @@ def build(
         "tool": "windows-provider/2",
         "generated_at": "2026-01-01T00:00:00Z",
         "recipe_raw_base": f"file://{root / 'raw'}",
+        "source_package_base": f"file://{srcpkg_dir}",
         "candidate": {
             "provider": "msys2-ucrt64-fixture",
             "status": status,
@@ -384,6 +398,7 @@ def main() -> int:
     ap.add_argument("--dir", type=Path, required=True)
     ap.add_argument("--status", default="ACCEPTED")
     ap.add_argument("--missing-source", action="store_true")
+    ap.add_argument("--source-package", choices=("none", "good", "bad"), default="none")
     ap.add_argument("--vcs-commit-mismatch", action="store_true")
     ap.add_argument("--bad-signature", action="store_true")
     ap.add_argument("--bad-package-sha", action="store_true")
@@ -394,6 +409,7 @@ def main() -> int:
             a.dir,
             status=a.status,
             missing_source=a.missing_source,
+            source_package=a.source_package,
             vcs_commit_mismatch=a.vcs_commit_mismatch,
             bad_signature=a.bad_signature,
             bad_package_sha=a.bad_package_sha,

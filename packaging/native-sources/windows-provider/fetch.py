@@ -522,6 +522,43 @@ def git_archive_source(ref: dict, repo: Path, dest: Path) -> dict:
     return {"name": name, "sha256": got, "size": dest.stat().st_size}
 
 
+DEFAULT_SOURCE_PACKAGE_BASE = "https://repo.msys2.org/mingw/sources"
+
+
+def fetch_url_source(lock: dict, pkg: dict, rref: str, dest: Path, declared: str | None, cache: Path) -> str:
+    """取一条 url 源；上游不可用时从 MSYS2 自己发布的源码包（`.src.tar.zst`）里取同名文件。
+
+    回退**不放宽**核对：取出的字节必须等于 PKGBUILD 声明的 sha256（没有声明就不回退）。
+    MSYS2 的 makepkg --allsource 把下载到的上游 tarball 原样放进源码包，所以同一份字节
+    两处都有；run 47146263813 里 freedesktop.org 持续 503，uchardet-0.0.8.tar.xz 就是这样
+    取回来的。返回实际取用的 URL（写进 SOURCES 行，审计可复核）。
+    """
+    if fetch(rref, dest, sha256=declared, optional=True) is not None:
+        return rref
+    if not declared:
+        die(f"{rref}: 上游取不到，且 PKGBUILD 没有声明 sha256，不能从源码包回退")
+    recipe_path = (pkg.get("recipe") or {}).get("path") or ""
+    pkgbase = recipe_path.split("/", 1)[0]
+    if not pkgbase:
+        die(f"{rref}: 上游取不到，且 lock 没有 recipe.path，推不出源码包名")
+    base = (lock.get("source_package_base") or DEFAULT_SOURCE_PACKAGE_BASE).rstrip("/")
+    srcpkg_name = f"{pkgbase}-{pkg['version']}.src.tar.zst"
+    srcpkg_url = f"{base}/{srcpkg_name}"
+    log(f"   上游不可用，改从 MSYS2 源码包取：{srcpkg_url}")
+    srcpkg = fetch(srcpkg_url, cache / "srcpkg" / srcpkg_name)
+    assert srcpkg is not None
+    body = extract_member(srcpkg, dest.name)
+    if body is None:
+        die(f"{srcpkg_url} 里没有 {dest.name}")
+    if sha256_bytes(body) != declared:
+        die(f"{srcpkg_url} 里的 {dest.name} sha256={sha256_bytes(body)}，PKGBUILD 声明 {declared}")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_suffix(dest.suffix + ".part")
+    tmp.write_bytes(body)
+    tmp.replace(dest)
+    return f"{srcpkg_url}#{dest.name}"
+
+
 def download_sources(lock: dict, out: Path, cache: Path, report: dict, only: set[str] | None = None) -> tuple[list[dict], list[dict]]:
     rows, lic_rows = [], []
     recipe_raw_base = lock.get("recipe_raw_base") or "https://raw.githubusercontent.com"
@@ -546,12 +583,13 @@ def download_sources(lock: dict, out: Path, cache: Path, report: dict, only: set
             try:
                 if kind == "url":
                     dest = base / os.path.basename(rref.split("?")[0] or f"source-{ref.get('index')}")
-                    fetch(rref, dest, sha256=ref.get("declared_sha256"))
+                    fetched_from = fetch_url_source(lock, pkg, rref, dest, ref.get("declared_sha256"), cache)
                     actual = sha256_file(dest)
                     row = {
                         "package": name,
                         "kind": kind,
                         "ref": rref,
+                        "fetched_from": fetched_from,
                         "file": str(dest.relative_to(out)),
                         "sha256": actual,
                         "declared_sha256": ref.get("declared_sha256", ""),
@@ -562,6 +600,9 @@ def download_sources(lock: dict, out: Path, cache: Path, report: dict, only: set
                             else "PKGBUILD 未声明 sha256；只记录本次下载字节的 sha256"
                         ),
                     }
+                    if fetched_from != rref:
+                        # 上游不可用、从 MSYS2 源码包取的：字节仍等于 PKGBUILD 声明值，但来源要写明。
+                        row["verification_note"] += f"；上游不可用，取自 {fetched_from}"
                     if dest.suffix in (".tar", ".xz", ".gz", ".bz2", ".zst", ".zip") or ".tar." in dest.name:
                         digest = archive_content_sha256(dest, cache / "lzip")
                         row["content_sha256"] = digest or ""
