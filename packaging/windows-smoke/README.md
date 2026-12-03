@@ -74,7 +74,7 @@ packaging\windows-smoke\windows-smoke.cmd run --binary C:\nova\nova-desktop.exe 
 |---|---|
 | 被测文件是调用者给的那份最终包 | `nova-desktop.exe --version` 首个版本行 + 文件 sha256 写进证据 |
 | 产品数据没有污染真实用户目录 | `HOME` / `USERPROFILE` / `LOCALAPPDATA` / `APPDATA` / `TEMP` / `TMP` / `NOVA_DATA_DIR` 全在本次临时根目录；`NOVA_CREDENTIALS=memory`；不继承调用者 `NOVA_*` / 代理 / 疑似凭据变量 |
-| 登录 / 目录 / 详情真的走了产品 UI | `PostMessageW` 把 `WM_KEYDOWN`（文字用 `VK_PACKET` 带码元）/ `WM_KEYUP` / `WM_MOUSEMOVE` / `WM_LBUTTON*` 只投给被测 HWND；夹具记录认证成功、`Views` / `Items` / 条目详情命中 |
+| 登录 / 目录 / 详情真的走了产品 UI | `PostMessageW` 把 `WM_KEYDOWN` / `WM_CHAR` / `WM_KEYUP` / `WM_MOUSEMOVE` / `WM_LBUTTON*` 只投给被测 HWND（文字的整组消息在目标 UI 线程短暂挂起期间原子入队）；夹具记录认证成功、`Views` / `Items` / 条目详情命中 |
 | 产品真的拉了这段视频 | 夹具只发签入的 `clip.mp4`；带认证的 Range 请求覆盖全部字节，sha256 与 `clip_manifest.json` 一致 |
 | 产品自己上报了播放会话 | `POST /Sessions/Playing`（Started）+ Progress / Stopped；位置来自真实回执 |
 | 窗口里真的是这段视频 | 只抓**目标窗口客户区**；四象限平均色按「暂停回执锚点 + 单调时钟」推算的相位轮转，界面动画无法伪造 |
@@ -102,15 +102,14 @@ packaging\windows-smoke\windows-smoke.cmd run --binary C:\nova\nova-desktop.exe 
 - 目标窗口能被 `PrintWindow(PW_RENDERFULLCONTENT)` 或 `GetDC(hwnd)+BitBlt`
   采到**非全黑**内容；
 - 能把被测窗口置为前台并取得键盘焦点；
-- 产品的 winit 消息泵会处理 `PostMessageW` 投递的 `WM_KEYDOWN` /
-  `WM_KEYUP`，且 Slint 的 `TextInput` 确实持有焦点。文字**不自己投**
-  `WM_CHAR`：每个字符只投一条 `WM_KEYDOWN`（wParam=`VK_PACKET`，UTF-16 码元放在
-  扫描码字段），由被测进程自己的 `TranslateMessage` 生成那一条 `WM_CHAR`
-  （winit 的 `keyboard.rs` 只在 `WM_KEYDOWN` 之后紧跟 `WM_CHAR` 时把字符挂到该
-  按键事件上；由目标自己生成时，这条 `WM_CHAR` 在 `DispatchMessage` **之前**
-  就已入队，因此不存在“按键先被取走、字符后到”的窗口）。打开对话框后还会点
-  一次地址输入框、用产品自己画的聚焦边框确认焦点；任一步失败都 blocked，
-  **不会**退回 `SendInput` / 剪贴板。
+- 产品的 winit 消息泵会处理 `PostMessageW` 投递的 `WM_KEYDOWN` / `WM_CHAR` /
+  `WM_KEYUP`，且 Slint 的 `TextInput` 确实持有焦点。文字由**我们投的**
+  `WM_CHAR` 提供；每个字符的三条消息在目标窗口所属 UI 线程被短暂挂起期间一次
+  投完（`win32.post_atomic`），因此不会出现“按键先被取走、字符后到”的窗口。
+  挂起只针对被测进程自己的窗口线程（`GetWindowThreadProcessId` + pid 校验），
+  期间只调 `PostMessageW`，不是全局输入、不抢前台。打开对话框后还会点一次
+  地址输入框、用产品自己画的聚焦边框确认焦点；任一步失败都 blocked，
+  **不会**退回 `SendInput` / 剪贴板，也**不会**退回无保护的裸投递。
 
 任何一条不满足都返回 `2`，并在 `reasons` 里写精确原因，例如：
 
@@ -120,7 +119,7 @@ packaging\windows-smoke\windows-smoke.cmd run --binary C:\nova\nova-desktop.exe 
 - `采不到目标窗口像素（PrintWindow / GetDC(hwnd)+BitBlt 都拿不到内容）...`
 - `无法把被测窗口置为前台：当前前台窗口不属于被测 PID...`
 - `定向点击没有打开“连接服务器”对话框...`
-- `定向输入（PostMessage WM_SETFOCUS + WM_KEYDOWN VK_PACKET）没有到达产品...`
+- `定向输入（PostMessage WM_SETFOCUS + WM_KEYDOWN/WM_CHAR/WM_KEYUP，整组在目标 UI 线程挂起期间入队）没有到达产品...`
 - `只能在 Windows 交互式桌面上运行；当前系统不是 Windows...`
 
 **不会**用全桌面截图、虚拟显示器、改产品入口或放宽判定来把 blocked 变成通过。
@@ -137,8 +136,8 @@ packaging\windows-smoke\windows-smoke.cmd run --binary C:\nova\nova-desktop.exe 
 |---|---|---|
 | 打开连接对话框 | 在目标窗口画面下半部找最大的 accent（`#E50914`）矩形，`WM_MOUSEMOVE` + `WM_LBUTTONDOWN/UP` 点击其中心；点击前后各抓一帧，画面没变就 blocked | `empty_state.slint` 主按钮 / `theme.slint` |
 | 聚焦地址框 | 点一下对话框里的地址输入框，读产品自己画的聚焦边框（`address-input.has-focus ? Theme.accent`）确认 | `components/add_server.slint` |
-| 登录 | 定向字符（`VK_PACKET`）地址 → `Tab` → 用户名 → `Tab` → 密码 → `Return` | `components/add_server.slint`；`pages/app.rs` 的 `ConnectServer` |
-| 搜索 | 点击目标窗口顶栏搜索图标 → 定向字符（`VK_PACKET`）文本 → `Return` | `navbar.slint`；搜索框 `Enter` 提交 |
+| 登录 | 定向 `WM_CHAR` 地址 → `Tab` → 用户名 → `Tab` → 密码 → `Return` | `components/add_server.slint`；`pages/app.rs` 的 `ConnectServer` |
+| 搜索 | 点击目标窗口顶栏搜索图标 → 定向 `WM_CHAR` 文本 → `Return` | `navbar.slint`；搜索框 `Enter` 提交 |
 | 进结果 | `Down` → `Return` | 搜索结果网格焦点 |
 | 开详情 / 播放 | 详情页 `Return` | `activate_detail` / `play_current` |
 | 暂停 / 恢复 | `Space` | 播放器快捷键 |
@@ -148,37 +147,61 @@ packaging\windows-smoke\windows-smoke.cmd run --binary C:\nova\nova-desktop.exe 
 前台窗口的全局输入队列。每条键盘消息前先补一条 `WM_SETFOCUS`（winit 只在收到它
 时才把窗口标成 focused）。
 
-**文字（登录框三个字段、搜索框）一个字符只投一条消息**：`WM_KEYDOWN`，wParam =
-`VK_PACKET`，UTF-16 码元放在 lParam 的 bit16-31（和 Windows 自己的
-`SendInput(KEYEVENTF_UNICODE)` 同一个布局）。投完一个字符向**同一个目标 HWND**
-发一条 `WM_NULL` 同步屏障（`SendMessageTimeoutW` + `SMTO_BLOCK|SMTO_ABORTIFHUNG`，
-超时 2s，超时即 blocked），让目标先把队列抽干再投下一个。导航键
-（`Tab` / `Return` / `Esc` / `Space` / `Down`）仍是一条 `WM_KEYDOWN` + 一条
-`WM_KEYUP`。
+**文字（登录框三个字段、搜索框）= 一个字符三条消息，整组原子入队**：
+`WM_KEYDOWN`（真实 VK：`VkKeyScanW` 低字节 + `MapVirtualKeyW` 扫描码）→
+我们自己的 `WM_CHAR`（**文字来源**）→ `WM_KEYUP`。三条消息在目标窗口所属 UI
+线程**被挂起期间**一次投完（`post_atomic`：`GetWindowThreadProcessId` 拿 tid 并
+核对 pid → `OpenThread(THREAD_SUSPEND_RESUME)` → `SuspendThread` → 三条
+`PostMessageW` → `ResumeThread`（在 `finally` 里）→ `CloseHandle`）。投完一个
+字符再向同一目标 HWND 发一条 `WM_NULL` 同步屏障（`SendMessageTimeoutW` +
+`SMTO_BLOCK|SMTO_ABORTIFHUNG`，2 s 超时即 blocked）做限流与健康检查。导航键
+（`Tab` / `Return` / `Esc` / `Space` / `Down`）的 `WM_KEYDOWN` + `WM_KEYUP` 也走
+同一个原子路径。
 
-为什么不再自己投 `WM_CHAR`、也不紧跟着投 `WM_KEYUP`（run 47043357661 的根因）：
+为什么是“我们投 `WM_CHAR`”（真机证据）：曾经改成“一个字符只投一条
+`WM_KEYDOWN`（wParam=`VK_PACKET`，UTF-16 码元放在 lParam 的 bit16-31），让被测
+进程自己的 `TranslateMessage` 生成那条 `WM_CHAR`”。这个方案在 Wine 上逐字符
+正确（真 `PeekMessageW`/`TranslateMessage` + 照搬 `keyboard.rs` 配对逻辑的模拟），
+但**在真实 Windows Server 2025 上被否证**：run 47056576819 里夹具收到 **0 个
+请求、0 次登录尝试**，连地址都没输进去——真机的 `TranslateMessage` 不从
+`PostMessage` 投的消息里取 VK_PACKET 的码元（那是内核输入包里的数据，
+`SendInput(KEYEVENTF_UNICODE)` 才有）。旧的三消息方案则是 run 47040090400 /
+47047289886 都 15/15。
 
-1. `TranslateMessage` 会对**每一条** `WM_KEYDOWN` 按**真实键盘状态**再翻译出一条
-   `WM_CHAR`。我们自己补的那条 `WM_CHAR` 与它是两条独立消息，谁先被 winit 取到
-   取决于投递时序：被测进程若在两条之间取走了 `WM_KEYDOWN`，字符要么变成
-   `TranslateMessage` 的版本（`_` → `-`、`:` → `;`、大写 → 小写），要么一个都
-   收不到（先到的 `WM_CHAR` 因为 `event_info` 为空被当成 IME 消息丢掉）。
-   实测（Wine 上的等价模拟，见 §7 第 3 条）会同时出现丢字、重字、Shift 字符
-   变体三种结果。
-2. 改成“只有一条 `WM_KEYDOWN`”之后，`WM_CHAR` 由目标的 `TranslateMessage` 在
-   `DispatchMessage` 之前投进同一个队列，winit 的 `PeekMessageW` 必定能看到它，
-   投递时序不再影响结果。
-3. `VK_PACKET` 的码元**不经过**键盘布局 / Shift 翻译，所以 `: _ / 大写 CJK`
-   都能原样到达；不再需要 `VkKeyScanW`。
-4. `WM_KEYUP` 也在 `WM_KEYFIRST..WM_KEYLAST` 范围里，紧跟 `WM_KEYDOWN` 投会让
-   winit 的 `next_kbd_msg` 先看到它、判定“下一条不属于这个按键”，随即丢字符。
-   真实键盘的抬起晚几十毫秒才到，所以那条路径没问题；`PostMessage` 贴着投不行。
-   文字输入只需要“按下 + 字符”。
+为什么必须原子（run 47043357661 的根因）：winit 的 `KeyEventBuilder` 处理
+`WM_KEYDOWN` 时用 `PeekMessageW(hwnd, WM_KEYFIRST..WM_KEYLAST)` 看下一条**按键
+消息**，只有紧跟 `WM_CHAR` 才把字符挂到这个按键事件上；否则它立刻 finalize 一个
+没有文字的事件，随后到达的 `WM_CHAR` 因为 `event_info` 为空被当成 IME 消息丢掉。
+三条消息是三次 `PostMessageW`，在 llvmpipe 占满 CPU 的 runner 上，产品线程偶尔
+就会在中间把 `WM_KEYDOWN` 取走 → **丢字**（run 47043357661：attempts=1、
+failures=1，地址里的 `:` 却是对的，说明丢的是密码里的某个字符）。把三条消息放在
+目标线程被挂起的时间窗里投，产品线程恢复后看到的一定是完整的一组。
+
+挂起方案的风险评估：
+
+- 挂起的是**被测进程自己的**窗口线程（`GetWindowThreadProcessId` 同时拿 tid 与
+  pid 并核对，tid 是本进程线程时直接拒绝），不是全局输入、不抢前台、不改键位
+  状态；日志 / 报告里只有计数，没有 tid。
+- `SuspendThread` 由内核用 IPI 让目标处理器在下一次返回用户态之前停下，因此
+  暂停期间目标**不会**在持有内核锁的状态下停住；用户态锁（堆锁 / SRW）可能被
+  短暂持有，但我们暂停期间只调 `PostMessageW`（由 win32k 直接入队，不需要目标
+  线程配合），也不发 `SendMessage`、不读目标进程内存，所以不会因为那些锁死锁。
+- `SuspendThread` 是**异步生效**的（内核把挂起计数加上、IPI 送达后才真正停下），
+  所以投递前先 `SUSPEND_SETTLE_S = 0.5 ms` 让目标停下来（实测挂起时延在微秒级，
+  这里留两个数量级余量）。这个余量不是形式化证明，是本方案剩下的唯一窄窗口。
+- `ResumeThread` 写在 `finally` 里，异常路径也一定恢复；失败会重试
+  `RESUME_ATTEMPTS = 3` 次，仍失败才报错（进程由 Session 收尾时终止）。
+- 任何一步（`OpenThread` / `SuspendThread` / `PostMessageW`）失败都直接抛
+  `FocusBlocked` → 上层判 blocked，**不**退回到无保护的裸投递。
+- 没有更好的严格定向方案：`SendMessageTimeoutW(WM_NULL)` 屏障只是启发式（发送
+  消息可能先于已投递消息被处理），`SendMessage` 投按键会被目标线程在取消息时
+  乱序执行，钩子 / 调试通道都被本 harness 的硬约束禁止；所以“挂起目标 UI 线程
+  + 只投 `PostMessageW`”是唯一能保证三条消息“先全部入队、再被处理”的定向手段。
 
 地址必须带 `http://`：产品的 `validate_address`（`crates/nova-ui/src/viewmodel/
 add_server.rs`）要求 `://`，`can_submit()` 不合法就禁用“连接”，所以 `:`
-**必须**能可靠输入——它现在由 `VK_PACKET` 保证，与宿主真实键盘是否按 Shift 无关。
-临时密码也收窄成小写字母 + 数字（`PASSWORD_ALPHABET`），从源头去掉 Shift 歧义。
+**必须**能可靠输入——它的文字同样来自我们投的 `WM_CHAR`，与宿主真实键盘是否按
+Shift 无关。临时密码也收窄成小写字母 + 数字（`PASSWORD_ALPHABET`）。
 
 鼠标点击必须先发 `WM_MOUSEMOVE`：Slint 的 winit 适配层用**最近一次
 `CursorMoved`** 给鼠标事件定位（`winitwindowadapter.rs` 的 `MouseInput` 分支读
@@ -272,18 +295,26 @@ packaging/windows-smoke/windows-smoke.sh selftest
 - `test_win32.py`：`WM_KEY*` lParam 位域、前台 / 焦点门控、点击归属、搜索图标坐标、
   accent 按钮检测、非 Windows 后端拒绝。
 - `test_input_sequence.py`：按 winit 的读法钉住消息序列——导航键 `WM_KEYDOWN` 带
-  扫描码且 repeat=0、`WM_KEYUP` 的 previous/transition 位；文字**只有一条**
-  `WM_KEYDOWN(VK_PACKET)`、码元放在 bit16-31（`_ : / 大写 CJK` 一律原样）、
-  `post_text` 绝不投 `WM_CHAR` / `WM_KEYUP`、每字符一次 `WM_NULL` 屏障；
-  屏障失败 / 目标不是本 PID 时 blocked；点击必须先 `WM_MOUSEMOVE`、对话框地址框
-  坐标与聚焦边框判定、点击后画面未变即 blocked。
+  扫描码且 repeat=0、`WM_KEYUP` 的 previous/transition 位；文字是
+  `WM_KEYDOWN` → 我们自己的 `WM_CHAR` → `WM_KEYUP` 三条一组（wParam 是真实 VK
+  / 码元），`character_key` 走 `VkKeyScanW`+`MapVirtualKeyW` 且布局没有该字符时
+  退回 `VK_PACKET`；`post_atomic` 的顺序是 open → suspend → 三条 post →
+  resume → close，挂起期间不许有别的动作，`post` 抛异常也一定 resume，
+  open / suspend / resume 失败一律 blocked 且不退化为裸投递，tid 不属于被测 pid
+  或等于本进程线程时拒绝挂起；`OpenThread` / `SuspendThread` / `ResumeThread` /
+  `CloseHandle` 的 ctypes 原型静态钉住（句柄必须 `wintypes.HANDLE` = `c_void_p`，
+  不能用 `int` / `c_uint32` 截断，返回值必须是 `DWORD`）；每字符一次 `WM_NULL`
+  屏障；屏障失败 / 目标不是本 PID 时 blocked；点击必须先 `WM_MOUSEMOVE`、对话框
+  地址框坐标与聚焦边框判定、点击后画面未变即 blocked。
 - `test_login_wait.py`：登录等待与失败诊断——401 之后按“尝试数停滞”提前收尾
   （不傻等 60s）、失败不重试、诊断只含计数 / 布尔 / 长度差 / 下标、进程退出报
   `exit=`。
-- `test_delivery_contract.py`：静态钉住无全局输入 / 无桌面截图 / 文字只走
-  `VK_PACKET`→目标的 `TranslateMessage`、`SendMessageTimeoutW` 只允许在 `_flush`
-  里发 `WM_NULL`、密码字母表不需要 Shift、无保留选项、报告不得在临时根目录、
-  `close()` 必删私有根。
+- `test_delivery_contract.py`：静态钉住无全局输入 / 无桌面截图 / 文字是
+  `WM_KEYDOWN`+`WM_CHAR`+`WM_KEYUP` 一组、投递必须经过 `post_atomic`（裸投
+  `PostMessageW` 只允许出现在 `_post` 与焦点 / 屏障辅助里）、`post_atomic` 里
+  挂起在投递之前、恢复写在 `finally`、没有 `except` 兜底成裸投；
+  `SendMessageTimeoutW` 只允许在 `_flush` 里发 `WM_NULL`、密码字母表不需要
+  Shift、无保留选项、报告不得在临时根目录、`close()` 必删私有根。
 - `test_cli.py`：非 Windows / 缺二进制 blocked、`--work-dir` 非空装配错误、
   `--keep` 不是选项、只删私有子目录、`Win32()` 非 Windows 拒绝。
 - `test_fixture_contract.py`：签入素材 sha256 与 manifest 一致；夹具拒绝无令牌
@@ -304,18 +335,29 @@ packaging/windows-smoke/windows-smoke.sh selftest
    blocked 原因里如实写出“没有观察到聚焦边框”）。
 3. **`WM_KEYDOWN → WM_CHAR` 的配对竞态（已修，run 47043357661）**：winit 用
    `PeekMessageW(hwnd, WM_KEYFIRST..WM_KEYLAST)` 看**下一条按键消息**
-   （`keyboard.rs` 的 `next_kbd_msg`）。旧实现给每个字符背靠背投三条消息
-   （`WM_KEYDOWN` + 自己的 `WM_CHAR` + `WM_KEYUP`），只要产品线程在
-   `WM_KEYDOWN` 与自己那条 `WM_CHAR` 之间取走消息，结果就会变成
+   （`keyboard.rs` 的 `next_kbd_msg`）。旧实现给每个字符背靠背投三条消息，只要
+   产品线程在 `WM_KEYDOWN` 与自己那条 `WM_CHAR` 之间取走消息，结果就会变成
    「丢字 / 重字 / `TranslateMessage` 按真实键盘状态翻译出的变体字符」三种之一。
-   本地用 Wine 上的等价模拟（真 `PeekMessageW`/`TranslateMessage` + 逐行照搬
-   `keyboard.rs` 的配对逻辑，两种投递节奏 0~1000µs）复现：旧写法在每一种节奏下
-   都产生错误文本（长度差、`:` → `;`、`_` → `-`、重复字符），新写法（一条
-   `WM_KEYDOWN(VK_PACKET)`）在同样节奏下**全部逐字符一致**，包括 CJK。
-   结论落点：文字改成“一个字符一条消息，`WM_CHAR` 交给目标自己生成”，驱动不再
-   依赖投递时序；`packaging/windows-smoke/driver/win32.py` 的
-   `build_text_messages` 里有完整说明。**注意**这只是 Wine + 源码推演，不是
-   真实 Windows 桌面上的执行结果，首次 CI 仍要盯 `auth.diagnostic`。
+   本地用 Wine 模拟（真 `PeekMessageW`/`TranslateMessage` + 逐行照搬
+   `keyboard.rs` 的配对逻辑，0~1000µs 多种节奏）复现了错误文本。
+   **一度**据此改成“一个字符只投一条 `WM_KEYDOWN(VK_PACKET)`，让目标自己翻译”，
+   但真机否证了它：run 47056576819 夹具收到 0 个请求、0 次登录尝试（地址都没
+   进去），说明真实 Windows 的 `TranslateMessage` 并不从 `PostMessage` 投的
+   `VK_PACKET` 里取码元（码元属于内核输入包，只有 `SendInput(KEYEVENTF_UNICODE)`
+   才有）。现行方案：**三条消息照旧、但整组在目标窗口线程被挂起期间原子入队**
+   （`post_atomic`），因此既保留了真机上唯一被验证过的文字来源（我们投的
+   `WM_CHAR`），又消除了配对竞态。首次 CI 仍要盯 `run.failure.diagnostics`：
+   `pw_length_delta != 0` 才是“丢字 / 重字”，`user_match=false` 是用户名问题，
+   两者都为“正常”却仍 401 则说明是字符内容差异。
+   **剩余风险**：`SuspendThread` 是异步生效的，投递前的 0.5 ms 余量是经验值
+   而非形式化保证；真若在这个窗口里被抢跑，仍可能丢字（会被
+   `pw_length_delta` 抓到，不会被误判成通过）。另一个残留点是布局：`:` 在
+   US 布局上要 Shift，而我们只投“真实 VK + 自己的 `WM_CHAR`”，目标的
+   `TranslateMessage` 因此可能额外生成一个不带 Shift 的字符；真机三次运行
+   （47040090400 / 47047289886 / 47043357661）里地址（含 `:8080`）都完整正确，
+   说明那个多余翻译字符不会变成可见文本——但这条只有运行证据，没有 API 保证。
+   若它哪天真的生效，表现是地址变成 `;` → `can_submit()` 为假 → 0 个请求的
+   blocked，而不是误判成通过。
 4. **登录失败的诊断（只含形状）**：夹具 401 时会记录
    `auth.diagnostic = {user_match, pw_length_delta, pw_first_mismatch,
    pw_length_match}`，driver 在 401 后**不再傻等 60s**（尝试数停滞

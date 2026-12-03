@@ -69,27 +69,84 @@ def code_names(node: ast.AST) -> set[str]:
 
 
 class TextInjectionTests(unittest.TestCase):
-    def test_password_is_sent_as_targeted_vk_packet_keydown(self) -> None:
+    def test_text_is_posted_as_a_keydown_char_keyup_group(self) -> None:
+        tree = win32_tree()
+        names = code_names(function_node(tree, "build_text_key_sequence"))
+        # 真机（run 47056576819）否定了“只投 keydown 让目标 TranslateMessage
+        # 翻译 VK_PACKET”；文字必须由我们投的 WM_CHAR 提供。
+        self.assertIn("WM_CHAR", names)
+        # `build_key_press_sequence` 负责 WM_KEYDOWN + WM_KEYUP 这一对。
+        self.assertIn("build_key_press_sequence", names)
+        sequence = win32.build_text_key_sequence(0x41, 0x1E, False, "a")
+        self.assertEqual([message for message, _, _ in sequence],
+                         [win32.WM_KEYDOWN, win32.WM_CHAR, win32.WM_KEYUP])
+
+    def test_post_text_builds_the_group_and_posts_it_atomically(self) -> None:
         tree = win32_tree()
         names = code_names(function_node(tree, "post_text"))
-        # 文字：一条 WM_KEYDOWN(VK_PACKET)；字符消息交给目标自己的
-        # TranslateMessage，驱动不再自己投 WM_CHAR / WM_KEYUP。
-        self.assertIn("build_text_messages", names)
+        self.assertIn("build_text_key_sequence", names)
+        self.assertIn("post_atomic", names)
+        self.assertIn("_char_key", names)
         self.assertIn("_flush", names)
-        self.assertNotIn("WM_CHAR", names)
-        self.assertNotIn("WM_KEYUP", names)
-        self.assertNotIn("VkKeyScanW", names)
         smoke = (DRIVER / "windows_smoke.py").read_text(encoding="utf-8")
         login = smoke.split("def login(")[1].split("def search_item")[0]
         self.assertIn("post_text", login)
         self.assertIn("password", login)
         self.assertNotIn("environ", login)
 
-    def test_text_message_builder_never_emits_char_or_keyup(self) -> None:
-        names = code_names(function_node(win32_tree(), "build_text_messages"))
-        self.assertIn("VK_PACKET", names)
-        self.assertNotIn("WM_CHAR", names)
-        self.assertNotIn("WM_KEYUP", names)
+    def test_navigation_keys_are_atomic_too(self) -> None:
+        names = code_names(function_node(win32_tree(), "post_key"))
+        self.assertIn("post_atomic", names)
+        self.assertIn("build_key_press_sequence", names)
+
+    def test_nothing_posts_raw_messages_outside_post_atomic(self) -> None:
+        """除 `post_atomic` 之外，投递路径不能绕过挂起直接裸投。
+
+        `_focus_messages` / `_flush` 是焦点提示与同步屏障，不投按键消息。
+        """
+        tree = win32_tree()
+        allowed = {"post_atomic", "_focus_messages", "_post", "_flush"}
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            func = node.func
+            name = getattr(func, "attr", getattr(func, "id", None))
+            if name != "PostMessageW":
+                continue
+            # 只有 `_post` 直接调 win32；其余都要经过 `post_atomic`。
+            holders = [item.name for item in ast.walk(tree)
+                       if isinstance(item, ast.FunctionDef)
+                       and node in list(ast.walk(item))]
+            self.assertIn("_post", holders)
+            self.assertTrue(set(holders) <= allowed, holders)
+
+    def test_atomic_post_suspends_before_posting_and_resumes_in_finally(self) -> None:
+        node = function_node(win32_tree(), "post_atomic")
+        body = ast.unparse(node)
+        self.assertIn("window_thread_id", body)
+        self.assertIn("_open_thread", body)
+        self.assertIn("_suspend", body)
+        self.assertIn("_post", body)
+        self.assertIn("_resume", body)
+        # 顺序：挂起 → 投递 → 恢复；恢复必须在 finally 里。
+        self.assertLess(body.index("self._suspend("), body.index("self._post("))
+        self.assertLess(body.index("self._post("), body.index("self._resume("))
+        finallys = [item for item in ast.walk(node) if isinstance(item, ast.Try)]
+        self.assertTrue(finallys, "post_atomic 必须用 try/finally 成对恢复")
+        self.assertTrue(any(item.finalbody for item in finallys),
+                        "恢复线程必须写在 finally 里")
+        resumes_in_finally = [
+            item for item in finallys for stmt in item.finalbody
+            for item2 in ast.walk(stmt)
+            if isinstance(item2, ast.Call)
+            and getattr(item2.func, "attr", "") == "_resume"]
+        self.assertTrue(resumes_in_finally, "finally 里必须调 _resume")
+
+    def test_suspend_failure_never_falls_back_to_unprotected_posting(self) -> None:
+        node = function_node(win32_tree(), "post_atomic")
+        body = ast.unparse(node)
+        # 不允许吞掉挂起失败继续投递（没有 except 分支、也没有 if 兜底）。
+        self.assertNotIn("except", body)
 
     def test_the_only_sent_message_is_a_targeted_wm_null_barrier(self) -> None:
         """`SendMessageTimeoutW` 只允许出现在 `_flush`，且只能发 `WM_NULL`。

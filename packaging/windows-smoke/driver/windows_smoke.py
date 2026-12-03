@@ -9,10 +9,11 @@
    与内存凭据（`NOVA_CREDENTIALS=memory`），**不传** `--debug-socket`；
 2. 在 driver 进程的线程里起共享的 loopback Jellyfin 夹具（密码 / 令牌只在内存）；
 3. **不用全局键盘 / 鼠标 / 剪贴板**：所有输入都通过 `PostMessageW` 定向投递到
-   自己启动的 PID / HWND（`WM_KEYDOWN` / `WM_KEYUP` / `WM_LBUTTONDOWN` /
-   `WM_LBUTTONUP`）；文字一个字符只投一条 `WM_KEYDOWN(VK_PACKET)`，字符消息由
-   被测进程自己的 `TranslateMessage` 生成（见 `win32.build_text_messages`），
-   不经过 `SendInput`，也不会进入前台其他应用的输入队列；
+   自己启动的 PID / HWND（`WM_KEYDOWN` / `WM_CHAR` / `WM_KEYUP` /
+   `WM_LBUTTONDOWN` / `WM_LBUTTONUP`）；文字由**我们投的 `WM_CHAR`** 提供，
+   和它的 `WM_KEYDOWN` / `WM_KEYUP` 一起在目标 UI 线程被短暂挂起期间原子入队
+   （`win32.post_atomic`），不经过 `SendInput`，也不会进入前台其他应用的输入
+   队列；
 4. 从产品界面完成登录 → 目录 → 搜索条目 → 打开详情 → 播放。打开登录框用
    **目标窗口画面里找到的红色主按钮**，搜索用目标窗口内计算的顶栏图标坐标；
    找不到就 blocked，不盲点、不退回全局键鼠；
@@ -23,7 +24,8 @@
 7. 报告 fail closed：按显式白名单重建、序列化后自检；命中内存凭据 / 凭据形态
    就既不写 `--report` 也不打印原文。临时根目录总是删除，没有保留选项。
 8. 登录 401 后不再傻等：夹具记下“尝试数停滞”即收尾，并把只含形状的诊断
-   （用户名是否一致、密码长度差、首个不一致下标）写进 `run.failure.diagnostics`。
+   （用户名是否一致、密码长度差、首个不一致下标）写进 `run.failure.diagnostics`；
+   密码长度差非 0 就等于“字符丢了或多投了”。
 
 退出码：0 通过 / 1 证据不通过 / 2 环境能力不足（blocked） / 3 装配错误。
 """
@@ -79,9 +81,10 @@ LOGIN_TIMEOUT_S = 60
 # 产品不会自己再发一次，没必要干等到超时。
 LOGIN_FAILURE_GRACE_S = 3.0
 
-# 临时密码的字母表：小写字母 + 数字，**故意**不含 `-` / `_` 等需要 Shift 或
-# 与布局相关的字符。定向输入走 `VK_PACKET` 后字符已与 Shift 无关，但把字母表
-# 收窄能让“密码逐字不对”这类失败只剩输入通路一个问题，不再混进 Shift 歧义。
+# 临时密码的字母表：小写字母 + 数字，**故意**不含 `-` / `_` / 大写等需要 Shift
+# 或与布局相关的字符。字符的文字来源是我们投的 `WM_CHAR`（与宿主 Shift 无关），
+# 但 `WM_KEYDOWN` 的 VK 仍来自 `VkKeyScanW`；把字母表收窄能让“密码逐字不对”这
+# 类失败只剩输入通路一个问题，不再混进布局 / Shift 歧义。
 PASSWORD_ALPHABET = "abcdefghijklmnopqrstuvwxyz0123456789"
 PASSWORD_LENGTH = 24
 
@@ -555,10 +558,13 @@ def login(backend: win32.Win32, hwnd: int, pid: int, base_url: str,
           password: str, address_focused: bool = True) -> None:
     """地址 → Tab → 用户名 → Tab → 密码 → Enter。
 
+    每个字符的三条消息由 `post_text` 原子入队（挂起目标 UI 线程期间投递），
+    所以键盘事件不会因为投递时序丢字——这是 run 47043357661 的修法。
+
     `base_url` 必须带 `http://`：产品的 `validate_address`
     （`crates/nova-ui/src/viewmodel/add_server.rs`）要求 `://`，`can_submit()`
-    不合法就禁用“连接”，所以 `:` 必须能可靠输入——这一点由定向文字投递保证
-    （`VK_PACKET` 码元，不依赖宿主真实键盘的 Shift）。
+    不合法就禁用“连接”，所以 `:` 必须能可靠输入——文字由我们投的 `WM_CHAR`
+    提供，不依赖宿主真实键盘是否按着 Shift。
     """
     backend.post_text(hwnd, pid, base_url)
     time.sleep(0.2)
@@ -861,14 +867,14 @@ def run_smoke(args: argparse.Namespace) -> tuple[dict, str]:
                 requests = fixture_now.get("requests") or {}
                 if progress["attempts"] == 0:
                     raise Blocked(
-                        "定向输入（PostMessage WM_SETFOCUS + WM_KEYDOWN VK_PACKET）"
-                        "没有到达产品：夹具收到 "
+                        "定向输入（PostMessage WM_SETFOCUS + "
+                        "WM_KEYDOWN/WM_CHAR/WM_KEYUP，整组在目标 UI 线程挂起期间"
+                        "入队）没有到达产品：夹具收到 "
                         f"{sum(int(value) for value in requests.values())} 个请求、"
-                        "0 次登录尝试。winit 0.30.13 的 Windows 后端会处理定向"
-                        " WM_KEYDOWN，并把 TranslateMessage 从 VK_PACKET 码元生成的"
-                        " WM_CHAR 挂到同一个按键事件上（keyboard.rs 的"
-                        " KeyEventBuilder）；文字最终要经 Slint 1.19 的"
-                        " KeyboardInput.text 落到当前聚焦的输入框，地址输入框的聚焦"
+                        "0 次登录尝试。winit 0.30.13 的 Windows 后端只在"
+                        " WM_KEYDOWN 之后紧跟 WM_CHAR 时把字符挂到该按键事件上"
+                        "（keyboard.rs 的 KeyEventBuilder），文字要经 Slint 1.19 的"
+                        " KeyboardInput.text 落到当前聚焦的输入框；地址输入框的聚焦"
                         "边框"
                         + ("已观察到" if address_focused else "没有观察到")
                         + "。不使用 SendInput / 剪贴板兜底。")
