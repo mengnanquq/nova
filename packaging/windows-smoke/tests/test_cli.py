@@ -112,5 +112,31 @@ class SessionCleanupTests(unittest.TestCase):
                              windows_smoke.EXIT_PASS)
 
 
+
+class ConsoleEncodingTests(unittest.TestCase):
+    """run 47036699331：结论已经算完，最后 print 中文摘要时在 cp1252 控制台上
+    UnicodeEncodeError。子进程里按 cp1252 控制台跑真实 main，桩掉 run_smoke。"""
+
+    def test_chinese_console_survives_cp1252(self) -> None:
+        import os
+        import subprocess
+        import sys
+
+        driver = pathlib.Path(windows_smoke.__file__).resolve().parent
+        code = (
+            "import sys, windows_smoke\n"
+            "windows_smoke.run_smoke = lambda args: ("
+            "{'verdict': {'passed': True}}, '结论：通过（中文摘要）\\n')\n"
+            "sys.exit(windows_smoke.main(['run', '--binary', 'x']))\n"
+        )
+        env = dict(os.environ, PYTHONIOENCODING="cp1252",
+                   PYTHONPATH=str(driver), PYTHONDONTWRITEBYTECODE="1")
+        done = subprocess.run([sys.executable, "-c", code], env=env,
+                              capture_output=True, timeout=60, check=False)
+        stderr = done.stderr.decode("cp1252", "replace")
+        self.assertNotIn("UnicodeEncodeError", stderr)
+        self.assertEqual(done.returncode, windows_smoke.EXIT_PASS, stderr)
+        self.assertIn(b"\\u7ed3", done.stdout)
+
 if __name__ == "__main__":
     unittest.main()

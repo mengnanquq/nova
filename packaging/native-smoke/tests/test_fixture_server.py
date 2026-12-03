@@ -102,9 +102,14 @@ class FixtureCase(unittest.TestCase):
     def wait_for_stream_log(self) -> dict:
         """拉流是在响应写完之后才记日志的：轮询到那一行再断言，别赌线程时序。"""
         deadline = time.monotonic() + 5
+        log = self.dir / "requests.jsonl"
         while time.monotonic() < deadline:
-            records = [json.loads(line) for line in
-                       (self.dir / "requests.jsonl").read_text().splitlines()]
+            # 文件本身也是第一条请求写完后才创建的（macOS runner 上实测撞上过）。
+            if not log.exists():
+                time.sleep(0.01)
+                continue
+            records = [json.loads(line) for line in log.read_text().splitlines()
+                       if line.strip()]
             streams = [item for item in records if item.get("route") == "stream"]
             if streams:
                 return streams[-1]

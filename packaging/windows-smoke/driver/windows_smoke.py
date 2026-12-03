@@ -1072,6 +1072,12 @@ def _redacted_error(error: BaseException) -> str:
 
 
 def main(argv: list[str]) -> int:
+    # Windows runner 的控制台编码是 cp1252：中文摘要一 print 就 UnicodeEncodeError
+    # （run 47036699331 在出结论之后崩在这里）。转义输出，不丢信息也不崩。
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            reconfigure(errors="backslashreplace")
     parser = argparse.ArgumentParser(
         prog="nova-windows-smoke",
         description="Windows 无调试端口的 Nova 桌面验收（只抓目标窗口、只定向投递输入）")
