@@ -172,8 +172,9 @@ EOF
 
 run_accept() {
     local sandbox="$1"
+    shift
     (cd "$sandbox" && RUNNER_TEMP="$sandbox/rt" bash packaging/macos/accept.sh \
-        --dist dist --arch arm64 --no-gui --require-playback-smoke 2>&1)
+        --dist dist --arch arm64 --no-gui --require-playback-smoke "$@" 2>&1)
 }
 
 BEFORE="$(repo_digest)"
@@ -227,6 +228,23 @@ else
     else
         note_ok "桩存在时不再报缺脚本"
     fi
+fi
+
+echo "== 绿 D：--smoke-report 指定的路径就是 harness 收到的 --report（release.yml 按最终包命名）=="
+DIST_D="$TMP/dist-d"
+make_fake_package "$DIST_D"
+SBX_D="$(make_sandbox "$DIST_D" 1)"
+WANT_D="$TMP/named/nova-0.1.0-macos-arm64.tar.gz.native-smoke.json"
+mkdir -p "$(dirname "$WANT_D")"
+OUT_D="$(run_accept "$SBX_D" --smoke-report "$WANT_D")"
+case "$(cat "$SBX_D/argv.log" 2>/dev/null)" in
+*"--report ${WANT_D}") note_ok "harness 收到 --report ${WANT_D}" ;;
+*) note_xx "harness 没收到指定的 report 路径：$(cat "$SBX_D/argv.log" 2>/dev/null)" ;;
+esac
+if [ -s "$WANT_D" ] && printf '%s' "$OUT_D" | grep -q "OK   native-smoke 通过"; then
+    note_ok "报告写在指定路径且第 9 项 OK"
+else
+    note_xx "指定路径没有报告或第 9 项没 OK"
 fi
 
 echo "== 红 C：run 失败(1) + 失败报告 → 第 9 项红，并把失败报告摘要打出来 =="

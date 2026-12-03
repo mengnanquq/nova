@@ -1120,9 +1120,13 @@ jobs:
             unpack: |
               7z x -y -o"$RUNNER_TEMP/pkg" "$PKG" >/dev/null
             binary: $RUNNER_TEMP/pkg/nova-desktop.exe
-            smoke: bash packaging/windows-smoke/windows-smoke.sh run
             report: .windows-smoke.json
-            package_accept: bash packaging/windows/accept.sh --dist dist --no-gui
+            # runner 无 GPU（GDI OpenGL 1.1）：注入 pin 过的 Mesa llvmpipe，仅进 accept.sh 的
+            # 临时运行副本，包里出现 opengl32.dll 直接判红（packaging/windows/mesa-pins.lock）。
+            gl_shim: true
+            # 播放判据仍只看 harness：accept.sh 第 9 步调 windows-smoke.sh selftest →
+            # capability → run --binary <运行副本 exe> --report <json>，并校验 report。
+            accept: bash packaging/windows/accept.sh --dist dist --require-playback-smoke --gl-shim "$RUNNER_TEMP/mesa-shim"
           - name: macos-arm64
             runs_on: macos-15
             artifact: Nova-native-macos-arm64
@@ -1132,11 +1136,11 @@ jobs:
               mkdir -p "$RUNNER_TEMP/pkg"
               tar -xzf "$PKG" -C "$RUNNER_TEMP/pkg"
             binary: $RUNNER_TEMP/pkg/Nova.app/Contents/MacOS/nova-desktop
-            smoke: bash packaging/native-smoke/native-smoke.sh run
             report: .native-smoke.json
-            # 包级验收（架构 / 依赖闭包 / 许可 / 签名状态 / GUI 启动）是独立的，
-            # 与播放 harness 分开：播放判据只有 harness 的退出码。
-            package_accept: bash packaging/macos/accept.sh --dist dist --arch arm64 --no-gui
+            gl_shim: false
+            # 播放判据仍只看 harness：accept.sh 第 9 步调 native-smoke.sh selftest →
+            # capability → run --binary <解包产物> --report <json>，并校验 report。
+            accept: bash packaging/macos/accept.sh --dist dist --arch arm64 --require-playback-smoke
     steps:
       - uses: actions/checkout@v5
         with:
@@ -1175,19 +1179,22 @@ jobs:
           echo "PKG=$PKG" >> "$GITHUB_ENV"
           echo "PKG_BASENAME=$(basename "$PKG")" >> "$GITHUB_ENV"
 
-      # 包级验收（可选）：只验包本身，不是播放判据。
-      - name: Package accept (not playback evidence)
-        if: matrix.package_accept != ''
-        shell: bash
-        run: ${{ matrix.package_accept }}
-
-      # 唯一的播放判据就是 harness 的退出码；blocked(2) 也不会被吞成通过。
-      - name: Playback harness (exit 0 required)
+      - name: Fetch Mesa software GL (pinned sha256, test copy only)
+        if: matrix.gl_shim
         shell: bash
         run: |
           set -euo pipefail
-          ${{ matrix.smoke }} --binary "${{ matrix.binary }}" \
-            --report "$RUNNER_TEMP/$PKG_BASENAME${{ matrix.report }}"
+          bash packaging/windows/mesa-shim.sh fetch --out "$RUNNER_TEMP/mesa-shim" \
+            --cache "$RUNNER_TEMP/mesa-cache"
+
+      # 与 native-desktop（workflow_dispatch playback_smoke=true）同一入口：包级前置
+      # （sha256 / 架构 / 闭包 / SHA256SUMS / 许可）全过才执行二进制；GUI 启动；
+      # 第 9 步对解包产物跑播放 harness，exit 0 且 report 合格才算过。blocked(2) 是红。
+      - name: Package accept + playback harness (exit 0 required)
+        shell: bash
+        run: |
+          set -uo pipefail
+          ${{ matrix.accept }} --smoke-report "$RUNNER_TEMP/$PKG_BASENAME${{ matrix.report }}"
 
       # 只交出 harness **真的写出**的报告；不传 accept.log、不传截图/日志/临时目录。
       # harness 失败时报告可能不存在，交给 asset-gate 拒绝。

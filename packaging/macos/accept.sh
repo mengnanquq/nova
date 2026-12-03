@@ -31,7 +31,7 @@ cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 
 usage() {
     cat <<'USAGE'
-usage: accept.sh [--dist <dir>] [--package <tar.gz>] [--arch arm64|universal] [--require-playback-smoke] [--no-gui]
+usage: accept.sh [--dist <dir>] [--package <tar.gz>] [--arch arm64|universal] [--require-playback-smoke] [--no-gui] [--smoke-report <json>]
 
   --dist <dir>               放包的目录，默认 dist（里面找唯一的 nova-*-macos-*.tar.gz）
   --package <tar.gz>         直接指定要验的包
@@ -48,6 +48,7 @@ PACKAGE=""
 ARCH="arm64"
 REQUIRE_SMOKE=0
 DO_GUI=1
+SMOKE_REPORT_ARG=""
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -56,6 +57,7 @@ while [ $# -gt 0 ]; do
     --arch) ARCH="${2:?--arch 需要一个值}"; shift 2 ;;
     --require-playback-smoke) REQUIRE_SMOKE=1; shift ;;
     --no-gui) DO_GUI=0; shift ;;
+    --smoke-report) SMOKE_REPORT_ARG="${2:?--smoke-report 需要一个路径}"; shift 2 ;;
     -h | --help) usage; exit 0 ;;
     *) echo "错误：未知参数 $1" >&2; usage >&2; exit 1 ;;
     esac
@@ -343,7 +345,7 @@ else
     fail "前置校验未过，未执行 native-smoke——播放证据缺失（不拿别的顶替）"
   else
     NATIVE_SMOKE="packaging/native-smoke/native-smoke.sh"
-    SMOKE_REPORT="${RUNNER_TEMP:-${TMPDIR:-/tmp}}/native-smoke.json"
+    SMOKE_REPORT="${SMOKE_REPORT_ARG:-${RUNNER_TEMP:-${TMPDIR:-/tmp}}/native-smoke.json}"
     mkdir -p "$(dirname "$SMOKE_REPORT")" 2>/dev/null || true
         echo "-- (a) selftest（纯函数单测：无窗口、无二进制、不联网） --"
         if bash "$NATIVE_SMOKE" selftest >"$WORK/native-smoke-selftest.log" 2>&1; then

@@ -41,13 +41,14 @@ cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 usage() {
     cat <<'USAGE'
 usage: accept.sh [--dist <dir>] [--package <zip>] [--require-playback-smoke] [--no-gui]
-                 [--gl-shim <dir>]
+                 [--gl-shim <dir>] [--smoke-report <json>]
 
   --dist <dir>               放包的目录，默认 dist（里面找唯一的 nova-*-windows-x64.zip）
   --package <zip>            直接指定要验的包
   --require-playback-smoke   要求播放证据（windows-smoke：selftest + capability + run，
                              缺脚本 / blocked / report 不合格都红）
   --no-gui                   跳过 GUI 启动检查（只在没有桌面会话时才允许用）
+  --smoke-report <json>      播放冒烟报告写到哪（默认 $RUNNER_TEMP/windows-smoke.json）
   --gl-shim <dir>            软件 GL（Mesa llvmpipe）DLL 目录，见 packaging/windows/
                              mesa-shim.sh；只在临时运行副本里注入，不随包分发
 USAGE
@@ -58,6 +59,7 @@ PACKAGE=""
 REQUIRE_SMOKE=0
 DO_GUI=1
 GL_SHIM=""
+SMOKE_REPORT_ARG=""
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -79,6 +81,10 @@ while [ $# -gt 0 ]; do
         ;;
     --gl-shim)
         GL_SHIM="${2:?--gl-shim 需要一个目录}"
+        shift 2
+        ;;
+    --smoke-report)
+        SMOKE_REPORT_ARG="${2:?--smoke-report 需要一个路径}"
         shift 2
         ;;
     -h | --help)
@@ -472,7 +478,7 @@ else
     fail "前置校验未过，未执行 windows-smoke——播放证据缺失（不拿别的顶替）"
   else
     SMOKE="packaging/windows-smoke/windows-smoke.sh"
-    SMOKE_REPORT="${RUNNER_TEMP:-${TMPDIR:-/tmp}}/windows-smoke.json"
+    SMOKE_REPORT="${SMOKE_REPORT_ARG:-${RUNNER_TEMP:-${TMPDIR:-/tmp}}/windows-smoke.json}"
     mkdir -p "$(dirname "$SMOKE_REPORT")" 2>/dev/null || true
         # 注入软件 GL 时，GALLIUM_DRIVER 只作为**这一条子进程**（及其子进程树）的环境：
         # bash 的 `VAR=… 命令` 前缀不会留在 accept.sh 自己的环境里；harness 的
