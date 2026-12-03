@@ -23,6 +23,14 @@ name: native-desktop
 #      --report <json>；缺脚本 / blocked(2) / report 不合格都红，不静默跳过。
 #      另外：前置（外层 sha256、包内 SHA256SUMS、PE/Mach-O 闭包）任一不过就**不执行**
 #      被测二进制（accept.sh 里的执行门禁），哈希不通过不会只 fail++ 就继续。
+#   4. Windows runner 没有 GPU，系统 OpenGL 只有 GDI 的 1.1，而产品的 FemtoVG
+#      渲染器要求 OpenGL ≥ 2.0（窗口出来 1 秒内就以退出码 1 结束）。所以 windows-accept
+#      先取一份**固定版本、核过 sha256** 的 Mesa llvmpipe（pal1000/mesa-dist-win 的
+#      release-msvc，pin 在 packaging/windows/mesa-pins.lock），再用 `--gl-shim` 把它
+#      注入到 accept.sh 的**临时运行副本**里。软件 GL 只存在于那个临时目录：
+#      包（zip 与解包目录）里出现 opengl32.dll 直接判红；GALLIUM_DRIVER=llvmpipe
+#      只在 GUI / 播放冒烟的子进程里设。没注入、GUI 又报 OpenGL 2.0 时结论记
+#      blocked 并**计入失败**，不记绿。
 #
 # runner 标签（依据 actions/runner-images 的 README，2026-12-02 核对）：
 #   `macos-15` = arm64、`macos-15-intel` = x64、`windows-2025` = x64。
@@ -76,12 +84,14 @@ jobs:
       - name: 语法检查（bash -n）
         run: |
           for f in packaging/windows/build.sh packaging/windows/accept.sh \
+                   packaging/windows/mesa-shim.sh \
                    packaging/windows/tests/key_and_pins_gates.sh \
                    packaging/windows/tests/pe_parser_red_green.sh \
                    packaging/windows/tests/mpv_layout_probe.sh \
                    packaging/windows/tests/key_scope.sh \
                    packaging/windows/tests/collection_sources.sh \
                    packaging/windows/tests/accept_gate.sh \
+                   packaging/windows/tests/gl_shim.sh \
                    packaging/macos/tests/nonascii_var_lint.sh; do
             bash -n "$f" || { echo "::error::bash -n 没过：$f"; exit 1; }
           done
@@ -89,7 +99,7 @@ jobs:
 
       # 逐个跑完再汇总：`bash -e` 下第一个红灯会把后面的测试直接跳过，
       # 结果就是“只看到第一处、后面几处下轮才暴露”（2026-12-02 就是这么漏的）。
-      - name: 门禁红绿（pin 核哈希 / key 方向 / key 作用域 / 收集段源路径 / 非 ASCII 变量 / PE 解析器 / mpv 布局探测 / 执行门禁）
+      - name: 门禁红绿（pin 核哈希 / key 方向 / key 作用域 / 收集段源路径 / 非 ASCII 变量 / PE 解析器 / mpv 布局探测 / 执行门禁 / 软件 GL 注入）
         run: |
           rc=0
           bash packaging/windows/tests/key_and_pins_gates.sh || rc=1
@@ -99,6 +109,7 @@ jobs:
           bash packaging/windows/tests/pe_parser_red_green.sh || rc=1
           bash packaging/windows/tests/mpv_layout_probe.sh || rc=1
           bash packaging/windows/tests/accept_gate.sh || rc=1
+          bash packaging/windows/tests/gl_shim.sh || rc=1
           exit $rc
 
       - name: workflow YAML 可解析
@@ -205,6 +216,20 @@ jobs:
           name: package-windows
           path: dist
 
+      # runner 没有 GPU：系统 OpenGL 只有 GDI 的 1.1，产品要求 ≥ 2.0，GUI 会在
+      # 1 秒内以退出码 1 结束（FemtoVG：requires an OpenGL 2.0 driver）。
+      # 这里取一份**固定版本、核过 sha256** 的 Mesa llvmpipe（pin：
+      # packaging/windows/mesa-pins.lock；来源 pal1000/mesa-dist-win 的
+      # release-msvc 归档），解到 $RUNNER_TEMP。accept.sh 只把它复制进**临时运行
+      # 副本**；包本身不含 opengl32.dll（accept.sh 会检查，出现即判红）。
+      # 本 job 不接触任何 secret：这里只有公开的第三方归档 + 哈希比对。
+      - name: 取 Mesa 软件 GL（pin 核 sha256，仅注入验收运行副本）
+        shell: bash
+        run: |
+          set -euo pipefail
+          shim="$RUNNER_TEMP/mesa-shim"
+          bash packaging/windows/mesa-shim.sh fetch --out "$shim" --cache "$RUNNER_TEMP/mesa-cache"
+
       # 验收对象是**解包后的那份字节**（外层 .sha256 + 包内 SHA256SUMS 都要对上）。
       # 播放证据：packaging/windows-smoke/windows-smoke.sh，顺序固定
       # selftest → capability → run --binary <解包 exe> --report <json>；blocked(2)
@@ -242,6 +267,10 @@ jobs:
           set -uo pipefail
           extra=()
           if [[ "$PLAYBACK_SMOKE" == true ]]; then extra+=(--require-playback-smoke); fi
+          # 软件 GL 只注入运行副本：GUI 启动（第 8 步）与播放冒烟（第 9 步）都从
+          # 运行目录起；包里出现 opengl32.dll 会被 accept.sh 判红。
+          # 路径与上一个步骤一致（都在 bash 里用 $RUNNER_TEMP，不经过 Windows 反斜杠）。
+          extra+=(--gl-shim "$RUNNER_TEMP/mesa-shim")
           out="$RUNNER_TEMP/accept.out"
           rc=0
           bash packaging/windows/accept.sh --dist dist "${extra[@]}" >"$out" 2>&1 || rc=$?
@@ -446,4 +475,6 @@ jobs:
           echo "  report 不合格都红，blocked 永远不算通过。"
           echo "- 前置哈希/闭包不过就不执行被测二进制；窗口句柄 + --version 只是启动验收，"
           echo "  **不算播放**；宿主 mpv CLI 也不算。"
+          echo "- Windows 的 GUI/播放是在 Mesa llvmpipe（软件 GL）下验的：DLL 只注入临时"
+          echo "  运行副本，包本身不含 opengl32.dll；没注入又缺 OpenGL ≥2.0 时记 blocked 并计入失败。"
           echo "- Intel 切片：未验证，不写进支持声明。"
