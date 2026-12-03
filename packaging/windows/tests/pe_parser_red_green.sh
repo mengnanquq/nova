@@ -158,6 +158,17 @@ else
     xx "API set 判定不对：${APISET_OUT}"
 fi
 
+echo "== 6) stdout 是 cp1252 时不因非 ASCII 崩 =="
+mkdir -p "$TMP/b-中"
+cp "$TMP/bundle/"*.dll "$TMP/b-中/" 2>/dev/null || true
+ENC_OUT="$(PYTHONIOENCODING=cp1252 python3 "$PE" closure "$TMP/app.exe" --bundle "$TMP/b-中" --system "$TMP/system" 2>&1)"
+ENC_RC=$?
+if [ "$ENC_RC" -eq 0 ] && ! printf '%s' "$ENC_OUT" | grep -q UnicodeEncodeError; then
+    ok "cp1252 stdout 下闭包照常完成"
+else
+    xx "cp1252 stdout 下崩了（退出 ${ENC_RC}）：${ENC_OUT}"
+fi
+
 echo "== 结果 =="
 if [ "$FAILED" -ne 0 ]; then
     echo "有红灯" >&2

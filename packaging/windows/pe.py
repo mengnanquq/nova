@@ -336,7 +336,9 @@ def cmd_closure(args: argparse.Namespace) -> int:
                 found = in_bundle or _resolve(dep, args.system)
                 if found is None and args.system and _loader_resolves_api_set(dep):
                     # 系统契约，与 System32 里的文件同等对待：只验可解析，不递归。
-                    found = "<api-set: 系统加载器已解析>"
+                    # stdout 在 Windows runner 上是 cp1252：这里只写 ASCII（run 47006349284
+                    # 曾因中文 UnicodeEncodeError 直接崩掉）。
+                    found = "<api-set: resolved by system loader>"
                 if found is None:
                     unresolved.append((os.path.basename(current), dep))
                     continue
@@ -363,6 +365,12 @@ def cmd_closure(args: argparse.Namespace) -> int:
 
 
 def main(argv: list[str]) -> int:
+    # Windows runner 的 stdout 编码是 cp1252：路径/名字里一旦有非 ASCII 字符就会
+    # UnicodeEncodeError 直接崩（run 47006349284）。转义输出，不丢信息也不崩。
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            reconfigure(errors="backslashreplace")
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
 

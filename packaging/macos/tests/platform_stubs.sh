@@ -51,10 +51,11 @@ EOF
 
     cat >"$dir/otool" <<'EOF'
 #!/usr/bin/env bash
-# 无依赖、无可执行文件的 install id（-D 只回一行，-L 只回文件头一行）。
+# 与真 otool 同形：-D / -L 都先回「<path>:」标题行；这里无依赖、无 install id，
+# 所以只有标题行。（旧桩 -D 回不带冒号的路径，会被当成绝对路径 id。）
 case "$1" in
--L) echo "$2:" ;;
-*) echo "$2" ;;
+-L | -D) echo "$2:" ;;
+*) echo "$2:" ;;
 esac
 EOF
 
