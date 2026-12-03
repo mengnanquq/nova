@@ -142,7 +142,10 @@ for file in "${FILES[@]}"; do
             FAIL=1
             ;;
         esac
-    done < <(otool -L "$file" | tail -n +2)
+    # 只取缩进行：通用（fat）二进制每个架构各有一行不缩进的
+    # 「<path> (architecture xxx):」标题，单架构也有一行「<path>:」，都不是依赖。
+    # （run 47001095052：tail -n +2 只跳第一行，第二个架构的标题被当成未解析依赖。）
+    done < <(otool -L "$file" | grep -E '^[[:space:]]' || true)
 done
 
 if [ "$FAIL" -ne 0 ]; then

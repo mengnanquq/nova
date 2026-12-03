@@ -71,6 +71,16 @@ else
     note "ROOT 由 BASH_SOURCE 推出"
 fi
 
+echo "== 2b) 已是 \$ROOT 绝对路径的变量不许再拼 \$PWD =="
+# run 47001095052：LINK_SMOKE_C 改成 $ROOT/… 后，cygpath 仍写 "$PWD/$LINK_SMOKE_C"，
+# 得到 D:\a\nova\nova\d\a\nova\nova\packaging\…，C1083 打不开源文件。
+if grep -nE '\$PWD/\$\{?[A-Za-z_]' "$BUILD"; then
+    echo "红：build.sh 把 \$PWD 拼在变量前面（变量已是绝对路径时会路径翻倍）"
+    fail=1
+else
+    note "没有 \$PWD/\$VAR 拼接"
+fi
+
 echo "== 3) 运行：桩 + 非仓库根 cwd 下真跑收集段 =="
 BLOCK="$(awk '/^echo "== 收集产物/{f=1} /^echo "== 依赖闭包/{f=0} f' "$BUILD")"
 if [ -z "$BLOCK" ] || ! printf '%s\n' "$BLOCK" | grep -q 'install -m'; then

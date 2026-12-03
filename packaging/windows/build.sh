@@ -436,7 +436,7 @@ SMOKE_BAT="$WORK/build-smoke.bat"
         "$(cygpath -w "$MPV_DIR/include")" \
         "$(cygpath -w "$SMOKE_LIBS/link-smoke.obj")" \
         "$(cygpath -w "$SMOKE_LIBS/link-smoke.exe")" \
-        "$(cygpath -w "$PWD/$LINK_SMOKE_C")" \
+        "$(cygpath -w "$LINK_SMOKE_C")" \
         "$(cygpath -w "$MPV_DIR")"
 } >"$SMOKE_BAT"
 if ! cmd //c "$(cygpath -w "$SMOKE_BAT")" >"$WORK/smoke-link.log" 2>&1; then

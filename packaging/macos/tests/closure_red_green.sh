@@ -87,6 +87,24 @@ cc -dynamiclib -o "$TMP/bundle/Contents/Frameworks/libbad.dylib" "$TMP/hello.c" 
 expect 2 "未合规" "绝对路径 id → 红" bash "$CLOSURE" --bundle "$TMP/bundle/Contents" \
     "$TMP/bundle/Contents/Frameworks/libbad.dylib"
 
+echo "== 3b) 通用（fat）二进制：每个架构的标题行不是依赖 → 绿 =="
+# run 47001095052：otool -L 对 fat 文件每个架构各输出一行不缩进的标题，
+# 旧实现 tail -n +2 只跳第一行，第二个架构的标题被当成“未解析”依赖。
+mkdir -p "$TMP/fat/Contents/MacOS" "$TMP/fat/Contents/Frameworks"
+if cc -arch arm64 -arch x86_64 -dynamiclib -o "$TMP/fat/Contents/Frameworks/libhello.dylib" \
+        "$TMP/hello.c" -install_name '@rpath/libhello.dylib' 2>/dev/null; then
+    cc -arch arm64 -arch x86_64 -o "$TMP/fat/Contents/MacOS/app" "$TMP/main.c" \
+        -L "$TMP/fat/Contents/Frameworks" -lhello \
+        -Wl,-rpath,'@executable_path/../Frameworks' || { echo "编不出 fat exe" >&2; exit 1; }
+    expect 0 "闭包完整" "fat 齐全 → 绿" bash "$CLOSURE" --bundle "$TMP/fat/Contents" \
+        "$TMP/fat/Contents/MacOS/app" "$TMP/fat/Contents/Frameworks/libhello.dylib"
+    mv "$TMP/fat/Contents/Frameworks/libhello.dylib" "$TMP/fat-gone.dylib"
+    expect 2 "未解析" "fat 缺 dylib → 仍红" bash "$CLOSURE" --bundle "$TMP/fat/Contents" \
+        "$TMP/fat/Contents/MacOS/app"
+else
+    xx "编不出 arm64+x86_64 fat dylib：本 runner 的 SDK 不支持双架构，fat 用例没跑"
+fi
+
 echo "== 4) 参数门 =="
 expect 1 "usage:" "无参数 → 用法" bash "$CLOSURE"
 expect 1 "至少要给一个 --bundle" "缺 --bundle → 红" bash "$CLOSURE" \
