@@ -93,27 +93,52 @@ else
     note_xx "--print-marker none 没报 false：${NOKEY_OUT}"
 fi
 
-echo "== 4) pin 读取与形状 =="
+echo "== 4) pin 读取与形状（MSYS2 闭包口径） =="
 PINS_OUT="$(bash "$BUILD" --print-pins 2>&1)"
-if printf '%s' "$PINS_OUT" | grep -qE '^mpv_dev_sha256 [0-9a-f]{64}$'; then
-    note_ok "mpv_dev_sha256 是 64 位小写十六进制"
+if printf '%s' "$PINS_OUT" | grep -qE '^mpv_provider_lock_sha256 [0-9a-f]{64}$'; then
+    note_ok "mpv_provider_lock_sha256 是 64 位小写十六进制"
 else
-    note_xx "mpv_dev_sha256 形状不对：$(printf '%s' "$PINS_OUT" | grep mpv_dev_sha256 || echo '（缺）')"
+    note_xx "mpv_provider_lock_sha256 形状不对：$(printf '%s' "$PINS_OUT" | grep mpv_provider_lock_sha256 || echo '（缺）')"
 fi
-if printf '%s' "$PINS_OUT" | grep -qE '^mpv_dev_url https://github\.com/zhongfly/mpv-winbuild/releases/download/'; then
-    note_ok "mpv_dev_url 指向固定的上游 release"
+# pin 里的 sha256 必须等于仓库里那份 lock 的字节（否则 lock 门永远红，等于没有 pin）。
+PIN_LOCK="$(printf '%s' "$PINS_OUT" | awk '$1 == "mpv_provider_lock" { print $2; exit }')"
+PIN_LOCK_SHA="$(printf '%s' "$PINS_OUT" | awk '$1 == "mpv_provider_lock_sha256" { print $2; exit }')"
+if [ -n "$PIN_LOCK" ] && [ -f "$PIN_LOCK" ] \
+    && [ "$(sha256sum "$PIN_LOCK" | cut -d' ' -f1)" = "$PIN_LOCK_SHA" ]; then
+    note_ok "pins 的 lock sha256 与 ${PIN_LOCK} 的字节一致"
 else
-    note_xx "mpv_dev_url 不是固定的上游 release 地址"
+    note_xx "pins 的 lock sha256 与 ${PIN_LOCK:-（缺）} 的字节不一致"
 fi
-if printf '%s' "$PINS_OUT" | grep -qE '^mpv_dev_sha256_txt https://github\.com/'; then
-    note_ok "mpv_dev_sha256_txt 也在 pin 里"
+if printf '%s' "$PINS_OUT" | grep -qE '^mpv_package mingw-w64-ucrt-x86_64-mpv-[0-9]'; then
+    note_ok "mpv_package 指向 MSYS2 UCRT64 的 mpv 包"
 else
-    note_xx "缺 mpv_dev_sha256_txt"
+    note_xx "mpv_package 形状不对：$(printf '%s' "$PINS_OUT" | grep mpv_package || echo '（缺）')"
 fi
-if printf '%s' "$PINS_OUT" | grep -qE '^mpv_version [0-9]+\.[0-9]+\.[0-9]+'; then
-    note_ok "mpv_version 形状正常"
+if printf '%s' "$PINS_OUT" | grep -qE '^mpv_provider msys2-ucrt64$'; then
+    note_ok "mpv_provider 是 msys2-ucrt64"
 else
-    note_xx "mpv_version 形状不对"
+    note_xx "mpv_provider 不是 msys2-ucrt64"
+fi
+if printf '%s' "$PINS_OUT" | grep -qE '^mpv_provider_keyring_fingerprint [0-9A-F]{40}$'; then
+    note_ok "验签信任根（keyring 指纹）在 pin 里"
+else
+    note_xx "缺 mpv_provider_keyring_fingerprint（验签信任根没钉）"
+fi
+if printf '%s' "$PINS_OUT" | grep -qE '^mpv_version [0-9]+\.[0-9]+\.[0-9]+'     && printf '%s' "$PINS_OUT" | grep -qE '^mpv_version 0\.42\.0$'; then
+    note_ok "mpv_version 仍是 0.42.0"
+else
+    note_xx "mpv_version 形状不对或不是 0.42.0"
+fi
+# 反向：zhongfly 的下载项必须彻底消失（换供应商不是改个注释）。
+if printf '%s' "$PINS_OUT" | grep -qi 'zhongfly'; then
+    note_xx "pins 里还有 zhongfly 的项（换供应商没换干净）"
+else
+    note_ok "pins 里没有 zhongfly 的下载项"
+fi
+if printf '%s' "$PINS_OUT" | grep -qE '^mpv_dev_(url|sha256|sha256_txt) '; then
+    note_xx "pins 里还有旧的 mpv_dev_* 项（单个 7z 的口径已废弃）"
+else
+    note_ok "没有旧的 mpv_dev_* 项（不再下载单个 7z）"
 fi
 
 echo "== 5) 输出目录必须干净 =="
@@ -156,41 +181,56 @@ else
 fi
 unset _probe_key
 
-echo "== 7) pin 核哈希的红/绿（本地、零网络） =="
-# 造一个假仓库：脚本会 cd 到自己上面两层，所以按同样布局放 Cargo.toml 与 pins.lock。
+echo "== 7) 供应商 lock 门的红/绿（本地、零网络） =="
+# 造一个假仓库：脚本会 cd 到自己上面两层，所以按同样布局放 Cargo.toml、pins.lock
+# 与供应商接口（真实 provider.lock 换成同形状的小夹具，见 tests/msys2_fixture.py）。
 FAKE_REPO="$TMP/fake-repo"
-mkdir -p "$FAKE_REPO/packaging/windows"
+FIXTURE="$TMP/fixture"
+rm -rf "$FAKE_REPO" "$FIXTURE"
+python3 packaging/windows/tests/msys2_fixture.py --dir "$FIXTURE" >/dev/null
+mkdir -p "$FAKE_REPO/packaging/windows" "$FAKE_REPO/packaging/native-sources/windows-provider"
 cp "$BUILD" "$FAKE_REPO/packaging/windows/build.sh"
 cp packaging/windows/pe.py "$FAKE_REPO/packaging/windows/pe.py"
+cp packaging/windows/provider.py "$FAKE_REPO/packaging/windows/provider.py"
+cp "$FIXTURE/provider.lock.json" "$FAKE_REPO/packaging/native-sources/windows-provider/provider.lock.json"
+cp "$FIXTURE/fetch.py" "$FAKE_REPO/packaging/native-sources/windows-provider/fetch.py"
 printf 'version = "9.9.9"\n' >"$FAKE_REPO/Cargo.toml"
 printf 'fake license\n' >"$FAKE_REPO/LICENSE"
-URL_FILE="mpv-dev-x86_64-20000101-git-deadbeef00.7z"
-URL="https://github.com/zhongfly/mpv-winbuild/releases/download/2000-01-01-deadbeef00/${URL_FILE}"
-# 缓存文件名 = URL 的 basename，这样脚本按名字命中本地文件，不会去下载。
-printf 'this is not the pinned mpv archive\n' >"$FAKE_REPO/${URL_FILE}"
-write_pins() {
+FAKE_LOCK_SHA="$(sha256sum "$FIXTURE/provider.lock.json" | cut -d' ' -f1)"
+write_pins() { # $1 = mpv_provider_lock_sha256 取什么值
     cat >"$FAKE_REPO/packaging/windows/pins.lock" <<EOF
-mpv_version 0.0.0
-mpv_git deadbeef00
-mpv_tag 2000-01-01-deadbeef00
-mpv_dev_url ${URL}
-mpv_dev_sha256 $1
-mpv_dev_sha256_txt https://github.com/zhongfly/mpv-winbuild/releases/download/2000-01-01-deadbeef00/sha256.txt
+mpv_provider msys2-ucrt64
+mpv_provider_lock packaging/native-sources/windows-provider/provider.lock.json
+mpv_provider_lock_sha256 $1
+mpv_provider_keyring_fingerprint 5F944B027F7FE2091985AA2EFA11531AA0AA7F57
+mpv_package mingw-w64-ucrt-x86_64-mpv-0.42.0-2
+mpv_version 0.42.0
+mpv_builder_repo msys2/MINGW-packages
+mpv_builder_recipe_commit 6859e2b2f3fe4daba3f2913f22ce56d8cd300740
+mpv_source_repo mpv-player/mpv
+mpv_source_rev v0.42.0
 EOF
 }
 
-# 7a) 红：pin 的 sha256 与手里的字节不一致 → 必须在平台检查之前就拦下。
+# 7a) 红：pins 的 lock sha256 与手里的 lock 不一致 → 必须在平台检查之前就拦下。
 write_pins "0000000000000000000000000000000000000000000000000000000000000000"
-expect_fail "sha256 与 pin 不符" "不是 pin 里那份字节" \
-    env NOVA_MPVCACHE="$FAKE_REPO" bash "$FAKE_REPO/packaging/windows/build.sh" \
+expect_fail "lock sha256 与 pin 不符" "不是 pin 里那份 lock" \
+    env NOVA_PROVIDER_CACHE="$TMP/cache" bash "$FAKE_REPO/packaging/windows/build.sh" \
     --dist "$TMP/dist-red"
 
-# 7b) 绿：pin 与字节一致时，本地这道门放行，接着撞上平台检查（本机是 Linux）。
-FAKE_SHA256="$(sha256sum "$FAKE_REPO/${URL_FILE}" | cut -d' ' -f1)"
-write_pins "$FAKE_SHA256"
-expect_fail "本地核哈希通过后应停在平台检查" "只在 x86_64 Windows" \
-    env NOVA_MPVCACHE="$FAKE_REPO" bash "$FAKE_REPO/packaging/windows/build.sh" \
+# 7b) 绿：lock 门放行后，接着撞上平台检查（本机是 Linux）。
+write_pins "$FAKE_LOCK_SHA"
+expect_fail "lock 门通过后应停在平台检查" "只在 x86_64 Windows" \
+    env NOVA_PROVIDER_CACHE="$TMP/cache" bash "$FAKE_REPO/packaging/windows/build.sh" \
     --dist "$TMP/dist-green"
+
+# 7c) 红：lock 文件不见了 → 明确报缺，不猜替代品。
+write_pins "$FAKE_LOCK_SHA"
+mv "$FAKE_REPO/packaging/native-sources/windows-provider/provider.lock.json" \
+    "$TMP/lock.hidden"
+expect_fail "缺供应商 lock" "缺供应商 lock" \
+    env NOVA_PROVIDER_CACHE="$TMP/cache" bash "$FAKE_REPO/packaging/windows/build.sh" \
+    --dist "$TMP/dist-nolock"
 
 echo "== 结果 =="
 if [ "$FAILED" -ne 0 ]; then

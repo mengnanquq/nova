@@ -2,25 +2,35 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (c) 2026 Nova contributors
 #
-# Windows x64 原生包构建：下载固定的 libmpv → 造 MSVC 能用的链接候选 → 编译
-# nova-desktop.exe → 收集随包动态库 → 校验依赖闭包 → 链接/加载冒烟 → 出 dist/ 与
-# .sha256。
+# Windows x64 原生包构建：取固定的 MSYS2 UCRT64 libmpv 闭包 → 造 MSVC 能用的链接候选
+# → 编译 nova-desktop.exe → 收集随包动态库与许可 → 校验依赖闭包 → 链接/加载冒烟 →
+# 出 dist/ 与 .sha256。
 #
 # 只做构建：不签名、不公证、不发布、不上传、不改系统安全设置。
 # 真实 TMDB key 只从环境变量 NOVA_TMDB_KEY 读（只在受保护的发布步骤里注入），
 # **本脚本永不打印 key**；`builtin` 模式额外确认它**已经**编进二进制字节里
 # （key 走文件描述符喂 grep，不进 argv、不回显）。
 #
+# 供应商（2026-12-03 起）：**MSYS2 UCRT64 闭包**，取代 zhongfly/mpv-winbuild 的单个 7z。
+# 取证与锁定包在 packaging/native-sources/windows-provider/（README.md、
+# provider.lock.json、fetch.py），那个目录归源码线维护；本脚本只读它的 lock、
+# 只调用它的 fetch.py，不改它一行。二进制侧只认三件事：
+#   **包 sha256 + OpenPGP 分离签名 + 抽出来的每个 DLL 的 sha256** 全部与 lock 一致。
+# `release_blocking`（候选未接受 / 未请求源码归档）由源码线负责去掉，本脚本不替它判，
+# 但也绝不把硬错误混进那两条里吞掉——见下面 fetch 退出码分段的注释。
+#
 # 平台前提（x86_64 Windows 的 Git Bash，也就是 GitHub 的 windows-2025 runner）：
-#   7z、curl、sha256sum、rustc/cargo（MSVC 目标）、python3（读 PE 头）、
-#   lib.exe 或 llvm-dlltool 至少一个、以及 MSVC 的 cl + vcvars64.bat（ABI 冒烟要
-#   用真实 mpv/client.h 编译）——缺哪个都明确报错，不静默降级。
+#   7z（打 zip）、curl 不需要（下载走 fetch.py 的 urllib）、sha256sum、rustc/cargo
+#   （MSVC 目标）、python3 **3.14**（fetch.py 用 tarfile 读 .pkg.tar.zst 的 zstd）、
+#   gpg（fetch.py 用 msys2-keyring 验每个包的分离签名）、
+#   lib.exe 或 llvm-dlltool 至少一个、以及 MSVC 的 cl + vcvars64.bat（ABI 冒烟要用
+#   真实 mpv/client.h 编译）——缺哪个都明确报错，不静默降级。
 
 set -euo pipefail
 
 # --- key 作用域收口（必须在**第一条外部命令**之前，且只用 shell 内建） ---
 # 外层可能带着 NOVA_TMDB_KEY（只在受保护的发布步骤里注入）。它不能留在环境里：
-# 后面 curl / 7z / cargo / rustc / python3 / grep … 每一个子进程都会继承。做法：
+# 后面 python3 / gpg / 7z / cargo / rustc / grep … 每一个子进程都会继承。做法：
 #   1. 先关掉 allexport——防调用方用 `bash -a` 跑本脚本，把私有变量自动导出；
 #   2. 用**未导出的 shell 私有变量**接住它，再把环境里那份 unset 掉；
 #   3. 之后只在两处明确交出去：builtin 校验的**文件描述符**对比（不进 argv）、
@@ -31,16 +41,21 @@ set +a
 NOVA_TMDB_KEY_PRIVATE="${NOVA_TMDB_KEY-}"
 unset NOVA_TMDB_KEY
 
+# 下载/解包/验签全部是 Python（fetch.py + provider.py）。别让它们在 checkout 里留
+# __pycache__：lock 与产物都不该出现解释器缓存，二进制包更不该被它污染。
+export PYTHONDONTWRITEBYTECODE=1
+
 # 仓库根用 BASH_SOURCE 推成**绝对路径**：后面所有仓库内源文件（pins.lock、pe.py、
-# LICENSE、tmdb-logo.* …）都拼在 $ROOT 下，不靠「脚本开头 cd 过一次」这种隐式 cwd。
-# 2026-12-02 的 run 46933681168 就是拿 cwd 猜源文件猜错的（tmdb-logo.* 根本不在根目录）。
+# provider.py、LICENSE、tmdb-logo.* …）都拼在 $ROOT 下，不靠「脚本开头 cd 过一次」
+# 这种隐式 cwd。2026-12-02 的 run 46933681168 就是拿 cwd 猜源文件猜错的
+# （tmdb-logo.* 根本不在根目录）。
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT"
 
 usage() {
     cat <<'USAGE'
 usage: build.sh [--key-mode builtin|env|none] [--dist <dir>] [--jobs <n>]
-                [--print-pins] [--print-marker]
+                [--print-pins] [--print-marker] [--probe-sdk <dir>]
 
   --key-mode builtin   编译期注入 NOVA_TMDB_KEY（发布用；只在受保护的发布步骤里给）
   --key-mode env       编译期不注入 key，运行期由用户设置（默认，也是无密钥预检用的）
@@ -50,32 +65,37 @@ usage: build.sh [--key-mode builtin|env|none] [--dist <dir>] [--jobs <n>]
   --jobs <n>           cargo 并发，默认 CARGO_BUILD_JOBS，再默认 9
   --print-pins         打印 pins.lock 的 key=value 后退出（供 workflow 汇总）
   --print-marker       打印非敏感标记后退出（供 workflow 汇总）
-  --probe-extract <dir> 只跑「解压后找 libmpv.dll.a 根目录」这一段然后退出：
-                       不联网、不编译、不碰 dist/，给 tests/ 做回归（布局变了要先红）
+  --probe-sdk <dir>    只跑「SDK 布局是否齐全」这一段然后退出（libmpv.dll.a +
+                       include/mpv/client.h）：不联网、不编译、不碰 dist/，给 tests/
+                       做回归（布局变了要先红）
 USAGE
 }
 
 PIN_FILE="$ROOT/packaging/windows/pins.lock"
 PE_TOOL="$ROOT/packaging/windows/pe.py"
+PROVIDER_TOOL="$ROOT/packaging/windows/provider.py"
+PROVIDER_FETCH="$ROOT/packaging/native-sources/windows-provider/fetch.py"
 LINK_SMOKE_C="$ROOT/packaging/windows/link-smoke.c"
 KEY_MODE="env"
 DIST_DIR="dist"
 JOBS="${CARGO_BUILD_JOBS:-9}"
-PROBE_EXTRACT=""
+PROBE_SDK=""
 
-# 在解压结果里找带 libmpv.dll.a 的根目录：先看扁平布局，再看带一层顶层目录的布局。
-# ⚠ 第一项**必须**带尾部斜杠：拼接是 "${d}libmpv.dll.a"，少一个斜杠就拼成
-# `<dir>libmpv.dll.a`，永远找不到。2026-12-02 的真实 CI（run 46883676376）就是
-# 这样红的：压缩包明明是扁平布局、libmpv.dll.a 就在解压根目录，却报“没有”。
-detect_mpv_root() {
-    local base="${1%/}" d
-    for d in "${base}/" "${base}"/*/; do
-        if [ -f "${d}libmpv.dll.a" ]; then
-            printf '%s' "$d"
-            return 0
-        fi
-    done
-    return 1
+# MSYS2 的 mpv 包给的是 `libmpv.dll.a`（GNU import library，GNU ld 的名字固定）+
+# `include/mpv/*.h`。fetch.py 把这两样抽进 `sdk/`；这里只验「在不在、够不够」——
+# 布局错了要在配 MSVC 之前就红，而不是编译到一半才炸。
+check_mpv_sdk() {
+    local dir="${1%/}"
+    if [ ! -f "$dir/libmpv.dll.a" ]; then
+        echo "错误：${dir} 里没有 libmpv.dll.a（供应商 SDK 布局变了？）" >&2
+        return 1
+    fi
+    if [ ! -f "$dir/include/mpv/client.h" ]; then
+        echo "错误：${dir}/include/mpv/client.h 不存在——ABI 冒烟要编译真实头文件，" \
+            "没有它就无法自检（供应商 SDK 布局变了？）" >&2
+        return 1
+    fi
+    return 0
 }
 
 pin() {
@@ -134,8 +154,8 @@ while [ $# -gt 0 ]; do
         echo
         exit 0
         ;;
-    --probe-extract)
-        PROBE_EXTRACT="${2:?--probe-extract 需要一个路径}"
+    --probe-sdk)
+        PROBE_SDK="${2:?--probe-sdk 需要一个路径}"
         shift 2
         ;;
     --print-version)
@@ -161,14 +181,14 @@ if [ "$KEY_MODE" = "builtin" ] && [ -z "${NOVA_TMDB_KEY_PRIVATE:-}" ]; then
     exit 1
 fi
 
-# 轻量自检入口：只跑布局探测就退出，必须放在下载/平台门/ dist 门**之前**，
+# 轻量自检入口：只跑 SDK 布局探测就退出，必须放在下载/平台门/ dist 门**之前**，
 # 这样任何机器（含 Linux 的 lint job）都能真跑这一段真实代码。
-if [ -n "$PROBE_EXTRACT" ]; then
-    if probe_root="$(detect_mpv_root "$PROBE_EXTRACT")"; then
-        echo "MPV_ROOT=${probe_root}"
+if [ -n "$PROBE_SDK" ]; then
+    if check_mpv_sdk "$PROBE_SDK"; then
+        echo "MPV_SDK=${PROBE_SDK%/}"
         exit 0
     fi
-    echo "错误：${PROBE_EXTRACT} 里没有 libmpv.dll.a（开发包布局变了？）" >&2
+    find "$PROBE_SDK" -maxdepth 3 -type f 2>/dev/null | head -n 20 >&2
     exit 1
 fi
 
@@ -179,9 +199,9 @@ elif [ -n "$(ls -A "$DIST_DIR" 2>/dev/null)" ]; then
     exit 1
 fi
 
-# 先只验下载要用的两个工具：下面的 pin 核哈希是**纯本地门**，放在平台检查之前，
-# 这样在非 Windows 的机器上也能红/绿测到它（不会去下载、更不会编译）。
-for tool in sha256sum curl; do
+# 下面这段全是**纯本地**门（读 pins、算 sha256、调 provider.py 的 lock 门），放在
+# 平台检查之前，这样在非 Windows 的机器上也能红/绿测到它（不会联网、更不会编译）。
+for tool in sha256sum python3; do
     if ! command -v "$tool" >/dev/null 2>&1; then
         echo "错误：缺工具 ${tool}" >&2
         exit 1
@@ -197,33 +217,18 @@ fi
 echo "APP_VERSION=${APP_VERSION}"
 
 MPV_VERSION="$(pin mpv_version)"
-MPV_TAG="$(pin mpv_tag)"
-MPV_DEV_URL="$(pin mpv_dev_url)"
-MPV_DEV_SHA256="$(pin mpv_dev_sha256)"
-MPV_SHA256_TXT="$(pin mpv_dev_sha256_txt)"
-echo "LIBMPV=${MPV_VERSION}（tag ${MPV_TAG}）"
+MPV_PROVIDER="$(pin mpv_provider)"
+MPV_PACKAGE="$(pin mpv_package)"
+MPV_PROVIDER_LOCK_REL="$(pin mpv_provider_lock)"
+PROVIDER_LOCK="$ROOT/${MPV_PROVIDER_LOCK_REL}"
+echo "LIBMPV=${MPV_VERSION}（provider ${MPV_PROVIDER}，包 ${MPV_PACKAGE}）"
 
-WORK="$(mktemp -d)"
-cleanup() { rm -rf "$WORK"; }
-trap cleanup EXIT
-MPV_DIR="$WORK/mpv"
-mkdir -p "$MPV_DIR"
-CACHE_DIR="${NOVA_MPVCACHE:-$HOME/.cache/nova-mpv}"
-mkdir -p "$CACHE_DIR"
-ARCHIVE="$CACHE_DIR/$(basename "$MPV_DEV_URL")"
-
-echo "== 取 libmpv（pin 核哈希） =="
-if [ ! -f "$ARCHIVE" ]; then
-    echo "下载 ${MPV_DEV_URL}"
-    curl -sSfL --retry 3 --retry-delay 2 -o "$ARCHIVE" "$MPV_DEV_URL"
-fi
-ACTUAL_SHA256="$(sha256sum "$ARCHIVE" | cut -d' ' -f1)"
-if [ "$ACTUAL_SHA256" != "$MPV_DEV_SHA256" ]; then
-    echo "错误：${ARCHIVE} 的 sha256=${ACTUAL_SHA256}，pin 要求 ${MPV_DEV_SHA256}——" \
-        "不是 pin 里那份字节，拒绝继续（pin 过期或下载被改过）" >&2
+echo "== 供应商 lock 门（pins 记录的 lock sha256 必须与字节一致） =="
+if [ ! -f "$PROVIDER_FETCH" ]; then
+    echo "错误：缺 ${PROVIDER_FETCH}——供应商消费接口不在了，拒绝猜一个替代品" >&2
     exit 1
 fi
-echo "sha256 与 pins.lock 一致"
+python3 "$PROVIDER_TOOL" lock-gate --lock "$PROVIDER_LOCK" --pins "$PIN_FILE"
 
 # 到这里为止全是本地检查（没有网络、没有编译）；从这里开始才需要 Git Bash / MSVC。
 case "$(uname -s)" in
@@ -239,66 +244,71 @@ for tool in 7z cargo rustc python3; do
         exit 1
     fi
 done
-
-# 来源二：同一发布里的 sha256.txt（地址本身也在 pin 里）。
-TMP_TXT="$WORK/sha256.txt"
-curl -sSfL --retry 3 -o "$TMP_TXT" "$MPV_SHA256_TXT"
-UPSTREAM_SHA256="$(grep -F "$(basename "$ARCHIVE")" "$TMP_TXT" | awk '{ print $1 }' | head -n1 || true)"
-if [ "$UPSTREAM_SHA256" != "$MPV_DEV_SHA256" ]; then
-    echo "错误：上游 sha256.txt 对 $(basename "$ARCHIVE") 给的是" \
-        "'${UPSTREAM_SHA256:-（没有这一行）}'，pin 要求 ${MPV_DEV_SHA256}" >&2
+# gpg 是验签的**硬前提**：fetch.py 用 lock 里固定的 msys2-keyring 逐包验分离签名，
+# 没有 gpg 就没有签名证据，不允许降级成「跳过签名」。
+if ! command -v gpg >/dev/null 2>&1; then
+    echo "错误：缺 gpg——fetch.py 要用 msys2-keyring 验每个 MSYS2 包的 OpenPGP 分离签名，" \
+        "不允许跳过。Git for Windows 自带 /usr/bin/gpg.exe；否则请先装 GnuPG。" >&2
     exit 1
 fi
-echo "sha256.txt 与 pins.lock 一致"
 
-# 来源三（尽力而为）：GitHub Releases API 的 digest。runner IP 可能被限流，
-# 拿不到就只警告并在汇总写明，不把限流当成伪造。
-API_DIGEST=""
-API_RESP="$WORK/api.json"
-if curl -sSfL --retry 2 -o "$API_RESP" \
-    -H "Accept: application/vnd.github+json" \
-    "https://api.github.com/repos/zhongfly/mpv-winbuild/releases/tags/${MPV_TAG}"; then
-    API_DIGEST="$(python3 - "$API_RESP" "$(basename "$ARCHIVE")" <<'PY'
-import json
-import sys
+WORK="$(mktemp -d)"
+cleanup() { rm -rf "$WORK"; }
+trap cleanup EXIT
+PROVIDER_OUT="$WORK/provider"
+PROVIDER_CACHE="${NOVA_PROVIDER_CACHE:-$HOME/.cache/nova-msys2-provider}"
+mkdir -p "$PROVIDER_CACHE"
 
-payload = json.load(open(sys.argv[1], encoding="utf-8"))
-want = sys.argv[2]
-for asset in payload.get("assets", []):
-    if asset.get("name") != want:
-        continue
-    digest = asset.get("digest") or ""
-    print(digest.split(":", 1)[1] if ":" in digest else "")
-    break
-PY
-)"
-fi
-if [ -n "$API_DIGEST" ]; then
-    if [ "$API_DIGEST" != "$MPV_DEV_SHA256" ]; then
-        echo "错误：Releases API 的 digest=${API_DIGEST}，pin 要求 ${MPV_DEV_SHA256}" >&2
-        exit 1
-    fi
-    echo "Releases API digest 与 pins.lock 一致"
-else
-    echo "::warning::拿不到 Releases API digest（可能限流），本次只做 pins.lock + sha256.txt 两方核对"
-fi
-
-echo "== 解压 =="
-rm -rf "$WORK/extract"
-mkdir -p "$WORK/extract"
-7z x -y -o"$WORK/extract" "$ARCHIVE" >/dev/null
-if ! MPV_ROOT="$(detect_mpv_root "$WORK/extract")"; then
-    echo "错误：解压后没有 libmpv.dll.a（开发包布局变了？）" >&2
-    find "$WORK/extract" -maxdepth 3 -type f | head -n 40 >&2
+echo "== 取 MSYS2 UCRT64 闭包（fetch.py：包 sha256 + 分离签名 + 每个 DLL 的 sha256） =="
+# fetch.py 的退出码有三种，必须分开处理（README §6 的口径）：
+#   0 = 全部证明且候选已被接受（源码线完成改造后才会出现）；
+#   1 = **产物已完整生成**，但 release_blocking=true（当前默认：候选未被接受 /
+#       未请求源码归档）。这两条归源码线；二进制侧不替它判定，但也**不吞**这个 1——
+#       接着由 provider.py verify 独立判定「包 sha256 + 签名 + DLL sha256 三项全过」，
+#       并把 release_blocking 里任何**非**源码侧的原因（签名失败、哈希不符…）判成硬错误；
+#   2 = 硬错误（哈希/签名/闭包/下载失败），不产出——直接红。
+# 等源码线把 release_blocking 去掉、fetch.py 开始返回 0 之后，这里的 1 分支自然不再
+# 走到；不需要改口径，也不需要收紧代码。
+FETCH_RC=0
+python3 "$PROVIDER_FETCH" --lock "$PROVIDER_LOCK" --out "$PROVIDER_OUT" \
+    --cache "$PROVIDER_CACHE" || FETCH_RC=$?
+case "$FETCH_RC" in
+0) echo "fetch.py 退出 0：没有 release_blocking" ;;
+1)
+    echo "fetch.py 退出 1：产物完整，但 release_blocking=true（候选状态/源码侧）——" \
+        "不吞这个 1，下一步独立判定二进制侧"
+    ;;
+2)
+    echo "错误：fetch.py 退出 2 = 硬错误（包 sha256 / 签名 / 闭包 / 下载失败），拒绝继续" >&2
     exit 1
-fi
-# 头文件与链接用同一个目录：NOVA_MPV_LIB_DIR/{include,libmpv.dll.a,libmpv-2.dll}
+    ;;
+*)
+    echo "错误：fetch.py 退出 ${FETCH_RC}（未知退出码，不做任何假设）" >&2
+    exit 1
+    ;;
+esac
+
+echo "== 核对供应商产物（二进制侧只认：包 sha256 + 签名 + DLL sha256） =="
+python3 "$PROVIDER_TOOL" verify --out "$PROVIDER_OUT" --lock "$PROVIDER_LOCK"
+
+echo "== 第三方许可（每个 MSYS2 包一份 + 第三方清单） =="
+THIRD_PARTY="$WORK/third-party"
+mkdir -p "$THIRD_PARTY"
+python3 "$PROVIDER_TOOL" licenses --out "$PROVIDER_OUT" --lock "$PROVIDER_LOCK" \
+    --lock-rel "$MPV_PROVIDER_LOCK_REL" \
+    --dest "$THIRD_PARTY/licenses/msys2" --third-party "$THIRD_PARTY/THIRD-PARTY.md"
+
+echo "== 组 SDK（头文件 + import library + libmpv-2.dll） =="
+# 链接头文件与 import library 来自同一个 SDK；libmpv-2.dll 从验证过的 runtime/ 取，
+# 保证「编进去的头文件」与「随包发的 DLL」是同一份 lock 下的同一次产物。
+MPV_DIR="$WORK/mpv-sdk"
 mkdir -p "$MPV_DIR"
-cp -r "$MPV_ROOT/include" "$MPV_DIR/include"
-cp "$MPV_ROOT/libmpv.dll.a" "$MPV_DIR/libmpv.dll.a"
-cp "$MPV_ROOT/libmpv-2.dll" "$MPV_DIR/libmpv-2.dll"
-if [ -f "$MPV_ROOT/LICENSE" ]; then
-    cp "$MPV_ROOT/LICENSE" "$MPV_DIR/LICENSE"
+cp -r "$PROVIDER_OUT/sdk/include" "$MPV_DIR/include"
+cp "$PROVIDER_OUT/sdk/libmpv.dll.a" "$MPV_DIR/libmpv.dll.a"
+cp "$PROVIDER_OUT/runtime/libmpv-2.dll" "$MPV_DIR/libmpv-2.dll"
+if ! check_mpv_sdk "$MPV_DIR"; then
+    echo "错误：SDK 布局不完整，拒绝继续" >&2
+    exit 1
 fi
 echo "MPV_DIR=${MPV_DIR}（include/ + libmpv.dll.a + libmpv-2.dll）"
 
@@ -373,8 +383,10 @@ echo "lib.exe=${LIB_EXE:-（没有）}"
 echo "llvm-dlltool=${DLLTOOL:-（没有）}"
 
 echo "== 造 MSVC 能用的链接候选 =="
-# 依次试四条路，第一条成功就停；最后一条（直接拿 GNU 的 .dll.a 当 mpv.lib）在链接期
-# 才会暴露问题，所以无论走哪条，后面都有「链接 + 加载冒烟」兜底判定。
+# 供应商给的是 GNU 的 libmpv.dll.a（没有 MSVC .lib，见 provider lock 的
+# `importlib-msvc` 缺口）。依次试四条路，第一条成功就停；最后一条（直接拿 GNU 的
+# .dll.a 当 mpv.lib）在链接期才会暴露问题，所以无论走哪条，后面都有「链接 + 加载冒烟」
+# 兜底判定。
 LIB_CANDIDATE=""
 MACHINE_DEF=""
 if python3 "$PE_TOOL" def "$MPV_DIR/libmpv-2.dll" >"$WORK/mpv.def" 2>/dev/null; then
@@ -411,9 +423,10 @@ echo "链接候选：${LIB_CANDIDATE}（$(wc -c <"$MPV_DIR/mpv.lib") 字节）"
 echo "== 链接 + 加载冒烟（先于整仓编译；C 客户端由真实 mpv/client.h 编译） =="
 SMOKE_LIBS="$WORK/smoke"
 mkdir -p "$SMOKE_LIBS"
-# 冒烟 exe 与 libmpv-2.dll 放同一个目录：Windows 找 DLL 的第一顺位就是 exe 同目录，
-# 不用碰 PATH，也不会和 runner 上别的 mpv 混淆。
-cp "$MPV_DIR/libmpv-2.dll" "$SMOKE_LIBS/libmpv-2.dll"
+# 冒烟 exe 与**整个扁平闭包**放同一个目录：Windows 找 DLL 的第一顺位就是 exe 同目录，
+# 不用碰 PATH，也不会和 runner 上别的 mpv 混淆。libmpv-2.dll 是动态链接的，只放它一个
+# 会在加载时报「找不到 avcodec-63.dll」——闭包必须整份在。
+cp "$PROVIDER_OUT"/runtime/*.dll "$SMOKE_LIBS/"
 
 # 冒烟客户端必须是 C，且必须 #include 上游 mpv/client.h 再编译链接——只有这样才是在
 # 自检「头文件声明」与「mpv.lib + libmpv-2.dll」同一套 ABI。手写 FFI 声明只能证明
@@ -485,15 +498,25 @@ if [ ! -f "$EXE" ]; then
 fi
 
 echo "== 收集产物（先落暂存目录，最后只出命名包） =="
+# 布局：nova-desktop.exe 与**全部 140 个 DLL 平铺在同一目录**（Windows 的 DLL 搜索
+# 顺序里 exe 同目录优先；扁平化正是 provider lock 的 runtime 形态），外加许可与
+# SHA256SUMS。不能只拷 libmpv-2.dll——那样动态闭包不完整，一启动就缺 avcodec 之类。
 STAGE="$WORK/stage"
 mkdir -p "$STAGE"
 install -m 0755 "$EXE" "$STAGE/nova-desktop.exe"
-install -m 0644 "$MPV_DIR/libmpv-2.dll" "$STAGE/libmpv-2.dll"
+for dll in "$PROVIDER_OUT"/runtime/*.dll; do
+    install -m 0644 "$dll" "$STAGE/$(basename "$dll")"
+done
+mkdir -p "$STAGE/licenses"
+cp -a "$THIRD_PARTY/licenses/msys2" "$STAGE/licenses/msys2"
+install -m 0644 "$THIRD_PARTY/THIRD-PARTY.md" "$STAGE/THIRD-PARTY.md"
 install -m 0644 "$ROOT/LICENSE" "$STAGE/LICENSE"
 install -m 0644 "$ROOT/crates/nova-ui/ui/assets/tmdb-logo.NOTICE" "$STAGE/tmdb-logo.NOTICE"
 install -m 0644 "$ROOT/crates/nova-ui/ui/assets/tmdb-logo.svg" "$STAGE/tmdb-logo.svg"
-(cd "$STAGE" && sha256sum nova-desktop.exe libmpv-2.dll LICENSE tmdb-logo.NOTICE tmdb-logo.svg \
-    >SHA256SUMS)
+(cd "$STAGE" && {
+    sha256sum nova-desktop.exe *.dll LICENSE THIRD-PARTY.md tmdb-logo.NOTICE tmdb-logo.svg
+    find licenses -type f -print0 | sort -z | xargs -0 -r sha256sum
+} >SHA256SUMS)
 
 echo "== 依赖闭包（随包 DLL + System32） =="
 SYS32="$(cygpath -u "${SystemRoot:-C:\\Windows}")/System32"
@@ -501,7 +524,13 @@ if [ ! -d "$SYS32" ]; then
     echo "错误：找不到 System32（${SYS32}）" >&2
     exit 1
 fi
-if ! python3 "$PE_TOOL" closure "$STAGE/nova-desktop.exe" "$STAGE/libmpv-2.dll" \
+# 全部随包 PE 都当根：只从 exe + libmpv-2.dll 出发会漏掉「谁也没导入、但确实在包里」
+# 的 DLL——门禁要求对包内全部 PE 都给出解析结果。
+CLOSURE_ROOTS=("$STAGE/nova-desktop.exe")
+for dll in "$STAGE"/*.dll; do
+    CLOSURE_ROOTS+=("$dll")
+done
+if ! python3 "$PE_TOOL" closure "${CLOSURE_ROOTS[@]}" \
     --bundle "$STAGE" --system "$SYS32"; then
     echo "错误：依赖闭包有未解析的 DLL——包里缺文件或系统依赖名不对，拒绝出包" >&2
     exit 1
@@ -534,7 +563,8 @@ echo "== 打命名包 =="
 PKG_NAME="nova-${APP_VERSION}-windows-x64.zip"
 DIST_ABS="$(cd "$DIST_DIR" && pwd)"
 if (cd "$STAGE" && 7z a -tzip -y "$(cygpath -w "${DIST_ABS}/${PKG_NAME}")" \
-    nova-desktop.exe libmpv-2.dll LICENSE tmdb-logo.NOTICE tmdb-logo.svg SHA256SUMS >/dev/null); then
+    nova-desktop.exe *.dll LICENSE THIRD-PARTY.md licenses \
+    tmdb-logo.NOTICE tmdb-logo.svg SHA256SUMS >/dev/null); then
     :
 else
     echo "错误：打 zip 失败" >&2
@@ -549,6 +579,10 @@ fi
 echo "== 非敏感标记与报告 =="
 MARKER="$(marker_for "$KEY_MODE")"
 echo "$MARKER"
+MSYS_STATS="$(python3 "$PROVIDER_TOOL" summary --lock "$PROVIDER_LOCK")"
+MSYS_PACKAGES="$(printf '%s\n' "$MSYS_STATS" | sed -n 's/^msys2_packages=//p')"
+MSYS_DLLS="$(printf '%s\n' "$MSYS_STATS" | sed -n 's/^msys2_dlls=//p')"
+echo "MSYS2 闭包：${MSYS_PACKAGES} 个包 / ${MSYS_DLLS} 个 DLL"
 REPORT="$DIST_DIR/build-report.txt"
 {
     echo "nova-windows-x64 构建报告（非敏感：不含 key 的值/长度/前缀）"
@@ -556,10 +590,18 @@ REPORT="$DIST_DIR/build-report.txt"
     echo "target=x86_64-pc-windows-msvc"
     echo "package=${PKG_NAME}"
     echo "libmpv=${MPV_VERSION}"
-    echo "libmpv_builder=$(pin mpv_builder_repo)@$(pin mpv_tag)"
+    echo "libmpv_provider=${MPV_PROVIDER}"
+    echo "libmpv_package=${MPV_PACKAGE}"
+    echo "libmpv_provider_lock=${MPV_PROVIDER_LOCK_REL}"
+    echo "libmpv_provider_lock_sha256=$(pin mpv_provider_lock_sha256)"
+    echo "libmpv_builder=$(pin mpv_builder_repo)@$(pin mpv_builder_recipe_commit)"
     echo "libmpv_source=$(pin mpv_source_repo)@$(pin mpv_source_rev)"
+    echo "msys2_packages=${MSYS_PACKAGES}"
+    echo "msys2_dlls=${MSYS_DLLS}"
+    echo "fetch_rc=${FETCH_RC}（1 = 产物完整但 release_blocking（源码侧），0 = 无阻塞）"
     echo "link_candidate=${LIB_CANDIDATE}"
-    echo "closure=pe.py: bundle 递归 + System32 只验存在"
+    echo "closure=pe.py: 包内全部 PE 递归 + System32 只验存在"
+    echo "licenses=licenses/msys2/<pkg>/ + THIRD-PARTY.md（第三方清单，含 lock sha256）"
     echo "key_marker=${MARKER}"
     echo "signature=none（无 Authenticode、无公证，不绕过系统防护）"
     echo "runner_label=windows-2025"
@@ -570,12 +612,14 @@ if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
         echo ""
         echo "- 包：\`${PKG_NAME}\` + \`${PKG_NAME}.sha256\`"
         echo "- 版本：${APP_VERSION}"
-        echo "- libmpv：${MPV_VERSION}（$(pin mpv_builder_repo)@$(pin mpv_tag)）"
+        echo "- libmpv：${MPV_VERSION}（MSYS2 UCRT64 \`${MPV_PACKAGE}\`，${MSYS_PACKAGES} 包 / ${MSYS_DLLS} DLL）"
+        echo "- 供应商 lock：\`${MPV_PROVIDER_LOCK_REL}\`（sha256 \`$(pin mpv_provider_lock_sha256)\`）"
         echo "- 链接候选：${LIB_CANDIDATE}"
         echo "- key 标记（非敏感）：\`${MARKER}\`（本次无密钥预检，不接 secrets）"
         echo "- 架构：x86_64（windows-2025 / x86_64-pc-windows-msvc）"
         echo ""
         echo "本产物**没有** Authenticode 发行者签名，也没有公证；不绕过任何系统安全防护。"
+        echo "第三方组件与源码获取方式见包内 \`THIRD-PARTY.md\` 与 \`licenses/msys2/\`。"
     } >>"$GITHUB_STEP_SUMMARY"
 fi
 

@@ -58,9 +58,41 @@ make_pkg() {
     printf 'fake license\n' >"$dir/LICENSE"
     printf 'fake notice\n' >"$dir/tmdb-logo.NOTICE"
     printf 'fake svg\n' >"$dir/tmdb-logo.svg"
+    local names="nova-desktop.exe libmpv-2.dll LICENSE tmdb-logo.NOTICE tmdb-logo.svg"
+    # 第三方组件清单 + 每个 MSYS2 包的许可正文（第 4a 步要查）。
+    # lock sha256 从真实 pins 读，不写死——pin 一换夹具自动跟上。
+    LOCK_SHA="$(awk '$1 == "mpv_provider_lock_sha256" { print $2; exit }' packaging/windows/pins.lock)"
+    mkdir -p "$dir/licenses/msys2/mingw-w64-ucrt-x86_64-fake-1.0.0-1/fake"
+    printf 'fake MIT text\n' >"$dir/licenses/msys2/mingw-w64-ucrt-x86_64-fake-1.0.0-1/fake/LICENSE"
+    printf 'package\tversion\tlicense\tsigner_fingerprint\tlicense_files\n' \
+        >"$dir/licenses/msys2/INDEX.tsv"
+    printf 'mingw-w64-ucrt-x86_64-fake-1.0.0-1\t1.0.0-1\tspdx:MIT\t5F944B02\tfake/LICENSE\n' \
+        >>"$dir/licenses/msys2/INDEX.tsv"
+    {
+        printf '# 第三方组件清单（夹具）\n\n'
+        printf -- '- provider lock sha256：`%s`\n' "$LOCK_SHA"
+        printf -- '- 源码获取：发布附件 nova-native-sources\n'
+    } >"$dir/THIRD-PARTY.md"
+    names="$names THIRD-PARTY.md $(cd "$dir" && find licenses -type f | sort | tr '\n' ' ')"
+    # shellcheck disable=SC2086
+    (cd "$dir" && sha256sum $names >SHA256SUMS)
+    # shellcheck disable=SC2086
+    (cd "$dir" && 7z a -tzip "$TMP/pkg.zip" $names SHA256SUMS >/dev/null)
+    mv "$TMP/pkg.zip" "$dir/nova-0.1.0-windows-x64.zip"
+    (cd "$dir" && sha256sum nova-0.1.0-windows-x64.zip >nova-0.1.0-windows-x64.zip.sha256)
+}
+
+# 变异夹具：包里有 exe/DLL/哈希，但**没有** licenses/msys2（第 4a 步必须红）。
+make_pkg_without_licenses() {
+    local dir="$1" exe="$2"
+    mkdir -p "$dir"
+    cp "$exe" "$dir/nova-desktop.exe"
+    python3 "$MAKE_PE" --out "$dir/libmpv-2.dll" --machine x86_64 --export mpv_create
+    printf 'fake license\n' >"$dir/LICENSE"
+    printf 'fake notice\n' >"$dir/tmdb-logo.NOTICE"
+    printf 'fake svg\n' >"$dir/tmdb-logo.svg"
     (cd "$dir" && sha256sum nova-desktop.exe libmpv-2.dll LICENSE \
         tmdb-logo.NOTICE tmdb-logo.svg >SHA256SUMS)
-    # 显式列文件，别把正在生成的 zip 自己也归进去。
     (cd "$dir" && 7z a -tzip "$TMP/pkg.zip" nova-desktop.exe libmpv-2.dll \
         LICENSE tmdb-logo.NOTICE tmdb-logo.svg SHA256SUMS >/dev/null)
     mv "$TMP/pkg.zip" "$dir/nova-0.1.0-windows-x64.zip"
@@ -143,6 +175,44 @@ elif printf '%s' "$OUT3" | grep -q "OK   --version"; then
     note_ok "门禁开后真的执行了 --version"
 else
     note_xx "门禁开了却没有执行 --version"
+fi
+
+echo "== 红 3：包里没有 licenses/msys2 → 第 4a 步必须红（不许当通过） =="
+D5="$TMP/d5"
+mkdir -p "$D5"
+make_pe_exe "$TMP/exe5.exe"
+make_pkg_without_licenses "$D5" "$TMP/exe5.exe"
+OUT5="$(bash "$ACCEPT" --dist "$D5" --no-gui 2>&1)"
+RC5=$?
+if [ "$RC5" -ne 0 ]; then note_ok "缺 licenses/msys2 → 退出 ${RC5}"; else note_xx "缺 licenses/msys2 却退出 0"; fi
+if printf '%s' "$OUT5" | grep -qF '缺 licenses/msys2'; then
+    note_ok "报出了缺 licenses/msys2"
+else
+    note_xx "没报缺 licenses/msys2"
+    printf '%s\n' "$OUT5" | tail -n 15 >&2
+fi
+if printf '%s' "$OUT5" | grep -qF '缺 THIRD-PARTY.md'; then
+    note_ok "也报出了缺 THIRD-PARTY.md"
+else
+    note_xx "没报缺 THIRD-PARTY.md"
+fi
+
+# 反方向：清单指向另一把 lock（sha256 不符）也必须红。
+D6="$TMP/d6"
+rm -rf "$D6"
+make_pkg "$D6" "$TMP/exe5.exe"
+printf '# 第三方组件清单（另一把 lock）\n\n- provider lock sha256：`%s`\n' "$(printf '0%.0s' $(seq 64))" \
+    >"$D6/THIRD-PARTY.md"
+(cd "$D6" && sha256sum THIRD-PARTY.md >/dev/null)
+mkdir -p "$D6/regen"
+(cd "$D6" && 7z a -tzip "$D6/regen/pkg.zip" nova-desktop.exe libmpv-2.dll LICENSE \
+    THIRD-PARTY.md licenses tmdb-logo.NOTICE tmdb-logo.svg SHA256SUMS >/dev/null)
+OUT6="$(bash "$ACCEPT" --package "$D6/regen/pkg.zip" --no-gui 2>&1)"
+if printf '%s' "$OUT6" | grep -qF 'THIRD-PARTY.md 没有指向 pins 钉死的 provider lock'; then
+    note_ok "THIRD-PARTY.md 指向别的 lock → 红"
+else
+    note_xx "THIRD-PARTY.md 指向别的 lock 却没红"
+    printf '%s\n' "$OUT6" | tail -n 15 >&2
 fi
 
 echo "== 播放报告校验器 check_smoke_report.py =="

@@ -57,9 +57,22 @@ make_pkg() {
     if [ -n "$extra_dll" ]; then
         printf 'pretend this is a software GL driver\n' >"$dir/$extra_dll"
     fi
-    (cd "$dir" && sha256sum nova-desktop.exe libmpv-2.dll LICENSE \
+    # 第 4a 步要求每个 MSYS2 包的许可正文随包：夹具里也放一份，否则红/绿会被
+    # 「缺 licenses/msys2」这种无关失败污染（那一项由 accept_gate.sh 专门验红）。
+    mkdir -p "$dir/licenses/msys2/mingw-w64-ucrt-x86_64-fake-1.0.0-1/fake"
+    printf 'fake MIT text\n' >"$dir/licenses/msys2/mingw-w64-ucrt-x86_64-fake-1.0.0-1/fake/LICENSE"
+    printf 'package\tversion\tlicense\tsigner_fingerprint\tlicense_files\n' \
+        >"$dir/licenses/msys2/INDEX.tsv"
+    printf 'mingw-w64-ucrt-x86_64-fake-1.0.0-1\t1.0.0-1\tspdx:MIT\t5F944B02\tfake/LICENSE\n' \
+        >>"$dir/licenses/msys2/INDEX.tsv"
+    local lock_sha
+    lock_sha="$(awk '$1 == "mpv_provider_lock_sha256" { print $2; exit }' packaging/windows/pins.lock)"
+    printf '# 第三方组件清单（夹具）\n\n- provider lock sha256：`%s`\n' "$lock_sha" \
+        >"$dir/THIRD-PARTY.md"
+    (cd "$dir" && sha256sum nova-desktop.exe libmpv-2.dll LICENSE THIRD-PARTY.md \
         tmdb-logo.NOTICE tmdb-logo.svg >SHA256SUMS)
-    local list="nova-desktop.exe libmpv-2.dll LICENSE tmdb-logo.NOTICE tmdb-logo.svg SHA256SUMS"
+    local list="nova-desktop.exe libmpv-2.dll LICENSE THIRD-PARTY.md \
+tmdb-logo.NOTICE tmdb-logo.svg licenses SHA256SUMS"
     [ -n "$extra_dll" ] && list="$list $extra_dll"
     # shellcheck disable=SC2086
     (cd "$dir" && 7z a -tzip "$TMP/pkg.zip" $list >/dev/null)
@@ -291,10 +304,11 @@ if printf '%s' "$OUT1" | grep -qF "SHA256SUMS 在运行目录上复核通过"; t
 else
     note_xx "没看到运行目录上的 SHA256SUMS 复核"
 fi
-if printf '%s' "$OUT1" | grep -qF "包（zip 条目 + 解包目录）不含 opengl32.dll"; then
-    note_ok "包内没有 opengl32.dll → 绿"
+# 清单来自 mesa-pins.lock 的 mesa_dlls（现在两个都查：opengl32 + libgallium_wgl）。
+if printf '%s' "$OUT1" | grep -qF "不含软件 GL 的 DLL"; then
+    note_ok "包内没有软件 GL 的 DLL → 绿"
 else
-    note_xx "包内 opengl32.dll 检查没有输出"
+    note_xx "包内软件 GL 的 DLL 检查没有输出"
 fi
 # 运行目录已被删（accept.sh 的 trap 清掉 $WORK），所以从 OK 行里拿路径，
 # 并验证“运行目录不在解包目录里”这一事实：路径必须含 /run 段。
@@ -322,10 +336,10 @@ if [ "$RC2" -ne 0 ]; then
 else
     note_xx "包里有 opengl32.dll 却退出 0"
 fi
-if printf '%s' "$OUT2" | grep -q "包里出现 opengl32.dll"; then
-    note_ok "报出了「包里出现 opengl32.dll」"
+if printf '%s' "$OUT2" | grep -q "包里出现软件 GL 的 DLL"; then
+    note_ok "报出了「包里出现软件 GL 的 DLL」"
 else
-    note_xx "没报包里出现 opengl32.dll"
+    note_xx "没报包里出现软件 GL 的 DLL"
 fi
 if printf '%s' "$OUT2" | grep -q "不执行\*\*被测二进制"; then
     note_ok "执行门禁关闭（软件 GL 不许把门禁顶开）"

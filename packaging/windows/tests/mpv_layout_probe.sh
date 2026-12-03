@@ -2,17 +2,19 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (c) 2026 Nova contributors
 #
-# 红/绿：build.sh 里「解压后找 libmpv.dll.a 根目录」这段**真实代码**。
+# 红/绿：build.sh 里「SDK 布局是否齐全」这段**真实代码**。
 #
-# 为什么单独测它：2026-12-02 的真实 CI（run 46883676376）就红在这里——压缩包是
-# 扁平布局、`libmpv.dll.a` 明明就在解压根目录，脚本却报“没有”，原因是探测循环里
-# 第一项少了尾部斜杠，拼成了 `<dir>libmpv.dll.a`。当时的红绿测试只到 pin 核哈希就
-# 停在平台门，根本没走到这段，所以本地全绿、上机才红。
+# 为什么单独测它：2026-12-02 的真实 CI（run 46883676376）红过一次同类问题——压缩包
+# 明明是扁平布局、`libmpv.dll.a` 明明就在解压根目录，脚本却报“没有”（检测循环里第一
+# 项少了尾部斜杠）。供应商换成 MSYS2 UCRT64 之后，“解压后找根目录”这段不再存在：
+# fetch.py 把 SDK 固定抽成 `sdk/libmpv.dll.a` + `sdk/include/mpv/*.h`。但这一段同样是
+# **整条构建的必经关口**（配 MSVC 之前、编译之前），所以照旧要有红/绿：
 #
-# 用 `--probe-extract`（只跑这一段，不联网、不编译、不碰 dist/）覆盖三种布局：
-#   1. 扁平布局（本次 CI 的真实布局）→ 必须找到，且结果带尾部斜杠
-#   2. 多一层顶层目录的布局        → 必须找到那一层
-#   3. 没有 libmpv.dll.a           → 必须红（不能“找不到也当成功”）
+#   1. 齐全（libmpv.dll.a + include/mpv/client.h）→ 放行，打印 MPV_SDK=<dir>
+#   2. 缺 include/mpv/client.h                → 必须红（ABI 冒烟没法编译真实头文件）
+#   3. 缺 libmpv.dll.a                        → 必须红
+#
+# 用 `--probe-sdk`（只跑这一段，不联网、不编译、不碰 dist/）。
 #
 # 运行：bash packaging/windows/tests/mpv_layout_probe.sh
 
@@ -32,48 +34,46 @@ note_xx() {
 
 # 跑一次探测，回传退出码与输出。
 probe() {
-    OUT="$(bash "$BUILD" --probe-extract "$1" 2>&1)"
+    OUT="$(bash "$BUILD" --probe-sdk "$1" 2>&1)"
     RC=$?
 }
 
-echo "== 1) 扁平布局（CI 的真实布局）→ 找到，且带尾部斜杠 =="
-FLAT="$TMP/flat"
-mkdir -p "$FLAT/include/mpv"
-: >"$FLAT/libmpv.dll.a"
-: >"$FLAT/libmpv-2.dll"
-: >"$FLAT/include/mpv/client.h"
-probe "$FLAT"
+echo "== 1) 齐全的 SDK → 放行，并打印 MPV_SDK =="
+FULL="$TMP/full"
+mkdir -p "$FULL/include/mpv"
+: >"$FULL/libmpv.dll.a"
+: >"$FULL/include/mpv/client.h"
+probe "$FULL"
 if [ "$RC" -ne 0 ]; then
-    note_xx "扁平布局探测失败（退出 ${RC}）：${OUT}"
-elif [ "$OUT" != "MPV_ROOT=${FLAT}/" ]; then
-    note_xx "扁平布局结果不对：${OUT}（期望 MPV_ROOT=${FLAT}/）"
-elif [ ! -f "${OUT#MPV_ROOT=}/libmpv.dll.a" ]; then
+    note_xx "齐全的 SDK 被判红（退出 ${RC}）：${OUT}"
+elif [ "$OUT" != "MPV_SDK=${FULL}" ]; then
+    note_xx "放行但结果不对：${OUT}（期望 MPV_SDK=${FULL}）"
+elif [ ! -f "${OUT#MPV_SDK=}/libmpv.dll.a" ]; then
     note_xx "结果目录里没有 libmpv.dll.a：${OUT}"
 else
-    note_ok "扁平布局 → MPV_ROOT=${OUT#MPV_ROOT=}"
+    note_ok "齐全 → ${OUT}"
 fi
 
-echo "== 2) 多一层顶层目录 → 找到那一层 =="
-SUB="$TMP/sub"
-mkdir -p "$SUB/mpv-dev/include"
-: >"$SUB/mpv-dev/libmpv.dll.a"
-: >"$SUB/mpv-dev/libmpv-2.dll"
-probe "$SUB"
-if [ "$RC" -ne 0 ]; then
-    note_xx "顶层目录布局探测失败（退出 ${RC}）：${OUT}"
-elif [ "$OUT" != "MPV_ROOT=${SUB}/mpv-dev/" ]; then
-    note_xx "顶层目录布局结果不对：${OUT}（期望 MPV_ROOT=${SUB}/mpv-dev/）"
-elif [ ! -f "${OUT#MPV_ROOT=}/libmpv.dll.a" ]; then
-    note_xx "结果目录里没有 libmpv.dll.a：${OUT}"
+echo "== 2) 缺 include/mpv/client.h → 必须红 =="
+NOHEAD="$TMP/nohead"
+mkdir -p "$NOHEAD/include/mpv"
+: >"$NOHEAD/libmpv.dll.a"
+: >"$NOHEAD/include/mpv/render.h"
+probe "$NOHEAD"
+if [ "$RC" -eq 0 ]; then
+    note_xx "缺 client.h 却退出 0：${OUT}"
+elif ! printf '%s' "$OUT" | grep -qF "include/mpv/client.h"; then
+    note_xx "缺 client.h 时的报错没说清原因：${OUT}"
 else
-    note_ok "顶层目录布局 → MPV_ROOT=${OUT#MPV_ROOT=}"
+    note_ok "缺 client.h → 红，且报错点出缺哪个文件"
 fi
 
-echo "== 3) 没有 libmpv.dll.a → 必须红 =="
-EMPTY="$TMP/empty"
-mkdir -p "$EMPTY/include"
-: >"$EMPTY/README.txt"
-probe "$EMPTY"
+echo "== 3) 缺 libmpv.dll.a → 必须红 =="
+NOIMPLIB="$TMP/noimplib"
+mkdir -p "$NOIMPLIB/include/mpv"
+: >"$NOIMPLIB/include/mpv/client.h"
+: >"$NOIMPLIB/README.txt"
+probe "$NOIMPLIB"
 if [ "$RC" -eq 0 ]; then
     note_xx "缺 libmpv.dll.a 却退出 0：${OUT}"
 elif ! printf '%s' "$OUT" | grep -qF "没有 libmpv.dll.a"; then

@@ -87,15 +87,21 @@ if [ -z "$BLOCK" ] || ! printf '%s\n' "$BLOCK" | grep -q 'install -m'; then
     echo "红：没抠到收集段（脚本结构变了？把标记改了要同步改这个测试）"
     fail=1
 else
-    mkdir -p "$TMP/fake" "$TMP/work" "$TMP/mpv"
+    # 夹具：一个 exe + 供应商 runtime/（扁平闭包）+ 第三方许可与清单。
+    mkdir -p "$TMP/fake" "$TMP/work" "$TMP/provider/runtime" \
+        "$TMP/third-party/licenses/msys2/mingw-w64-ucrt-x86_64-fake-1.0.0-1/fake"
     printf 'FAKE-EXE\n' >"$TMP/fake/nova-desktop.exe"
-    printf 'FAKE-DLL\n' >"$TMP/mpv/libmpv-2.dll"
+    printf 'FAKE-LIBMPV-DLL\n' >"$TMP/provider/runtime/libmpv-2.dll"
+    printf 'FAKE-LIBFOO-DLL\n' >"$TMP/provider/runtime/libfoo-1.dll"
+    printf 'FAKE-MIT\n' >"$TMP/third-party/licenses/msys2/mingw-w64-ucrt-x86_64-fake-1.0.0-1/fake/LICENSE"
+    printf '# 第三方清单（夹具）\n' >"$TMP/third-party/THIRD-PARTY.md"
     {
         printf 'set -euo pipefail\n'
         printf 'ROOT=%q\n' "$ROOT"
         printf 'WORK=%q\n' "$TMP/work"
         printf 'EXE=%q\n' "$TMP/fake/nova-desktop.exe"
-        printf 'MPV_DIR=%q\n' "$TMP/mpv"
+        printf 'PROVIDER_OUT=%q\n' "$TMP/provider"
+        printf 'THIRD_PARTY=%q\n' "$TMP/third-party"
         printf '%s\n' "$BLOCK"
     } >"$TMP/driver.sh"
     # cwd 故意不放仓库根：任何「拿 cwd 找源文件」的写法都会在这里红。
@@ -106,13 +112,27 @@ else
         tail -n 15 "$TMP/out"
         fail=1
     fi
-    for f in nova-desktop.exe libmpv-2.dll LICENSE tmdb-logo.NOTICE tmdb-logo.svg SHA256SUMS; do
+    for f in nova-desktop.exe libmpv-2.dll libfoo-1.dll LICENSE THIRD-PARTY.md \
+        tmdb-logo.NOTICE tmdb-logo.svg SHA256SUMS; do
         if [ ! -f "$TMP/work/stage/$f" ]; then
             echo "红：stage 里缺 $f"
             fail=1
         fi
     done
-    [ "$fail" -eq 0 ] && note "stage 六个文件齐全（含 tmdb-logo.NOTICE/svg）"
+    if [ -f "$TMP/work/stage/licenses/msys2/mingw-w64-ucrt-x86_64-fake-1.0.0-1/fake/LICENSE" ]; then
+        note "licenses/msys2 随包落盘"
+    else
+        echo "红：stage 里缺 licenses/msys2/<pkg>/…"
+        fail=1
+    fi
+    # 包内 SHA256SUMS 必须真的能自校（含 licenses/ 里的每个文件）。
+    if (cd "$TMP/work/stage" && sha256sum -c SHA256SUMS >/dev/null 2>&1); then
+        note "stage 的 SHA256SUMS 自校通过（含 licenses/）"
+    else
+        echo "红：stage 的 SHA256SUMS 自校不过"
+        fail=1
+    fi
+    [ "$fail" -eq 0 ] && note "stage 文件齐全（DLL 平铺 + 许可 + tmdb-logo.NOTICE/svg）"
 fi
 
 if [ "$fail" -eq 0 ]; then

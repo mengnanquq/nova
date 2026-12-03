@@ -7,12 +7,15 @@
 #
 #   0. 包本身    nova-*-windows-x64.zip 存在，外层 .sha256 能对上            [门禁]
 #   1. 架构      exe 与随包 DLL 的 PE machine 必须是 x86_64（只读）         [门禁]
-#   2. 依赖闭包  包内 DLL + System32 全部解析得到（只读、不下载、不改系统） [门禁]
+#   2. 依赖闭包  **包内全部 PE** + System32 全部解析得到（只读、不下载）    [门禁]
 #   3. 包内清单  SHA256SUMS 自校验（只读）                                  [门禁]
-#   4. 许可文件  LICENSE / NOTICE / SVG 齐全
-#   4b. 软件 GL  给了 --gl-shim 时：包（zip 与解包目录）里不得出现 opengl32.dll；
-#                shim 里必须有 pin 列出的 DLL；运行目录（= 包内文件 + shim DLL）
-#                必须能按包内 SHA256SUMS 原样复核通过                          [门禁]
+#   4. 许可文件  LICENSE / THIRD-PARTY.md / NOTICE / SVG 齐全；
+#   4a. MSYS2 许可  licenses/msys2/<pkg>/ 每个包都有非空目录 + INDEX.tsv 行数一致，
+#                THIRD-PARTY.md 必须指向 pins 里钉死的 provider lock sha256
+#   4b. 软件 GL  给了 --gl-shim 时：包（zip 与解包目录）里不得出现 mesa_dlls 里的
+#                DLL（opengl32.dll / libgallium_wgl.dll）；shim 里必须有 pin 列出的 DLL；
+#                运行目录（= 包内文件 + shim DLL）必须能按包内 SHA256SUMS 原样复核通过
+#                [门禁]
 #                没给 --gl-shim 时什么都不注入（本机有真 GL 才可能过 GUI）。
 #   ─── 执行门禁：0~3 任一失败就**不执行被测二进制**（不跑 --version / 用法 /
 #       GUI / 播放冒烟）。哈希不通过不能只 fail++ 就继续往下跑。
@@ -202,20 +205,27 @@ if [ ! -f "$EXE" ]; then
     exit 1
 fi
 
-echo "== 0b) 包本身不得含软件 GL（opengl32.dll 只许进运行副本） =="
+echo "== 0b) 包本身不得含软件 GL（opengl32.dll / libgallium_wgl.dll 只许进运行副本） =="
 # 软件 GL 是**验收夹具**，不是产品依赖：它一旦进了发布包，就是在拿别人的渲染器
-# 顶替产品自己的产物。zip 条目与解包目录都查（大小写不敏感）。
+# 顶替产品自己的产物。查的 DLL 名以 mesa-pins.lock 的 `mesa_dlls` 为唯一事实来源
+# （shim 就是那两个；漏查一个就等于给「shim 混进包」留了后门），zip 条目与解包目录
+# 都查（大小写不敏感）。MSYS2 闭包里**没有** opengl32/libgallium（GL 走系统
+# opengl32.dll，由显卡驱动提供），所以这条不会误伤真实依赖。
+GL_NAMES="$(awk '$1 == "mesa_dlls" { $1 = ""; sub(/^ /, ""); print; exit }' "$MESA_PINS" 2>/dev/null)"
+[ -n "$GL_NAMES" ] || GL_NAMES="opengl32.dll"
 GL_IN_PKG=""
-if 7z l "$PKG_ZIP" 2>/dev/null | grep -qiF 'opengl32.dll'; then
-    GL_IN_PKG="zip 条目"
-fi
-if find "$PKG_DIR" -iname 'opengl32.dll' -print -quit 2>/dev/null | grep -q .; then
-    GL_IN_PKG="${GL_IN_PKG:-}${GL_IN_PKG:+、}解包目录"
-fi
+for gl_name in $GL_NAMES; do
+    if 7z l "$PKG_ZIP" 2>/dev/null | grep -qiF "$gl_name"; then
+        GL_IN_PKG="${GL_IN_PKG:-}${GL_IN_PKG:+、}zip 条目 ${gl_name}"
+    fi
+    if find "$PKG_DIR" -iname "$gl_name" -print -quit 2>/dev/null | grep -q .; then
+        GL_IN_PKG="${GL_IN_PKG:-}${GL_IN_PKG:+、}解包目录 ${gl_name}"
+    fi
+done
 if [ -n "$GL_IN_PKG" ]; then
-    gate_fail "包里出现 opengl32.dll（${GL_IN_PKG}）——软件 GL 只许注入验收运行副本，绝不随包分发"
+    gate_fail "包里出现软件 GL 的 DLL（${GL_IN_PKG}）——软件 GL 只许注入验收运行副本，绝不随包分发"
 else
-    ok "包（zip 条目 + 解包目录）不含 opengl32.dll"
+    ok "包（zip 条目 + 解包目录）不含软件 GL 的 DLL（${GL_NAMES}）"
 fi
 
 APP_VERSION="$(awk -F'"' '/^version/ { print $2; exit }' Cargo.toml)"
@@ -236,10 +246,17 @@ for f in "$PKG_DIR/nova-desktop.exe" "$PKG_DIR/libmpv-2.dll"; do
 done
 
 echo "== 2) 依赖闭包（只读，不下载、不改系统） =="
+# 包内**全部 PE** 都当根：libmpv 现在是动态链接的 140 个 DLL 的扁平闭包，只从
+# exe + libmpv-2.dll 出发会漏掉「谁也没导入、但确实在包里」的 DLL。api-set
+# （api-ms-win-* / ext-ms-*）由 pe.py 让真实系统加载器判定。
 SYS32="$(cygpath -u "${SystemRoot:-C:\\Windows}")/System32"
-if python3 "$PE_TOOL" closure "$EXE" "$PKG_DIR/libmpv-2.dll" \
+CLOSURE_ROOTS=("$EXE")
+for dll in "$PKG_DIR"/*.dll; do
+    [ -f "$dll" ] && CLOSURE_ROOTS+=("$dll")
+done
+if python3 "$PE_TOOL" closure "${CLOSURE_ROOTS[@]}" \
     --bundle "$PKG_DIR" --system "$SYS32" >/dev/null; then
-    ok "包内 DLL + System32 全部解析"
+    ok "包内全部 PE（${#CLOSURE_ROOTS[@]} 个根）+ System32 全部解析"
 else
     gate_fail "依赖闭包有未解析项（见上面的未解析行）"
 fi
@@ -256,13 +273,59 @@ else
 fi
 
 echo "== 4) 许可文件 =="
-for f in LICENSE tmdb-logo.NOTICE tmdb-logo.svg; do
+for f in LICENSE THIRD-PARTY.md tmdb-logo.NOTICE tmdb-logo.svg; do
     if [ -f "$PKG_DIR/$f" ]; then
         ok "有 $f"
     else
         fail "缺 $f"
     fi
 done
+
+# 4a) 每个 MSYS2 包的许可正文都要随包（build.sh 从已验签的 .pkg.tar.zst 里抽）。
+#     没有它 = 140 个 DLL 的许可义务没人履行；也不许拿一个空目录充数。
+LIC_ROOT="$PKG_DIR/licenses/msys2"
+LIC_DIRS=0
+LIC_EMPTY=""
+if [ -d "$LIC_ROOT" ]; then
+    for d in "$LIC_ROOT"/*/; do
+        [ -d "$d" ] || continue
+        LIC_DIRS=$((LIC_DIRS + 1))
+        if ! find "$d" -type f -print -quit 2>/dev/null | grep -q .; then
+            LIC_EMPTY="${LIC_EMPTY} $(basename "$d")"
+        fi
+    done
+fi
+if [ "$LIC_DIRS" -eq 0 ]; then
+    fail "缺 licenses/msys2/<pkg>/（每个 MSYS2 包的许可正文都要随包）"
+elif [ -n "$LIC_EMPTY" ]; then
+    fail "licenses/msys2 下这些包的目录是空的：${LIC_EMPTY# }"
+else
+    ok "licenses/msys2 有 ${LIC_DIRS} 个包的许可目录，且都不是空的"
+fi
+# 机器可读索引必须与目录一一对应（少一行 = 有包没交代来源）。
+LIC_INDEX="$LIC_ROOT/INDEX.tsv"
+if [ -f "$LIC_INDEX" ]; then
+    LIC_ROWS=$(( $(wc -l <"$LIC_INDEX") - 1 ))
+    if [ "$LIC_ROWS" -eq "$LIC_DIRS" ]; then
+        ok "licenses/msys2/INDEX.tsv 的 ${LIC_ROWS} 行与目录数一致"
+    else
+        fail "licenses/msys2/INDEX.tsv 有 ${LIC_ROWS} 行，但目录有 ${LIC_DIRS} 个"
+    fi
+else
+    fail "缺 licenses/msys2/INDEX.tsv（包名 / 版本 / license / 签名指纹 / 正文路径）"
+fi
+# 第三方清单必须指向**同一把** provider lock（pins 里钉死的 sha256），否则清单
+# 可能来自另一份闭包。
+if [ -f "$PKG_DIR/THIRD-PARTY.md" ]; then
+    LOCK_SHA="$(awk '$1 == "mpv_provider_lock_sha256" { print $2; exit }' packaging/windows/pins.lock 2>/dev/null)"
+    if [ -z "$LOCK_SHA" ]; then
+        fail "读不出 packaging/windows/pins.lock 的 mpv_provider_lock_sha256"
+    elif ! grep -qF "$LOCK_SHA" "$PKG_DIR/THIRD-PARTY.md"; then
+        fail "THIRD-PARTY.md 没有指向 pins 钉死的 provider lock（${LOCK_SHA}）"
+    else
+        ok "THIRD-PARTY.md 指向 pins 钉死的 provider lock"
+    fi
+fi
 
 echo "== 4b) 运行目录（软件 GL 注入，仅测试副本） =="
 # 运行目录 = **包内文件的副本** + shim DLL。复制完再按包内 SHA256SUMS 复核一遍：
