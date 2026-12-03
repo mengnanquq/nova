@@ -5,7 +5,7 @@
 ## 点 Publish 之前
 
 - [ ] **锁定版本。** 记录拟发 tag 对应的完整 commit、构建 run、Rust/Cargo 版本及构建容器版本。核对 tag 的 `Cargo.toml` 版本、`Cargo.lock` 与产物 `--version`。不要移动已发布标签。发布流程会在构建前检查 tag 必须精确等于 `v` 加工作区版本。
-- [ ] **先确认 environment 真的有保护。** environment 名字本身不是保护。正式运行的 `env-guard` job 会**实时只读** GET `TMDB key` 元数据：`deployment_branch_policy` 必须是 custom（`protected_branches=false`、`custom_branch_policies=true`），部署策略分页读全后必须恰好是 branch `master` + tag `v*`，不能是 `null` / `No restriction` / `*` / `protected branches` 代替。非 200、字段歧义、分页不一致或读不到就 fail closed；`build`、`build-pkg`、`native-candidate` 都必须等它通过才进 environment。命令与期望 JSON 见 [release-assets/README](../packaging/release-assets/README.md) §5。分支/PR dry-run 会跳过这两项，不得把真实 key 放进 dry-run。
+- [ ] **确认真实 key 只在 master / `v*` tag 上使用。** 所有者 2026-12-03 决定**不**给 environment `TMDB key` 配部署分支策略；`env-probe` job 只做 ref 级限制（`build`、`build-pkg`、`native-candidate` 都要等它），分支/PR dry-run 会跳过。剩余风险：有仓库写权限的人可以改 workflow 读到 key；key 随 builtin 包公开分发，泄露后在 TMDB 后台重新生成。见 [release-assets/README](../packaging/release-assets/README.md) §5。
 - [ ] **逐一认领产物。** 对照当次 workflow 矩阵，确认 Linux 的 1 个 AppImage、8 个原生包，以及 Windows x64 zip 和 macOS arm64 tar.gz，每件都有 `.sha256`；缺任一平台不得当作三平台首发。产物必须来自同一个 commit：最终包/源码归档的 `commit.txt`、Linux `PACK-INFO.json`、原生 `PROVENANCE.json` 三者一致。在只含本次下载物的临时目录跑 `verify-release.sh`（或 `sha256sum -c SHA256SUMS.release`），并核对 `RELEASE-MANIFEST.json` 的 `counts`（AppImage 1、deb 3、rpm 4、arch 1、Windows 1、macOS 1）。把文件名、hash、run 和 commit 记在一起。
 - [ ] **扁平附件没有互相覆盖。** 两个源码归档的 `SHA256SUMS` / `verify.sh` / `PACK-INFO.json` 在 Release 里必须分别是 `Nova-<版本>-source.*` 与 `native-sources-<版本>.*`；下载后分别跑重命名后的 `*.verify.sh`，确认分卷、整包与逐文件 sha256 都能独立校验。任何 basename 冲突、缺件或重命名后脚本失效都不得发布。`packaging/release-assets/tests/red_green.sh` 覆盖这些红/绿用例。
 - [ ] **按产物写兼容范围。** 确认原生包的同发行版干净容器安装检查通过；AppImage 用本次 `abi-gate.sh` 的逐 ELF 读数和干净 `ubuntu:24.04` 容器的 `--version` 实测，不把 Arch 本机构建的数值当成 GitHub 产物数值。未验的桌面、声音和硬解不要写成支持证据。
@@ -23,13 +23,13 @@
 
 草稿附件通常对未登录接收者不可见，不能把登录状态下的下载当成匿名验证。发布前核验草稿附件与独立的公开源码来源；批准发布后，再以未登录身份下载正式二进制、源码和校验文件，逐项核 hash。如公开链接失效或内容不符，停止分发、告知接收者并修正，不得静默替换同名产物。
 
-**当前状态（2026-12）：** 三平台无签名首发的硬阻塞仍未全部解除：
+**当前状态（2026-12-03）：**
 
-- `TMDB key` environment 的 `deployment_branch_policy` 为 `null`、`protection_rules` 为空，真实 key 不使用；需所有者启用 selected branches/tags（`master`、`v*`）。配置后由 CI 每次实时只读核验，不再接受 90 天自报 attestation。`env-guard` 匿名 GET 实测：environment 本体 200；本仓库 branch-policies 404 只是因为 policy 为 `null`；对已配置 custom policy 的公共仓库（rust-lang/rust）匿名 GET 同一接口为 200，所以不需要 `GITHUB_TOKEN` / `actions:read`，读不到仍 fail closed。
+- `TMDB key` environment 不配部署分支策略（所有者 2026-12-03 决定），真实 key 由 workflow 的 ref 限制（master / `v*`）约束，剩余风险见上。
 - Windows 原生 libmpv 的来源缺口**已解决**：改用 MSYS2 UCRT64（所有者 2026-12-03 接受），112 包 / 140 DLL / 374 个 source ref 已锁定，342 个应归档 ref 全量归档并核 hash，`--require-proven` 在真实归档上通过。残留偏差：构建时依赖 `ffmpeg 9.0.2` 已从仓库淘汰，归档对应随包 `9.1-1`（所有者接受“以实际分发的二进制为准提供源码”）；真实 Windows 上的渲染/硬解/播放验证仍未做，见 [native-sources.md](native-sources.md) §4.3。
 - `packaging/windows-smoke` 已合入 `origin/release/integration`，workflow 按 `windows-smoke.sh run --binary <解包 exe>` 的真实接口调用；真实 Windows runner 跑通前不得用 `accept.sh` 的 GUI 启动/窗口句柄替代。
 - `packaging/linux-candidate/accept-appimage.sh` 已合入，提供 AppImage 解包 + `native-smoke` + `hashes.json` 绑定；真实 Ubuntu runner 跑通前 `appimage-accept` 仍可能真实失败。
 - 有 `contents: write` 的 release job **不 checkout、不执行附件代码**：只下载扁平暂存与 gate 报告，做 `sha256sum -c SHA256SUMS.release`、manifest/gate/run_id/ref SHA 的数据式校验；`--run-verify` 只在无凭据、只读的 asset-gate 里跑。
-- 静态审计（`audit_key_scope.py --strict`，纯读码不执行）确认 appimage/deb/rpm/arch 已用 `TMDB_KEY_RAW` / `NOVA_KEY_SAVE` + `unset` 隔离；Windows/macOS 的 `build.sh` 仍在下载/解压子进程环境里保留 `NOVA_TMDB_KEY`（Windows L200/L227/L240/L271，macOS L176/L192/L231）。审计同时扫描 `.github/workflows/*.yml` 的内联 `run:`：挂 `NOVA_TMDB_KEY: ${{ secrets.TMDB_KEY }}` 的步骤必须在首个外部命令（grep 等）前 `unset`；env 整体交给 `build.sh` 的步骤由脚本自身审计。`key-scope-audit` 已是**阻塞** job，不再 `continue-on-error`；正式 keyed 构建前需由 packager 按同一隔离块修掉，不能放宽 secret。
+- 静态审计（`audit_key_scope.py --strict`，纯读码不执行）rc=0：appimage/deb/rpm/arch 与 Windows/macOS 的 `build.sh` 都只让 `cargo build --offline --locked` 拿到 key，下载/解压子进程不再继承 `NOVA_TMDB_KEY`；内联 `run:` 也在首个外部命令前 `unset`。`key-scope-audit` 是阻塞 job。
 
 **当前状态：**仓库提供清单、源码定位方法与包内库清单；这不表示某一次正式 Release 的逐库许可和对应源码已归档或已通过审核。相关阻塞见[路线图阶段 5](roadmap.md)。

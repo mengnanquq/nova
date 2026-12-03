@@ -165,69 +165,26 @@ environment；无密钥候选构建不能进正式草稿，缺失 marker 直接�
 
 ---
 
-## 5. environment `TMDB key` 的实时只读核验（真实 key 的硬前提）
+## 5. 真实 key 的前提：ref 限制（environment 分支策略**未配置**）
 
-**environment 名字不等于保护。** 已知问题：`GET /repos/{owner}/{repo}/environments/TMDB%20key`
-曾返回 `deployment_branch_policy: null`、`protection_rules: []`——任何能推分支的人
-都能让挂了这个 environment 的 job 拿到真实 key。
+**所有者决定（2026-12-03）：不给 environment `TMDB key` 配 deployment branch policy。**
+原来的 `env-guard`（匿名实时 GET environment 元数据、要求 selected branches/tags 恰好
+是 `master` + `v*`）因此移除。`release_assets.py env-probe` 子命令与它的红/绿测试保留，
+所有者日后若配置了策略，可以重新接回 workflow。
 
-现在的做法不是“执行人写一份 90 天有效的 JSON”，而是每次正式运行**实时只读**核验：
+现在 `env-probe` job 只做 ref 级限制：
 
-- `GET .../environments/TMDB%20key` 必须 200；
-- `deployment_branch_policy.custom_branch_policies` 必须 `true`；
-- `deployment_branch_policy.protected_branches` 必须 `false`（**禁止**用
-  protected branches 代替 selected branches/tags）；
-- `GET .../deployment-branch-policies` 分页读全，`total_count` 与条目数一致，
-  每条必须有合法 `type`（`branch`/`tag`），最终**恰好**是
-  `{"name":"master","type":"branch"}` + `{"name":"v*","type":"tag"}`；
-- 非 200、字段缺失/歧义、分页不一致、连不上 → fail closed，所有真实 key job
-  不进入 environment。
+- `if:` 只在 `refs/heads/master` 或 `v*` tag 上运行；步骤里再用 `github.ref` /
+  `github.ref_type` 核一次，不符就红；
+- 分支 / PR dry-run 跳过 `env-probe`，所以 `build`、`build-pkg`、`native-candidate`
+  （真实 key 的三个 job）也不会运行；
+- 不挂 environment、不引用 secrets、只有 `contents: read`。
 
-CI 的 `env-guard` job 只申请 `contents: read`，不申请 `administration`/
-`environments` 写权限，并且用 `env -u GH_TOKEN -u GITHUB_TOKEN` 运行核验，不把
-任何 token 交给这一步。核验只在 `master` 与 `v*` tag 上运行；分支/PR 的 dry-run
-会跳过 `env-guard`/`env-probe`，因此 `build`、`build-pkg`、`native-candidate`
-（真实 key 的三个 job）也不会运行。
-
-所有者需要在 GitHub 上配置：
-
-1. Settings → Environments → `TMDB key`；
-2. Deployment branches and tags → **Selected branches and tags**（不要用 “No restriction”/“Protected branches only”）；
-3. 添加 branch `master`，添加 tag `v*`；除此之外**不要**加任何 branch/tag；
-4. 保存后可在本地只读复核：
-
-```bash
-gh api "repos/$OWNER/$REPO/environments/TMDB%20key" \
-  --jq '{name, deployment_branch_policy, protection_rules}'
-gh api "repos/$OWNER/$REPO/environments/TMDB%20key/deployment-branch-policies" \
-  --jq '.branch_policies[] | {name, type}'
-```
-
-> 元数据读不到就阻塞；**不要**为了“先跑起来”把真实 `TMDB_KEY` 放进任何分支
-> dry-run 或候选 job。
-
-### 5.1 匿名只读实测（2026-12）
-
-`env-guard` 不传 token，靠匿名 GET。实测结果：
-
-```text
-# 公共仓库 mengnanquq/nova
-GET https://api.github.com/repos/mengnanquq/nova/environments/TMDB%20key
-→ HTTP 200；deployment_branch_policy=null，protection_rules=[]
-GET .../environments/TMDB%20key/deployment-branch-policies?per_page=100&page=1
-→ HTTP 404
-
-# 对比：已配置 custom policy 的公共仓库（证明 404 不是匿名鉴权失败）
-GET https://api.github.com/repos/rust-lang/rust/environments/bors/deployment-branch-policies
-→ HTTP 200，能读到 branch_policies
-GET .../rust-lang/rust/environments/publish-crates-io/deployment-branch-policies
-→ HTTP 200，能读到 {"name":"main","type":"branch"}
-```
-
-结论：本仓库的 404 是因为 `deployment_branch_policy` 为 `null`（没有 policy 可列），
-不是匿名不可读；GitHub 对此接口的读取不要求 `actions:read`，也不需要把
-`GITHUB_TOKEN` 交给这一步。若未来匿名被收紧，`env-probe` 会把非 200 当失败
-（fail closed），不会退化成“读不到就放行”。
+**剩余风险（如实记录）**：ref 限制写在 workflow 里，有仓库写权限的人可以在分支上
+改 workflow 读到 `TMDB_KEY`。外部 fork 的 PR 拿不到 secrets。TMDB key 本身随 builtin
+包公开分发（二进制里可提取），泄露后在 TMDB 后台重新生成即可。其余 key 卫生不变：
+不打印值或长度、不进 argv、内联 run 在首个外部命令前 `unset`、只交给
+`cargo build --offline --locked`、`key-scope-audit --strict` 阻塞。
 
 ### 5.2 Linux AppImage accept 的产物命名映射
 
@@ -265,23 +222,10 @@ build.sh 自身的隔离块审计。审计仍是纯静态读码，不执行 work
 
 ---
 
-## 6. 当前硬阻塞（如实拒绝，不补假数据）
+## 6. 当前状态
 
-1. **environment 未配置 selected branches/tags**：本仓库实测
-   `deployment_branch_policy=null`，`env-guard` 实时核验红；真实 key 不使用，
-   `build`/`build-pkg`/`native-candidate` 全部不运行。
-2. **Windows 来源/驱动阶段仍未收口**：`packaging/native-sources` 的
-   `PROVENANCE.json` 仍会 `release_blocking=true`，`--require-proven` 拒绝产出；
-   `native-source` job 因此红。
-3. **Windows/macOS build.sh 仍有 key 环境暴露**：静态审计（纯读码，不执行）
-   确认 appimage/deb/rpm/arch 已用 `TMDB_KEY_RAW` / `NOVA_KEY_SAVE` + `unset`
-   隔离；Windows 仍在 L200/L227/L240/L271、macOS 仍在 L176/L192/L231 把
-   `NOVA_TMDB_KEY` 留在下载/解压子进程环境里。`key-scope-audit` 现在是**阻塞**
-   job（没有 `continue-on-error`），这些暴露点会让发布 workflow 真实红。需要
-   packager 按同一隔离块修，不能放宽 secret，也不能把审计改回只观测。
-4. **macOS runner 的 WindowServer / native-smoke**：没有会话时 blocked(2)，不冒充通过。
-5. **port-pack 的 accept/harness/key_scope 尚未合并**：本 release workflow 不依赖
-   它的 CI；如果后续把 port-pack 产物接进 Release，必须按同一证据契约重跑。
-6. **接口契约**：`packaging/windows-smoke` 与 `packaging/linux-candidate` 已合入
-   `origin/release/integration`；workflow 按它们的真实 CLI 调用。未在真实
-   Windows/macOS runner 上跑通前，**不得宣称已交付** 正式 Release。
+原先列在这里的硬阻塞已逐项处理：environment 分支策略按所有者决定不配（见 §5）；
+Windows libmpv 改用 MSYS2 UCRT64，`--require-proven` 在 CI 实跑通过；Windows/macOS
+`build.sh` 的 key 作用域已隔离，`audit_key_scope.py --strict` rc=0；Windows/macOS
+native-smoke 已在真实 runner 上跑通。正式 Release 是否交付，以 release workflow 在
+`v*` tag 上的实际结果和 [release-checklist](../../docs/release-checklist.md) 为准。

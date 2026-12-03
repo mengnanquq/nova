@@ -4,7 +4,8 @@
 #
 # 回归：release.yml 的**发布侧**门禁。
 #   - 真实 key 的 job（build / build-pkg / native-candidate）全部 needs env-probe，
-#     且分支 dry-run 进不去；env-guard 只读实时核验 environment 元数据（无 attestation）；
+#     且分支 dry-run 进不去；env-probe 只做 ref 级限制（master / v*）。environment 的
+#     分支策略由所有者决定不配（2026-12-03），不再实时核验；剩余风险见 release-checklist；
 #   - native-candidate 是正式 builtin 构建（不是无密钥候选）；验收/播放 job 不碰 key；
 #   - native-accept 对解包后的产物跑 windows-smoke / native-smoke，只收 JSON 报告；
 #   - native-source 用 --require-proven（Windows 缺口必须真实拒绝，不得加开关跳过）；
@@ -38,7 +39,7 @@ job_block() {
   ' "$WF"
 }
 
-for job in preflight env-guard env-probe key-scope-audit build build-pkg native-candidate \
+for job in preflight env-probe key-scope-audit build build-pkg native-candidate \
            native-accept native-source appimage-accept asset-gate release; do
   job_block "$job" >"$TMP/$job"
   [[ -s "$TMP/$job" ]] && ok "存在 job $job" || fail "缺 job $job"
@@ -58,21 +59,21 @@ hasnt_code() { # 忽略注释行，只看会执行的文本
   fi
 }
 
-# ---- 真实 key 的前提：environment 实时只读核验 ----------------------------
-hasnt "$TMP/env-guard" 'environment:' "env-guard 自己不挂 environment"
-hasnt "$TMP/env-guard" 'secrets\.' "env-guard 不引用 secrets"
-has "$TMP/env-guard" 'release_assets.py env-probe' "env-guard 实时核验 environment 元数据"
-has "$TMP/env-guard" 'actions/checkout@' "env-guard 先 checkout（env-probe 是仓库脚本，run 47159289289）"
-has "$TMP/env-guard" 'persist-credentials: false' "env-guard 的 checkout 不留凭据"
-has "$TMP/env-guard" 'TMDB key' "env-guard 核验的是 TMDB key environment"
-hasnt "$TMP/env-guard" 'attestation' "env-guard 不再读自报 attestation JSON"
-hasnt "$TMP/env-guard" 'administration' "env-guard 不申请 administration 权限"
-hasnt "$TMP/env-guard" 'permissions: write' "env-guard 不拿写权限"
-has "$TMP/env-guard" "github.ref == 'refs/heads/master'" "env-guard 只在 master 上跑"
-has "$TMP/env-guard" "startsWith(github.ref_name, 'v')" "env-guard 只在 v* tag 上跑"
-has "$TMP/env-guard" 'env -u GH_TOKEN' "env-guard 不把 token 交给核验步骤"
-has "$TMP/env-guard" '-u GITHUB_TOKEN' "env-guard 同时去掉 GITHUB_TOKEN"
-has "$TMP/env-guard" 'Record anonymous probe result' "env-guard 如实记录匿名探针结果"
+# ---- 真实 key 的前提：ref 级限制（master / v*） -------------------------
+# 所有者 2026-12-03 决定不给 environment 配分支策略；这里钉住「只剩 ref 限制」这一层，
+# 别让它也悄悄消失。
+hasnt "$TMP/env-probe" 'environment:' "env-probe 自己不挂 environment"
+hasnt "$TMP/env-probe" 'secrets\.' "env-probe 不引用 secrets"
+hasnt "$TMP/env-probe" 'permissions: write' "env-probe 不拿写权限"
+has "$TMP/env-probe" "github.ref == 'refs/heads/master'" "env-probe 只在 master 上通过"
+has "$TMP/env-probe" "startsWith(github.ref_name, 'v')" "env-probe 只在 v* tag 上通过"
+has "$TMP/env-probe" 'branch:refs/heads/master)' "env-probe 步骤内再核一次 ref（master）"
+has "$TMP/env-probe" 'tag:refs/tags/v*)' "env-probe 步骤内再核一次 ref（v* tag）"
+if grep -qE '^  env-guard:' "$WF"; then
+  fail "env-guard 已按所有者决定移除，不应再出现"
+else
+  ok "env-guard 已移除（所有者决定不配 environment 分支策略）"
+fi
 
 has "$TMP/key-scope-audit" 'name: key scope audit (blocking)' "key-scope-audit 是阻塞 job"
 has "$TMP/key-scope-audit" 'audit_key_scope.py' "key-scope-audit 调静态审计脚本"
@@ -81,10 +82,6 @@ hasnt "$TMP/key-scope-audit" 'continue-on-error' "key-scope-audit 不再 continu
 hasnt "$TMP/key-scope-audit" 'environment:' "key-scope-audit 不挂 environment"
 hasnt "$TMP/key-scope-audit" 'secrets\.' "key-scope-audit 不接触 secret"
 hasnt "$TMP/key-scope-audit" 'build\.sh' "key-scope-audit 不执行 build.sh"
-
-has "$TMP/env-probe" "needs.env-guard.result != 'skipped'" "env-probe 在分支 dry-run 上跳过（不判红）"
-has "$TMP/env-probe" 'needs.env-guard.result' "env-probe 要求 env-guard 绿"
-hasnt "$TMP/env-probe" 'secrets\.' "env-probe 不引用 secrets"
 
 # ---- 真实 key 的 job 必须等 env-probe ------------------------------------
 for job in build build-pkg native-candidate; do
@@ -187,7 +184,7 @@ hasnt "$TMP/asset-gate" '\.dev/' "asset-gate artifact 里没有 .dev/"
 
 # ---- release：只挂扁平暂存目录、不覆盖已公开 Release ----------------------
 has "$TMP/release" 'asset-gate' "release 依赖 asset-gate"
-has "$TMP/release" 'env-probe' "release 依赖 env-probe（environment 核验）"
+has "$TMP/release" 'env-probe' "release 依赖 env-probe（ref 限制）"
 has "$TMP/release" 'key-scope-audit' "release 依赖 key 作用域审计"
 hasnt "$TMP/release" 'env-protection' "release 不再依赖自报 attestation"
 hasnt "$TMP/release" 'actions/checkout' "release 不 checkout（不执行附件代码）"

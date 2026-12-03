@@ -56,19 +56,20 @@ jobs:
         run: python3 packaging/release-version.py Cargo.toml "$GITHUB_REF_NAME"
 
   # ---------------------------------------------------------------------------
-  # 真实 TMDB key 的**硬前提**：每次运行实时只读核验 environment `TMDB key` 的
-  # 部署分支/标签策略。environment 名字本身不是保护（实测 deployment_branch_policy
-  # 可能是 null）；这里不做自报 JSON、不做缓存：
-  #   - GET /repos/{owner}/{repo}/environments/TMDB%20key
-  #         必须 200，deployment_branch_policy.custom_branch_policies=true，
-  #         且 protected_branches=false（禁止用 protected branches 代替）；
-  #   - GET .../deployment-branch-policies（分页、type 必须存在）必须**恰好**是
-  #         branch master + tag v*；
-  #   - 读不到 / 非 200 / 字段歧义 → fail closed（所有真实 key job 都进不去）。
-  # 只读：不授予 environments/administration 写权限，不调用任何写接口。
+  # 真实 TMDB key 的前提：只在 master 或 v* tag 上进 environment `TMDB key`。
+  #
+  # 2026-12-03 项目所有者决定**不**给 environment 配 deployment branch policy
+  # （原来的 env-guard 实时核验 selected branches = master + v* 已移除）。剩余风险如实
+  # 记录在 docs/release-checklist.md：有仓库写权限的人可以在分支上改 workflow 读到
+  # secret；TMDB key 本身随 builtin 包公开分发，泄露后在 TMDB 后台重新生成即可。
+  #
+  # 本 job 只做 ref 级限制（防误用，不防恶意改 workflow）：
+  #   - 分支 / PR dry-run：被 if 跳过 → 所有真实 key job 随之跳过（不判红、不进 environment）；
+  #   - master 与 v* tag：通过。
+  # job 名保留 env-probe，下游 needs 不变。
   # ---------------------------------------------------------------------------
-  env-guard:
-    name: TMDB environment guard (live read-only)
+  env-probe:
+    name: TMDB key ref gate (master / v* only)
     needs: preflight
     if: >-
       github.ref == 'refs/heads/master' ||
@@ -78,85 +79,22 @@ jobs:
     permissions:
       contents: read
     steps:
-      # env-probe 是仓库里的脚本：不 checkout 就没有它（run 47159289289：
-      # "can't open file …/release_assets.py"）。不带凭据（persist-credentials: false）。
-      - uses: actions/checkout@v5
-        with:
-          persist-credentials: false
-
-      - name: Live read-only environment policy check
+      - name: Confirm ref is master or a v* tag
         shell: bash
+        env:
+          REF: ${{ github.ref }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
-          # 不给任何 token：公共仓库的 environment metadata 可匿名 GET，避免把凭据
-          # 带进这一步；读不到就阻塞。
-          env -u GH_TOKEN -u GITHUB_TOKEN \
-            python3 packaging/release-assets/release_assets.py env-probe \
-              --repo "$GITHUB_REPOSITORY" \
-              --environment "TMDB key" \
-              --out "$RUNNER_TEMP/env-probe.json"
-          python3 - "$RUNNER_TEMP/env-probe.json" <<'PY'
-          import json, sys
-          d = json.load(open(sys.argv[1], encoding="utf-8"))
-          print("==>environment policy:", json.dumps({
-              "auth": d.get("auth"),
-              "environment_http_status": d.get("environment_http_status"),
-              "policies_http_status_page_1": d.get("policies_http_status_page_1"),
-              "deployment_branch_policy": d.get("deployment_branch_policy"),
-              "branch_policies": d.get("branch_policies"),
-          }, ensure_ascii=False))
-          PY
-
-      # 无论红绿都把匿名探针的实测结果写进 summary。实测（2026-12，
-      # 公共仓库 mengnanquq/nova）：environment 本体匿名 200；
-      # deployment-branch-policies 在本仓库匿名 404——因为 deployment_branch_policy
-      # 是 null（没有 policy 可列），不是鉴权失败。对已配置 custom policy 的公共
-      # 仓库（rust-lang/rust 的 bors / publish-crates-io）匿名 GET 同一接口为
-      # 200 且能读到 branch_policies，所以这里不需要 token，也不需要 actions:read。
-      - name: Record anonymous probe result
-        if: always()
-        shell: bash
-        run: |
-          f="$RUNNER_TEMP/env-probe.json"
-          if [ -f "$f" ]; then
-            python3 - "$f" >> "$GITHUB_STEP_SUMMARY" <<'PY'
-          import json, sys
-          d = json.load(open(sys.argv[1], encoding="utf-8"))
-          print("### environment 匿名只读探针")
-          print("")
-          print(f"- auth: `{d.get('auth')}` / api: `{d.get('api_base')}`")
-          print(f"- environment HTTP: `{d.get('environment_http_status')}`")
-          print(f"- policies HTTP: `{d.get('policies_http_status_page_1')}`")
-          print(f"- policy: `{json.dumps(d.get('deployment_branch_policy'), ensure_ascii=False)}`")
-          print(f"- branch_policies: `{json.dumps(d.get('branch_policies'), ensure_ascii=False)}`")
-          if d.get("failures"):
-              print(f"- failures: `{json.dumps(d.get('failures'), ensure_ascii=False)}`")
-          PY
-          else
-            echo "### environment 匿名只读探针" >> "$GITHUB_STEP_SUMMARY"
-            echo "- 没有生成报告（env-probe 未运行）" >> "$GITHUB_STEP_SUMMARY"
-          fi
-
-  # workflow 级 preflight：任何分支的 dry-run 都不能带着真实 key 跑。
-  # - 分支 / PR：env-guard 被 if 跳过 → 这里一次性失败，后面所有真实 key job 也跳过；
-  # - master 与 v* tag：env-guard 必须成功，本 job 才通过。
-  env-probe:
-    name: TMDB environment preflight
-    needs: [preflight, env-guard]
-    # 分支 / PR 上 env-guard 被跳过 → 这个 job 也跳过，所有真实 key job 随之跳过；
-    # 不把分支 dry-run 整体判红，但绝不进入 environment、绝不跑 keyed build。
-    if: needs.env-guard.result != 'skipped'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    permissions:
-      contents: read
-    steps:
-      - name: Require a green environment guard
-        shell: bash
-        run: |
-          if [ "${{ needs.env-guard.result }}" != "success" ]; then
-            echo "::error::environment 实时核验未通过（${{ needs.env-guard.result }}）：真实 key 不使用"
-            exit 1
-          fi
+          case "$REF_TYPE:$REF" in
+            branch:refs/heads/master) ;;
+            tag:refs/tags/v*) ;;
+            *)
+              echo "::error::真实 key 只在 master 或 v* tag 上使用，当前 ${REF_TYPE}:${REF}"
+              exit 1
+              ;;
+          esac
+          echo "ref ${REF_TYPE}:${REF_NAME} 允许使用真实 key（environment 未配分支策略，见 release-checklist）"
 
   # 阻塞门禁：静态审计哪些 build.sh 在下载/解压/验证阶段仍把
   # NOVA_TMDB_KEY 留在子进程环境里。新隔离模式（NOVA_KEY_SAVE / TMDB_KEY_RAW
