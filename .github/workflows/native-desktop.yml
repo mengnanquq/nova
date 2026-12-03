@@ -192,6 +192,16 @@ jobs:
         with:
           python-version: "3.14"
 
+      # setup-python 之后 `python3` 到底指向谁不由我们猜：直接断言它 >= 3.14、并且
+      # 真能解 zstd。不对就当场红，别等到解包到一半才炸。
+      - name: 校验 python3 是 3.14 且有 zstd
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v python3
+          python3 -c 'import sys; assert sys.version_info[:2] >= (3, 14), sys.version'
+          python3 -c 'import compression.zstd; print("compression.zstd ok")'
+
       # 验签是硬门：fetch.py 用 lock 里固定的 msys2-keyring 逐包验 OpenPGP 分离签名，
       # 没有 gpg 就不允许降级。Git for Windows 自带 /usr/bin/gpg.exe；先在这里把
       # “到底能不能验”说清楚，别等到构建中段才因缺工具失败。
