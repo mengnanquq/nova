@@ -151,6 +151,15 @@ sed -i "s/^mpv_provider_lock_sha256 .*/mpv_provider_lock_sha256 ${new_sha}/" "$T
 expect_fail "lock 回退到旧 schema 2" "schema" \
     python3 "$TOOL" lock-gate --lock "$TMP/lg5/provider.lock.json" --pins "$TMP/lg5/pins.lock"
 
+# Windows runner 默认 autocrlf=true：lock 必须被 .gitattributes 钉成 LF 检出，否则 Windows 上
+# 算出的 sha256 与 pins 不符（run 47112588515 的红）。
+lock_eol="$(git check-attr eol -- packaging/native-sources/windows-provider/provider.lock.json | awk '{print $NF}')"
+if [ "$lock_eol" = "lf" ]; then
+    note_ok "provider.lock.json 在 .gitattributes 里钉成 eol=lf（Windows 检出不改字节）"
+else
+    note_xx "provider.lock.json 没钉 eol=lf（Windows autocrlf 会改字节，lock 门必红）：${lock_eol}"
+fi
+
 echo "== 2) 产物核对：包 sha256 / 签名 / DLL sha256 =="
 fresh "$TMP/v0"
 expect_ok "夹具产物通过（含 objdump 缺失的容忍）" "全部一致" \

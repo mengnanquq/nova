@@ -1,0 +1,7 @@
+# 按字节钉 sha256 的锁文件：任何平台检出都必须是仓库里的原字节（LF）。
+# Windows runner 默认 core.autocrlf=true，会把它们转成 CRLF，sha256 随之改变
+#（run 47112588515：provider.lock.json 在 Windows 上算出 d1fd59b0…，pins 要 b4c4be9a…）。
+packaging/native-sources/windows-provider/provider.lock.json text eol=lf
+packaging/native-sources/sources.lock text eol=lf
+packaging/windows/pins.lock text eol=lf
+packaging/windows/mesa-pins.lock text eol=lf
