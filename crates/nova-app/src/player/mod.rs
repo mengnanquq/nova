@@ -360,7 +360,7 @@ impl Host {
             Ok(gl) => gl,
             Err(error) => {
                 self.setup_error = Some(error.hint().to_owned());
-                tracing::warn!(%error, "无法从 Slint 装载 GL 入口点");
+                tracing::warn!(%error, raw = ?error.raw_message(), "无法从 Slint 装载 GL 入口点");
                 return;
             }
         };
@@ -383,13 +383,13 @@ impl Host {
             Ok(engine) => engine,
             Err(error) => {
                 self.setup_error = Some(error.hint().to_owned());
-                tracing::warn!(%error, "创建 mpv 引擎失败");
+                tracing::warn!(%error, raw = ?error.raw_message(), "创建 mpv 引擎失败");
                 return;
             }
         };
         if let Err(error) = engine.attach_gl(gl) {
             self.setup_error = Some(error.hint().to_owned());
-            tracing::warn!(%error, "mpv 接入 GL 失败");
+            tracing::warn!(%error, raw = ?error.raw_message(), "mpv 接入 GL 失败");
             return;
         }
         tracing::info!(hwdec = %engine.diagnostics().requested_hwdec.clone().unwrap_or_default(), "mpv 引擎已接入 GL");
@@ -1715,7 +1715,7 @@ impl Player {
                 self.dirty = true;
             }
             Some(Err(error)) => {
-                tracing::warn!(%error, "engine.open 失败");
+                tracing::warn!(%error, raw = ?error.raw_message(), "engine.open 失败");
                 self.fail(error.hint());
             }
             None => {}
@@ -1753,7 +1753,7 @@ impl Player {
                     self.dirty = true;
                 }
                 EngineEvent::Error(error) => {
-                    tracing::warn!(%error, "引擎错误");
+                    tracing::warn!(%error, raw = ?error.raw_message(), "引擎错误");
                     let retryable = error.is_retryable();
                     self.session.handle(event);
                     if retryable {

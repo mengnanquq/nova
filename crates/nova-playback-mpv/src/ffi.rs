@@ -172,6 +172,39 @@ fn parse_node_map(text: &str) -> Option<NodeMap> {
     serde_json::from_str(text).ok().map(NodeMap)
 }
 
+/// `mpv_set_option_string` 的失败原因。
+///
+/// 为什么不是 `String`：调用方要按 **libmpv 的错误码**分支——`nova-playback-mpv`
+/// 对 `MPV_ERROR_OPTION_NOT_FOUND` 有一条窄例外（这份构建没编 lua 时，
+/// `load-scripts` / `ytdl` 本来就不存在）。错误码与文案从同一个格式化结果里拿
+/// 就分不开码了，所以把 `rc` 一起带出来。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum OptionError {
+    /// 参数在进 libmpv 之前就被拒（含 NUL 字节），没有错误码。
+    Invalid(String),
+    /// libmpv 返回的负数错误码与可读文案。
+    Mpv { rc: c_int, message: String },
+}
+
+impl OptionError {
+    /// libmpv 的原始错误码；`Invalid` 时是 `None`（压根没走到 libmpv）。
+    pub(crate) fn rc(&self) -> Option<c_int> {
+        match self {
+            Self::Invalid(_) => None,
+            Self::Mpv { rc, .. } => Some(*rc),
+        }
+    }
+}
+
+impl std::fmt::Display for OptionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Invalid(message) => f.write_str(message),
+            Self::Mpv { message, .. } => f.write_str(message),
+        }
+    }
+}
+
 /// 一个 mpv core 的句柄（`mpv_handle`）。
 ///
 /// libmpv 的 client API 是线程安全的（client.h「Threading」）：除 `mpv_wait_event` 之外的
@@ -199,15 +232,18 @@ impl Handle {
     }
 
     /// 设置 option。必须在 [`Handle::initialize`] 之前调用（之后同名项变成属性）。
-    pub(crate) fn set_option(&self, name: &str, value: &str) -> Result<(), String> {
-        let cname = CString::new(name).map_err(|e| format!("option 名非法: {e}"))?;
-        let cvalue = CString::new(value).map_err(|e| format!("option 值非法: {e}"))?;
+    ///
+    /// 失败时返回的 [`OptionError`] 带着 libmpv 的原始错误码。
+    pub(crate) fn set_option(&self, name: &str, value: &str) -> Result<(), OptionError> {
+        let cname =
+            CString::new(name).map_err(|e| OptionError::Invalid(format!("option 名非法: {e}")))?;
+        let cvalue =
+            CString::new(value).map_err(|e| OptionError::Invalid(format!("option 值非法: {e}")))?;
         // SAFETY: 两个指针都指向本次调用期间存活的 NUL 结尾字符串；初始化前设置的是 option，
         // libmpv 会复制其内容，不保留指针。
-        check(
-            unsafe { raw::mpv_set_option_string(self.ctx, cname.as_ptr(), cvalue.as_ptr()) },
-            &format!("mpv_set_option_string({name})"),
-        )
+        let rc = unsafe { raw::mpv_set_option_string(self.ctx, cname.as_ptr(), cvalue.as_ptr()) };
+        check(rc, &format!("mpv_set_option_string({name})"))
+            .map_err(|message| OptionError::Mpv { rc, message })
     }
 
     pub(crate) fn initialize(&self) -> Result<(), String> {
@@ -1529,5 +1565,52 @@ mod tests {
         assert!(parse_node_map("").is_none());
         assert!(parse_node_map("property unavailable").is_none());
         assert!(parse_node_map(r#"{"eof":"yes"}"#).is_some_and(|map| map.flag("eof").is_none()));
+    }
+
+    /// 真机对照：证明 `OptionError::rc()` 拿到的就是 libmpv 自己的错误码。
+    ///
+    /// 需要真实 libmpv（本机 0.42），所以 `#[ignore]`：
+    ///
+    /// ```bash
+    /// cargo test -p nova-playback-mpv --lib -- --ignored live_set_option_reports_libmpv_error_codes
+    /// ```
+    ///
+    /// 三件事：
+    /// 1. 不存在的 option → `MPV_ERROR_OPTION_NOT_FOUND`（-5），即 `options::OPTION_NOT_FOUND`；
+    /// 2. 不存在的 option 不能被 `skip_reason` 当成可跳过（名字不在名单里）；
+    /// 3. 存在的 option + 非法取值 → 不是 -5（实测是 -7 `MPV_ERROR_OPTION_FORMAT`），
+    ///    所以「同名 option 的其它错误码照旧失败」在真机上也是真的。
+    #[test]
+    #[ignore = "需要真实 libmpv；验证错误码映射，不需要 GPU / 服务端"]
+    fn live_set_option_reports_libmpv_error_codes() {
+        let handle = Handle::create().expect("mpv_create 失败");
+        let missing = handle
+            .set_option("no-such-option-xyz", "no")
+            .expect_err("不存在的 option 必须失败");
+        eprintln!("missing option → {missing:?}");
+        assert_eq!(
+            missing.rc(),
+            Some(crate::options::OPTION_NOT_FOUND),
+            "libmpv 的 OPTION_NOT_FOUND 不是 -5：{missing:?}"
+        );
+        assert!(
+            crate::options::skip_reason("no-such-option-xyz", -5).is_none(),
+            "不存在的 option 名字不在跳过名单里，不能跳过"
+        );
+
+        // 存在的 option + 非法取值：错误码必须不是 -5，否则「只跳过 -5」的规则会在真机上
+        // 把真正的格式错误也一并吞掉。
+        let bad_value = handle
+            .set_option("sub-ass-override", "no-such-value-xyz")
+            .expect_err("非法取值必须失败");
+        eprintln!("bad value → {bad_value:?}");
+        assert_ne!(
+            bad_value.rc(),
+            Some(crate::options::OPTION_NOT_FOUND),
+            "非法取值不能报成 OPTION_NOT_FOUND：{bad_value:?}"
+        );
+        // 值非法时就算名字在跳过名单里也不能跳过。
+        let rc = bad_value.rc().unwrap_or(0);
+        assert!(!crate::options::is_skippable_option("ytdl", rc));
     }
 }

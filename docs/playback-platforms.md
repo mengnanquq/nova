@@ -214,10 +214,14 @@ runner，对**解包后的最终包**跑 `packaging/macos/accept.sh` 第 9 步�
 `run` 退出 1，唯一的失败信息是界面文案
 `播放引擎内部出错，重试通常能恢复；若反复出现请查看日志`。
 
-这一节记录**读代码能确定的部分**与**尚未验证的候选成因**；不改产品代码——目前没有证据
-支持任何具体修法。新版 driver 已经把失败现场（产品日志尾部 / mpv 错误类别 / 最后一次
-metrics）打进 stderr 与 `--report`（见 `packaging/native-smoke/README.md` §2），下一轮 CI
-就能用它把下面几条排除掉。
+这一节记录**读代码能确定的部分**与**尚未验证的候选成因**。新版 driver 已经把失败现场
+（产品日志尾部 / mpv 错误类别 / 最后一次 metrics）打进 stderr 与 `--report`（见
+`packaging/native-smoke/README.md` §2），下一轮 CI 就能用它把下面几条排除掉。
+
+> **已定位，待 CI 复验**：真因是**随包的 macOS libmpv 根本没有编入 lua**，所以
+> `load-scripts` / `ytdl` 两个 option 不存在，`MpvEngine::new` 在设参数阶段就失败。
+> 证据、代码路径与修法见下文 §7.5；
+> §7.2 的 H1–H4 假设**不再需要**，保留作判别表的背景。
 
 ### 7.1 这句话本身只排除了「网络 / 认证 / 格式 / 解码 / 卡死」
 
@@ -243,6 +247,9 @@ metrics）打进 stderr 与 `--report`（见 `packaging/native-smoke/README.md` 
 它**既不能**说明是解码问题，也**不能**说明是渲染问题。
 
 ### 7.2 候选成因（按可能性排序；都还没在 macOS 上验证）
+
+> **已被 §7.5 取代**：下面 H1–H4 写在本轮定位之前，实际真因是随包 libmpv 没编 lua、
+> `load-scripts` / `ytdl` 不存在。保留本节只是因为 H2 里引用的构建配置清单仍是证据。
 
 **H1（最可能，且与「虚拟机 runner」吻合）：mpv 报了一个映射表里没有的错误码。**
 - 具体候选：`AO_INIT_FAILED`(-14)（GitHub 的 macOS runner 是没有音频设备的虚拟机，
@@ -294,14 +301,78 @@ metrics）打进 stderr 与 `--report`（见 `packaging/native-smoke/README.md` 
 | `engine_category=unknown` + `engine_line` 是 `engine.open 失败` / `播放器 setup 错误` | player 侧（H3/H4），与 mpv 错误码无关 |
 | `app.log_bytes` 极小、`app.log_tail` 为空 | 产品没来得及记日志（崩溃 / 卡在更早的阶段）→ 看 `app.exit_code` 是否 -11 之类 |
 
-### 7.4 已知的诊断缺口（**不是**本次改动，需单独理由）
+### 7.4 已知的诊断缺口（**曾经**是缺口：现在已补）
 
-`Player` 侧把 `Engine` 错误写进日志时只用了 `Display`（即 `hint()`），原始文本丢掉：
+`Player` 侧把 `Engine` 错误写进日志时只用了 `Display`（即 `hint()`），原始文本丢掉——
+这就是产品日志里只剩一行「播放引擎内部出错」的原因。这条缺口已经在本轮补上：
 
-- `crates/nova-app/src/player/mod.rs:1718` `tracing::warn!(%error, "engine.open 失败")`（同一行之后 `1719` 只把 `hint()` 交给 `fail()`）
-- `mod.rs:362`（GL 入口点装载）/ `385`（建引擎）/ `391`（接入 GL）把 `error.hint()`
-  （而不是 `raw_message()`）存进 `setup_error`，原始文本随之丢失
+- `crates/nova-app/src/player/mod.rs:363`（GL 入口点装载）/ `386`（建引擎）/ `392`（接入 GL）
+  / `1718`（`engine.open`）/ `1756`（引擎错误）现在的写法是
+  `tracing::warn!(%error, raw = ?error.raw_message(), "…")`：`error` 仍是给人和界面看的
+  `hint()`，`raw` 是脱敏后的原始文本（`PlaybackError::raw_message()`，
+  `crates/nova-playback/src/error.rs:68`，内部走 `redact_secrets`，见 `error.rs:112`）。
+- 脱敏覆盖 http(s) 地址、**不带 scheme** 的 `host:port/…`、以及
+  `api_key` / `token` / `password` / `secret` / `authorization` 这几类键（含 `Authorization:
+  Bearer <令牌>` 这种键值被空格分开的写法，`error.rs:248-262` 有用例）；直链里的一次性
+  令牌不会因为加了 `raw` 就漏进日志。
+- `setup_error`（界面文案）仍然只存 `hint()`：用户看到的文案不变，原始文本只进日志。
 
-`PlaybackError` 的 `Debug` 已经过 `redact_secrets`（`crates/nova-playback/src/error.rs:82-88`），
-所以把 `%error` 换成 `?error` 是安全的；但那是一次产品改动，需要红绿与单独的理由——
-等 7.3 的判别表确认失败**确实落在 player 侧**再做，不要为了排查先改产品。
+### 7.5 已定位，待 CI 复验：随包的 libmpv 没有编入 lua
+
+**结论（已定位，待 CI 复验）**：macOS 随包的 `Mpv.framework` 没有 lua，因此
+`load-scripts` / `ytdl` 两个 option 不存在；`MpvEngine::new` 在逐个 `set_option` 时拿到
+`MPV_ERROR_OPTION_NOT_FOUND`（-5），`fallback_for` 里没有这一项 → 直接返回
+`PlaybackError::engine("mpv option ytdl: …")`，界面只显示 `Engine` 的那句 `hint()`。
+
+证据（本地对**随包二进制本身**做的，不是推测）：
+
+| 检查 | macOS `Mpv.framework`（`028ddf21…`） | Linux libmpv 0.42（带 lua） |
+|---|---|---|
+| `strings -a <dylib> \| grep -c '^ytdl$'` 等计数 | `ytdl` **0**、`load-scripts` **0**、`lua` **0**、`osc` **0** | `ytdl` / `load-scripts` 均存在 |
+| 其它 option 名（`config`、`terminal`、`idle`、`keep-open`、`network-timeout`、`sub-ass-override` …） | 都在 | 都在 |
+| 真机 `set_option` 行为 | 未跑（CI 才会跑） | `no-such-option-xyz` → **-5**；`sub-ass-override=no-such-value-xyz` → **-7** |
+
+二进制来源：`packaging/macos/pins.lock:43`（`labyrinth-apps/libmpv-builds`
+`darwin-20261124-mpv0.42.0-ff9.1-g3fd3031`，asset `libmpv-xcframeworks_…_Mpv.zip`，
+sha256 `028ddf21a47ef3fb7919fa8a87d50e8a38a3592c197d6d32974b55a0d3c054f9`）。构建侧用
+`-Dauto_features=disabled` 起步，lua 不在显式开启的清单里（见 §7.2 H2 的引用）。
+
+修法（窄范围，只对这两个 option 放宽）：
+
+- `crates/nova-playback-mpv/src/ffi.rs`：`Handle::set_option` 返回结构化的
+  `OptionError`（`Mpv { rc, message }` / `Invalid(String)`），调用方拿得到 libmpv 的**错误码**
+  （`OptionError::rc()`）。
+- `crates/nova-playback-mpv/src/options.rs`：`OPTION_NOT_FOUND = -5`、
+  `skippable_when_missing(name)`（只认 `load-scripts` / `ytdl`）、
+  `is_skippable_option(name, rc)`（名字**与**错误码都要对上）、`skip_reason(name, rc)`
+  （日志文案）。
+- `crates/nova-playback-mpv/src/engine.rs`：`MpvEngine::new` 在设 option 时，只有
+  `is_skippable_option` 为真才 `tracing::info!(target: "nova_playback_mpv", "本 libmpv
+  未编入 lua：<name> 不存在，等价于已关闭")` 并继续；**其它 option、或同名 option 的其它
+  错误码（如 -7 值格式错）仍然直接失败**。跳过的语义是正确的：我们传的就是 `no`，没有
+  lua 的构建本来就不加载脚本、也没有 ytdl_hook，目标已自然满足。
+
+为什么不是「所有 option 缺了就跳过」：那会把拼错的 option 名、以及换了构建后真正缺失的
+能力一律吞掉，等于静默丢配置。这也是单测 `other_missing_options_still_fail` /
+`other_error_codes_still_fail_for_lua_only_options` 锁住的部分。
+
+锁这条规则的测试（`crates/nova-playback-mpv/src/options.rs` 的 `mod tests`）：
+`lua_only_options_are_skippable_when_missing`、`other_missing_options_still_fail`、
+`other_error_codes_still_fail_for_lua_only_options`、`skip_reason_says_why_and_what_it_means`、
+`skippable_names_are_exactly_the_lua_options_in_the_checklist`；真机对照是
+`crates/nova-playback-mpv/src/ffi.rs` 里 `#[ignore]` 的
+`live_set_option_reports_libmpv_error_codes`（在带 lua 的 libmpv 0.42 上实测
+-5 / -7 两个码）。
+
+**CI 复验要看什么**：
+
+1. macos-15 `playback_smoke=true` 的 app.log 里应出现**两条**
+   `本 libmpv 未编入 lua：load-scripts 不存在，等价于已关闭` /
+   `…：ytdl 不存在，等价于已关闭`（`target=nova_playback_mpv`，INFO），并且**不再**有
+   `创建 mpv 引擎失败`；
+2. 若仍失败，`创建 mpv 引擎失败` 那行现在带 `raw=Some("mpv option …")`，直接给出
+   是哪条 option、什么错误码；`mpv 接入 GL 失败` / `engine.open 失败` 同理。
+
+风险与边界：这条规则**只**在「option 不存在」时生效。如果那份构建里有 lua 但缺其它
+option，或值不合法，行为与之前完全一致（直接失败）；没有放宽任何其它错误码，也没有
+新增 `unsafe`。

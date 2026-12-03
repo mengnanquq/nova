@@ -6,6 +6,7 @@
 //! 所有 mpv 选项都在 `docs/research/player.md` 的「实现清单」里逐条对应过，**不要凭记忆
 //! 加选项**：清单之外的项必须有实测依据才能进来。
 
+use std::ffi::c_int;
 use std::path::PathBuf;
 
 /// 网络读超时（秒）：多久没有新数据就判定“网络卡死”。
@@ -291,6 +292,46 @@ pub(crate) fn fallback_for(name: &str, value: &str) -> Option<&'static str> {
     }
 }
 
+/// `MPV_ERROR_OPTION_NOT_FOUND`（`client.h` 里是 -5）。
+///
+/// 单独命名是为了让「按错误码分支」的地方不出现裸魔法数字；`-5` 是 libmpv 的
+/// **公开 ABI**（`mpv_error` 枚举顺序固定），不随版本变。
+pub(crate) const OPTION_NOT_FOUND: c_int = -5;
+
+/// 这份 libmpv 没编入 lua 时，哪两个 option 不存在也可以跳过。
+///
+/// 背景（macOS 随包 `Mpv.framework`，`labyrinth-apps/libmpv-builds`
+/// darwin-20261124-mpv0.42.0）：对那份 dylib 跑 `strings -a`，`ytdl` / `load-scripts` /
+/// `lua` / `osc` 的出现次数都是 **0**，而 Linux 的 libmpv（带 lua）里前两个都有。
+/// 所以它没有 lua，`mpv_set_option_string("ytdl"/"load-scripts")` 返回 -5
+/// （`MPV_ERROR_OPTION_NOT_FOUND`），`MpvEngine::new` 在设参数阶段就失败。
+///
+/// 这两个 option 我们传的都是 `no`，目标本身就是「不加载脚本、不用 yt-dlp」：
+/// 没有 lua 的构建没有脚本加载器、也没有内置的 ytdl_hook，**目标已自然满足**，
+/// 跳过等价于已关闭。
+///
+/// 名单必须保持这么窄（`load-scripts` / `ytdl` 两个字面量）：放宽到「任何 option 缺了
+/// 都跳过」会把拼错的 option 名也吞掉，等于静默丢配置。
+pub(crate) fn skippable_when_missing(name: &str) -> bool {
+    matches!(name, "load-scripts" | "ytdl")
+}
+
+/// 这次失败能不能按「本 libmpv 没有 lua」跳过：**名字与错误码都要对上**。
+///
+/// 同名 option 的其它错误码（典型是 -7 `MPV_ERROR_OPTION_FORMAT`：值不合法）说明是
+/// 我们传错了值，必须照旧直接失败。
+pub(crate) fn is_skippable_option(name: &str, rc: c_int) -> bool {
+    rc == OPTION_NOT_FOUND && skippable_when_missing(name)
+}
+
+/// 可跳过时给日志用的说明；不可跳过返回 `None`。
+///
+/// 文案要能自证：哪个 option、为什么（未编入 lua）、跳过的语义（等价于已关闭）。
+pub(crate) fn skip_reason(name: &str, rc: c_int) -> Option<String> {
+    is_skippable_option(name, rc)
+        .then(|| format!("本 libmpv 未编入 lua：{name} 不存在，等价于已关闭"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -443,6 +484,86 @@ mod tests {
         assert_eq!(fallback_for("audio", "yes"), Some("auto"));
         assert_eq!(fallback_for("hwdec", "vaapi"), None);
         assert_eq!(fallback_for("sub-ass-override", "no"), None);
+    }
+
+    /// 只有「没有 lua 的 libmpv」才允许跳过 `load-scripts` / `ytdl` 的 `OPTION_NOT_FOUND`。
+    ///
+    /// macOS 随包的 `Mpv.framework`（darwin-20261124-mpv0.42.0）里 `strings -a` 数
+    /// `ytdl` / `load-scripts` / `lua` / `osc` 全是 0 次——它没编 lua，这两个 option
+    /// 根本不存在，`mpv_set_option_string` 返回 -5。此时「不加载脚本、不用 yt-dlp」的
+    /// 目标已经自然满足，跳过等价于已关闭。
+    #[test]
+    fn lua_only_options_are_skippable_when_missing() {
+        for name in ["load-scripts", "ytdl"] {
+            assert!(skippable_when_missing(name), "{name} + -5 应当可跳过");
+            assert!(is_skippable_option(name, OPTION_NOT_FOUND));
+            assert!(skip_reason(name, OPTION_NOT_FOUND).is_some());
+        }
+    }
+
+    /// 别的 option 缺了就说明这份 libmpv 和我们的选项清单对不上，必须照旧直接失败。
+    #[test]
+    fn other_missing_options_still_fail() {
+        for name in [
+            "config",
+            "vo",
+            "hwdec",
+            "gpu-api",
+            "sub-ass-override",
+            "network-timeout",
+            "",
+            "load-scripts-extra",
+        ] {
+            assert!(!skippable_when_missing(name), "{name} + -5 不能跳过");
+            assert!(!is_skippable_option(name, OPTION_NOT_FOUND));
+            assert_eq!(skip_reason(name, OPTION_NOT_FOUND), None);
+        }
+    }
+
+    /// 同名 option 的**其它**错误码（如 -7 `OPTION_FORMAT`）不是「没有 lua」，
+    /// 一律照旧失败——放宽错误码会把真正的配置错误也一起吞掉。
+    #[test]
+    fn other_error_codes_still_fail_for_lua_only_options() {
+        for name in ["load-scripts", "ytdl"] {
+            for rc in [
+                -1,  // MPV_ERROR_EVENT_FAILED
+                -6,  // MPV_ERROR_OPTION_FORMAT（老版本头文件里的 -6，与 -7 同义）
+                -7,  // MPV_ERROR_OPTION_FORMAT
+                -8,  // MPV_ERROR_OPTION_ERROR
+                -9,  // MPV_ERROR_PROPERTY_NOT_FOUND
+                -20, // MPV_ERROR_GENERIC
+                0, 1, -2,
+            ] {
+                assert!(!is_skippable_option(name, rc), "{name} + rc {rc} 不能跳过");
+                assert_eq!(skip_reason(name, rc), None, "{name} + rc {rc} 不能跳过");
+            }
+        }
+    }
+
+    /// 跳过时必须留下可查的痕迹：日志文案要写明「未编入 lua」与「等价于已关闭」。
+    #[test]
+    fn skip_reason_says_why_and_what_it_means() {
+        let reason = skip_reason("ytdl", OPTION_NOT_FOUND).unwrap_or_default();
+        assert!(reason.contains("ytdl"), "{reason}");
+        assert!(reason.contains("lua"), "{reason}");
+        assert!(reason.contains("等价于已关闭"), "{reason}");
+        let reason = skip_reason("load-scripts", OPTION_NOT_FOUND).unwrap_or_default();
+        assert!(reason.contains("load-scripts"), "{reason}");
+        assert!(reason.contains("lua"), "{reason}");
+    }
+
+    /// 跳过规则必须**只**覆盖清单里真实存在的两条：名字写错了就静默跳过，等于把
+    /// `load-scripts` 拼错的 bug 藏起来。
+    #[test]
+    fn skippable_names_are_exactly_the_lua_options_in_the_checklist() {
+        let options = EngineOptions::new().mpv_options();
+        for name in ["load-scripts", "ytdl"] {
+            assert!(
+                options.iter().any(|(key, _)| key == name),
+                "跳过表里的 {name} 不在默认选项清单里"
+            );
+            assert_eq!(value_of(&options, name), Some("no"));
+        }
     }
 
     #[test]

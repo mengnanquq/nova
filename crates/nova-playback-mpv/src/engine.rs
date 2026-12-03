@@ -171,24 +171,36 @@ impl MpvEngine {
         for (name, value) in options.mpv_options() {
             match handle.set_option(&name, &value) {
                 Ok(()) => {}
-                Err(message) => match crate::options::fallback_for(&name, &value) {
-                    // 调研清单里有两个取值在 mpv 0.42 上不被接受（实测），用等价的合法取值
-                    // 顶上并明确告警——不允许静默改配置。
-                    Some(fallback) => {
-                        tracing::warn!(
-                            target: "nova_playback_mpv",
-                            "mpv 不接受 {name}={value}（{message}），改用 {name}={fallback}"
-                        );
-                        handle.set_option(&name, fallback).map_err(|message| {
-                            PlaybackError::engine(format!("mpv option {name}: {message}"))
-                        })?;
+                Err(error) => {
+                    // 唯一允许跳过的一类：这份 libmpv 没编 lua，`load-scripts` / `ytdl`
+                    // 根本不存在（-5），而我们传的就是 `no`——目标已自然满足。
+                    // 名字或错误码任一不对就照旧失败，见 `options::skip_reason`。
+                    if let Some(reason) = error
+                        .rc()
+                        .and_then(|rc| crate::options::skip_reason(&name, rc))
+                    {
+                        tracing::info!(target: "nova_playback_mpv", "{reason}");
+                        continue;
                     }
-                    None => {
-                        return Err(PlaybackError::engine(format!(
-                            "mpv option {name}: {message}"
-                        )));
+                    match crate::options::fallback_for(&name, &value) {
+                        // 调研清单里有两个取值在 mpv 0.42 上不被接受（实测），用等价的合法取值
+                        // 顶上并明确告警——不允许静默改配置。
+                        Some(fallback) => {
+                            tracing::warn!(
+                                target: "nova_playback_mpv",
+                                "mpv 不接受 {name}={value}（{error}），改用 {name}={fallback}"
+                            );
+                            handle.set_option(&name, fallback).map_err(|error| {
+                                PlaybackError::engine(format!("mpv option {name}: {error}"))
+                            })?;
+                        }
+                        None => {
+                            return Err(PlaybackError::engine(format!(
+                                "mpv option {name}: {error}"
+                            )));
+                        }
                     }
-                },
+                }
             }
         }
         handle.initialize().map_err(PlaybackError::engine)?;
