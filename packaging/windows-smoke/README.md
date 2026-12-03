@@ -257,19 +257,27 @@ packaging/windows-smoke/windows-smoke.sh selftest
    `failure.stage` 定位。
 2. **对话框布局是常数**：地址框坐标与聚焦边框判定依赖 `add_server.slint` 的
    `440px` 面板 / `space-6` / `input-height`；改了对话框布局必须同步
-   `windows_smoke.DIALOG_*` / `ADDRESS_*`。坐标错了只会落在目标窗口内，不会变成
-   全局鼠标，但聚焦判定会失败（不阻塞，只是在 blocked 原因里如实写出“没有观察到
-   聚焦边框”）。
-2. **窗口标题依赖 exe 文件名**：Slint 默认标题取 `argv[0]` 词干，因此包里的
+   `win32.DIALOG_*`（`windows_smoke` 的 `ADDRESS_*` 直接复用它们）。坐标错了
+   只会落在目标窗口内，不会变成全局鼠标，但聚焦判定会失败（不阻塞，只是在
+   blocked 原因里如实写出“没有观察到聚焦边框”）。
+3. **`WM_KEYDOWN → WM_CHAR` 的配对有一个窄竞态**：winit 用 `PeekMessageW`
+   看**队列里下一条**消息（`keyboard.rs` 的 `next_kbd_msg`）。如果产品线程
+   恰好在 `WM_KEYDOWN` 已经入队、`WM_CHAR` 还没入队的那一刻取走并处理了
+   `WM_KEYDOWN`，它会先派发一个没有文字的按键事件，随后到达的 `WM_CHAR` 因为
+   `event_info` 为空而被丢掉（`keyboard.rs` 里有对应的 trace 分支）。三条
+   消息是背靠背 `PostMessageW` 投的，通常全部先入队再被取走；若 CI 上出现
+   “字符丢了但 Tab/Enter 有效”，就是这个竞态，此时夹具的登录尝试数会是 0
+   或部分成功——**不**会用 SendInput / 剪贴板绕过。
+4. **窗口标题依赖 exe 文件名**：Slint 默认标题取 `argv[0]` 词干，因此包里的
    文件名必须是 `nova-desktop.exe`。若 packager 改名，需要同步改
    `window_probe.choose_main_window` 的标题判据（类名 `Window Class` 仍可兜底）。
-3. **Tab 焦点链**：登录对话框按「地址 → 用户名 → 密码」三跳；若产品后续插入
+5. **Tab 焦点链**：登录对话框按「地址 → 用户名 → 密码」三跳；若产品后续插入
    可聚焦控件，`login()` 需要按实际焦点顺序调整。为了不保留任何未检查内容，
    失败时只输出脱敏后的步骤 / 类别，不保留产品日志；需要细节时应在受控环境
    复现，而不是打开保留开关。
-4. **暂停锚点**：相位外推依赖暂停回执及时到达；如果播放器在暂停时不立即上报，
+6. **暂停锚点**：相位外推依赖暂停回执及时到达；如果播放器在暂停时不立即上报，
    会退化成「暂停位置 + 恢复按键时刻」，相位可能整体偏移。判定会因此失败而
    不是误通过。
-5. **DPI / 多显示器**：点击探测用 `ClientToScreen` + `WindowFromPoint` 校验，
+7. **DPI / 多显示器**：点击探测用 `ClientToScreen` + `WindowFromPoint` 校验，
    但 driver 进程未显式声明 DPI awareness；首次在高 DPI runner 上跑要确认点击
    不会落到窗口外（失败会 blocked，不会乱点其他窗口）。
