@@ -30,22 +30,58 @@ sys.path.insert(0, str(ROOT / "driver"))
 import nova_smoke  # noqa: E402
 
 
+MUTABLE_ENV_NAMES = ("HOME", "USERPROFILE", "XDG_DATA_HOME", "XDG_CONFIG_HOME",
+                     "XDG_CACHE_HOME", "XDG_STATE_HOME", "TMPDIR", "TEMP",
+                     "TMP", "NOVA_DATA_DIR")
+
+
 class EnvCase(unittest.TestCase):
     def test_isolated_env_keeps_every_mutable_path_in_the_work_root(self) -> None:
         with tempfile.TemporaryDirectory(prefix="nova-smoke-env-") as tmp:
             workroot = pathlib.Path(tmp)
             env = nova_smoke.isolated_env(workroot)
-        for name in ("HOME", "USERPROFILE", "XDG_DATA_HOME", "XDG_CONFIG_HOME",
-                     "XDG_CACHE_HOME", "XDG_STATE_HOME", "TMPDIR", "TEMP",
-                     "TMP", "NOVA_DATA_DIR"):
+        for name in MUTABLE_ENV_NAMES:
             self.assertIn(name, env)
+            # 两侧都 resolve：macOS 的 TMPDIR 是 /var/folders/…（/var 指向 /private/var），
+            # 只 resolve 一侧时同一个目录会被判成「不在临时目录里」（CI run 47028072885）。
             self.assertTrue(
-                pathlib.Path(env[name]).resolve().is_relative_to(workroot),
+                pathlib.Path(env[name]).resolve().is_relative_to(workroot.resolve()),
                 f"{name} 不在临时目录里：{env[name]}")
         self.assertEqual(env["NOVA_CREDENTIALS"], "memory")
         self.assertEqual(env["NO_PROXY"], "127.0.0.1,localhost,::1")
         self.assertEqual(env["no_proxy"], "127.0.0.1,localhost,::1")
         self.assertNotIn("DBUS_SESSION_BUS_ADDRESS", env)
+
+    def test_work_root_reached_through_a_symlink_is_canonicalised(self) -> None:
+        """临时根走过符号链接（macOS 的 /var → /private/var）时，env 里的路径必须是
+        规范路径，否则「在临时目录里」取决于比较双方有没有 resolve。"""
+        with tempfile.TemporaryDirectory(prefix="nova-smoke-link-") as tmp:
+            base = pathlib.Path(tmp).resolve()
+            real = base / "real"
+            real.mkdir()
+            alias = base / "var"
+            alias.symlink_to(real, target_is_directory=True)
+            linked_root = alias / "work"  # 调用方拿到的是符号链接那一侧的路径
+            linked_root.mkdir()
+            canonical = linked_root.resolve()
+            env = nova_smoke.isolated_env(linked_root)
+            saved = tempfile.tempdir
+            tempfile.tempdir = str(alias)  # 等价于 TMPDIR 指向符号链接
+            try:
+                made = nova_smoke.make_workroot()
+            finally:
+                tempfile.tempdir = saved
+                import shutil
+                shutil.rmtree(made, ignore_errors=True)
+            for name in MUTABLE_ENV_NAMES:
+                value = pathlib.Path(env[name])
+                self.assertTrue(
+                    value.resolve().is_relative_to(canonical),
+                    f"{name} 不在临时目录里：{env[name]}")
+                self.assertEqual(value, value.resolve(),
+                                 f"{name} 没有规范化（仍穿过符号链接）：{env[name]}")
+            self.assertEqual(made, made.resolve(),
+                             f"make_workroot 返回了穿过符号链接的路径：{made}")
 
     def test_caller_secrets_and_product_env_are_not_inherited(self) -> None:
         injected = {

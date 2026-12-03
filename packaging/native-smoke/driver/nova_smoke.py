@@ -240,8 +240,35 @@ def minimal_env(extra: dict) -> dict:
     return env
 
 
+def canonical_root(path: pathlib.Path) -> pathlib.Path:
+    """把临时根规范成真实路径（`Path.resolve`）。
+
+    为什么必须做：macOS 上 `/var` 是指向 `/private/var` 的符号链接，`TMPDIR`
+    默认就是 `/var/folders/…`。如果 env 里留下的是 `/var/…`、而判定时拿的是
+    `/private/var/…`（或反过来），同一个目录就会被判成「不在临时目录里」
+    （CI run 47028072885：`HOME 不在临时目录里：/var/folders/…/home`）。
+
+    一律**在派生任何子路径之前**规范化一次：这样 env 里的每一项、socket 路径、
+    `run.isolation` 的「在临时根里」判定用的都是同一种写法，不依赖调用方是否
+    已经 resolve 过。
+
+    解析失败（符号链接环之类）就原样返回：后续 `mkdir` / 建 socket 会给出
+    逐条精确的错误，不需要在这里猜。
+    """
+    try:
+        return path.resolve()
+    except (OSError, RuntimeError):
+        return path
+
+
 def isolated_env(workroot: pathlib.Path) -> dict:
-    """所有可变状态都指向临时目录；令牌只在进程内（memory）。"""
+    """所有可变状态都指向临时目录；令牌只在进程内（memory）。
+
+    `workroot` 先规范成真实路径（见[`canonical_root`]）：交给子进程的每个路径都
+    与真实目录逐字一致，`run.isolation` 里的「在临时根里」也就不会因为符号链接
+    而时红时绿。
+    """
+    workroot = canonical_root(workroot)
     home = workroot / "home"
     data = workroot / "data"
     tmp = workroot / "tmp"
@@ -381,7 +408,9 @@ def short_temp_root() -> pathlib.Path:
 def make_workroot(prefix: str = "nvs-") -> pathlib.Path:
     root = pathlib.Path(tempfile.mkdtemp(prefix=prefix, dir=short_temp_root()))
     os.chmod(root, 0o700)
-    return root
+    # 规范成真实路径：macOS 的候选根是 `/private/tmp`（`/tmp` 也指向它），
+    # 不规范化时 socket 路径与报告里的路径会带着符号链接那一段。
+    return canonical_root(root)
 
 
 def tail_text(path: pathlib.Path, limit: int = 6000) -> str:
