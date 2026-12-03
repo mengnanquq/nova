@@ -195,9 +195,30 @@ def extract_prefix(path: Path, prefix: str) -> dict[str, bytes]:
     return out
 
 
+def gpg_path(p: Path) -> str:
+    """把路径交给 gpg 时用它认得的形式。
+
+    windows-2025 runner 上的 gpg 是 Git for Windows 自带的 **MSYS** 版：它按 POSIX 判断
+    「是否绝对路径」，`C:\\Users\\…` 会被当成相对路径、拼到 cwd 后面（run 47115243656：
+    `/d/a/nova/nova/C:\\Users\\…\\gnupg/pubring.kbx: No such file`）。Windows 上先用 MSYS
+    自己的 `cygpath -u` 转成 `/c/Users/…`；没有 cygpath（原生 Gpg4win）就原样交出去。
+    """
+    s = str(p.resolve())
+    if os.name != "nt":
+        return s
+    cygpath = shutil.which("cygpath")
+    if not cygpath:
+        return s
+    r = subprocess.run([cygpath, "-u", s], capture_output=True, text=True)
+    out = r.stdout.strip()
+    if r.returncode != 0 or not out.startswith("/"):
+        die(f"cygpath -u 转换失败：{s}（rc={r.returncode}）")
+    return out
+
+
 def gpg_verify(home: Path, sig: Path, target: Path) -> dict:
     r = subprocess.run(
-        ["gpg", "--homedir", str(home), "--batch", "--status-fd", "1", "--verify", str(sig), str(target)],
+        ["gpg", "--homedir", gpg_path(home), "--batch", "--status-fd", "1", "--verify", gpg_path(sig), gpg_path(target)],
         capture_output=True,
         text=True,
     )
@@ -220,7 +241,9 @@ def setup_keyring(lock: dict, work: Path) -> Path:
     home.mkdir(mode=0o700, exist_ok=True)
     key = work / "msys2.gpg"
     key.write_bytes(blob)
-    subprocess.run(["gpg", "--homedir", str(home), "--batch", "--quiet", "--import", str(key)], check=True)
+    r = subprocess.run(["gpg", "--homedir", gpg_path(home), "--batch", "--quiet", "--import", gpg_path(key)])
+    if r.returncode != 0:
+        die(f"gpg 导入 msys2-keyring 失败（rc={r.returncode}）：验签信任根不可用，拒绝继续")
     return home
 
 
@@ -895,5 +918,20 @@ def main(argv: list[str]) -> int:
             shutil.rmtree(tmp, ignore_errors=True)
 
 
+def entry(argv: list[str]) -> int:
+    """退出码契约：0 无阻塞 / 1 产物完整但 release_blocking / 2 硬错误。
+
+    未捕获的异常 Python 默认退出 1，会被调用方（packaging/windows/build.sh）误读成「只是
+    源码侧阻塞」——所以任何意外都收成 2。
+    """
+    try:
+        return main(argv)
+    except SystemExit:
+        raise
+    except BaseException as e:  # noqa: BLE001
+        print(f"xx 未预期的异常（按硬错误处理）：{type(e).__name__}: {e}", file=sys.stderr, flush=True)
+        return 2
+
+
 if __name__ == "__main__":
-    raise SystemExit(main(sys.argv[1:]))
+    raise SystemExit(entry(sys.argv[1:]))
