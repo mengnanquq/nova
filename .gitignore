@@ -14,3 +14,7 @@ spikes/playback-proto/out/
 
 # 本地体检报告（含服务器地址等环境信息，不进仓库）
 /.claude/
+
+# Python 字节码（打包脚本的测试会生成）
+__pycache__/
+*.pyc
