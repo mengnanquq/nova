@@ -463,7 +463,65 @@ packaging/native-sources/collect.sh \
 两者共用同一套原则：只使用可核对来源、同一次运行重算 hash、fail closed、分卷 +
 逐文件 manifest + 生成 `verify.sh`、不把「上游 URL」当许可证/源码。
 
-## 11. 本轮实测记录（2026-12-02）
+## 11. 本轮实测记录（2026-12-03：Windows=MSYS2 provider + macOS）
+
+工具/锁文件提交：`6568f0da7083f953924d176dfaa598deb1bda958`。
+本记录的数字全部来自**干净工作区**（没有 `--allow-dirty`）的一次
+`--platform all --require-proven` 实跑；产物跑完即删，只有本节的数字留存。
+
+```bash
+packaging/native-sources/collect.sh \
+  --lock packaging/native-sources/sources.lock \
+  --platform all \
+  --out dist/native-sources \
+  --work <repo 外的临时父目录> \
+  --volume-size 1900M \
+  --require-proven \
+  --commit HEAD
+# 本机跑法：systemd-run --user --scope -p CPUQuota=200% -p MemoryMax=4G
+#           -p MemorySwapMax=0；PYTHONDONTWRITEBYTECODE=1；下载与产物放固态盘目录
+```
+
+| 项 | 值 |
+| --- | --- |
+| `sources.lock` sha256 | `7db0e8a833883797f7dce9acff21a52b972c1b3f181fd0227323aa274098af54` |
+| `provider.lock.json` sha256 | `b4c4be9ad738af281c6a3d6608d586e2f2f896c890a6d7a6c1fd297d9f14ad9a` |
+| 整包 | `nova-native-sources-0.1.0.tar.zst`，1 020 972 664 字节（973.7 MiB），**1 卷**（1900M 上限） |
+| 整包 sha256 | `29f8a795df1cc68dc160c0d32c500214cff4eab9fe2a671d448360c50d7627b3` |
+| 归档条目 | **1229 个文件**（`SOURCE-MANIFEST.tsv` 1228 行 + manifest 本身） |
+| 耗时 | **1105 秒（18 分 25 秒）**：112 个包 + 342 条 source ref + macOS 15 个源/8 个补丁 + 打包/分卷 |
+| 校验 | 打包后自动跑 `verify.sh` 通过（分卷 → 整包 → 逐文件 sha256） |
+
+解包后的体积（按目录）：
+
+| 目录 | 大小 |
+| --- | --- |
+| `windows/provider/sources/` | 866 MiB（342 条 source ref 的实际字节） |
+| `windows/provider/packages/` | 151 MiB（112 个实际分发的 `.pkg.tar.zst`） |
+| `windows/provider/runtime/` | 188 MiB（140 个 DLL + `mpv.exe`） |
+| `windows/provider/licenses/` | 2.9 MiB（275 份许可证正文） |
+| `macos/` | 71 MiB（15 个源 + 8 个补丁 + 二进制资产 + 构建记录树） |
+
+平台结论（来自当次 `PROVENANCE.json`）：
+
+- **Windows（MSYS2 provider）**：`status=COMPLETE`、`release_blocking=false`、`gaps=[]`；
+  `provider.status=ACCEPTED`，`provider.facts` 四项全 `true`
+  （`candidate_accepted` / `packages_signed` / `closure_hashes` / `sources_archived`）；
+  `source_refs = 342/342`，`VERIFIED_HASH=341`、`VERIFIED_COMMIT=1`（libsoxr，`SKIP`）；
+  112 包 / 140 DLL / `runtime_bytes=192657249`；
+  `accepted_deviations=[build-time-deps-not-shipped]`（构建时 ffmpeg 9.0.2 / 随包 9.1）。
+- **macOS**：`status=COMPLETE`、`release_blocking=false`、`gaps=[]`；15 个源、8 个补丁、
+  24 份许可证正文，派生版本串与配置串核对通过——与本次改动前一致，没有回归。
+
+**这意味着什么**：Windows 的对应源码归档第一次在 `--require-proven` 下**真的通过**
+（不是靠开关跳过），其事实是“实际分发的 112 个包 + 342 条 source ref 全部归档并核
+hash”，**不是**“逐字节复现了 libmpv 的构建”。签名 attestation 的组织级信任、真实
+Windows 上的渲染/硬解/播放验证仍未做（见 §4.3）。
+
+## 12. 历史实测记录（2026-12-02，zhongfly 硬阻塞）
+
+（历史记录：zhongfly 方案已从 `sources.lock` 移除，Windows 现在走 §4 的 MSYS2。
+保留本节是为了说明当时的缺口与失败行为是真实的，不是事后编的。）
 
 工具/锁文件所在提交：`ec968b97026c1f15698b3d0b5c30d2c062348c26`
 （本记录是随后补的文档提交，不改变工具与锁文件）。
