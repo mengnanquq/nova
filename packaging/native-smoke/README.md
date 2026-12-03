@@ -100,6 +100,42 @@ packaging/native-smoke/
 9. 扫整个临时根目录里的凭据痕迹（内存里的密码 / 令牌 + 标记）；命中就整目录删除。
    按 `driver/evidence.py` 判定；清理：杀进程、**总是删除**临时根目录。
 
+**失败也要可诊断**（`DebugError` / `TimeoutError` 等「证据不通过」路径）：产品已经驱动过，
+只输出一句界面文案就什么都不剩是没用的（CI run 47028072885 就卡在这里）。所以
+`run` 在这类失败时额外打印一份**白名单化、脱敏后**的诊断（stderr，进 job 日志）：
+
+```jsonc
+{"ok": false, "error": "播放失败：…", "report": "…/native-smoke.json",
+ "diagnostics": {
+   "schema": "nova-native-smoke/diagnostics/1",
+   "stage": "play",                       // 卡在哪一步：login / catalog / play / capture …
+   "engine_category": "Engine",            // 从产品日志里抽出的 PlaybackError 分类
+   "engine_line": "… 播放失败，分类=Engine(\"mpv 播放失败（code -20: …）\")，\
+                    mpv 日志尾部=[…]",   // 产品自己记的那一行（含 mpv 错误码）
+   "metrics": {"state": "Failed", "position_ms": 0, "first_frame_ms": null,
+               "hwdec_requested": "videotoolbox", "hwdec_active": null,
+               "video_codec": "h264", "error": "…", "net": {…}, "frame": {…}},
+   "app": {"log_bytes": 4096, "exit_code": null, "debug_channel": true},
+   "app_log_tail": "…产品日志最后 40 行（已脱敏）…"}}
+```
+
+后面还会跟一段同样内容的可读摘要（`stage=` / `mpv 错误类别=` / metrics 逐项 / 日志尾部）。
+约束（与成功路径完全一致）：
+
+- 只导出白名单字段：条目 id / 片名 / 源 id / 绝对路径 / URL 都不进诊断；
+- 所有文本先过 `mask()`（内存里的密码 / 令牌 + 临时根 + `api_key=` 之类凭据样式），
+  再过 `assert_exportable()`；任一步命中就**整份丢弃**，只回 `diagnostics_refused` 的标签
+  （fail closed，不打印原文）；
+- 给了 `--report` 时同时写一份**结构化失败报告**：与成功报告同一个 schema
+  （`nova-native-smoke/run/1`），只是 `verdict.passed=false`、`verdict.reasons` 写明原因，
+  `run.failure.{stage,reason}` 与顶层 `diagnostics` 给出失败现场；
+- 失败时**不保留**临时根目录（含日志 / DB / 截图）——同样的 `close()`，不因为出问题就留下原文。
+  `blocked(2)` 与装配错误(3) 不写失败报告：那种情况还没有证据可写。
+
+补充：`run` 在驱动阶段会把 `nova_playback_mpv` 的 tracing 过滤降到 debug（`{"cmd":"log"}`，
+best effort）。产品里「设置 x 失败 / 命令 x 失败」这类只在 debug 出现的行因此会进
+`app.log`——macOS 上不支持的 mpv 选项正是从这类行看出来的。
+
 ---
 
 ## 3. 证据格式与判定
@@ -129,6 +165,11 @@ packaging/native-smoke/
   "expect": {"video": [640,360], "phase_ms": 2000, "palette": [...]}
 }
 ```
+
+失败时（`DebugError` / `TimeoutError`）`--report` 写的是**同一份 schema**，只是
+`verdict.passed=false`、`verdict.reasons=[原因]`，并多两块：`run.failure.{stage,reason}`
+与顶层 `diagnostics`（字段同上节）。成功报告里不出现这两块；`blocked(2)` / 装配错误(3)
+不写报告。
 
 14 项检查（全部为真才 `passed`）：
 
@@ -345,7 +386,7 @@ packaging/native-smoke/native-smoke.sh selftest      # 78 个用例，< 1s
 | `tests/test_evidence.py` | 判定口径的**红/绿**：完整证据通过；窗口为空、只有界面在动、色块冻结、相位不对、素材没拉全、sha 不符、认证没强制、凭据泄漏、socket 0644、非 memory 凭据、错误二进制、全黑视频区、样本都在相位边界、X11 证据 —— 逐一必须失败并给出原因 |
 | `tests/test_png_probe.py` | 五种行过滤器解码；RGBA；区域均值；画面矩形（letterbox）；截断 / CRC 坏 / 调色板 / 隔行 PNG 必须报错；颜色分类与模糊判定 |
 | `tests/test_fixture_server.py` | 真 HTTP：公开信息免令牌、缺令牌 401、错密码 401、Range 206 精确切片、416 越界、完整字节 sha256、认证头 / `api_key` 两种来源、会话上报（位置 ticks→ms）、日志无 query 串 / 用户名 / 凭据、summary 无凭据；**凭据只在内存**：无 `state_dir` 时零文件、有目录时也找不到令牌 / 密码 / `token` 文件 / `http://`；手动模式不接受 `--password`、无 tty 时拒绝、不读环境变量 |
-| `tests/test_isolation.py` | 子进程环境全在临时目录；`NOVA_*` / 代理不被继承；脱敏；泄漏扫描只报相对文件名与标签（不报原值 / 绝对路径）；**整目录扫描**（嵌套 DB、跨分块大文件、不可读文件 → 扫描不完整判负）；**导出闸门**（白名单字段、原值 / 凭据样式拒绝写与打印、标签不误伤）；**端到端负例**（假二进制把 sentinel 写进日志 + `--report`，磁盘 / 输出 / 临时目录都不得残留 sentinel；`--keep` 已移除）；**Wayland 严格**（无 Wayland blocked、仅 X11 blocked 且不提 X11 方案、socket 不存在 blocked、真实 socket 通过）；socket 路径长度校验（macOS `sun_path`）；错误路径脱敏（假二进制在日志尾部写 `api_key=` / `Token="…"`，stderr 必须看不到原值） |
+| `tests/test_isolation.py` | 子进程环境全在临时目录；临时根走符号链接（macOS `/var` → `/private/var`）时 env 里不留符号链接路径；`NOVA_*` / 代理不被继承；脱敏；泄漏扫描只报相对文件名与标签（不报原值 / 绝对路径）；**整目录扫描**（嵌套 DB、跨分块大文件、不可读文件 → 扫描不完整判负）；**导出闸门**（白名单字段、原值 / 凭据样式拒绝写与打印、标签不误伤）；**端到端负例**（假二进制把 sentinel 写进日志 + `--report`，磁盘 / 输出 / 临时目录都不得残留 sentinel；`--keep` 已移除）；**Wayland 严格**（无 Wayland blocked、仅 X11 blocked 且不提 X11 方案、socket 不存在 blocked、真实 socket 通过）；socket 路径长度校验（macOS `sun_path`）；错误路径脱敏（假二进制在日志尾部写 `api_key=` / `Token="…"`，stderr 必须看不到原值）；**失败诊断**（`Engine` 分类抽取、metrics 白名单、日志 / 路径 / 密码脱敏；端到端：假产品真的起调试通道、真的播放失败 → stderr 与 `--report` 都要有脱敏诊断且不残留临时根） |
 | `tests/test_clip_asset.py` | 素材 sha256 / 尺寸 / 时长与 manifest 一致（最小 MP4 解析，不需要 ffmpeg）；相位覆盖 ≥4；manifest 不含个人信息 |
 
 单测不建窗口、不碰外网（只连本机回环临时 HTTP 服务）、不需要被测二进制，

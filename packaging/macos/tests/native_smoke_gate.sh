@@ -113,6 +113,60 @@ exit 0
 EOF
         chmod +x "$s/packaging/native-smoke/native-smoke.sh"
     fi
+    if [ "$with_stub" = "fail" ]; then
+        # 失败桩：run 退 1，并在 --report 写一份 driver 形状的**失败报告**（与真实
+        # 输出同样：verdict.passed=false + diagnostics）。用来钉住两件事：回退码非 0
+        # 必须红；accept.sh 要把失败报告压成摘要打到 job 日志里。
+        mkdir -p "$s/packaging/native-smoke"
+        cat >"$s/packaging/native-smoke/native-smoke.sh" <<EOF
+#!/usr/bin/env bash
+cmd="\${1:-}"
+[ "\$#" -gt 0 ] && shift
+case "\$cmd" in
+selftest | capability) exit 0 ;;
+run) ;;
+*) exit 1 ;;
+esac
+report=""
+prev=""
+for a in "\$@"; do
+    [ "\$prev" = "--report" ] && report="\$a"
+    prev="\$a"
+done
+printf '%s\n' '{}' >&2
+printf '%s\n' '{"ok": false, "error": "播放失败：播放引擎内部出错，重试通常能恢复；若反复出现请查看日志"}' >&2
+[ -n "\$report" ] || exit 1
+cat >"\$report" <<'JSON'
+{
+  "schema": "nova-native-smoke/run/1",
+  "verdict": {
+    "schema": "nova-native-smoke/verdict/1",
+    "passed": false,
+    "checks": [{"id": "stage_play", "ok": false, "detail": "播放失败：播放引擎内部出错"}],
+    "reasons": ["播放失败：播放引擎内部出错，重试通常能恢复；若反复出现请查看日志"],
+    "summary": {}
+  },
+  "run": {
+    "schema": "nova-native-smoke/run/1",
+    "failure": {"stage": "play", "reason": "播放失败：播放引擎内部出错"}
+  },
+  "diagnostics": {
+    "schema": "nova-native-smoke/diagnostics/1",
+    "stage": "play",
+    "engine_category": "Engine",
+    "engine_line": "WARN 播放失败，分类=Engine（mpv 播放失败 code -20）",
+    "metrics": {"state": "Failed", "position_ms": 0,
+                "hwdec_requested": "videotoolbox", "hwdec_active": null,
+                "rendered_frames": 0, "error": "播放引擎内部出错"},
+    "app": {"log_bytes": 286, "exit_code": null, "debug_channel": true},
+    "app_log_tail": "[error] vo: VO 初始化失败"
+  }
+}
+JSON
+exit 1
+EOF
+        chmod +x "$s/packaging/native-smoke/native-smoke.sh"
+    fi
     printf '%s' "$s"
 }
 
@@ -175,7 +229,39 @@ else
     fi
 fi
 
-echo "== 源码树没被动过 =="
+echo "== 红 C：run 失败(1) + 失败报告 → 第 9 项红，并把失败报告摘要打出来 =="
+DIST_C="$TMP/dist-c"
+make_fake_package "$DIST_C"
+SBX_C="$(make_sandbox "$DIST_C" fail)"
+OUT_C="$(run_accept "$SBX_C")"
+RC_C=$?
+if [ "$RC_C" -ne 0 ]; then
+    note_ok "run 失败 → accept.sh 退出 ${RC_C}"
+else
+    note_xx "run 失败却整体退出 0"
+fi
+if printf '%s' "$OUT_C" | grep -q "native-smoke run 退出 1"; then
+    note_ok "报出了 run 的退出码（1）"
+else
+    note_xx "没报 run 的退出码"
+    printf '%s\n' "$OUT_C" | tail -n 8 >&2
+fi
+if printf '%s' "$OUT_C" | grep -q "OK   native-smoke 通过"; then
+    note_xx "run 失败却把播放证据记成了 OK"
+else
+    note_ok "失败没有被记成 OK"
+fi
+for needle in "失败报告摘要" "stage=play" "mpv 错误类别=Engine" \
+    "hwdec_requested" "vo: VO 初始化失败"; do
+    if printf '%s' "$OUT_C" | grep -qF "$needle"; then
+        note_ok "失败报告摘要里有「${needle}」"
+    else
+        note_xx "失败报告摘要里缺「${needle}」"
+        printf '%s\n' "$OUT_C" | tail -n 12 >&2
+    fi
+done
+
+
 AFTER="$(repo_digest)"
 if [ "$BEFORE" = "$AFTER" ] && [ -n "$BEFORE" ]; then
     note_ok "packaging/ + Cargo.toml 摘要在两个用例前后一致（${BEFORE}）"

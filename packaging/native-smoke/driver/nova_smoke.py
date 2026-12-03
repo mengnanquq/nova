@@ -323,7 +323,7 @@ class SensitiveReport(RuntimeError):
 
 # 只允许导出的顶层字段（显式白名单；新增字段必须同时加到这里）。
 PUBLIC_KEYS = ("schema", "verdict", "run", "fixture", "samples", "expect",
-               "app_log_tail")
+               "app_log_tail", "diagnostics")
 
 # 导出前的「凭据样式」检查：必须带真实值才算命中，避免把 `marker:api_key=`
 # 这类标签误判成泄漏（标签本身不是凭据）。
@@ -381,6 +381,166 @@ def build_console(public: dict) -> str:
         lines.append("  app log (last lines, 已脱敏)：")
         for line in tail.splitlines()[-8:]:
             lines.append(f"    {line}")
+    return "\n".join(lines) + "\n"
+
+
+# ---- 失败诊断（DebugError / Timeout 等「证据不通过」路径） ----
+#
+# 失败时最需要的是「产品自己说了什么」，而这些内容以前只留在临时目录里、随
+# `close()` 一起删掉：CI run 47028072885 的 run 只输出一句
+# `{"ok": false, "error": "播放失败：…"}`，判断不了成因。下面把三类事实压成
+# 白名单结构，**全部过 `mask()` + `assert_exportable()`** 之后再打印 / 写盘：
+#
+# 1. `app_log_tail`：产品自己写到 stderr 的日志尾部（`start_app` 把它重定向到
+#    `<workroot>/app.log`）。mpv 的错误码与最后三条 mpv 日志就在
+#    `播放失败，分类=…，mpv 日志尾部=…` 这一行（`worker::on_end_file`）；
+# 2. `metrics`：最后一次 `metrics` / `capture` 回包里的非敏感字段（条目 id、
+#    标题、源 id 一律不导出）；
+# 3. `engine_category`：从日志里抽出来的 mpv 错误类别（`PlaybackError` 分类名）。
+DIAGNOSTIC_SCHEMA = "nova-native-smoke/diagnostics/1"
+DIAGNOSTIC_LOG_LIMIT = 6000
+DIAGNOSTIC_TAIL_LINES = 40
+
+DIAGNOSTIC_METRICS_KEYS = (
+    "state", "playing", "paused", "buffering", "ended", "error",
+    "position_ms", "duration_ms", "advance_ms", "first_frame_ms",
+    "first_frame_at_ms", "hwdec_requested", "hwdec_active",
+    "video_codec", "audio_codec", "width", "height",
+    "frame_drop_count", "decoder_frame_drop_count", "paused_for_cache",
+    "demuxer_cache_duration_s", "engine_buffering", "rendered_frames",
+    "fps", "rate", "volume", "muted",
+)
+DIAGNOSTIC_NET_KEYS = (
+    "speed_bps", "peak_speed_bps", "speed_mbps", "fw_bytes", "total_bytes",
+    "stream_pos", "file_size", "bitrate_bps", "throughput_ok",
+)
+DIAGNOSTIC_FRAME_KEYS = (
+    "width", "height", "mean_luma", "variance", "looks_like_video",
+)
+
+# `PlaybackError` 的分类名（`crates/nova-playback/src/error.rs`）。只认这几个：
+# 日志里其它 `分类=` 字样不算数。
+ENGINE_CATEGORIES = ("Unsupported", "Network", "Auth", "NotFound", "Decode",
+                     "Stalled", "Engine")
+_CATEGORY_PATTERN = re.compile(r"分类=([A-Za-z]+)")
+# 没有分类行时，至少把最后一条产品自己的错误行带上（只有界面文案）。
+_ERROR_LINE_PATTERN = re.compile(
+    r"(引擎错误|engine\.open 失败|会话判定卡死|loadfile 失败)")
+
+
+def safe_metrics(reply: dict | None) -> dict:
+    """把一次 `metrics` / `capture` 回包压成白名单字段。
+
+    不导出 `item` / `source` / `title`（条目 id 与片名不属于诊断所需），也不导出
+    任何 URL：回包里本来就没有地址，这里的白名单是第二道闸。
+    """
+    if not isinstance(reply, dict):
+        return {}
+    kept = {key: reply[key] for key in DIAGNOSTIC_METRICS_KEYS if key in reply}
+    net = reply.get("net")
+    if isinstance(net, dict):
+        kept["net"] = {key: net[key] for key in DIAGNOSTIC_NET_KEYS if key in net}
+    frame = reply.get("frame")
+    if isinstance(frame, dict):
+        kept["frame"] = {key: frame[key]
+                         for key in DIAGNOSTIC_FRAME_KEYS if key in frame}
+    return kept
+
+
+def mpv_error_category(log_text: str) -> dict:
+    """从产品日志里抽出 mpv 的错误类别。
+
+    产品在两处把类别写进日志（都是 warn）：
+
+    - `worker::on_end_file`：`播放失败，分类=Engine("mpv 播放失败（code -20: …）")，\
+      mpv 日志尾部=[…]`——带 mpv 自己的错误码与最后三条 mpv 日志，最有用；
+    - `player/mod.rs`：`引擎错误 error=…` / `engine.open 失败 error=…`——只有界面
+      文案（对应 `PlaybackError::hint()`）。
+
+    一行都没有时 `category="unknown"`：那是「产品没记日志」，不是「没有错误」，
+    与「mpv 报了个没分类的错误」必须分得开。
+    """
+    category = "unknown"
+    line = ""
+    for raw in log_text.splitlines():
+        found = _CATEGORY_PATTERN.search(raw)
+        if found and found.group(1) in ENGINE_CATEGORIES:
+            category = found.group(1)
+            line = raw.strip()
+    if not line:
+        for raw in log_text.splitlines():
+            if _ERROR_LINE_PATTERN.search(raw):
+                line = raw.strip()
+    return {"category": category, "line": line}
+
+
+def _masked(session: "Session", value):
+    """递归把字符串交给 `Session.redact`（临时根 + 内存里的密码 / 令牌）。"""
+    if isinstance(value, str):
+        return session.redact(value)
+    if isinstance(value, dict):
+        return {key: _masked(session, item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_masked(session, item) for item in value]
+    return value
+
+
+def failure_diagnostics(session: "Session") -> dict:
+    """失败现场的可导出快照（每个字符串都已脱敏）。
+
+    只读 `<workroot>/app.log`：日志本身可能带直链 / 令牌 / 用户名，所以这里先
+    `tail_text` 截尾，再整体过 `Session.redact`。
+    """
+    log_path = session.workroot / "app.log"
+    log_text = tail_text(log_path, DIAGNOSTIC_LOG_LIMIT)
+    try:
+        log_bytes = log_path.stat().st_size
+    except OSError:
+        log_bytes = 0
+    lines = [line.rstrip() for line in log_text.splitlines() if line.strip()]
+    category = mpv_error_category(log_text)
+    diagnostics = {
+        "schema": DIAGNOSTIC_SCHEMA,
+        "stage": session.stage,
+        "engine_category": category["category"],
+        "engine_line": category["line"],
+        "metrics": safe_metrics(session.last_metrics),
+        "app": {
+            "log_bytes": log_bytes,
+            # None = 被测进程当时还在跑（是被 harness 停掉的），不是「退出码 0」。
+            "exit_code": session.app_exit_code,
+            "debug_channel": session.client is not None,
+        },
+        "app_log_tail": "\n".join(lines[-DIAGNOSTIC_TAIL_LINES:]),
+    }
+    return _masked(session, diagnostics)
+
+
+def build_failure_console(diagnostics: dict) -> str:
+    """失败时打到 stderr 的可读摘要（只从白名单诊断里取字段）。"""
+    lines = [
+        "nova native smoke — 失败诊断（已脱敏）",
+        f"  stage={diagnostics.get('stage')}"
+        f" mpv 错误类别={diagnostics.get('engine_category')}",
+    ]
+    if diagnostics.get("engine_line"):
+        lines.append(f"  产品日志里的分类行：{diagnostics['engine_line']}")
+    app = diagnostics.get("app") or {}
+    exit_code = app.get("exit_code")
+    lines.append(f"  产品日志 {app.get('log_bytes')} 字节，"
+                 f"进程退出码 {'（仍在运行，被 harness 停掉）' if exit_code is None else exit_code}，"
+                 f"调试通道 {'可用' if app.get('debug_channel') else '不可用'}")
+    metrics = diagnostics.get("metrics") or {}
+    if metrics:
+        lines.append("  最后一次 metrics（白名单字段）：")
+        for name, value in metrics.items():
+            lines.append(f"    {name}={json.dumps(value, ensure_ascii=False)}")
+    tail = diagnostics.get("app_log_tail") or ""
+    if tail:
+        lines.append("  产品日志尾部：")
+        lines.extend(f"    {line}" for line in tail.splitlines())
+    else:
+        lines.append("  产品日志尾部：（空）")
     return "\n".join(lines) + "\n"
 
 
@@ -528,6 +688,13 @@ class Session:
         self.client: debug_client.DebugClient | None = None
         self.app_env: dict = {}
         self.base_url = ""
+        # 失败诊断用的现场：走到哪个阶段、最后一次 metrics 回包、产品退出码。
+        # 都只在内存里，`close()` 之后临时目录就没了，诊断只能从这里取。
+        self.stage = "init"
+        self.last_metrics: dict | None = None
+        self.app_exit_code: int | None = None
+        # 本次已经拿到的部分样本：失败报告里会带上（不含密码 / 令牌 / 路径）。
+        self.samples: list[dict] = []
         self._closed = False
         _ACTIVE["session"] = self
 
@@ -541,6 +708,7 @@ class Session:
     # ---- 启动 ----
     def start_fixture(self) -> None:
         # 同进程、线程内运行：密码 / 令牌从不经过 argv、环境变量、文件或管道。
+        self.stage = "fixture"
         self.fixture = jellyfin_loopback.Fixture(CLIP, password=self.password)
         self.token_value = self.fixture.token
         self.base_url = self.fixture.start()
@@ -549,6 +717,7 @@ class Session:
     def start_app(self) -> None:
         env = isolated_env(self.workroot)
         self.app_env = env
+        self.stage = "start-app"
         log = open(self.workroot / "app.log", "wb")
         self.app_proc = subprocess.Popen(
             [str(self.binary), "--debug-socket", str(self.socket_path)],
@@ -575,11 +744,38 @@ class Session:
         raise SetupError("Nova 40s 内没有创建调试 socket（窗口没建出来 / 启动失败）：\n"
                          + tail_text(self.workroot / "app.log", 3000))
 
+    # ---- 诊断取数（只在内存里，不影响产物） ----
+    def note_stage(self, stage: str) -> None:
+        """记下当前阶段：失败诊断要能说清「卡在哪一步」。"""
+        self.stage = stage
+
+    def metrics_reply(self, client: debug_client.DebugClient,
+                      timeout: float = 30.0) -> dict:
+        """取一次 `metrics`，并把回包记下来（失败时它就是最后一份现场）。"""
+        reply = client.call({"cmd": "metrics"}, timeout=timeout)
+        if isinstance(reply, dict):
+            self.last_metrics = reply
+        return reply
+
+    def collect_fixture_summary(self) -> dict:
+        """夹具还在跑时也取一份 summary（失败报告用；不影响正常收尾）。"""
+        if self.fixture is not None and not self.fixture_summary:
+            try:
+                self.fixture_summary = self.fixture.summary()
+            except Exception:  # noqa: BLE001 - 诊断用，取不到就算了
+                return self.fixture_summary
+        return self.fixture_summary
+
     # ---- 清理 ----
     def stop_app(self) -> None:
         if not self.app_proc:
             return
-        if self.app_proc.poll() is None:
+        # 先记「我们自己动手之前它是不是还活着」：被 terminate 掉的退出码（-SIGTERM）
+        # 说明不了问题，真正有诊断价值的是「它自己先退了」时的那个返回值
+        # （-11 SIGSEGV 之类）。None = 仍在运行，是被 harness 停掉的。
+        if self.app_exit_code is None:
+            self.app_exit_code = self.app_proc.poll()
+        if self.app_exit_code is None:
             self.app_proc.terminate()
             try:
                 self.app_proc.wait(timeout=10)
@@ -669,14 +865,20 @@ def wait_catalog(client: debug_client.DebugClient) -> dict:
     return debug_client.wait_for(probe, 180, label="媒体库 / 条目刷新完成")
 
 
-def wait_playing(client: debug_client.DebugClient, video: list[int]) -> dict:
+def wait_playing(session: "Session", video: list[int]) -> dict:
+    """等出画；失败时产品自己的 `error` 文案就是异常文本（分类见 app.log）。"""
+    client = session.client
+    assert client is not None
+
     def probe():
-        metrics = client.call({"cmd": "metrics"}, timeout=30)
+        metrics = session.metrics_reply(client)
         position = metrics.get("position_ms") or 0
         if metrics.get("session") and position > 0 \
                 and [metrics.get("width"), metrics.get("height")] == video:
             return metrics
         if metrics.get("error"):
+            # 产品只把界面文案放进 `error`（`PlaybackError::hint()`）；分类与 mpv
+            # 日志在 `app.log` 里，由 `failure_diagnostics` 一起取出。
             raise debug_client.DebugError(f"播放失败：{metrics.get('error')}")
         return None
 
@@ -744,20 +946,25 @@ def probe_fixture_auth(base_url: str) -> dict:
             "status": status}
 
 
-def capture_samples(client: debug_client.DebugClient, shots: pathlib.Path,
-                    manifest: dict) -> list[dict]:
+def capture_samples(session: "Session", manifest: dict) -> list[dict]:
+    client = session.client
+    assert client is not None
+    shots = session.shots
     palette = manifest["palette"]
     duration_ms = int(manifest["duration_ms"])
-    samples: list[dict] = []
+    # 直接用会话里的列表：中途失败时这些样本要进失败报告。
+    samples = session.samples
     failures = 0
     # 控制层在起播后 3 秒内是可见的（底部渐变 + 简介面板会盖住画面下半部）。
     # 先等它自动隐藏，再开始采样——否则下两个象限取到的是 UI 而不是视频。
     time.sleep(3.2)
-    for index in range(6):
+    for index in range(len(samples), 6):
         path = shots / f"sample{index}.png"
         reply = client.call({"cmd": "capture", "seconds": 1.0,
                              "path": str(path), "max_first_frame": 10},
                             timeout=60)
+        if isinstance(reply, dict):
+            session.last_metrics = reply
         sample = build_sample(reply, path, palette)
         samples.append(sample)
         if not reply.get("ok"):
@@ -767,6 +974,158 @@ def capture_samples(client: debug_client.DebugClient, shots: pathlib.Path,
         if sample["position_ms"] >= duration_ms - 800:
             break
     return samples
+
+
+# ---- 报告里的公共小节（成功 / 失败报告共用同一份 schema） ----
+def platform_section() -> dict:
+    return {
+        "system": platform_mod.system(),
+        "release": platform_mod.release(),
+        "display": display_kind(),
+        "evidence": "nova-window-readback",
+    }
+
+
+def binary_section(capability_info: dict) -> dict:
+    probe = capability_info.get("binary") or {}
+    return {
+        "version": probe.get("version", ""),
+        "sha256": probe.get("sha256", ""),
+        # 二进制路径不导出（含用户名 / 安装位置）。
+        "path_scrubbed": "<packaged binary>",
+    }
+
+
+def isolation_section(session: "Session") -> dict:
+    """子进程的关键路径是否都在临时根里（两侧都 resolve，见 `canonical_root`）。"""
+    child_env = session.app_env
+    workroot = session.workroot
+
+    def inside(name: str) -> bool:
+        value = child_env.get(name, "")
+        try:
+            return pathlib.Path(value).resolve().is_relative_to(workroot)
+        except (OSError, ValueError):
+            return False
+
+    return {
+        "data_dir_within_workroot": inside("NOVA_DATA_DIR"),
+        "socket_mode": session.socket_mode,
+        "base_url_is_loopback": urlsplit(session.base_url).hostname
+        in ("127.0.0.1", "::1", "localhost"),
+        "credentials": child_env.get("NOVA_CREDENTIALS", ""),
+        "home_within_workroot": inside("HOME") and inside("XDG_DATA_HOME"),
+        "temp_within_workroot": inside("TMPDIR"),
+    }
+
+
+def expect_section(manifest: dict) -> dict:
+    return {
+        "user": USER_NAME,
+        "item_id": ITEM_ID,
+        "library_id": LIBRARY_ID,
+        "video": [manifest["width"], manifest["height"]],
+        "clip_bytes": manifest["bytes"],
+        "clip_sha256": manifest["sha256"],
+        "phase_ms": manifest["phase_ms"],
+        "palette": manifest["palette"],
+    }
+
+
+def failure_report(session: "Session", reason: str, capability_info: dict,
+                   manifest: dict, started: float) -> dict:
+    """证据不通过时的结构化报告：**同一份 schema**，只是 `verdict.passed=false`。
+
+    与成功报告的差别只有两处：`run.failure`（Windows 报告里已有同名字段）与顶层
+    `diagnostics`（白名单诊断）。两者都在 `PUBLIC_KEYS` 里显式列出。
+    """
+    diagnostics = failure_diagnostics(session)
+    return {
+        "schema": REPORT_SCHEMA,
+        "verdict": {
+            "schema": evidence.SCHEMA,
+            "passed": False,
+            "checks": [{"id": f"stage_{session.stage}", "ok": False,
+                        "detail": reason}],
+            "reasons": [reason],
+            "summary": {},
+        },
+        "run": {
+            "schema": REPORT_SCHEMA,
+            "binary": binary_section(capability_info),
+            "platform": platform_section(),
+            "isolation": isolation_section(session),
+            "elapsed_s": round(time.monotonic() - started, 1),
+            "failure": {"stage": session.stage, "reason": reason},
+        },
+        "fixture": session.collect_fixture_summary(),
+        "samples": session.samples,
+        "expect": expect_section(manifest),
+        "app_log_tail": diagnostics["app_log_tail"],
+        "diagnostics": diagnostics,
+    }
+
+
+def render_failure(args: argparse.Namespace, session: "Session", reason: str,
+                   capability_info: dict, manifest: dict,
+                   started: float) -> str:
+    """失败时打到 stderr 的文本：白名单 JSON + 可读摘要。
+
+    顺序刻意是「先自检、再写盘、再打印」：
+
+    1. 报告先按白名单重建、序列化，过一次 `assert_exportable`——不通过就整份丢掉，
+       只输出类别标签（fail closed，既不写文件也不打印原文）；
+    2. 打印文本（JSON + 摘要）再过一次 `mask` 与 `_export_hits`，命中同样整份丢掉；
+    3. 只有前两步都过硬之后才写 `--report`，失败报告也不会成为泄漏渠道。
+    """
+    secret_pairs = [("fixture_password", session.password),
+                    ("fixture_token", session.token_value)]
+    try:
+        report = failure_report(session, reason, capability_info, manifest, started)
+        public = public_report(report)
+        serialized = json.dumps(public, ensure_ascii=False, indent=2) + "\n"
+        assert_exportable(serialized, secret_pairs)
+    except SensitiveReport as error:
+        return _refusal(reason, str(error))
+
+    notes: list[str] = []
+    report_path: pathlib.Path | None = None
+    if args.report:
+        candidate = pathlib.Path(args.report).expanduser().resolve()
+        if candidate.is_relative_to(session.workroot):
+            notes.append("--report 指向临时目录：已跳过（跑完一定会被清理）")
+        else:
+            report_path = candidate
+
+    diagnostics = public.get("diagnostics") or {}
+    payload = {
+        "ok": False,
+        "error": reason,
+        "report": str(report_path) if report_path else None,
+        "diagnostics": diagnostics,
+    }
+    text = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+    text += build_failure_console(diagnostics)
+    text = mask(text, session.workroot, session.secrets())
+    if hits := _export_hits(text, secret_pairs):
+        return _refusal(reason, "、".join(hits))
+
+    if report_path is not None:
+        try:
+            report_path.parent.mkdir(parents=True, exist_ok=True)
+            report_path.write_text(serialized, encoding="utf-8")
+        except OSError as error:
+            notes.append(f"失败报告写不出去：{type(error).__name__}")
+    for note in notes:
+        text += f"  note: {note}\n"
+    return text
+
+
+def _refusal(reason: str, labels: str) -> str:
+    """诊断自检没过：只回失败原因与类别标签，不带任何诊断内容。"""
+    return json.dumps({"ok": False, "error": reason,
+                       "diagnostics_refused": labels},
+                      ensure_ascii=False, indent=2) + "\n"
 
 
 def run_smoke(args: argparse.Namespace) -> tuple[dict, str]:
@@ -805,18 +1164,28 @@ def run_smoke(args: argparse.Namespace) -> tuple[dict, str]:
         client = session.client
         assert client is not None
         client.must({"cmd": "resize", "width": 1280, "height": 720})
+        # 诊断增强（best effort）：把 `nova_playback_mpv` 的过滤降到 debug。产品里
+        # 「设置 x 失败 / 命令 x 失败 / 抑制的 mpv 日志」都只在 debug 出，macOS 上
+        # 不支持的 mpv 选项正是从这类行看出来的。命令被拒绝也不影响证据（不看回包）。
+        client.call({"cmd": "log", "level": "debug", "target": "nova_playback_mpv"})
+        session.note_stage("login")
         login(client, session.base_url)
         connect_account(client, session.password)
+        session.note_stage("catalog")
         catalog = wait_catalog(client)
         entry = next((item for item in catalog["items"]
                       if item.get("id") == ITEM_ID), None)
         if entry is None:
             raise SetupError("夹具条目没有出现在 Nova 的缓存里："
                              f"实际 id={[item.get('id') for item in catalog['items']]}")
+        session.note_stage("play")
         client.must({"cmd": "play", "item": ITEM_ID})
-        wait_playing(client, [manifest["width"], manifest["height"]])
+        wait_playing(session, [manifest["width"], manifest["height"]])
+        session.note_stage("session")
         fixture_probe = probe_fixture_auth(session.base_url)
-        samples = capture_samples(client, session.shots, manifest)
+        session.note_stage("capture")
+        samples = capture_samples(session, manifest)
+        session.note_stage("evidence")
         # 收尾：Esc 结束会话（产品自己上报 Stopped），再退出。
         client.call({"cmd": "key", "key": "Escape"})
         time.sleep(0.5)
@@ -837,47 +1206,16 @@ def run_smoke(args: argparse.Namespace) -> tuple[dict, str]:
             # 命中即视为泄漏：整个临时根目录都不留（也不允许导出原始报告）。
             shutil.rmtree(workroot, ignore_errors=True)
 
-        socket_mode = session.socket_mode
-        child_env = session.app_env
-        def inside(name: str) -> bool:
-            value = child_env.get(name, "")
-            try:
-                return pathlib.Path(value).resolve().is_relative_to(workroot)
-            except (OSError, ValueError):
-                return False
-        isolation = {
-            "data_dir_within_workroot": inside("NOVA_DATA_DIR"),
-            "socket_mode": socket_mode,
-            "base_url_is_loopback": urlsplit(session.base_url).hostname
-            in ("127.0.0.1", "::1", "localhost"),
-            "credentials": child_env.get("NOVA_CREDENTIALS", ""),
-            "home_within_workroot": inside("HOME") and inside("XDG_DATA_HOME"),
-            "temp_within_workroot": inside("TMPDIR"),
-        }
         run = {
             "schema": REPORT_SCHEMA,
-            "binary": {"version": capability_info["binary"].get("version", ""),
-                       "sha256": capability_info["binary"].get("sha256", ""),
-                       "path_scrubbed": "<packaged binary>"},
-            "platform": {"system": platform_mod.system(),
-                         "release": platform_mod.release(),
-                         "display": display_kind(),
-                         "evidence": "nova-window-readback"},
-            "isolation": isolation,
+            "binary": binary_section(capability_info),
+            "platform": platform_section(),
+            "isolation": isolation_section(session),
             "fixture_probe": fixture_probe,
             "leaks": leaks,
             "elapsed_s": round(time.monotonic() - started, 1),
         }
-        expect = {
-            "user": USER_NAME,
-            "item_id": ITEM_ID,
-            "library_id": LIBRARY_ID,
-            "video": [manifest["width"], manifest["height"]],
-            "clip_bytes": manifest["bytes"],
-            "clip_sha256": manifest["sha256"],
-            "phase_ms": manifest["phase_ms"],
-            "palette": manifest["palette"],
-        }
+        expect = expect_section(manifest)
         verdict = evidence.evaluate(run, fixture, samples, expect)
         report = {
             "schema": REPORT_SCHEMA,
@@ -921,7 +1259,17 @@ def run_smoke(args: argparse.Namespace) -> tuple[dict, str]:
         return public_report(public), console
     except (Blocked, SetupError, debug_client.DebugError, TimeoutError) as error:
         # 在 close() 清掉会话之前脱敏：错误路径也不能把凭据样式的日志尾部带出去。
-        raise type(error)(session.redact(str(error))) from None
+        reason = session.redact(str(error))
+        failure: BaseException = type(error)(reason)
+        if isinstance(error, (debug_client.DebugError, TimeoutError)):
+            # 已经驱动过产品：这是「证据不通过」(exit 1)。先把产品停掉、把夹具
+            # summary 收上来，再生成诊断（日志尾部 / 最后一份 metrics / mpv 分类）。
+            session.stop_app()
+            session.collect_fixture_summary()
+            text = render_failure(args, session, reason, capability_info,
+                                  manifest, started)
+            failure.payload_text = text  # type: ignore[attr-defined]
+        raise failure from None
     except OSError as error:
         raise SetupError(session.redact(
             f"{type(error).__name__}: {error}")) from None
@@ -977,8 +1325,14 @@ def main(argv: list[str]) -> int:
               file=sys.stderr)
         return EXIT_SETUP
     except (debug_client.DebugError, TimeoutError) as error:
-        print(json.dumps({"ok": False, "error": redacted(error)},
-                         ensure_ascii=False, indent=2), file=sys.stderr)
+        # 证据不通过：`run_smoke` 已经在会话还活着时生成了脱敏诊断（含产品日志尾部 /
+        # 最后一次 metrics / mpv 错误类别），并已过 mask + assert_exportable。
+        payload = getattr(error, "payload_text", "")
+        if payload:
+            print(payload, end="", file=sys.stderr)
+        else:
+            print(json.dumps({"ok": False, "error": redacted(error)},
+                             ensure_ascii=False, indent=2), file=sys.stderr)
         return EXIT_EVIDENCE
     except OSError as error:
         print(json.dumps({"ok": False, "setup_error": True,

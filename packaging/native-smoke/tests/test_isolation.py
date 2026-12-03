@@ -364,6 +364,7 @@ class ExportCase(unittest.TestCase):
     def test_public_report_only_keeps_whitelisted_keys(self) -> None:
         report = {"schema": "s", "verdict": {}, "run": {}, "fixture": {},
                   "samples": [], "expect": {}, "app_log_tail": "",
+                  "diagnostics": {},
                   "report_path": "/tmp/x", "session_password": "SECRET"}
         public = nova_smoke.public_report(report)
         self.assertNotIn("report_path", public)
@@ -500,6 +501,247 @@ class EndToEndNegativeCase(unittest.TestCase):
             self.assertNotEqual(caught.exception.code, 0)
             self.assertFalse(report.exists())
             self.assertEqual(list(tmproot.rglob("*")), [])
+
+
+# 假 Nova：只实现驱动用到的那几条调试通道命令，并在 stderr 里写「真实形状」的产品
+# 日志（mpv 分类行 + 一条带凭据样式的 URL）。用于证明**失败路径**也留下脱敏诊断。
+FAKE_PRODUCT = r"""#!/usr/bin/env python3
+import json, os, socket, sys
+
+args = sys.argv[1:]
+if "--version" in args:
+    print("nova-desktop 0.1.0")
+    raise SystemExit(0)
+if "--debug-socket" not in args:
+    print("USAGE: fake", file=sys.stderr)
+    raise SystemExit(2)
+path = args[args.index("--debug-socket") + 1]
+state = {"dialog": {"open": False, "address": "", "user": "", "password_len": 0},
+         "servers": 0}
+
+
+def log(text):
+    print("2026-01-01T00:00:00.000000Z  " + text, file=sys.stderr, flush=True)
+
+
+# 这两行是「产品自己写进 stderr」的日志：一条带凭证样式，一条是 mpv 分类行。
+log("GET /Videos/1/stream?api_key=SENTINEL")
+log('WARN 播放失败，分类=Engine("mpv 播放失败（code -20: Generic error）")，'
+    'mpv 日志尾部=["[error] vo: VO 初始化失败", "[error] gpu: 渲染上下文创建失败"]')
+
+
+def reply(payload):
+    cmd = payload.get("cmd")
+    if cmd == "view":
+        return {"ok": True, "dialog": state["dialog"]}
+    if cmd == "key":
+        if payload.get("key") == "n":
+            state["dialog"]["open"] = True
+        return {"ok": True}
+    if cmd == "type":
+        field = str(payload.get("target") or "").split(".")[-1]
+        text = str(payload.get("text") or "")
+        if field == "password":
+            state["dialog"]["password_len"] = len(text)
+        elif field in state["dialog"]:
+            state["dialog"][field] = text
+        return {"ok": True}
+    if cmd == "click":
+        if payload.get("target") == "dialog.connect":
+            state["servers"] = 1
+        return {"ok": True}
+    if cmd == "servers":
+        return {"ok": True, "count": state["servers"]}
+    if cmd == "libraries":
+        return {"ok": True, "count": 1, "libraries": [{"id": "smoke-lib-movies"}]}
+    if cmd == "items":
+        return {"ok": True, "count": 1, "items": [{"id": "smoke-item-0001"}]}
+    if cmd == "metrics":
+        return {"ok": True, "session": True, "position_ms": 0,
+                "width": None, "height": None, "state": "Failed",
+                "playing": False, "buffering": False, "ended": False,
+                "hwdec_requested": "videotoolbox", "hwdec_active": None,
+                "video_codec": "h264", "rendered_frames": 0,
+                "item": "smoke-item-0001", "source": "s1",
+                "title": "不应导出的片名",
+                "error": "播放引擎内部出错，重试通常能恢复；若反复出现请查看日志",
+                "net": {"speed_bps": 0, "bitrate_bps": 800000},
+                "frame": {"width": 1280, "height": 720, "mean_luma": 0.0,
+                          "variance": 0.0, "looks_like_video": False}}
+    return {"ok": True}
+
+
+server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+server.bind(path)
+os.chmod(path, 0o600)
+server.listen(16)
+while True:
+    conn, _ = server.accept()
+    with conn:
+        data = b""
+        while b"\n" not in data:
+            chunk = conn.recv(65536)
+            if not chunk:
+                break
+            data += chunk
+        try:
+            payload = json.loads(data.split(b"\n", 1)[0].decode("utf-8"))
+            out = reply(payload) if isinstance(payload, dict) else {"ok": False}
+        except Exception:
+            out = {"ok": False, "error": "bad request"}
+        conn.sendall((json.dumps(out, ensure_ascii=False) + "\n").encode("utf-8"))
+"""
+
+
+class DiagnosticsCase(unittest.TestCase):
+    """失败诊断的白名单 / 脱敏 / 分类抽取（纯函数）。"""
+
+    def test_safe_metrics_drops_identity_fields(self) -> None:
+        reply = {"ok": True, "session": True, "position_ms": 1234,
+                 "hwdec_requested": "videotoolbox", "hwdec_active": None,
+                 "error": "播放引擎内部出错", "item": "smoke-item-0001",
+                 "source": "s1", "title": "片名",
+                 "net": {"speed_bps": 1, "bitrate_bps": 2, "url": "http://h/x?api_key=1"},
+                 "frame": {"width": 640, "height": 360, "mean_luma": 0.0,
+                           "pixels": [1, 2, 3]}}
+        safe = nova_smoke.safe_metrics(reply)
+        text = json.dumps(safe, ensure_ascii=False)
+        self.assertEqual(safe["position_ms"], 1234)
+        self.assertEqual(safe["hwdec_requested"], "videotoolbox")
+        self.assertEqual(safe["net"], {"speed_bps": 1, "bitrate_bps": 2})
+        self.assertEqual(safe["frame"], {"width": 640, "height": 360,
+                                         "mean_luma": 0.0})
+        for dropped in ("smoke-item-0001", "片名", "api_key", "pixels", "\"source\""):
+            self.assertNotIn(dropped, text)
+        self.assertEqual(nova_smoke.safe_metrics(None), {})
+
+    def test_category_comes_from_the_product_log_line(self) -> None:
+        log = ('2026-01-01T00:00:00Z  WARN 播放失败，分类=Engine("mpv 播放失败'
+               '（code -20: Generic error）")，mpv 日志尾部=["[error] vo: x"]\n')
+        found = nova_smoke.mpv_error_category(log)
+        self.assertEqual(found["category"], "Engine")
+        self.assertIn("code -20", found["line"])
+
+    def test_category_is_unknown_when_the_product_logged_nothing(self) -> None:
+        self.assertEqual(nova_smoke.mpv_error_category("")["category"], "unknown")
+        # 随机文本里的 `分类=` 不算数（只认 PlaybackError 的分类名）。
+        self.assertEqual(
+            nova_smoke.mpv_error_category("分类=loud\n")["category"], "unknown")
+
+    def test_failure_diagnostics_mask_work_root_and_secrets(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="nova-diag-") as tmp:
+            workroot = pathlib.Path(tmp)
+            session = nova_smoke.Session(pathlib.Path("/bin/true"), workroot)
+            session.token_value = "tok-DIAG-123"
+            session.stage = "play"
+            session.last_metrics = {"ok": True, "state": "Failed", "position_ms": 0,
+                                    "title": "片名"}
+            (workroot / "app.log").write_text(
+                f"GET {workroot}/x?api_key=ABC password={session.password} "
+                f"tok-DIAG-123\n"
+                'WARN 播放失败，分类=Network("x")，mpv 日志尾部=[]\n',
+                encoding="utf-8")
+            try:
+                diagnostics = nova_smoke.failure_diagnostics(session)
+            finally:
+                session.close()
+            text = json.dumps(diagnostics, ensure_ascii=False)
+        self.assertEqual(diagnostics["stage"], "play")
+        self.assertEqual(diagnostics["engine_category"], "Network")
+        self.assertIn("<work>", text)
+        for leaked in ("ABC", "tok-DIAG-123", str(workroot), "片名"):
+            self.assertNotIn(leaked, text)
+        self.assertNotIn(session.password, text)
+
+
+class FailurePathCase(unittest.TestCase):
+    """端到端：产品起来了、但播放失败（DebugError）时，stderr 与 report 都要有脱敏诊断。"""
+
+    SENTINEL = "E2E-SENTINEL-7c1d"
+
+    def _fake_product(self, root: pathlib.Path) -> pathlib.Path:
+        fake = root / "nova-desktop"
+        fake.write_text(FAKE_PRODUCT.replace("SENTINEL", self.SENTINEL),
+                        encoding="utf-8")
+        fake.chmod(0o755)
+        return fake
+
+    def _env(self, tmp: pathlib.Path):
+        wayland = tmp / "wl"
+        wayland.mkdir()
+        (wayland / "wayland-nova").touch()
+        tmproot = tmp / "tmproot"
+        tmproot.mkdir()
+        env = {"WAYLAND_DISPLAY": "wayland-nova",
+               "XDG_RUNTIME_DIR": str(wayland)}
+        saved = {name: os.environ.get(name) for name in
+                 ("WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "DISPLAY")}
+        os.environ.pop("DISPLAY", None)
+        os.environ.update(env)
+        saved_tempdir = tempfile.tempdir
+        # 临时根落在测试目录里，便于断言「失败时不保留工作目录」。
+        tempfile.tempdir = str(tmproot)
+        return saved, tmproot, saved_tempdir
+
+    def _restore(self, saved: dict, saved_tempdir) -> None:
+        for name, value in saved.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+        tempfile.tempdir = saved_tempdir
+
+    def _run(self, root: pathlib.Path, *extra: str):
+        import contextlib
+        import io
+        fake = self._fake_product(root)
+        saved, tmproot, saved_tempdir = self._env(root)
+        stdout, stderr = io.StringIO(), io.StringIO()
+        try:
+            with contextlib.redirect_stdout(stdout), \
+                    contextlib.redirect_stderr(stderr):
+                code = nova_smoke.main(
+                    ["run", "--binary", str(fake), *extra])
+        finally:
+            self._restore(saved, saved_tempdir)
+        return code, stdout.getvalue() + stderr.getvalue(), tmproot
+
+    def test_play_failure_prints_masked_diagnostics(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="nova-diag-e2e-") as tmp:
+            code, output, tmproot = self._run(pathlib.Path(tmp))
+            self.assertEqual(code, nova_smoke.EXIT_EVIDENCE, output)
+            # 三类诊断都在：mpv 类别、阶段、最后一份 metrics、产品日志尾部。
+            self.assertIn('"engine_category": "Engine"', output)
+            self.assertIn('"stage": "play"', output)
+            self.assertIn("播放失败，分类=Engine", output)
+            self.assertIn("hwdec_requested", output)
+            self.assertIn("产品日志尾部", output)
+            # 脱敏：夹具密码 / 日志里的凭据样式 / 片名 / 临时根都不出现。
+            self.assertNotIn(self.SENTINEL, output)
+            self.assertNotIn("不应导出的片名", output)
+            self.assertNotIn(str(tmproot), output)
+            # 失败时不保留工作目录。
+            self.assertEqual(list(tmproot.rglob("*")), [])
+
+    def test_failure_with_report_writes_a_structured_failure_report(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="nova-diag-report-") as tmp:
+            root = pathlib.Path(tmp)
+            report = root / "failure.json"
+            code, output, _ = self._run(root, "--report", str(report))
+            self.assertEqual(code, nova_smoke.EXIT_EVIDENCE, output)
+            self.assertTrue(report.is_file(), output)
+            data = json.loads(report.read_text(encoding="utf-8"))
+            self.assertEqual(data["schema"], nova_smoke.REPORT_SCHEMA)
+            self.assertIs(data["verdict"]["passed"], False)
+            self.assertTrue(data["verdict"]["reasons"])
+            self.assertEqual(data["run"]["failure"]["stage"], "play")
+            self.assertEqual(data["diagnostics"]["engine_category"], "Engine")
+            self.assertEqual(data["diagnostics"]["metrics"]["hwdec_requested"],
+                             "videotoolbox")
+            text = report.read_text(encoding="utf-8")
+            self.assertNotIn(self.SENTINEL, text)
+            self.assertNotIn("不应导出的片名", text)
+            self.assertIn(str(report), output)
 
 
 if __name__ == "__main__":

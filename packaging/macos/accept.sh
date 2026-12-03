@@ -20,7 +20,9 @@
 #                门禁关闭时直接红（不执行）；blocked(2) 明确记录、不算通过；
 #                退出 0 **且** report 是本次运行、schema 正确、verdict.passed=true
 #                才记绿。缺脚本直接红，不静默跳过；窗口句柄 + `--version` 不算播放，
-#                宿主 mpv CLI 也不算。
+#                宿主 mpv CLI 也不算。失败时把 driver 写的失败报告压成摘要再打一次
+#                （stage / mpv 错误类别 / metrics / 产品日志尾部；内容已由 driver
+#                脱敏并过导出闸门）。
 #
 # 退出码：0 全过；1 有失败项。
 
@@ -62,6 +64,8 @@ done
 FAILURES=0
 # 执行门禁：前置（哈希 / 架构 / 闭包）全过才允许跑被测二进制。
 EXEC_GATE=1
+# 播放证据失败时的摘要（写进 GITHUB_STEP_SUMMARY；细节已经在 stderr 里）。
+SMOKE_FAILURE_NOTE=""
 ok() { printf 'OK   %s\n' "$*"; }
 fail() {
     printf 'xx   %s\n' "$*" >&2
@@ -70,6 +74,61 @@ fail() {
 gate_fail() {
     fail "$1"
     EXEC_GATE=0
+}
+
+# 播放证据失败时，把 driver 写的失败报告压成一段可读摘要。
+#
+# 报告里的每个字符串都已经过 driver 的 mask()（临时根 / 内存里的密码与令牌 /
+# `api_key=` 之类）与 assert_exportable()；这里只做展示，不改写任何字段，也不
+# 把整个报告 cat 出来（只取白名单诊断里那几项）。
+show_failure_report() {
+    local report="$1"
+    [ -f "$report" ] || return 0
+    command -v python3 >/dev/null 2>&1 || return 0
+    python3 - "$report" <<'PY' || true
+import json
+import sys
+
+path = sys.argv[1]
+try:
+    with open(path, encoding="utf-8") as handle:
+        data = json.load(handle)
+except (OSError, ValueError) as error:
+    print(f"-- 失败报告读不出来：{type(error).__name__}", file=sys.stderr)
+    raise SystemExit(0)
+if not isinstance(data, dict):
+    print("-- 失败报告不是 JSON 对象", file=sys.stderr)
+    raise SystemExit(0)
+verdict = data.get("verdict") or {}
+run = data.get("run") or {}
+failure = run.get("failure") or {}
+diag = data.get("diagnostics") or {}
+print("-- 失败报告摘要（driver 已脱敏）--")
+print(f"   schema={data.get('schema')} passed={verdict.get('passed')}")
+if failure:
+    print(f"   stage={failure.get('stage')} reason={failure.get('reason')}")
+for reason in verdict.get("reasons") or []:
+    print(f"   reason: {reason}")
+if diag:
+    print(f"   mpv 错误类别={diag.get('engine_category')}")
+    if diag.get("engine_line"):
+        print(f"   分类行：{diag.get('engine_line')}")
+    app = diag.get("app") or {}
+    print(f"   产品日志 {app.get('log_bytes')} 字节，"
+          f"退出码 {app.get('exit_code')}，"
+          f"调试通道 {'可用' if app.get('debug_channel') else '不可用'}")
+    metrics = diag.get("metrics") or {}
+    for name in ("state", "position_ms", "first_frame_ms", "width", "height",
+                 "hwdec_requested", "hwdec_active", "video_codec",
+                 "rendered_frames", "error"):
+        if name in metrics:
+            print(f"   metrics.{name}={json.dumps(metrics[name], ensure_ascii=False)}")
+    tail = diag.get("app_log_tail") or ""
+    if tail:
+        print("   产品日志尾部：")
+        for line in tail.splitlines()[-20:]:
+            print(f"     {line}")
+PY
 }
 
 # 找命名最终包（只能有一个，多了就分不清在验哪份）。
@@ -326,9 +385,14 @@ else
                 ;;
             2)
                 fail "native-smoke run blocked(2)：环境能力不足——明确记录，不算通过"
+                SMOKE_FAILURE_NOTE="run blocked(2)：环境能力不足（没有证据，不算通过）"
                 ;;
             *)
                 fail "native-smoke run 退出 ${RUN_RC}（report：${SMOKE_REPORT}）"
+                # driver 已经把下面的内容脱敏 + 过导出闸门；这里只让它在 job 日志里
+                # 有结构地再出现一次（顺便证明失败报告真的写了）。
+                show_failure_report "$SMOKE_REPORT"
+                SMOKE_FAILURE_NOTE="run 退出 ${RUN_RC}；stage / mpv 错误类别 / metrics / 日志尾部见上方「失败报告摘要」"
                 ;;
             esac
         fi
@@ -345,6 +409,9 @@ if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
         echo "- 架构：${ARCHS}"
         echo "- 签名：\`${SIG_LINE}\`（ad-hoc，非 Developer ID、未公证）"
         echo "- 播放证据：$([ "$REQUIRE_SMOKE" -eq 1 ] && echo 'native-smoke（selftest + capability + run）' || echo '未要求')"
+        if [ -n "$SMOKE_FAILURE_NOTE" ]; then
+            echo "- 播放证据失败：${SMOKE_FAILURE_NOTE}"
+        fi
         echo "- 失败项：${FAILURES}"
     } >>"$GITHUB_STEP_SUMMARY"
 fi
