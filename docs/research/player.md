@@ -84,7 +84,9 @@ OpenAPI 里该路径没有 `security` 声明。
 
 ```ini
 vo=libmpv                     # 嵌入式渲染，必须有
-gpu-api=opengl                # Slint 用 OpenGL 后端，上下文必须一致
+gpu-api=opengl                # 仅 Linux/Windows；macOS 不设（mpv 0.42 在 macOS 上没有
+                              # opengl 型 ra_ctx，设了必然 -7；vo=libmpv 也不读它）
+                              # 见 docs/playback-platforms.md §7.5
 hwdec=vaapi                   # Linux；Windows d3d11va、macOS videotoolbox
 video-sync=audio              # 最鲁棒，不依赖显示 vsync
 interpolation=no              # audio 模式下无效，显式关掉避免误解

@@ -74,6 +74,37 @@ pub(crate) fn default_hwdec_for(target: TargetOs) -> &'static str {
     }
 }
 
+/// Linux/Windows 上要交给 mpv 的 `gpu-api` 取值；macOS（与未知平台）返回 `None`。
+///
+/// 为什么 macOS 不能设 `gpu-api=opengl`：mpv 0.42 的 `gpu-api` 是
+/// `OPT_SETTINGSLIST(context_type_list, &ra_ctx_type_obj_list)`
+/// （`video/out/gpu/context.c:216`），合法值由 `get_type_desc`（同文件 `:172-192`）从
+/// `contexts[]`（同文件 `:78-137`）枚举出的 `type` 字符串得来。macOS 上那个列表里只有
+/// `ra_ctx_dummy`（`type = "auto"`，同文件 `:71`）与 `HAVE_COCOA && HAVE_SWIFT` 下的
+/// `ra_ctx_vulkan_mac`（`type = "vulkan"`，`video/out/vulkan/context_mac.m:156`）；
+/// `type = "opengl"` 的 ra_ctx 全在 `video/out/opengl/context_*.c`，受 `HAVE_EGL_X11` /
+/// `HAVE_GL_WIN32` / `HAVE_GL_DXINTEROP` / `HAVE_EGL_WAYLAND` / `HAVE_GL_X11` /
+/// `HAVE_EGL_DRM` / `HAVE_EGL_ANGLE_WIN32` / `HAVE_EGL_ANDROID` 控制，macOS 上一个都不成
+/// 立。所以 `gpu-api=opengl` 在 macOS 上必返 -7（`MPV_ERROR_OPTION_FORMAT`）——CI run
+/// 47043357661 的原始错误就是 `mpv option gpu-api: … error setting option (error -7)`。
+///
+/// 不需要它：`vo=libmpv` 的 GL 路径（`video/out/opengl/libmpv_gl.c:53-56`）只从
+/// `ra_ctx_conf` 读 `debug`，根本不读 `context_type_list`；render API 由调用方传的
+/// `MPV_RENDER_PARAM_API_TYPE=opengl` 决定（`video/out/gpu/libmpv_gpu.c:47-56`）。
+///
+/// **不要把 -7 加进 `is_skippable_option` 的跳过规则**：那是错误码级的放宽，会把
+/// 真正的“值写错了”一起吞掉；这里只是**不设**一个在 macOS 上没有意义的 option。
+pub(crate) fn gpu_api_value(target: TargetOs) -> Option<&'static str> {
+    match target {
+        // 已实测：这两个平台上 `gpu-api=opengl` 被接受（绝不能被本改动影响）。
+        TargetOs::Linux | TargetOs::Windows => Some("opengl"),
+        // macOS：没有 opengl 型 ra_ctx（见上文）。
+        TargetOs::MacOs => None,
+        // 不发布、也未实测有 opengl 型 ra_ctx：不猜，交给 mpv 默认值。
+        TargetOs::Other => None,
+    }
+}
+
 /// Linux 上 VAAPI 零拷贝要交给 mpv 的 DRM render node 候选路径。
 ///
 /// 默认先看环境变量 `NOVA_DRM_RENDER_NODE`，再扫 `/dev/dri/renderD*`。
@@ -182,9 +213,14 @@ impl EngineOptions {
 
     /// 请求的硬解模式（解析过平台默认值之后的实际字符串）。
     pub fn requested_hwdec(&self) -> String {
+        self.requested_hwdec_for(TargetOs::current())
+    }
+
+    /// 同上，但按指定目标平台解析默认值（单测要在 Linux 上断言 macOS 的清单）。
+    pub(crate) fn requested_hwdec_for(&self, target: TargetOs) -> String {
         match &self.hwdec {
             Some(mode) => mode.clone(),
-            None => default_hwdec().to_string(),
+            None => default_hwdec_for(target).to_string(),
         }
     }
 
@@ -217,6 +253,14 @@ impl EngineOptions {
     /// 每一条都能在 `docs/research/player.md` §五 找到出处；`fps`/`vd-lavc-*` 之类
     /// 没有实测依据的项一律不加。
     pub fn mpv_options(&self) -> Vec<(String, String)> {
+        self.mpv_options_for(TargetOs::current())
+    }
+
+    /// 同上，但按指定目标平台拼清单。
+    ///
+    /// 抽成参数的目的是：macOS 与 Linux 的差异（`gpu-api` 不设、默认硬解不同）可以在
+    /// Linux 上跑的单测里断言，不用等 macOS runner。
+    pub(crate) fn mpv_options_for(&self, target: TargetOs) -> Vec<(String, String)> {
         let mut options: Vec<(String, String)> = vec![
             // 不读用户配置、不跑脚本：库嵌入必须完全受控。
             ("config".into(), "no".into()),
@@ -230,9 +274,7 @@ impl EngineOptions {
             ("terminal".into(), "no".into()),
             // 嵌入式渲染：VO 必须是 libmpv，否则 mpv 会自己开窗。
             ("vo".into(), "libmpv".into()),
-            // Slint 用 OpenGL 后端，mpv 的渲染上下文必须同一条 API。
-            ("gpu-api".into(), "opengl".into()),
-            ("hwdec".into(), self.requested_hwdec()),
+            ("hwdec".into(), self.requested_hwdec_for(target)),
             // audio 是最鲁棒的同步方式；interpolation 在 audio 模式下无效，显式关掉。
             ("video-sync".into(), "audio".into()),
             ("interpolation".into(), "no".into()),
@@ -271,6 +313,14 @@ impl EngineOptions {
             // 附件 + 8 Mbps 约 7.5 秒），又不会让用户对着卡住的画面干等。
             ("network-timeout".into(), NETWORK_TIMEOUT_SECS.to_string()),
         ];
+        // `gpu-api` 紧跟在 `vo` 后面（Linux/Windows 才有，见 `gpu_api_value`）。
+        if let Some(api) = gpu_api_value(target) {
+            let at = options
+                .iter()
+                .position(|(name, _)| name == "vo")
+                .map_or(options.len(), |index| index + 1);
+            options.insert(at, ("gpu-api".into(), api.into()));
+        }
         if let Some(ao) = &self.audio_output {
             options.push(("ao".into(), ao.clone()));
         }
@@ -353,7 +403,8 @@ mod tests {
             // 状态码（见 `mpv_options`）。
             ("ytdl", "no"),
             ("vo", "libmpv"),
-            ("gpu-api", "opengl"),
+            // `gpu-api` 只在真有 "opengl" 型 ra_ctx 的平台上设，所以不写在这份固定清单里，
+            // 而是按平台追加（见 `gpu_api_value`）。
             ("hwdec", default_hwdec()),
             ("video-sync", "audio"),
             ("interpolation", "no"),
@@ -376,6 +427,12 @@ mod tests {
         }
         // 没有要求测音时不要出现 ao=null（否则产品就没声音了）。
         assert_eq!(value_of(&options, "ao"), None);
+        // `gpu-api` 随平台：Linux/Windows 是 `opengl`，macOS 不设（mpv 0.42 的
+        // `contexts[]` 里没有 opengl 型 ra_ctx，设了必然 -7，见 `gpu_api_value`）。
+        assert_eq!(
+            value_of(&options, "gpu-api"),
+            gpu_api_value(TargetOs::current())
+        );
         // copy 类硬解在 4K 下比软解还慢，配置层不得默认使用。
         assert!(!EngineOptions::new().requested_hwdec().contains("copy"));
     }
@@ -502,6 +559,9 @@ mod tests {
     }
 
     /// 别的 option 缺了就说明这份 libmpv 和我们的选项清单对不上，必须照旧直接失败。
+    ///
+    /// 注意 `gpu-api` 仍在这张名单里：macOS 上我们**不设**它（见 `gpu_api_value`），但
+    /// Linux/Windows 照旧设 `opengl`；只要设了，它不存在就是真问题，不能跳过。
     #[test]
     fn other_missing_options_still_fail() {
         for name in [
@@ -599,12 +659,99 @@ mod tests {
         assert_eq!(default_hwdec(), default_hwdec_for(TargetOs::current()));
     }
 
-    /// `gpu-api=opengl` 是三平台共用的硬约束：mpv 的 render context 必须与宿主（Slint 的
-    /// femtovg）同一条图形 API，否则 `mpv_render_context_create` 直接失败。
+    /// `gpu-api` 的合法值由 mpv 从：ra_ctx 列表枚举得到，macOS 上没有 "opengl" 型。
+    ///
+    /// mpv 0.42 `video/out/gpu/context.c:78-137` 的 `contexts[]` 在 macOS 上只有
+    /// `ra_ctx_dummy`（`type = "auto"`，同文件 `:71`），以及 `HAVE_COCOA && HAVE_SWIFT`
+    /// 下的 `ra_ctx_vulkan_mac`（`type = "vulkan"`，`video/out/vulkan/context_mac.m:156`）。
+    /// `gpu-api` 是 `OPT_SETTINGSLIST(context_type_list, &ra_ctx_type_obj_list)`
+    /// （同文件 `:216`），合法值来自 `get_type_desc`（同文件 `:172-192`）从这个列表枚举出的
+    /// `type` 字符串：opengl 型的 ra_ctx 只在 x11egl/win/wayland/glx/dxinterop/drm_egl/
+    /// angle/android 里（`video/out/opengl/context_*.c`），`HAVE_*` 在 macOS 全为假。
+    /// 所以 `gpu-api=opengl` 在 macOS 上必返 -7（`MPV_ERROR_OPTION_FORMAT`）；CI run
+    /// 47043357661 已实测：
+    /// `raw=Some("mpv option gpu-api: mpv_set_option_string(gpu-api) 失败: error setting
+    /// option (error -7)")`。
+    ///
+    /// 而我们本来就不需要它：`vo=libmpv` 的 GL 路径（`video/out/opengl/libmpv_gl.c:53`）
+    /// 只从 `ra_ctx_conf` 读 `debug`，不碰 `context_type_list`；render API 由调用方传的
+    /// `MPV_RENDER_PARAM_API_TYPE=opengl` 决定（`video/out/gpu/libmpv_gpu.c:47-56`）。
     #[test]
-    fn host_paired_render_api_is_opengl_on_every_platform() {
-        let options = EngineOptions::new().mpv_options();
-        assert_eq!(value_of(&options, "gpu-api"), Some("opengl"));
-        assert_eq!(value_of(&options, "vo"), Some("libmpv"));
+    fn gpu_api_is_opengl_only_where_a_gl_ra_ctx_exists() {
+        assert_eq!(gpu_api_value(TargetOs::Linux), Some("opengl"));
+        assert_eq!(gpu_api_value(TargetOs::Windows), Some("opengl"));
+        assert_eq!(
+            gpu_api_value(TargetOs::MacOs),
+            None,
+            "macOS 没有 opengl 型 ra_ctx"
+        );
+        // 不发布的平台不去猜：没实测过有 opengl 型 ra_ctx 就不设置。
+        assert_eq!(gpu_api_value(TargetOs::Other), None);
+        assert_eq!(
+            gpu_api_value(TargetOs::current()),
+            if cfg!(target_os = "macos") {
+                None
+            } else {
+                Some("opengl")
+            }
+        );
+    }
+
+    /// 平台参数化的选项清单：macOS 少一条 `gpu-api`，其余与 Linux 逐条相同。
+    ///
+    /// 这条测试保证“两种平台都能在 Linux 上断言”：不给 `mpv_options` 加平台参数的话，
+    /// macOS 分支就只能靠 CI 的 macOS runner 才会被跑到。
+    #[test]
+    fn macos_option_list_differs_only_by_gpu_api() {
+        let mac = EngineOptions::new().mpv_options_for(TargetOs::MacOs);
+        // macOS 不设 gpu-api；vo=libmpv 与 render API 没有关系，必须保留。
+        assert_eq!(value_of(&mac, "gpu-api"), None);
+        assert_eq!(value_of(&mac, "vo"), Some("libmpv"));
+        // 硬解默认值也要跟着目标平台走（不是 Linux 的 vaapi）。
+        assert_eq!(value_of(&mac, "hwdec"), Some("videotoolbox"));
+
+        for target in [TargetOs::Linux, TargetOs::Windows] {
+            let options = EngineOptions::new().mpv_options_for(target);
+            assert_eq!(value_of(&options, "gpu-api"), Some("opengl"), "{target:?}");
+            assert_eq!(value_of(&options, "vo"), Some("libmpv"), "{target:?}");
+        }
+
+        // 除去 gpu-api 与按平台取的 hwdec，两份清单必须逐条相同（顺序也相同）。
+        let linux: Vec<(String, String)> = EngineOptions::new()
+            .mpv_options_for(TargetOs::Linux)
+            .into_iter()
+            .filter(|(name, _)| name != "gpu-api" && name != "hwdec")
+            .collect();
+        let mac: Vec<(String, String)> = mac
+            .into_iter()
+            .filter(|(name, _)| name != "gpu-api" && name != "hwdec")
+            .collect();
+        assert_eq!(mac, linux);
+    }
+
+    /// `hwdec` 是 `OPT_STRINGLIST`（`video/decode/vd_lavc.c:156`），合法值不被 option
+    /// 解析阶段校验，所以 `videotoolbox` 在 macOS 上不会 -7；这里锁住清单里仍是那个名字。
+    #[test]
+    fn macos_hwdec_name_is_videotoolbox() {
+        let options = EngineOptions::new().mpv_options_for(TargetOs::MacOs);
+        assert_eq!(value_of(&options, "hwdec"), Some("videotoolbox"));
+        assert!(
+            !options.iter().any(|(k, _)| k == "gpu-api"),
+            "macOS 不能设 gpu-api"
+        );
+    }
+
+    /// `vo=libmpv` 与 render API 的 API 类型是两条独立路径，任何平台都不能改 `vo`。
+    #[test]
+    fn vo_stays_libmpv_on_every_platform() {
+        for target in [
+            TargetOs::Linux,
+            TargetOs::Windows,
+            TargetOs::MacOs,
+            TargetOs::Other,
+        ] {
+            let options = EngineOptions::new().mpv_options_for(target);
+            assert_eq!(value_of(&options, "vo"), Some("libmpv"), "{target:?}");
+        }
     }
 }

@@ -110,7 +110,13 @@ mpv 自己的头文件就把这件事写明了（绑定注释原文）：
 ## 3. 选项（哪些是平台相关的）
 
 `EngineOptions::mpv_options()` 的固定清单三平台通用（`config=no`、`load-scripts=no`、
-`vo=libmpv`、`gpu-api=opengl`、`osd-level=0`、`tone-mapping=auto` …），平台差异只有硬解：
+`vo=libmpv`、`osd-level=0`、`tone-mapping=auto` …），平台差异只有两处：
+
+- **硬解**（见下表）；
+- **`gpu-api`**：Linux / Windows 设 `opengl`；**macOS 不设**——mpv 0.42 在 macOS 上没有任何
+  `type = "opengl"` 的 ra_ctx（`video/out/gpu/context.c:78-137`），设了必然 -7；而
+  `vo=libmpv` 的 GL 路径不读这个值（`video/out/opengl/libmpv_gl.c:53-56`），render API 由
+  `MPV_RENDER_PARAM_API_TYPE=opengl` 决定。详见 §7.5。
 
 | 平台 | 默认 `hwdec` | 零拷贝的前提 |
 |---|---|---|
@@ -218,9 +224,9 @@ runner，对**解包后的最终包**跑 `packaging/macos/accept.sh` 第 9 步�
 （产品日志尾部 / mpv 错误类别 / 最后一次 metrics）打进 stderr 与 `--report`（见
 `packaging/native-smoke/README.md` §2），下一轮 CI 就能用它把下面几条排除掉。
 
-> **已定位，待 CI 复验**：真因是**随包的 macOS libmpv 根本没有编入 lua**，所以
-> `load-scripts` / `ytdl` 两个 option 不存在，`MpvEngine::new` 在设参数阶段就失败。
-> 证据、代码路径与修法见下文 §7.5；
+> **已定位，待 CI 复验**：两个原因。①随包的 macOS libmpv 根本没编入 lua，所以
+> `load-scripts` / `ytdl` 两个 option 不存在（已由 run 47043357661 复验通过）；②macOS 上
+> `gpu-api=opengl` 必然 -7，而它对我们的渲染没有作用。证据、代码路径与修法见 §7.5；
 > §7.2 的 H1–H4 假设**不再需要**，保留作判别表的背景。
 
 ### 7.1 这句话本身只排除了「网络 / 认证 / 格式 / 解码 / 卡死」
@@ -317,14 +323,20 @@ runner，对**解包后的最终包**跑 `packaging/macos/accept.sh` 第 9 步�
   令牌不会因为加了 `raw` 就漏进日志。
 - `setup_error`（界面文案）仍然只存 `hint()`：用户看到的文案不变，原始文本只进日志。
 
-### 7.5 已定位，待 CI 复验：随包的 libmpv 没有编入 lua
+### 7.5 已定位，待 CI 复验：随包的 libmpv 没有 lua + macOS 不设 `gpu-api`
 
-**结论（已定位，待 CI 复验）**：macOS 随包的 `Mpv.framework` 没有 lua，因此
-`load-scripts` / `ytdl` 两个 option 不存在；`MpvEngine::new` 在逐个 `set_option` 时拿到
-`MPV_ERROR_OPTION_NOT_FOUND`（-5），`fallback_for` 里没有这一项 → 直接返回
-`PlaybackError::engine("mpv option ytdl: …")`，界面只显示 `Engine` 的那句 `hint()`。
+**结论（已定位，待 CI 复验）——两个原因，都发生在 `MpvEngine::new` 逐个 `set_option` 阶段：**
 
-证据（本地对**随包二进制本身**做的，不是推测）：
+1. **随包的 `Mpv.framework` 没有编入 lua**，因此 `load-scripts` / `ytdl` 两个 option 不存在，
+   `mpv_set_option_string` 返回 `MPV_ERROR_OPTION_NOT_FOUND`（-5），`fallback_for` 里没有这一项
+   → `PlaybackError::engine("mpv option ytdl: …")`。（已由 CI run 47043357661 复验：两条跳过日志
+   都出现了，这一条不再是阻塞点。）
+2. **macOS 上 `gpu-api=opengl` 必然非法**（-7 `MPV_ERROR_OPTION_FORMAT`），而它对我们
+   的渲染没有任何作用——CI 拿到的原始错误是：
+   `创建 mpv 引擎失败 … raw=Some("mpv option gpu-api: mpv_set_option_string(gpu-api) 失败:
+   error setting option (error -7)")`。
+
+原因 1 的证据（本地对**随包二进制本身**做的，不是推测）：
 
 | 检查 | macOS `Mpv.framework`（`028ddf21…`） | Linux libmpv 0.42（带 lua） |
 |---|---|---|
@@ -337,7 +349,26 @@ runner，对**解包后的最终包**跑 `packaging/macos/accept.sh` 第 9 步�
 sha256 `028ddf21a47ef3fb7919fa8a87d50e8a38a3592c197d6d32974b55a0d3c054f9`）。构建侧用
 `-Dauto_features=disabled` 起步，lua 不在显式开启的清单里（见 §7.2 H2 的引用）。
 
-修法（窄范围，只对这两个 option 放宽）：
+原因 2 的证据（mpv v0.42.0 源码，`video/out/`）：
+
+- `gpu-api` 的定义：`video/out/gpu/context.c:216`
+  `{"gpu-api", OPT_SETTINGSLIST(context_type_list, &ra_ctx_type_obj_list)}`；合法值是
+  `get_type_desc`（同文件 `:172-192`）从 `contexts[]`（同文件 `:78-137`）里枚举出的 `type`
+  字符串，不在列表里的值 → `MPV_ERROR_OPTION_FORMAT`(-7)。
+- `contexts[]` 在 macOS 上只有两项：`ra_ctx_dummy`（`type = "auto"`，同文件 `:71`）与
+  `HAVE_COCOA && HAVE_SWIFT` 下的 `ra_ctx_vulkan_mac`（`type = "vulkan"`，
+  `video/out/vulkan/context_mac.m:156`）。
+- 所有 `type = "opengl"` 的 ra_ctx 都在 `video/out/opengl/context_*.c`
+  （`context_android.c:131`、`context_angle.c:593`、`context_drm_egl.c:737`、
+  `context_dxinterop.c:591`、`context_glx.c:343`、`context_wayland.c:236`、
+  `context_win.c:381`、`context_x11egl.c:216`），由 `HAVE_EGL_X11` / `HAVE_GL_WIN32` /
+  `HAVE_GL_DXINTEROP` / `HAVE_EGL_WAYLAND` / `HAVE_GL_X11` / `HAVE_EGL_DRM` /
+  `HAVE_EGL_ANGLE_WIN32` / `HAVE_EGL_ANDROID` 控制，macOS 上一个都不成立。
+- 但它对我们本来就没用：`vo=libmpv` 的 GL 路径（`video/out/opengl/libmpv_gl.c:53-56`）
+  只从 `ra_ctx_conf` 读 `debug`，不碰 `context_type_list`；render API 由调用方传的
+  `MPV_RENDER_PARAM_API_TYPE=opengl` 决定（`video/out/gpu/libmpv_gpu.c:47-56`）。
+
+修法一（原因 1，窄范围，只对这两个 option 放宽）：
 
 - `crates/nova-playback-mpv/src/ffi.rs`：`Handle::set_option` 返回结构化的
   `OptionError`（`Mpv { rc, message }` / `Invalid(String)`），调用方拿得到 libmpv 的**错误码**
@@ -356,23 +387,62 @@ sha256 `028ddf21a47ef3fb7919fa8a87d50e8a38a3592c197d6d32974b55a0d3c054f9`）。�
 能力一律吞掉，等于静默丢配置。这也是单测 `other_missing_options_still_fail` /
 `other_error_codes_still_fail_for_lua_only_options` 锁住的部分。
 
-锁这条规则的测试（`crates/nova-playback-mpv/src/options.rs` 的 `mod tests`）：
-`lua_only_options_are_skippable_when_missing`、`other_missing_options_still_fail`、
+修法二（原因 2，按平台决定设不设，**不是**错误码放宽）：
+
+- `crates/nova-playback-mpv/src/options.rs`：新增纯函数
+  `gpu_api_value(target: TargetOs) -> Option<&'static str>`：Linux / Windows →
+  `Some("opengl")`（已实测被接受，行为不变），macOS / Other → `None`（**不设**）。
+  `EngineOptions::mpv_options_for(target)` 把 `gpu-api` 插在 `vo` 后面，只有
+  `gpu_api_value` 给出值时才插；`mpv_options()` 只是 `mpv_options_for(TargetOs::current())`。
+  同样地 `requested_hwdec_for(target)` 让 macOS 的默认硬解也能在 Linux 上断言。
+- **没有**把 -7 加进 `is_skippable_option`：错误码级放宽会把真正的“值写错了”一起吞掉；
+  这里只是不设一个在 macOS 上既非法又无意义的 option。
+- 锁这条规则的测试：`gpu_api_is_opengl_only_where_a_gl_ra_ctx_exists`、
+  `macos_option_list_differs_only_by_gpu_api`（macOS 与 Linux 的清单除 `gpu-api` 与
+  `hwdec` 外逐条相同）、`macos_hwdec_name_is_videotoolbox`、
+  `vo_stays_libmpv_on_every_platform`。
+
+锁原因 1 规则的测试：`lua_only_options_are_skippable_when_missing`、
+`other_missing_options_still_fail`、
 `other_error_codes_still_fail_for_lua_only_options`、`skip_reason_says_why_and_what_it_means`、
 `skippable_names_are_exactly_the_lua_options_in_the_checklist`；真机对照是
 `crates/nova-playback-mpv/src/ffi.rs` 里 `#[ignore]` 的
 `live_set_option_reports_libmpv_error_codes`（在带 lua 的 libmpv 0.42 上实测
 -5 / -7 两个码）。
 
-**CI 复验要看什么**：
+**macOS 选项合法性逐条核对（mpv v0.42.0 源码）：**
+
+| option | macOS 取值 | 合法性 | 源码出处 |
+|---|---|---|---|
+| `gpu-api` | **不设**（原来 `opengl`） | 原值 **非法（-7）**；现在不设 | `video/out/gpu/context.c:216`、`:172-192`、`:78-137`；opengl 型 ra_ctx 见 `video/out/opengl/context_*.c` |
+| `hwdec` | `videotoolbox` | 合法（`OPT_STRINGLIST`，解析阶段不校验取值） | `video/decode/vd_lavc.c:156`（`OPT_STRINGLIST(hwdec_api)`）、`:281`（`{"videotoolbox", …}`）、`:655-682`（`hwdec_opt_help` 只打印不校验） |
+| `vo` | `libmpv` | 合法 | `video/out/vo.c:55`、`:103`（`&video_out_libmpv` 无条件编入） |
+| `ao` | 不设（走 mpv 默认 auto） | 合法；`ao=null` 仅测试用 | `audio/out/ao.c:135-147`（`OPT_SETTINGSLIST(audio_driver_list)`）、`:41`/`:71`（coreaudio） |
+| `video-sync` | `audio` | 合法（第一个枚举项） | `options/options.c:193-202` |
+| `interpolation` | `no` | 合法（`OPT_BOOL`） | `video/out/gpu/video.c:548` |
+| `tone-mapping` | `auto` | 合法 | `video/out/gpu/video.c:460-475` |
+| `dither-depth` | `auto` | 合法 | `video/out/gpu/video.c:526-527` |
+| `blend-subtitles` | `video` | 合法 | `video/out/gpu/video.c:550-553` |
+| `sub-auto` | `exact` | 合法 | `options/options.c:743-744` |
+| `sub-ass-override` | `yes` | 合法 | `options/options.c:390-396` |
+| `osd-level` / `osd-bar` | `0` / `no` | 合法 | `options/options.c:814-815`、`:764` |
+| `config` / `terminal` / `idle` / `keep-open` / `network-timeout` | `no` / `no` / `yes` / `yes` / `12` | 合法 | `options/options.c:554`、`:529`、`:913-914`、`:627-630`；`stream/network.c:46` |
+| `audio` | `auto` | 合法（`audio` 是 `aid` 的别名） | `options/options.c:644`（`{"audio", OPT_ALIAS("aid")}`）、`options/m_option.h:706-708`（`OPT_TRACKCHOICE` 的 `no`/`auto`） |
+| `load-scripts` / `ytdl` | `no` | 名字**不存在**（无 lua 构建）→ 跳过 | `options/options.c:559-564`（`load-scripts` 在 `#if HAVE_LUA` / `HAVE_JAVASCRIPT` / `HAVE_CPLUGINS` 的 `#if` 里）、`:569-571`（`osc` / `ytdl` 在 `#if HAVE_LUA` 里） |
+
+（上一行就是原因 1 的源码侧依据：没编 lua / JS / cplugins 就没有 `load-scripts`，没编 lua 就没有 `ytdl`——与 `strings` 计数为 0、CI 拿到 -5 完全对得上。）
+
+**CI 复验要看什么（本轮）：**
 
 1. macos-15 `playback_smoke=true` 的 app.log 里应出现**两条**
    `本 libmpv 未编入 lua：load-scripts 不存在，等价于已关闭` /
    `…：ytdl 不存在，等价于已关闭`（`target=nova_playback_mpv`，INFO），并且**不再**有
    `创建 mpv 引擎失败`；
-2. 若仍失败，`创建 mpv 引擎失败` 那行现在带 `raw=Some("mpv option …")`，直接给出
+2. 应出现 `mpv 引擎已接入 GL`（`crates/nova-app/src/player/mod.rs:395`），且日志里不再有
+   `mpv option gpu-api`；
+3. 若仍失败，`创建 mpv 引擎失败` 那行现在带 `raw=Some("mpv option …")`，直接给出
    是哪条 option、什么错误码；`mpv 接入 GL 失败` / `engine.open 失败` 同理。
 
-风险与边界：这条规则**只**在「option 不存在」时生效。如果那份构建里有 lua 但缺其它
-option，或值不合法，行为与之前完全一致（直接失败）；没有放宽任何其它错误码，也没有
-新增 `unsafe`。
+风险与边界：原因 1 的规则**只**在「option 不存在」时生效；原因 2 只是**不设**一个 macOS
+上没有意义的 option（Linux/Windows 一字未改）。如果那份构建里有 lua 但缺其它 option，或值
+不合法，行为与之前完全一致（直接失败）；没有放宽任何其它错误码，也没有新增 `unsafe`。
