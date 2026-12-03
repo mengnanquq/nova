@@ -69,22 +69,31 @@ find_in_bundle() {
     return 1
 }
 
+# `otool -D` 的输出：每个架构先一行「<path>:」或「<path> (architecture xxx):」标题，
+# 后面若有 install id 就跟一行 id（可执行文件没有）。只取非标题行。
+# run 47003508394：fat 可执行文件的第二行是另一个架构的标题，旧实现 sed -n 2p 把它当 id。
+macho_ids() {
+    otool -D "$1" | awk -v f="$1" '
+        index($0, f) == 1 && /:$/ { next }
+        { sub(/^[[:space:]]+/, ""); if ($0 != "") print }'
+}
+
 check_id() {
     local file="$1" id base
     base="$(basename "$file")"
-    id="$(otool -D "$file" | sed -n '2p' | sed -e 's/^[[:space:]]*//')"
-    if [ -z "$id" ]; then
-        return 0 # 可执行文件没有 id
-    fi
-    case "$id" in
-    @rpath/* | /usr/* | /System/*)
-        return 0
-        ;;
-    *)
-        echo "未合规	id	${base}	${id}（随包 dylib 的 id 必须是 @rpath/…）" >&2
-        return 1
-        ;;
-    esac
+    local rc=0
+    # fat 文件每个架构都有一行 id；逐条检查，任何一条不合规都红。
+    while IFS= read -r id; do
+        [ -n "$id" ] || continue
+        case "$id" in
+        @rpath/* | /usr/* | /System/*) ;;
+        *)
+            echo "未合规	id	${base}	${id}（随包 dylib 的 id 必须是 @rpath/…）" >&2
+            rc=1
+            ;;
+        esac
+    done < <(macho_ids "$file")
+    return "$rc"
 }
 
 for file in "${FILES[@]}"; do
@@ -96,7 +105,7 @@ for file in "${FILES[@]}"; do
     if ! check_id "$file"; then
         FAIL=1
     fi
-    ID_LINE="$(otool -D "$file" | sed -n '2p' | sed -e 's/^[[:space:]]*//')"
+    ID_LINE="$(macho_ids "$file" | head -n 1)"
     while IFS= read -r dep; do
         dep="$(printf '%s' "$dep" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*(compatibility version .*$//')"
         [ -n "$dep" ] || continue

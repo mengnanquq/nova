@@ -123,6 +123,41 @@ mkdir -p "$TMP/empty-bundle"
 expect 2 "未解析" "bundle 里没有 DLL → 未解析" \
     python3 "$PE" closure "$TMP/app.exe" --bundle "$TMP/empty-bundle" --system "$TMP/system"
 
+echo "== 5) API set：只认系统加载器的回答，其它平台 fail closed =="
+# run 47003508394：nova-desktop.exe / libmpv-2.dll 导入 api-ms-win-core-winrt-error-*，
+# 这是加载器虚拟映射的契约名，System32 里没有同名文件。
+cat >"$TMP/apiset_check.py" <<'PY'
+import importlib.util
+import sys
+
+spec = importlib.util.spec_from_file_location("pe", sys.argv[1])
+pe = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(pe)
+assert pe._is_api_set("API-MS-WIN-core-winrt-error-l1-1-0.dll")
+assert pe._is_api_set("ext-ms-win-foo-l1-1-0.dll")
+assert not pe._is_api_set("kernel32.dll")
+assert not pe._is_api_set("api-ms.dll")
+real = sys.platform
+try:
+    pe.sys.platform = "linux"
+    assert pe._loader_resolves_api_set("api-ms-win-core-winrt-error-l1-1-0.dll") is False
+    pe.sys.platform = "win32"
+    assert pe._loader_resolves_api_set("kernel32.dll") is False, "非 API set 名不许走加载器"
+finally:
+    pe.sys.platform = real
+if real == "win32":
+    assert pe._loader_resolves_api_set("api-ms-win-core-synch-l1-1-0.dll") is True
+    assert pe._loader_resolves_api_set("api-ms-win-nova-does-not-exist-l1-1-0.dll") is False
+    print("win32 加载器实测")
+else:
+    print("非 Windows：只验 fail closed")
+PY
+if APISET_OUT="$(python3 "$TMP/apiset_check.py" "$PE" 2>&1)"; then
+    ok "API set 判定：前缀精确、非 Windows 不放行（${APISET_OUT}）"
+else
+    xx "API set 判定不对：${APISET_OUT}"
+fi
+
 echo "== 结果 =="
 if [ "$FAILED" -ne 0 ]; then
     echo "有红灯" >&2

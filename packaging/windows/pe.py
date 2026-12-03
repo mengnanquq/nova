@@ -280,6 +280,37 @@ def _resolve(name: str, searches: list[str]) -> str | None:
     return None
 
 
+API_SET_PREFIXES = ("api-ms-win-", "ext-ms-")
+
+
+def _is_api_set(name: str) -> bool:
+    return name.lower().startswith(API_SET_PREFIXES)
+
+
+def _loader_resolves_api_set(name: str) -> bool:
+    """API set（api-ms-win-* / ext-ms-*）是加载器按 apisetschema 虚拟映射的契约名，
+    System32 里往往没有同名文件。只在真实 Windows 上让系统加载器回答“这台机器能否解析”；
+    其它平台一律 False（fail closed）。只从 System32 搜索，不碰当前目录/PATH。"""
+    if sys.platform != "win32" or not _is_api_set(name):
+        return False
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    load = kernel32.LoadLibraryExW
+    load.argtypes = [wintypes.LPCWSTR, wintypes.HANDLE, wintypes.DWORD]
+    load.restype = wintypes.HMODULE
+    free = kernel32.FreeLibrary
+    free.argtypes = [wintypes.HMODULE]
+    free.restype = wintypes.BOOL
+    load_library_search_system32 = 0x00000800
+    handle = load(name, None, load_library_search_system32)
+    if not handle:
+        return False
+    free(handle)
+    return True
+
+
 def cmd_closure(args: argparse.Namespace) -> int:
     if not args.bundle:
         print("xx  至少要给一个 --bundle 目录", file=sys.stderr)
@@ -303,6 +334,9 @@ def cmd_closure(args: argparse.Namespace) -> int:
             for dep in deps:
                 in_bundle = _resolve(dep, args.bundle)
                 found = in_bundle or _resolve(dep, args.system)
+                if found is None and args.system and _loader_resolves_api_set(dep):
+                    # 系统契约，与 System32 里的文件同等对待：只验可解析，不递归。
+                    found = "<api-set: 系统加载器已解析>"
                 if found is None:
                     unresolved.append((os.path.basename(current), dep))
                     continue
