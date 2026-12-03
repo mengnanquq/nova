@@ -7,8 +7,10 @@
 //! 时间基（`Duration`）由上层决定怎么推进，所以：
 //!
 //! * 进度 / 缓冲 / 剩余时长都是 `Duration`，格式化在本文件里用单测覆盖；
-//! * 控制层自动隐藏由 [`PlayerView::tick`] 按"增量"推进，测试可以直接灌虚拟时间，
-//!   真实窗口则把 Slint `Timer` 的间隔当增量喂进来（见 `pages::player::TICK_INTERVAL`）。
+//! * 控制层自动隐藏由 [`PlayerView::tick`] 按"增量"推进，测试可以直接灌虚拟时间；
+//!   真实窗口把 `Timer` 的**触发间隔**换成真实墙钟增量再喂进来（见
+//!   `pages::player::PlayerTickClock`）：Slint 的重复 Timer 不补发漏掉的触发，
+//!   所以不能把名义间隔 `TICK_INTERVAL` 当增量。
 
 use std::time::Duration;
 

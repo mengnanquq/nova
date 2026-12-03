@@ -192,6 +192,7 @@ best effort）。产品里「设置 x 失败 / 命令 x 失败」这类只在 de
 | `frames_change` | 四象限颜色在采样窗口内**有变化**（冻结帧判负） |
 | `expected_color_phases` | ≥3 个样本的四象限颜色与 `position_ms` 对应的相位一致，且覆盖 ≥2 个相位 |
 | `not_gui_only_motion` | 传输层或画面层至少一条成立（两者都无 → 失败） |
+| `controls_autohide` | 至少有一遍在**片尾之前**观测到控制层自动隐藏过（`run.sampling.autohide_before_tail`）；没有就单独判红——补播不许把「控制层永不隐藏」这种真回归掩盖掉 |
 | `no_secret_leak` | 临时目录**完整**扫描（不可读 / 零文件不算通过）且没有密码、令牌或 `api_key=` 之类标记 |
 | `platform_evidence` | 证据来自 `nova-window-readback`；Linux 上还必须是 Wayland |
 
@@ -203,6 +204,8 @@ best effort）。产品里「设置 x 失败 / 命令 x 失败」这类只在 de
   都按「分不清」处理，不当作命中；
 - **冻结帧**：位置在推进但四象限颜色完全不变 → 单独判负；
 - **只有界面在动**：没有拉流字节、四象限也不符合期望色块 → 明确写进 `reasons`；
+- **控制层永不隐藏**：`sampling.autohide_before_tail` 不为真 → `controls_autohide`
+  判负（下半部一直暗着却「颜色对得上」是另一个方向的假绿）；
 - **导出 fail closed**：报告先按白名单重建、再对序列化结果自检；发现内存里的
   密码 / 令牌原值或 `api_key=…` / `Token="…"` / `Bearer …` / `password=…` 形态，
   就既不写 `--report` 也不打印原文（退出码 1，只输出类别标签）。
@@ -225,29 +228,48 @@ best effort）。产品里「设置 x 失败 / 命令 x 失败」这类只在 de
 现在的顺序：
 
 - **轮询** `view.player.controls_visible`（release 开放的只读命令）直到它真的隐藏，
-  而不是死等一个常数。控制层隐藏是产品行为：3s 无输入（`AUTO_HIDE_DELAY`），
-  缓冲 / 暂停 / 错误卡 / 菜单展开时**不**隐藏（`can_auto_hide`）；超时 8s 后照常
-  采样，但把当时的 `playing/paused/buffering/has_error` 写进 `run.sampling`——
-  下半部被底部渐变盖住时，报告里能直接看出原因。
+  而不是死等一个常数。控制层隐藏是产品行为：3s 无输入（`AUTO_HIDE_DELAY`，按**真实
+  墙钟**计，见 `docs/ui-architecture.md` 的「控制层」），缓冲 / 暂停 / 片尾 / 错误卡 /
+  菜单展开时**不**隐藏（`can_auto_hide`）；超时 8s 后照常采样，但把当时的
+  `playing/buffering/ended/position_ms/audio_menu/subtitle_menu/has_error` 写进
+  `run.sampling`——下半部被底部渐变盖住时，报告里能直接看出原因。
+  - 看到 `ended=true` 或 `playing=false` 就**立即**按未隐藏返回（片尾 / 暂停时
+    `can_auto_hide` 恒为假，再等满 8s 只会把采样推得更贴片尾）；
+  - 超时后再**确认一次**：最后一次轮询与超时判定之间可能刚好隐藏（实测就差一拍）。
 - `capture` 的 `seconds` 取 `0.5`（已是「立刻回读」），`max_first_frame` 保持 10s
   （首帧预算，只进 capture 自己的判定，语义不变）。
 - 一遍下来 `evidence.color_verified` 数出的可判定样本仍不足 3 个时，用产品自己的
   起播入口 `play`（`resume: 0`，播完再播同一条也是新会话、从 0 开始）**从头再放一次，
   以补一次为限**。补播会清掉上一遍的样本（`position_advance` 要求位置单调），
-  上一遍的统计照样写进 `run.sampling.passes`，报告不隐矞。
+  上一遍的统计照样写进 `run.sampling.passes`，报告不隐瞒。
+- 补播闸门看的是**本遍最后观测到的状态**，不是超时那一刻的快照：`controls.hidden`
+  为真，或本遍任一样本的 `controls_visible` 为 `false`，二者满足其一。CI run
+  47115243656 就是「超时快照 `hidden=false`、下一拍样本 `controls_visible=false`」，
+  只看快照会拒绝补播，把已经恢复的现场判成「控制层永不隐藏」。
+- **但闸门不能把真回归盖住**：每遍额外记 `controls_hidden_before_tail`，会话级结论在
+  `run.sampling.autohide_before_tail`，由 `evidence.evaluate` 的 `controls_autohide`
+  单独判红——没有任何一遍在片尾之前（`duration - 800ms`）观测到控制层自动隐藏，
+  就判失败并写 `autohide_reason`。它**不放宽**任何证据判据（仍要 ≥3 个可判定样本、
+  ≥2 相位、`failures==0`、`MIN_ADVANCE_MS`、调色板距离）。
 
 报告里的现场（`run.sampling`）：
 
 ```jsonc
 "sampling": {
   "passes": [{"controls": {"hidden": true, "waited_ms": 1699, "polls": 17,
-                          "last": {"playing": true, "buffering": false, …},
+                          "last": {"playing": true, "buffering": false,
+                                   "ended": false, "position_ms": 6900,
+                                   "audio_menu": false, "subtitle_menu": false,
+                                   "has_error": false},
                           "reason": null},
+              "controls_hidden": true,
+              "controls_hidden_before_tail": true,
               "samples": 4, "positions_ms": [6527, 7654, 8781, 9908],
               "color_verified": 3, "phases": [3, 4], "rejected": [],
               "kept": true}],
   "samples": 4,
-  "replayed": false
+  "replayed": false,
+  "autohide_before_tail": true
 }
 ```
 
@@ -434,7 +456,7 @@ best effort）。产品里「设置 x 失败 / 命令 x 失败」这类只在 de
 ## 8. 独立单测（红 / 绿都必跑）
 
 ```bash
-packaging/native-smoke/native-smoke.sh selftest      # 96 个用例，~3s
+packaging/native-smoke/native-smoke.sh selftest      # 108 个用例，~3s
 ```
 
 | 文件 | 钉住什么 |
@@ -444,7 +466,7 @@ packaging/native-smoke/native-smoke.sh selftest      # 96 个用例，~3s
 | `tests/test_fixture_server.py` | 真 HTTP：公开信息免令牌、缺令牌 401、错密码 401、Range 206 精确切片、416 越界、完整字节 sha256、认证头 / `api_key` 两种来源、会话上报（位置 ticks→ms）、日志无 query 串 / 用户名 / 凭据、summary 无凭据；**凭据只在内存**：无 `state_dir` 时零文件、有目录时也找不到令牌 / 密码 / `token` 文件 / `http://`；手动模式不接受 `--password`、无 tty 时拒绝、不读环境变量 |
 | `tests/test_isolation.py` | 子进程环境全在临时目录；临时根走符号链接（macOS `/var` → `/private/var`）时 env 里不留符号链接路径；`NOVA_*` / 代理不被继承；脱敏；泄漏扫描只报相对文件名与标签（不报原值 / 绝对路径）；**整目录扫描**（嵌套 DB、跨分块大文件、不可读文件 → 扫描不完整判负）；**导出闸门**（白名单字段、原值 / 凭据样式拒绝写与打印、标签不误伤）；**端到端负例**（假二进制把 sentinel 写进日志 + `--report`，磁盘 / 输出 / 临时目录都不得残留 sentinel；`--keep` 已移除）；**Wayland 严格**（无 Wayland blocked、仅 X11 blocked 且不提 X11 方案、socket 不存在 blocked、真实 socket 通过）；socket 路径长度校验（macOS `sun_path`）；错误路径脱敏（假二进制在日志尾部写 `api_key=` / `Token="…"`，stderr 必须看不到原值）；**失败诊断**（`Engine` 分类抽取、metrics 白名单、日志 / 路径 / 密码脱敏；端到端：假产品真的起调试通道、真的播放失败 → stderr 与 `--report` 都要有脱敏诊断且不残留临时根） |
 | `tests/test_clip_asset.py` | 素材 sha256 / 尺寸 / 时长与 manifest 一致（最小 MP4 解析，不需要 ffmpeg）；相位覆盖 ≥4；manifest 不含个人信息 |
-| `tests/test_sampling.py` | 采样时间线（模拟时钟 + 真 PNG，无窗口 / 无二进制）：按 CI 实测时间线重建旧逻辑，复现 `[8100, 9300]` 与三条红因；同一时间线新逻辑 ≥3 个四象限可判定样本、≥2 相位且 verdict 通过；`seconds` / `max_first_frame` 语义不变；控制层不隐藏时写清原因且**不**补播；样本不足时**只补播一次**且 `run.sampling` 如实记录；`wait_controls_hidden` 的隐藏 / 探针缺失 / 通道报错三个边界 |
+| `tests/test_sampling.py` | 采样时间线（模拟时钟 + 真 PNG，无窗口 / 无二进制）：按 CI 实测时间线重建旧逻辑，复现 `[8100, 9300]` 与三条红因；同一时间线新逻辑 ≥3 个四象限可判定样本、≥2 相位且 verdict 通过；`seconds` / `max_first_frame` 语义不变；控制层不隐藏时写清原因、**不**补播，并且 `autohide_before_tail=false` 让 `controls_autohide` 单独判红；样本不足时**只补播一次**且 `run.sampling` 如实记录；**超时快照漏拍但下一样本看到隐藏 → 仍然补播**（闸门看最后观测状态）；`ended` / `playing=false` 立即返回不空等 8s；超时后确认能补上「刚好那一拍隐藏」；`wait_controls_hidden` 的隐藏 / 探针缺失 / 通道报错三个边界 |
 
 单测不建窗口、不碰外网（只连本机回环临时 HTTP 服务）、不需要被测二进制，
 所以可以在任何机器上跑；它们失败意味着**证据口径本身**坏了，此时冒烟的

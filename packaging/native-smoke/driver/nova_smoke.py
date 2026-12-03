@@ -965,9 +965,10 @@ def probe_fixture_auth(base_url: str) -> dict:
 # ---- 采样时间线（背景见 `capture_samples` 的文档串） ----
 
 # 控制层自动隐藏是产品行为：3s 无输入（`crates/nova-ui/src/viewmodel/player.rs` 的
-# `AUTO_HIDE_DELAY`），由播放页的 250ms `Timer` 推进 idle；缓冲 / 暂停 / 错误卡 /
-# 菜单展开时不隐藏（`PlayerView::can_auto_hide`）。所以这里**轮询**而不是死等一个
-# 常数：能隐藏就立刻开始采样，隐藏不了就留下「为什么没隐藏」的现场。
+# `AUTO_HIDE_DELAY`），由播放页的 `Timer` 按**真实墙钟**推进 idle（`pages::player::
+# `PlayerTickClock`）；缓冲 / 暂停 / 错误卡 / 菜单展开时不隐藏（`PlayerView::
+# `can_auto_hide`）。所以这里**轮询**而不是死等一个常数：能隐藏就立刻开始采样，
+# 隐藏不了就留下「为什么没隐藏」的现场。
 CONTROLS_HIDE_TIMEOUT_S = 8.0
 # 轮询间隔只影响「从隐藏到第一张样本」的抖动（0.1s 量级）：`view` 是本地 socket 的
 # 只读命令，比一次窗口回读（实测 ~1.1s）便宜两个数量级。
@@ -983,8 +984,14 @@ MAX_SAMPLES_PER_PASS = 6
 TAIL_MARGIN_MS = 800
 # 补播次数上限：**只能补一次**（并且必须如实写进 `run.sampling`）。
 MAX_REPLAYS = 1
-# `view.player` 里与「控制层到底在不在」相关的字段。
-CONTROLS_FIELDS = ("playing", "paused", "buffering", "controls_visible")
+# `view.player` 里与「控制层到底在不在」相关的字段。字段名以
+# `crates/nova-app/src/ui.rs` 的 `player_probe` 为准：`view.player` **没有** `paused`
+# ——旧实现在这里读它，于是报告里那句 `paused=None` 从来没有含义（`playing` 就是播放
+# 状态）。也没必要改从 `metrics` 读：`metrics` 会把窗口回读一起做（一次 ≈1.1s），
+# 而这里每 0.1s 轮询一次。`ended` / `position_ms` / 菜单展开决定「注定不会隐藏」时的
+# 原因：播完（`can_auto_hide` 恒假）与菜单展开都不可能再等到自动隐藏。
+CONTROLS_FIELDS = ("playing", "buffering", "controls_visible", "ended",
+                   "position_ms", "audio_menu", "subtitle_menu")
 
 
 def read_controls(client) -> dict | None:
@@ -1005,6 +1012,17 @@ def read_controls(client) -> dict | None:
     return probe
 
 
+def stopped_reason(probe: dict) -> str:
+    """控制层**不可能**再自动隐藏的原因（片尾 / 不在播）。"""
+    if probe.get("ended"):
+        return (f"播放已经到片尾（ended=true position_ms={probe.get('position_ms')}）："
+                "`can_auto_hide` 对 Ended 恒为假，控制层不会再自动隐藏；"
+                "这一遍按未隐藏继续采样。")
+    return (f"播放已经不在播（playing={probe.get('playing')} "
+            f"position_ms={probe.get('position_ms')}）：暂停时 `can_auto_hide` 为假，"
+            "控制层不会再自动隐藏；这一遍按未隐藏继续采样。")
+
+
 def wait_controls_hidden(client, *, now=time.monotonic, sleep=time.sleep,
                          timeout: float = CONTROLS_HIDE_TIMEOUT_S,
                          interval: float = CONTROLS_POLL_INTERVAL_S) -> dict:
@@ -1012,6 +1030,14 @@ def wait_controls_hidden(client, *, now=time.monotonic, sleep=time.sleep,
 
     返回 `{"hidden", "waited_ms", "polls", "last", "reason"}`。超时不抛错：
     照样往下采样，让证据（以及 `reason`）说清楚当时控制层在不在。
+
+    三条早退 / 收口路径（都是 CI run 47115243656 那次的现场）：
+
+    * 看到 `controls_visible=false` → 隐藏，立刻开始采样；
+    * 看到 `ended=true` 或 `playing=false` → **立即**按未隐藏返回：片尾 / 暂停时
+      `can_auto_hide` 恒为假，再等满 8s 没有任何意义（而且会把采样推得更贴片尾）；
+    * 超时后再**确认一次**：最后一次轮询与超时判定之间可能刚好隐藏（实测就差一拍），
+      那时还当未隐藏去看样本，就会把已经隐藏的事实漏掉。
     """
     began = now()
     polls = 0
@@ -1023,17 +1049,34 @@ def wait_controls_hidden(client, *, now=time.monotonic, sleep=time.sleep,
         if probe is not None and probe.get("controls_visible") is False:
             return {"hidden": True, "waited_ms": waited_ms, "polls": polls,
                     "last": probe, "reason": None}
+        if probe is not None and (probe.get("ended") or probe.get("playing") is False):
+            return {"hidden": False, "waited_ms": waited_ms, "polls": polls,
+                    "last": probe, "reason": stopped_reason(probe)}
         if waited_ms >= timeout * 1000:
+            # 超时后再看一眼：只在最后一次轮询之后才隐藏的情况真的会发生（一拍 0.1s，
+            # 而产品侧的隐藏时刻不跟我们的轮询对齐）。
+            probe = read_controls(client)
+            polls += 1
+            waited_ms = int((now() - began) * 1000)
+            if probe is not None and probe.get("controls_visible") is False:
+                return {"hidden": True, "waited_ms": waited_ms, "polls": polls,
+                        "last": probe, "reason": None}
             if probe is None:
                 reason = ("`view` 回包里没有播放页探针（player 为空）："
                           "无法确认控制层是否隐藏；按未隐藏继续采样。")
+            elif probe.get("ended") or probe.get("playing") is False:
+                reason = stopped_reason(probe)
             else:
                 reason = (
                     f"控制层在 {waited_ms / 1000:.1f}s 内没有隐藏"
-                    f"（playing={probe.get('playing')} paused={probe.get('paused')}"
+                    f"（playing={probe.get('playing')}"
                     f" buffering={probe.get('buffering')}"
-                    f" has_error={probe.get('has_error')}）：缓冲 / 暂停 / 错误卡"
-                    "都会阻止自动隐藏（can_auto_hide）；下半部可能被 UI 盖住。"
+                    f" ended={probe.get('ended')}"
+                    f" position_ms={probe.get('position_ms')}"
+                    f" audio_menu={probe.get('audio_menu')}"
+                    f" subtitle_menu={probe.get('subtitle_menu')}"
+                    f" has_error={probe.get('has_error')}）：缓冲 / 暂停 / 片尾 / 菜单"
+                    "展开 / 错误卡都会阻止自动隐藏（can_auto_hide）；下半部可能被 UI 盖住。"
                 )
             return {"hidden": False, "waited_ms": waited_ms, "polls": polls,
                     "last": probe, "reason": reason}
@@ -1043,6 +1086,45 @@ def wait_controls_hidden(client, *, now=time.monotonic, sleep=time.sleep,
 def palette_expect(manifest: dict) -> dict:
     """`evidence.color_verified` 只需要调色板与相位长度。"""
     return {"palette": manifest["palette"], "phase_ms": manifest["phase_ms"]}
+
+
+def pass_controls_hidden(controls: dict, samples: list[dict]) -> bool:
+    """这一遍是不是观测到控制层**确实**隐藏过（补播闸门用）。
+
+    两个来源任一即可，因为它们都是「控制层真的不在」的观测：
+
+    * 等隐藏那一拍的快照 `controls.hidden`（轮询看到 `controls_visible=false`）；
+    * 本遍任一样本自带的 `controls_visible`（取这张图之前读的同一字段）。
+
+    CI run 47115243656 红在那张快照上：超时那一刻 `hidden=false`，但**下一拍**就已经
+    隐藏了，样本里 `controls_visible=false`。只看快照会拒绝补播，于是把「已经恢复」的
+    现场当成「控制层永不隐藏」，样本不足直接判红。
+
+    注意：这里**不放宽任何证据判据**，只决定「要不要从头再放一次」；样本仍要 ≥3 个
+    可判定、≥2 相位。
+    """
+    if bool(controls.get("hidden")):
+        return True
+    return any(sample.get("controls_visible") is False for sample in samples)
+
+
+def pass_hidden_before_tail(controls: dict, samples: list[dict],
+                            duration_ms: int) -> bool:
+    """这一遍是否在片尾**之前**观测到控制层隐藏过（显式检查用）。
+
+    和 [`pass_controls_hidden`] 同一口径，但加一条时间限制：贴着片尾的观测不算数——
+    那时 `can_auto_hide` 已经恒假，控制层“消失”不能归功于 3s 自动隐藏。
+    位置缺失时按“采样开始前就已经隐藏”算（轮询的隐藏会早于第一张样本）。
+    """
+    limit = duration_ms - TAIL_MARGIN_MS
+    last = controls.get("last") or {}
+    if bool(controls.get("hidden")):
+        position = last.get("position_ms")
+        if position is None or int(position) < limit:
+            return True
+    return any(sample.get("controls_visible") is False
+               and int(sample.get("position_ms") or 0) < limit
+               for sample in samples)
 
 
 def capture_pass(session: "Session", manifest: dict, *,
@@ -1137,6 +1219,19 @@ def capture_samples(session: "Session", manifest: dict, *,
     样本仍不足 `MIN_VERIFIED_SAMPLES` 时，用 `play ... resume=0` 从头再放一次，
     **最多一次**。补播会清掉上一遍的样本（`position_advance` 要求位置单调），但
     上一遍的统计如实写进 `run.sampling`，报告不隐瞒。
+
+    补播闸门用「本遍**最后观测到的状态**」而不是超时那一刻的快照（见
+    [`pass_controls_hidden`]）：CI run 47115243656 就是快照 `hidden=false`、下一拍
+    样本 `controls_visible=false`，旧闸门因此拒绝补播，把已经恢复的现场判成红。
+
+    但闸门不能把「控制层永不隐藏」这种真回归盖住：每遍额外记
+    `controls_hidden_before_tail`，会话级结论落在 `sampling.autohide_before_tail`，
+    由 `evidence.evaluate` 的 `controls_autohide` 单独判红。
+
+    没有做「位置已进尾段就少取那几张注定撞片尾的临界样本」：那时这一遍通常只差
+    0～1 张，省下的一次窗口回读（实测 ≈1.1s）抵不上风险——闸门的第二个观测来源正是
+    这几张样本，跳过它们会让「超时快照漏拍」的现场无从补播。尾部浪费已经被
+    [`capture_pass`] 的 `duration - TAIL_MARGIN` 早停限死在 1～2 张以内。
     """
     client = session.client
     assert client is not None
@@ -1146,8 +1241,10 @@ def capture_samples(session: "Session", manifest: dict, *,
     passes: list[dict] = sampling.setdefault("passes", [])
     sampling.setdefault("replayed", False)
     expect = palette_expect(manifest)
+    duration_ms = int(manifest["duration_ms"])
     index = 0
     replays = 0
+    autohide_before_tail = False
     while True:
         controls = wait_controls_hidden(client, now=now, sleep=sleep)
         collected = capture_pass(session, manifest, first_index=index)
@@ -1156,11 +1253,17 @@ def capture_samples(session: "Session", manifest: dict, *,
         verified, rejected = evidence.color_verified(collected, expect)
         enough = len(verified) >= evidence.MIN_VERIFIED_SAMPLES
         # 补播只在「同一条件下可能变好」时做：控制层确实隐藏过（否则第二遍面对的
-        # 是完全一样的遮挡），且还没补过。
-        replay_now = (replays < MAX_REPLAYS
-                      and bool(controls.get("hidden")) and not enough)
+        # 是完全一样的遮挡），且还没补过。「隐藏过」看本遍最后观测到的状态（
+        # `controls.hidden` 或任一样本的 `controls_visible=false`），不是超时那刻
+        # 的快照——CI run 47115243656 就是快照看不到、下一拍样本里已经隐藏。
+        hidden_now = pass_controls_hidden(controls, collected)
+        hidden_early = pass_hidden_before_tail(controls, collected, duration_ms)
+        autohide_before_tail = autohide_before_tail or hidden_early
+        replay_now = replays < MAX_REPLAYS and hidden_now and not enough
         passes.append({
             "controls": controls,
+            "controls_hidden": hidden_now,
+            "controls_hidden_before_tail": hidden_early,
             "samples": len(collected),
             "positions_ms": [sample["position_ms"] for sample in collected],
             "color_verified": len(verified),
@@ -1182,6 +1285,15 @@ def capture_samples(session: "Session", manifest: dict, *,
         del samples[:]
         restart_playback(session, manifest, now=now, sleep=sleep)
     sampling["samples"] = len(samples)
+    # 显式检查的材料：至少有一遍在片尾之前观测到控制层真的自动隐藏过。没有的话就是
+    # 「3s 无输入隐藏」失效（或被 UI 盖住的那一刻永远没隐藏），不能因为补播后颜色
+    # 对上了就算通过（`evidence.evaluate` 的 `controls_autohide`）。
+    sampling["autohide_before_tail"] = autohide_before_tail
+    if not autohide_before_tail:
+        sampling["autohide_reason"] = (
+            "没有任何一遍在片尾之前观察到控制层自动隐藏（等隐藏的轮询均超时，样本里"
+            "也都是 controls_visible=true）：3s 无输入自动隐藏失效，或下半部一直"
+            "被 UI 盖住。颜色对得上也不能算通过。")
     return samples
 
 

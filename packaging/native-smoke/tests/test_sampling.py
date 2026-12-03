@@ -111,6 +111,7 @@ class PlaybackStub:
         self.buffering_until_s = buffering_until_s
         self.first_play_buffering_until_s = first_play_buffering_until_s
         self.plays = 0
+        self.views = 0
         self.captures: list[dict] = []
         self.commands: list[str] = []
 
@@ -145,16 +146,26 @@ class PlaybackStub:
             hidden_at = max(hidden_at, self.first_play_buffering_until_s)
         return self.t < hidden_at
 
+    def ended(self) -> bool:
+        return self.position_ms() >= self.duration_ms
+
+    def playing(self) -> bool:
+        return not self.ended()
+
     # ---- DebugClient 的子集 ----
     def call(self, payload: dict, timeout: float = 15.0) -> dict:
         command = payload.get("cmd")
         self.commands.append(command)
         if command == "view":
+            self.views += 1
             return {"ok": True, "player": {
-                "playing": True,
-                "paused": False,
+                "playing": self.playing(),
                 "buffering": self.buffering(),
                 "controls_visible": self.controls_visible(),
+                "ended": self.ended(),
+                "position_ms": self.position_ms(),
+                "audio_menu": False,
+                "subtitle_menu": False,
                 "error": None,
             }}
         if command == "capture":
@@ -201,6 +212,22 @@ class PlaybackStub:
         }
 
 
+class LateHideStub(PlaybackStub):
+    """控制层在**第 N 次 `view` 轮询**才隐藏（CI 红现场：超时那一刻还看不到）。
+
+    真实进程里的隐藏时刻不跟驱动侧的 0.1s 轮询对齐：超时判定那一拍可能刚好在隐藏
+    之前，下一拍（第一张样本之前）已经在之后。用轮询序号比用时间好复现：
+    `wait_controls_hidden` 共 82 拍（81 拍走完 8s + 1 拍超时确认）。
+    """
+
+    def __init__(self, *, hide_at_view: int, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self.hide_at_view = hide_at_view
+
+    def controls_visible(self) -> bool:
+        return self.views < self.hide_at_view
+
+
 class StubSession:
     """`nova_smoke.capture_samples` 用到的那几个属性（duck typing）。"""
 
@@ -218,9 +245,12 @@ class StubSession:
         return reply
 
 
-def evaluate(samples: list[dict]) -> dict:
-    return evidence.evaluate(fixtures.make_run(), fixtures.make_fixture(),
-                             samples, fixtures.expect())
+def evaluate(samples: list[dict], sampling: dict | None = None) -> dict:
+    run = fixtures.make_run()
+    if sampling is not None:
+        run["sampling"] = sampling
+    return evidence.evaluate(run, fixtures.make_fixture(), samples,
+                             fixtures.expect())
 
 
 class SamplingCase(unittest.TestCase):
@@ -299,10 +329,11 @@ class NewTimelineCase(SamplingCase):
                                 evidence.MIN_DISTINCT_PHASES)
         self.assertGreaterEqual(max(positions) - min(positions),
                                 evidence.MIN_ADVANCE_MS)
-        verdict = evaluate(samples)
+        verdict = evaluate(samples, session.sampling)
         self.assertTrue(verdict["passed"], verdict["reasons"])
         self.assertFalse(session.sampling["replayed"])
         self.assertEqual(stub.plays, 0)
+        self.assertTrue(session.sampling["autohide_before_tail"])
         # 控制层隐藏之后才开始采样（那次运行 8.1s 的第一张样本就是这么丢的）。
         first = session.sampling["passes"][0]
         self.assertTrue(first["controls"]["hidden"])
@@ -326,7 +357,10 @@ class NewTimelineCase(SamplingCase):
     def test_controls_that_never_hide_are_recorded_and_block_replay(self) -> None:
         # 缓冲一直挡着自动隐藏（`can_auto_hide` 为假）：等满超时后照常采样，
         # 但把「为什么没隐藏」写进报告，并且**不**补播（第二遍面对同样的遮挡）。
-        stub = PlaybackStub(readback_s=1.127, buffering_until_s=60.0)
+        # 时长放到 120s：位置不碰片尾，才能真的停在「超时」这条路径上
+        # （片尾会走 `ended` 早退，那是另一条测试）。
+        stub = PlaybackStub(readback_s=1.127, buffering_until_s=60.0,
+                            duration_ms=120_000)
         stub.t = 3.7
         session, samples = self.run_samples(stub)
         first = session.sampling["passes"][0]
@@ -343,7 +377,17 @@ class NewTimelineCase(SamplingCase):
         self.assertEqual(stub.plays, 0)
         # 下半部被 UI 盖住 → 四象限对不上，证据不会假装通过。
         self.assertTrue(all(sample["controls_visible"] for sample in samples))
-        self.assertFalse(evaluate(samples)["passed"])
+        self.assertFalse(evaluate(samples, session.sampling)["passed"])
+        # 而且这不够：「从来没有隐藏过」这件事本身就要单独判红（真回归不能被
+        # 补播 / 颜色对得上掩盖）。
+        self.assertFalse(first["controls_hidden"])
+        self.assertFalse(session.sampling["autohide_before_tail"])
+        self.assertIn("自动隐藏", session.sampling["autohide_reason"])
+        verdict = evaluate(samples, session.sampling)
+        autohide = [item for item in verdict["checks"]
+                    if item["id"] == "controls_autohide"]
+        self.assertEqual(len(autohide), 1)
+        self.assertFalse(autohide[0]["ok"])
 
     def test_replay_happens_at_most_once_and_is_recorded(self) -> None:
         # 第一遍起播特别慢（缓冲到 7.7s，仍在 8s 超时内）：只剩两张样本，
@@ -367,8 +411,110 @@ class NewTimelineCase(SamplingCase):
         self.assertGreater(min(sampling["passes"][0]["positions_ms"]), 8000)
         self.assertEqual([sample["position_ms"] for sample in samples],
                          sampling["passes"][1]["positions_ms"])
-        verdict = evaluate(samples)
+        verdict = evaluate(samples, session.sampling)
         self.assertTrue(verdict["passed"], verdict["reasons"])
+
+
+class LateHideCase(SamplingCase):
+    """CI run 47115243656 的红现场：超时那一刻的快照说没隐藏，下一拍已经隐藏。"""
+
+    def late_hide(self) -> "LateHideStub":
+        # 82 拍走完 8s（浮点累加，t≈9.4→9.5，位置 9500 < 10000 所以不是片尾），
+        # 第 83 拍是「超时后确认」——仍然看到「未隐藏」；第 84 拍（第一张样本之前
+        # 的那一眼）才隐藏。这就是那次红报告里 `controls.hidden=false` 与
+        # `samples[0].controls_visible=false` 同时出现的由来。
+        stub = LateHideStub(hide_at_view=84, readback_s=1.127)
+        stub.t = 1.4
+        return stub
+
+    def test_late_hide_still_replays_and_stays_green(self) -> None:
+        stub = self.late_hide()
+        session, samples = self.run_samples(stub)
+        sampling = session.sampling
+        first = sampling["passes"][0]
+        # 超时那一刻的快照确实是 False，而且只抢到 1 张（已经贴到片尾）。
+        self.assertFalse(first["controls"]["hidden"])
+        self.assertEqual(first["samples"], 1)
+        # 但那 1 张样本自己记下的观测是「已经隐藏」—— 闸门看它，所以必须补播。
+        self.assertFalse(first["positions_ms"][0]
+                         < int(MANIFEST["duration_ms"]) - nova_smoke.TAIL_MARGIN_MS)
+        self.assertTrue(first["controls_hidden"])
+        self.assertFalse(first["kept"])
+        self.assertTrue(sampling["replayed"])
+        self.assertEqual(stub.plays, 1)  # 仍然只补一次
+        self.assertTrue(sampling["passes"][1]["kept"])
+        # 片尾那一拍不算「片尾之前看到过自动隐藏」；补播那一遍才算。
+        self.assertFalse(first["controls_hidden_before_tail"])
+        self.assertTrue(sampling["autohide_before_tail"])
+        verdict = evaluate(samples, sampling)
+        self.assertTrue(verdict["passed"], verdict["reasons"])
+
+    def test_ended_returns_immediately_instead_of_waiting_the_timeout(self) -> None:
+        # 控制层一直不隐藏（`auto_hide_s` 无穷大）+ 位置已近片尾：轮询几拍就会
+        # 看到 ended=true，没必要再等满 8s（那只会把采样推得更贴片尾）。
+        stub = PlaybackStub(readback_s=1.0, auto_hide_s=1000.0)
+        stub.t = 9.0
+        result = nova_smoke.wait_controls_hidden(stub, now=stub.now,
+                                                sleep=stub.sleep)
+        self.assertFalse(result["hidden"])
+        self.assertIn("片尾", result["reason"])
+        self.assertLessEqual(result["waited_ms"], 1200)
+        self.assertLessEqual(result["polls"], 13)
+        self.assertTrue((result["last"] or {})["ended"])
+
+    def test_paused_returns_immediately_instead_of_waiting_the_timeout(self) -> None:
+        class Paused(PlaybackStub):
+            def playing(self) -> bool:
+                return False
+
+        stub = Paused(readback_s=1.0, auto_hide_s=1000.0)
+        stub.t = 3.0
+        result = nova_smoke.wait_controls_hidden(stub, now=stub.now,
+                                                sleep=stub.sleep)
+        self.assertFalse(result["hidden"])
+        self.assertIn("playing=False", result["reason"])
+        self.assertLessEqual(result["waited_ms"], 100)
+
+    def test_timeout_confirmation_sees_the_hide_that_just_happened(self) -> None:
+        # 超时那一拍还没隐藏，「超时后再确认一次」那一拍已经隐藏 → 当隐藏处理。
+        # 旧实现抱着超时那一刻的快照往下走，把已经隐藏的现场记成 false。
+        stub = LateHideStub(hide_at_view=83, readback_s=1.127)
+        stub.t = 1.4
+        result = nova_smoke.wait_controls_hidden(stub, now=stub.now,
+                                                sleep=stub.sleep)
+        self.assertTrue(result["hidden"])
+        self.assertGreaterEqual(result["waited_ms"],
+                                int(nova_smoke.CONTROLS_HIDE_TIMEOUT_S * 1000))
+
+class GateCase(unittest.TestCase):
+    """补播闸门 / 显式检查的纯函数（不建窗口、不读时钟）。"""
+
+    def test_snapshot_missed_but_sample_saw_the_hide(self) -> None:
+        controls = {"hidden": False, "waited_ms": 8000,
+                    "last": {"playing": True, "ended": False,
+                             "position_ms": 9400}}
+        samples = [{"position_ms": 10000, "controls_visible": False}]
+        self.assertTrue(nova_smoke.pass_controls_hidden(controls, samples))
+        # 片尾的观测不算「片尾之前看到过自动隐藏」。
+        self.assertFalse(nova_smoke.pass_hidden_before_tail(
+            controls, samples, 10_000))
+
+    def test_nothing_observed_means_no_replay_and_red(self) -> None:
+        controls = {"hidden": False, "waited_ms": 8000, "last": None}
+        samples = [{"position_ms": 5300, "controls_visible": True},
+                   {"position_ms": 6500, "controls_visible": None}]
+        self.assertFalse(nova_smoke.pass_controls_hidden(controls, samples))
+        self.assertFalse(nova_smoke.pass_hidden_before_tail(
+            controls, samples, 10_000))
+
+    def test_waiting_snapshot_counts_only_before_the_tail(self) -> None:
+        early = {"hidden": True, "last": {"position_ms": 5300}}
+        late = {"hidden": True, "last": {"position_ms": 9400}}
+        self.assertTrue(nova_smoke.pass_hidden_before_tail(early, [], 10_000))
+        self.assertFalse(nova_smoke.pass_hidden_before_tail(late, [], 10_000))
+        # 快照缺失位置时不能反证：轮询看到隐藏发生在采样开始之前。
+        self.assertTrue(nova_smoke.pass_hidden_before_tail(
+            {"hidden": True}, [], 10_000))
 
 
 class ClockCase(unittest.TestCase):

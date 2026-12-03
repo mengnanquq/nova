@@ -293,6 +293,20 @@ def evaluate(run: dict, fixture: dict, samples: list[dict], expect: dict) -> dic
     if gui_only:
         fail("只有界面在动：没有拉到视频字节，四象限也不符合期望色块")
 
+    # ---- 11b. 控制层确实自动隐藏过（不能被「补播」掩盖） ----
+    # 驱动侧为「样本不足就从头再放一次」放宽的是**要不要补播**，不是证据判据；
+    # 但有一种真回归会被补播掩盖：控制层永远不自动隐藏（3s 无输入隐藏失效 /
+    # 底部渐变一直盖住下半部）。所以这里单独判：至少有一遍在片尾之前观测到
+    # 控制层真的隐藏过（口径见 `nova_smoke.pass_hidden_before_tail`）。
+    sampling = run.get("sampling") or {}
+    autohide = sampling.get("autohide_before_tail")
+    check(checks, "controls_autohide", autohide is True,
+          f"autohide_before_tail={autohide}")
+    if autohide is not True:
+        fail("没有任何一遍在片尾之前观察到控制层自动隐藏（3s 无输入隐藏失效？）："
+             + str(sampling.get("autohide_reason")
+                   or "run.sampling 里没有 autohide_before_tail"))
+
     # ---- 12. 泄漏扫描（密码 / 令牌 / 带凭据的 URL） ----
     leaks = run.get("leaks", {})
     scan_complete = (bool(leaks.get("complete"))

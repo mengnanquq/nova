@@ -12,7 +12,8 @@
 //!
 //! 这里**只**做摆放与指针/键位分派：进度、菜单开合、自动隐藏计时都在
 //! `viewmodel::PlayerView` 里（`PlayerData.controls-visible` 决定显隐）。
-//! `Timer` 只是把真实窗口的时间增量喂回视图模型（见 `pages::player::TICK_INTERVAL`）。
+//! `Timer` 只是把真实窗口的时间增量喂回视图模型：它只是触发节奏，真正过去多少时间
+//! 由 `pages::player::PlayerTickClock` 按墙钟算（见 `pages::app::player_tick_now`）。
 
 import { Theme } from "theme.slint";
 import { PlayerData, Target, TargetBus, TrackData } from "models.slint";
@@ -1040,8 +1041,10 @@ export component PlayerOverlay inherits Rectangle {
     property <length> title-scrim-top:
         max(0px, title-row.absolute-position.y - root.title-scrim-rise);
 
-    // 真实窗口：每 250ms 把时间增量交给视图模型（`pages::player::TICK_INTERVAL`）。
-    // testing backend 不跑 Timer，测试直接调 `App::tick_player`。
+    // 真实窗口：每 250ms 触发一次，增量按**真实墙钟**算（`pages::app::player_tick_now`
+    // → `pages::player::PlayerTickClock`）。Slint 的重复 Timer 不补发漏掉的触发，所以
+    // 不能把 250ms 当增量喂给视图模型。testing backend 不跑 Timer，测试直接调
+    // `App::tick_player` / `App::tick_player_at`。
     Timer {
         interval: 250ms;
         running: root.visible;

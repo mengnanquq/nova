@@ -9,7 +9,7 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashSet};
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use i_slint_core::window::WindowInner;
 use slint::{ComponentHandle, Model};
@@ -389,6 +389,12 @@ struct State {
     settings_return: Option<SettingsReturn>,
 
     player_fullscreen: bool,
+    // 播放页 `Timer` 的墙钟节拍：上一次 tick 的时刻。
+    //
+    // `player_overlay.slint` 的 `Timer` 只表示「该看一眼了」，真正过去多少时间由它算
+    // （Slint 的重复 Timer 不补发漏掉的触发）。离开播放页（`player_exit`）时 `reset`；
+    // 不走那条路径的（`set_page` / 新会话）由 1s 增量上限兜底。
+    player_tick_clock: player::PlayerTickClock,
     // 当前顶部横幅；`None` 表示隐藏。
     banner: Option<BannerData>,
     // 上一次推给引擎的字幕安全区（像素 + 窗口物理尺寸）：不变就不重复发。
@@ -433,6 +439,7 @@ impl Default for State {
             settings: SettingsView::new(),
             settings_return: None,
             player_fullscreen: false,
+            player_tick_clock: player::PlayerTickClock::default(),
             banner: None,
             subtitle_margin: None,
             last_library_images: Vec::new(),
@@ -1823,6 +1830,10 @@ impl App {
     }
 
     /// 设置播放页视图并刷新界面。
+    ///
+    /// 注意：这里**不**动 tick 节拍。上层每次有新视图就调它（播放中位置变化就会刷新，
+    /// 受 `VIEW_INTERVAL` 节流），如果在这里 `reset`，每拍都会退化成「首拍 =
+    /// `TICK_INTERVAL`」——又变回按触发次数计时。离开播放页（`player_exit`）才清。
     pub fn set_player(&self, view: &PlayerView) {
         self.state.borrow_mut().player = view.clone();
         player_refresh(&self.ui, &self.state);
@@ -1840,11 +1851,16 @@ impl App {
 
     /// 推进播放页的虚拟时间（控制层自动隐藏）。
     ///
-    /// 真实窗口由 `player_overlay.slint` 的 `Timer` 每 250ms 调一次；
-    /// testing backend 不跑 Timer，所以测试直接调这个方法灌虚拟时间。
+    /// 真实窗口由 `player_overlay.slint` 的 `Timer` 触发 `player_tick_now`（增量按
+    /// `Instant` 墙钟算）；testing backend 不跑 Timer，所以测试直接调这个方法灌虚拟时间。
     /// 返回控制层可见性是否变化（没变化时不重刷界面，避免无谓的属性写入）。
     pub fn tick_player(&self, delta: Duration) -> bool {
         player_tick(&self.ui, &self.state, delta)
+    }
+
+    /// 按注入的 `Instant` 推进一拍（真实窗口与单测共用同一条路径）。
+    pub fn tick_player_at(&self, now: Instant) -> bool {
+        player_tick_now(&self.ui, &self.state, now)
     }
 
     /// 标记一次用户输入（任何键 / 鼠标移动）：立刻显示控制层并重置 3 秒计时。
@@ -2982,7 +2998,7 @@ fn wire(ui: &AppWindow, state: &Rc<RefCell<State>>) {
         let state = state.clone();
         ui.on_player_tick(move || {
             if let Some(ui) = weak.upgrade() {
-                player_tick(&ui, &state, player::TICK_INTERVAL);
+                player_tick_now(&ui, &state, Instant::now());
             }
         });
     }
@@ -4635,6 +4651,32 @@ fn player_tick(ui: &AppWindow, state: &Rc<RefCell<State>>, delta: Duration) -> b
     changed
 }
 
+/// `Timer` 的 `triggered`：按**墙钟增量**推进播放页计时。
+///
+/// `Timer` 的 250ms 只是触发节奏：Slint 的重复 Timer 用 `now() + interval` 排下一拍，
+/// 事件循环慢成 700ms 时它也不会补发漏掉的触发。以前这里每拍都喂常量
+/// `TICK_INTERVAL`，`AUTO_HIDE_DELAY`（3s）于是变成「触发 12 次」——慢机上要 5~8s
+/// 控制层才消失（macOS CI 的间歇性失败），`VOLUME_HINT_DURATION` 同样被拉长。
+/// 这里把「上一次」的 `Instant` 交给 [`player::PlayerTickClock`]，`now` 由调用方注入
+/// （单测给假 `Instant` 就能复现慢循环）。
+fn player_tick_now(ui: &AppWindow, state: &Rc<RefCell<State>>, now: Instant) -> bool {
+    let delta = state.borrow_mut().player_tick_clock.advance(now);
+    player_tick(ui, state, delta)
+}
+
+/// 清掉播放页的 tick 节拍（离开播放页：`Esc` / 换页）。
+///
+/// `Timer` 只在播放页可见时运行，停过一段时间之后 `last` 已经过期；不清掉的话，
+/// 重新进来的第一拍会把整段空闲时间算进 `idle`，控制层“一进来就消失”。
+/// `PlayerTickClock` 的 1s 上限只是兜底（且要虑到 `set_page` 这种不走 `player_exit`
+/// 的路径），这里才是主路径。
+///
+/// 故意**不**在 `App::set_player` 里调：那是「有新视图就刷」的高频路径，在那里 reset
+/// 会让每拍都退化成「首拍 = `TICK_INTERVAL`」，又变回按触发次数计时。
+fn player_reset_tick_clock(state: &Rc<RefCell<State>>) {
+    state.borrow_mut().player_tick_clock.reset();
+}
+
 fn player_note_input(ui: &AppWindow, state: &Rc<RefCell<State>>) {
     let changed = {
         let mut state = state.borrow_mut();
@@ -4965,6 +5007,9 @@ fn player_exit(ui: &AppWindow, state: &Rc<RefCell<State>>) -> bool {
     if let Some(handler) = handler {
         handler(position);
     }
+    // `Timer` 随播放页可见性停跑：退出时清掉节拍，下次进来的第一拍只算一个心跳
+    // （否则整段离开的时间会被算进 `idle`，控制层一进来就消失）。
+    player_reset_tick_clock(state);
     // 菜单是播放页的局部状态：退出时必须复位，否则下次进来（或调试通道读
     // `view.player`）还会看到 `audio_menu=true`（体检 R2-4）。
     let menus_were_open = {

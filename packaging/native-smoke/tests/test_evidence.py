@@ -37,6 +37,24 @@ def make_run(**overrides) -> dict:
         "fixture_probe": {"rejected_unauthenticated": True, "status": 401},
         "leaks": {"files": ["app.log"], "hits": [], "complete": True,
                   "scanned_files": 4, "unreadable": []},
+        # 驱动侧采样现场（`nova_smoke.capture_samples`）：要通过就至少得有一遍
+        # 在片尾之前看到控制层自动隐藏（`evidence.evaluate` 的 `controls_autohide`）。
+        "sampling": {
+            "passes": [{"controls": {"hidden": True, "waited_ms": 1699,
+                                      "polls": 17,
+                                      "last": {"playing": True, "ended": False,
+                                               "position_ms": 6900},
+                                      "reason": None},
+                        "controls_hidden": True,
+                        "controls_hidden_before_tail": True,
+                        "samples": 4,
+                        "positions_ms": [6527, 7654, 8781, 9908],
+                        "color_verified": 3, "phases": [3, 4],
+                        "rejected": [], "kept": True}],
+            "samples": 4,
+            "replayed": False,
+            "autohide_before_tail": True,
+        },
     }
     run.update(overrides)
     return run
@@ -274,6 +292,31 @@ class RedCase(unittest.TestCase):
         verdict = evaluate(samples=samples)
         self.assertFalse(verdict["passed"])
         self.assertIn("相位", " ".join(verdict["reasons"]))
+
+    def test_controls_that_never_hid_cannot_pass_even_with_good_samples(self) -> None:
+        """控制层永不自动隐藏：画面证据齐全也不能绿（不能被「补播」掩盖）。
+
+        这一条是显式检查：`run.sampling.autohide_before_tail` 必须为真。
+        """
+        run = make_run()
+        run["sampling"] = {"passes": [], "samples": 4, "replayed": True,
+                          "autohide_before_tail": False,
+                          "autohide_reason": "没有任何一遍在片尾之前观察到控制层自动隐藏"}
+        verdict = evaluate(run=run)
+        self.assertFalse(verdict["passed"])
+        autohide = [item for item in verdict["checks"]
+                    if item["id"] == "controls_autohide"]
+        self.assertEqual(len(autohide), 1, verdict["checks"])
+        self.assertFalse(autohide[0]["ok"])
+        self.assertIn("自动隐藏", " ".join(verdict["reasons"]))
+
+    def test_missing_sampling_section_cannot_pass(self) -> None:
+        """没有采样现场（旧报告 / 被截断）也不能当默认通过。"""
+        run = make_run()
+        run.pop("sampling")
+        verdict = evaluate(run=run)
+        self.assertFalse(verdict["passed"])
+        self.assertIn("autohide_before_tail", " ".join(verdict["reasons"]))
 
     def test_color_verified_is_the_same_rule_as_evaluate(self) -> None:
         """driver 数「可判定样本」用的就是这一份：口径不能比 verdict 松。"""

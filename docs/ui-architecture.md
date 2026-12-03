@@ -1325,6 +1325,21 @@ Idle → Opening（黑底 + 标题 + 转圈，超过 400ms 才显示转圈，避
 
 自动隐藏：3 秒无输入隐藏（鼠标不动也算），任何键/移动立即显示。隐藏时只留光标隐藏，画面不动。
 
+**3 秒是墙钟时间，不是“Timer 触发 12 次”**：`player_overlay.slint` 的 `Timer`
+（250ms）只表示“该看一眼了”，Slint 的重复 Timer 用 `now() + interval` 排下一拍、
+**不补发漏掉的触发**。所以绑层用 `pages::player::PlayerTickClock` 把触发时刻
+（`Instant`）换算成真实增量再喂给 `PlayerView::tick(delta)`：事件循环慢成 700ms/拍时，
+累计 3.5s 就隐藏，而不是旧实现（每拍固定 250ms）的 12 拍 / 8.4s。同一份增量也推进
+`VOLUME_HINT_DURATION`（音量数字短时显示）。首拍（或刚离开再回来）没有“上一次”可比，
+回退到 `TICK_INTERVAL`；单拍增量封顶 1s，避免主线程挂起很久之后一拍就把 `idle`
+推过 3s；离开播放页（`player_exit`）显式清掉“上一次”，`Timer` 停跑的空档不算计时。
+单测：`pages::player::tests::slow_700ms_tick_loop_hides_controls_after_three_seconds_of_wall_clock`
+（同时钉住旧口径要 12 拍）、`first_tick_falls_back_to_the_timer_interval`、
+`oversized_gap_is_clamped_to_one_second`、`reentering_the_player_page_does_not_hide_instantly`。
+
+片尾（`ended`）/ 暂停 / 缓冲 / 错误卡 / 菜单展开时 `can_auto_hide` 为假，控制层**保持可见**
+（片尾停住控制层是正确 UX，不是“超时没隐藏”）。
+
 **隐藏时调试目标会消失**：控制块隐藏后不参与布局，`targets` 里绝大多数 `player.*`
 （含 `player.fullscreen`）都不在清单里，只有登记总线留下的快照（如 `player.mute`）还在。
 这不是“按钮没了”：先发一次唤醒（任意键 / `hover` / `click`）再点；`↑` / `↓` 在控制层
