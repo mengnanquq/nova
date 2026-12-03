@@ -427,16 +427,28 @@ class EventLog:
 
 
 # ---- UI 驱动（全部输入都定向投递到目标 HWND） ----
+def _capture_metrics(backend: win32.Win32, hwnd: int,
+                     pid: int) -> tuple[dict, dict, dict]:
+    """抓一帧目标窗口，返回 `(image, rgb, metrics)`。"""
+    image = backend.capture_window(hwnd, pid)
+    rgb = window_probe.decode_bgra(image["pixels"], image["width"],
+                                   image["height"])
+    return image, rgb, window_probe.image_metrics(rgb)
+
+
 def open_connect_dialog(backend: win32.Win32, hwnd: int, pid: int) -> None:
-    """用目标窗口画面里最大的红色主按钮打开“添加服务器”对话框。"""
+    """用目标窗口画面里最大的红色主按钮打开“添加服务器”对话框。
+
+    点击前后各抓一帧：对话框是 `Theme.scrim`（`#000000E6`）+ 居中面板，整屏
+    亮度必定明显下降。没变就说明这条定向点击没有被产品处理（Slint 的 winit
+    适配层用**最近一次 `CursorMoved`** 定位鼠标事件，只发按下 / 抬起会落到窗口
+    左上角）；此时不盲点、不猜，直接给出确切 blocked 原因。
+    """
     last_error = ""
     for _ in range(6):
-        state = backend.ensure_foreground(hwnd, pid)
-        _ = state
+        backend.ensure_foreground(hwnd, pid)
         try:
-            image = backend.capture_window(hwnd, pid)
-            rgb = window_probe.decode_bgra(
-                image["pixels"], image["width"], image["height"])
+            _image, rgb, before = _capture_metrics(backend, hwnd, pid)
             found = window_probe.find_accent_button(rgb)
         except (win32.Win32Error, win32.FocusBlocked, ValueError) as error:
             last_error = type(error).__name__
@@ -449,14 +461,83 @@ def open_connect_dialog(backend: win32.Win32, hwnd: int, pid: int) -> None:
         x, y = found["center"]
         backend.click_client(hwnd, pid, x, y)
         time.sleep(0.9)
-        return
+        try:
+            _image, _rgb, after = _capture_metrics(backend, hwnd, pid)
+        except (win32.Win32Error, win32.WindowGone, win32.FocusBlocked,
+                ValueError) as error:
+            last_error = type(error).__name__
+            time.sleep(0.4)
+            continue
+        if window_probe.screen_changed(before, after):
+            return
+        last_error = (f"点击后目标窗口画面没变（平均亮度 "
+                      f"{before['mean_luma']} → {after['mean_luma']}）")
+        time.sleep(0.5)
     raise Blocked(
-        "无法在目标窗口里定位“连接服务器”主按钮（"
-        f"{last_error or '没有匹配的红色大色块'}）。本 harness 不退回全局鼠标 / 键盘。")
+        "定向点击没有打开“连接服务器”对话框："
+        f"{last_error}。WM_MOUSEMOVE + WM_LBUTTONDOWN/UP 只投给目标 HWND，"
+        "不退回全局鼠标 / 键盘。")
+
+
+# 打开对话框后请点一次地址输入框，让 Slint 把焦点交给它。
+#
+# 依据：`add_server.slint` 里 `focus-input()` 只把焦点交给地址框，但这个调用
+# 发生在 Rust 侧 `open_add_server`（`pages/app.rs`）里；自动化入口不会走到它。
+# 输入框没拿到焦点时 `TextInput` 不会把 `WM_CHAR` 收进内容，夹具就永远收不到登录请求。
+ADDRESS_CLICK_ATTEMPTS = 4
+
+# 对话框布局常数：直接复用 `win32.py` 的那一份（与 `components/add_server.slint` /
+# `theme.slint` 对齐：面板 `440px` 宽、居中；内容从 `space-6(40px)` 开始，依次是
+# 标题（`font-22`）、`space-4(16px)`、标签（`font-12`）、`space-1(4px)`、输入框
+# （`input-height 36px`））。改布局只需改一处。
+DIALOG_WIDTH = win32.DIALOG_WIDTH
+DIALOG_HEIGHT = win32.DIALOG_HEIGHT
+ADDRESS_LEFT = win32.DIALOG_ADDRESS_LEFT
+ADDRESS_TOP = win32.DIALOG_ADDRESS_TOP
+ADDRESS_WIDTH = win32.DIALOG_ADDRESS_WIDTH
+ADDRESS_HEIGHT = win32.DIALOG_ADDRESS_HEIGHT
+
+
+def _is_input_focused(image: dict) -> bool:
+    """地址输入框是否已经拿到焦点（用产品自己画的聚焦边框判定）。
+
+    `add_server.slint` 里地址框的 `border-color: address-input.has-focus ?
+    Theme.accent : Theme.input-border`：聚焦时那条 1px 边框变成品牌红。只在
+    输入框上下边框各取一条水平线量色相，不依赖任何调试通道。
+    """
+    width = int(image["width"])
+    height = int(image["height"])
+    left = (width - DIALOG_WIDTH) // 2
+    top = (height - DIALOG_HEIGHT) // 2
+    for y in (top + ADDRESS_TOP, top + ADDRESS_TOP + ADDRESS_HEIGHT - 1):
+        row = window_probe.mean_rgb(image, (left + ADDRESS_LEFT, y,
+                                            ADDRESS_WIDTH, 1))
+        if window_probe._accent(int(row[0]), int(row[1]), int(row[2])):
+            return True
+    return False
+
+
+def focus_address_input(backend: win32.Win32, hwnd: int, pid: int) -> bool:
+    """点一下地址输入框；返回是否观察到聚焦边框。"""
+    width, height = backend.client_rect(hwnd)
+    x, y = win32.dialog_address_point((width, height))
+    for _ in range(ADDRESS_CLICK_ATTEMPTS):
+        backend.click_client(hwnd, pid, x, y)
+        time.sleep(0.3)
+        try:
+            image = backend.capture_window(hwnd, pid)
+            rgb = window_probe.decode_bgra(
+                image["pixels"], image["width"], image["height"])
+        except (win32.Win32Error, win32.WindowGone, win32.FocusBlocked,
+                ValueError):
+            continue
+        if _is_input_focused(rgb):
+            return True
+    return False
 
 
 def login(backend: win32.Win32, hwnd: int, pid: int, base_url: str,
-          password: str) -> None:
+          password: str, address_focused: bool = True) -> None:
     backend.post_text(hwnd, pid, base_url)
     time.sleep(0.2)
     backend.post_key(hwnd, pid, win32.VK_TAB)
@@ -653,7 +734,9 @@ def run_smoke(args: argparse.Namespace) -> tuple[dict, str]:
 
             # 定向输入：先找窗口内的红色“连接服务器”主按钮；找不到就 blocked。
             open_connect_dialog(backend, hwnd, pid)
-            login(backend, hwnd, pid, session.base_url, session.password)
+            address_focused = focus_address_input(backend, hwnd, pid)
+            login(backend, hwnd, pid, session.base_url, session.password,
+                  address_focused)
             try:
                 wait_for(
                     lambda: session.fixture.summary().get("auth", {}).get(
@@ -661,12 +744,20 @@ def run_smoke(args: argparse.Namespace) -> tuple[dict, str]:
                     60, "界面登录", interval=0.2, process=session.app_proc,
                     log_path=session.app_log)
             except StepError:
-                auth = session.fixture.summary().get("auth", {})
+                fixture_now = session.fixture.summary()
+                auth = fixture_now.get("auth", {})
+                requests = fixture_now.get("requests") or {}
                 if int(auth.get("attempts") or 0) == 0:
                     raise Blocked(
-                        "定向输入（PostMessage WM_CHAR / WM_KEYDOWN）没有到达产品："
-                        "夹具没有收到任何登录请求。当前 winit 版本可能不处理合成"
-                        "键盘消息；不使用 SendInput / 剪贴板兜底。")
+                        "定向输入（PostMessage WM_SETFOCUS + WM_KEYDOWN/WM_CHAR）"
+                        "没有到达产品：夹具收到 "
+                        f"{sum(int(value) for value in requests.values())} 个请求、"
+                        "0 次登录尝试。winit 0.30.13 的 Windows 后端确实处理"
+                        "定向 WM_KEYDOWN/WM_CHAR（keyboard.rs 的 KeyEventBuilder），"
+                        "但文字要经 Slint 1.19 的 KeyboardInput.text 落到当前"
+                        "聚焦的输入框；地址输入框的聚焦边框"
+                        + ("已观察到" if address_focused else "没有观察到")
+                        + "。不使用 SendInput / 剪贴板兜底。")
                 raise
             time.sleep(0.8)
 

@@ -103,9 +103,11 @@ packaging\windows-smoke\windows-smoke.cmd run --binary C:\nova\nova-desktop.exe 
   采到**非全黑**内容；
 - 能把被测窗口置为前台并取得键盘焦点；
 - 产品的 winit 消息泵会处理 `PostMessageW` 投递的 `WM_KEYDOWN` / `WM_CHAR` /
-  `WM_KEYUP`。本 harness 已按 winit 0.30 的 Windows 消息处理静态核对；若目标
-  winit 版本不处理合成键盘消息，登录阶段会因夹具收不到请求而 blocked，**不会**
-  退回 `SendInput` / 剪贴板。
+  `WM_KEYUP`，且 Slint 的 `TextInput` 确实持有焦点。本 harness 已按 winit
+  0.30.13 的 Windows 消息处理静态核对（`keyboard.rs` 的 `KeyEventBuilder` 只在
+  `WM_KEYDOWN` 之后紧跟 `WM_CHAR` 时把字符挂到该按键事件上），并在打开对话框
+  后点一次地址输入框、用产品自己画的聚焦边框确认焦点；任一步失败都 blocked，
+  **不会**退回 `SendInput` / 剪贴板。
 
 任何一条不满足都返回 `2`，并在 `reasons` 里写精确原因，例如：
 
@@ -114,7 +116,8 @@ packaging\windows-smoke\windows-smoke.cmd run --binary C:\nova\nova-desktop.exe 
 - `opengl32.dll / wglCreateContext 不可用...`
 - `采不到目标窗口像素（PrintWindow / GetDC(hwnd)+BitBlt 都拿不到内容）...`
 - `无法把被测窗口置为前台：当前前台窗口不属于被测 PID...`
-- `定向输入（PostMessage WM_CHAR / WM_KEYDOWN）没有到达产品...`
+- `定向点击没有打开“连接服务器”对话框...`
+- `定向输入（PostMessage WM_SETFOCUS + WM_KEYDOWN/WM_CHAR）没有到达产品...`
 - `只能在 Windows 交互式桌面上运行；当前系统不是 Windows...`
 
 **不会**用全桌面截图、虚拟显示器、改产品入口或放宽判定来把 blocked 变成通过。
@@ -129,7 +132,8 @@ packaging\windows-smoke\windows-smoke.cmd run --binary C:\nova\nova-desktop.exe 
 
 | 步骤 | 输入 | 源码依据 |
 |---|---|---|
-| 打开连接对话框 | 在目标窗口画面下半部找最大的 accent（`#E50914`）矩形，`WM_LBUTTONDOWN/UP` 点击其中心 | `empty_state.slint` 主按钮 / `theme.slint` |
+| 打开连接对话框 | 在目标窗口画面下半部找最大的 accent（`#E50914`）矩形，`WM_MOUSEMOVE` + `WM_LBUTTONDOWN/UP` 点击其中心；点击前后各抓一帧，画面没变就 blocked | `empty_state.slint` 主按钮 / `theme.slint` |
+| 聚焦地址框 | 点一下对话框里的地址输入框，读产品自己画的聚焦边框（`address-input.has-focus ? Theme.accent`）确认 | `components/add_server.slint` |
 | 登录 | `WM_CHAR` 地址 → `Tab` → 用户名 → `Tab` → 密码 → `Return` | `components/add_server.slint`；`pages/app.rs` 的 `ConnectServer` |
 | 搜索 | 点击目标窗口顶栏搜索图标 → `WM_CHAR` 文本 → `Return` | `navbar.slint`；搜索框 `Enter` 提交 |
 | 进结果 | `Down` → `Return` | 搜索结果网格焦点 |
@@ -138,13 +142,20 @@ packaging\windows-smoke\windows-smoke.cmd run --binary C:\nova\nova-desktop.exe 
 | 停止 | `Esc` | 返回 / 结束会话 |
 
 键盘消息不是 `SendInput`：`PostMessageW` 只把消息排进目标 HWND 的队列，不进入
-前台窗口的全局输入队列；密码逐字符走 `WM_KEYDOWN(VK_PACKET)` + `WM_CHAR` +
-`WM_KEYUP`，不碰剪贴板。点击坐标在目标客户区内，并先校验该点下方的根窗口就是
+前台窗口的全局输入队列。每条键盘消息前先补一条 `WM_SETFOCUS`（winit 只在收到它
+时才把窗口标成 focused），密码逐字符走 `WM_KEYDOWN`（lParam 带 `MapVirtualKeyW`
+算出的扫描码）+ `WM_CHAR` + `WM_KEYUP`，不碰剪贴板。鼠标点击必须先发
+`WM_MOUSEMOVE`：Slint 的 winit 适配层用**最近一次 `CursorMoved`** 给鼠标事件定位
+（`winitwindowadapter.rs` 的 `MouseInput` 分支读 `self.cursor_pos`），只发按下 /
+抬起会落到窗口左上角。点击坐标在目标客户区内，并先校验该点下方的根窗口就是
 目标 HWND；失败直接 blocked，不盲点、不重试到别的窗口。
 
 `WM_CHAR` 依赖 winit 把前一条 `WM_KEYDOWN` 暂存为同一个按键事件；本目录按
-winit 0.30.13 的 `keyboard.rs` 静态核对了这个配对。真实 Windows 会话里若产品
-收不到字符，夹具会记录 0 次登录尝试，driver 判 blocked。
+winit 0.30.13 的 `keyboard.rs` 静态核对了这个配对（`WM_KEYDOWN` 的 lParam 必须带
+扫描码、repeat=1，`WM_KEYUP` 带 previous/transition 位）。winit 用
+`GetKeyState` 只判断**修饰键**，不判断普通键，所以不需要真实的全局按键状态。
+真实 Windows 会话里若产品收不到字符，夹具会记录 0 次登录尝试，driver 判 blocked
+并写出夹具请求数与地址框聚焦观察结果。
 
 窗口选择只接受**本 PID**、可见、无 owner、客户区非空、标题 `nova-desktop*`
 （Slint 默认标题来自 exe 文件名）或 winit 类名 `Window Class` 的顶层窗口；多个
@@ -225,6 +236,10 @@ packaging/windows-smoke/windows-smoke.sh selftest
 - `test_report.py`：白名单字段、额外字段拒绝、凭据 / URL / 路径阻止写盘、标签不误伤。
 - `test_win32.py`：`WM_KEY*` lParam 位域、前台 / 焦点门控、点击归属、搜索图标坐标、
   accent 按钮检测、非 Windows 后端拒绝。
+- `test_input_sequence.py`：按 winit 的读法钉住消息序列——`WM_KEYDOWN` 带扫描码且
+  repeat=0、`WM_KEYUP` 的 previous/transition 位、`WM_KEYDOWN → WM_CHAR → WM_KEYUP`
+  的配对与顺序、`VkKeyScanW`/`MapVirtualKeyW` 的字符→键映射与 `VK_PACKET` 回退、
+  点击必须先 `WM_MOUSEMOVE`、对话框地址框坐标与聚焦边框判定、点击后画面未变即 blocked。
 - `test_delivery_contract.py`：静态钉住无全局输入 / 无桌面截图 / 密码只走 `WM_CHAR`、
   无保留选项、报告不得在临时根目录、`close()` 必删私有根。
 - `test_cli.py`：非 Windows / 缺二进制 blocked、`--work-dir` 非空装配错误、
@@ -237,9 +252,14 @@ packaging/windows-smoke/windows-smoke.sh selftest
 ## 7. 已知限制 / 首次 CI 要盯的点
 
 1. **本机未执行 Windows 路径**：`win32.py` 的 `PrintWindow` / `BitBlt` /
-   `PostMessageW` / 焦点校验只做了代码审查、静态契约与 Linux 纯函数测试；首次
-   Windows CI 失败时先看 `capability` 的 `reasons`，再按 `run` 的
+   `PostMessageW` / 焦点校验只做了代码审查、静态契约与 Linux 桩化单测（消息序列）；
+   首次 Windows CI 失败时先看 `capability` 的 `reasons`，再按 `run` 的
    `failure.stage` 定位。
+2. **对话框布局是常数**：地址框坐标与聚焦边框判定依赖 `add_server.slint` 的
+   `440px` 面板 / `space-6` / `input-height`；改了对话框布局必须同步
+   `windows_smoke.DIALOG_*` / `ADDRESS_*`。坐标错了只会落在目标窗口内，不会变成
+   全局鼠标，但聚焦判定会失败（不阻塞，只是在 blocked 原因里如实写出“没有观察到
+   聚焦边框”）。
 2. **窗口标题依赖 exe 文件名**：Slint 默认标题取 `argv[0]` 词干，因此包里的
    文件名必须是 `nova-desktop.exe`。若 packager 改名，需要同步改
    `window_probe.choose_main_window` 的标题判据（类名 `Window Class` 仍可兜底）。

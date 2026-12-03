@@ -6,9 +6,11 @@
 安全边界（与 README 的硬约束一一对应）：
 
 - **不用全局输入队列**：没有 `SendInput` / `keybd_event` / `SetCursorPos` /
-  剪贴板。键鼠通过 `PostMessageW` 直接投递到被测 HWND（`WM_KEYDOWN` /
-  `WM_CHAR` / `WM_KEYUP` / `WM_LBUTTONDOWN` / `WM_LBUTTONUP`），消息目标在
-  内核里就是那一个 HWND，不会进入前台窗口的输入队列。
+  剪贴板。键鼠通过 `PostMessageW` 直接投递到被测 HWND（`WM_SETFOCUS` /
+  `WM_KEYDOWN` / `WM_CHAR` / `WM_KEYUP` / `WM_MOUSEMOVE` / `WM_LBUTTONDOWN` /
+  `WM_LBUTTONUP`），消息目标在内核里就是那一个 HWND，不会进入前台窗口的输入
+  队列。`WM_MOUSEMOVE` 是必需的：Slint 的 winit 适配层用最近一次
+  `CursorMoved` 给鼠标事件定位。
 - **只抓目标窗口**：`PrintWindow(hwnd, ...)`；失败才回退到
   `GetDC(hwnd)+BitBlt`。代码里没有全桌面 DC 或桌面窗口截图路径。抓之前还
   要求目标窗口在前台、且它客户区中心点下的根窗口就是目标窗口，
@@ -17,7 +19,8 @@
   存在；点击坐标还必须命中本 PID 的同一个根窗口。
 - 所有句柄都在本模块用完即释放（DC / DIB / 桌面句柄）。
 
-本模块只在 Windows 上实例化；纯逻辑在 `window_probe.py`，Linux 上可单测。
+本模块只在 Windows 上实例化；纯逻辑（消息序列构造、lParam 位域、字符→键映射、
+坐标换算）都是模块级函数，Linux 上可单测。
 """
 
 from __future__ import annotations
@@ -74,10 +77,27 @@ VK_RIGHT = 0x27
 WM_KEYDOWN = 0x0100
 WM_KEYUP = 0x0101
 WM_CHAR = 0x0102
+WM_SETFOCUS = 0x0007
+WM_MOUSEMOVE = 0x0200
 WM_LBUTTONDOWN = 0x0201
 WM_LBUTTONUP = 0x0202
 WM_CLOSE = 0x0010
 WM_NULL = 0x0000
+
+MK_LBUTTON = 0x0001
+# `MapVirtualKeyW` 的转换类型：`VK -> 扫描码`（简单 / 带 E0 高位）。
+MAPVK_VK_TO_VSC = 0
+MAPVK_VK_TO_VSC_EX = 4
+
+# “添加服务器”对话框的布局常数：面板 440px 宽、内容高度约 404px（两者都居中），
+# 面板内边距 `space-6=40px`，地址输入框从内容顶部约 100px 处开始、高 `input-height=36px`。
+# 与 `crates/nova-ui/ui/components/add_server.slint` + `theme.slint` 对齐。
+DIALOG_WIDTH = 440
+DIALOG_HEIGHT = 404
+DIALOG_ADDRESS_LEFT = 40
+DIALOG_ADDRESS_TOP = 100
+DIALOG_ADDRESS_WIDTH = 360
+DIALOG_ADDRESS_HEIGHT = 36
 
 # 常用键的物理扫描码；winit 用 lParam 里的扫描码构造 physical key。
 KEY_SCANCODES = {
@@ -208,6 +228,8 @@ if IS_WINDOWS:
     user32.PostMessageW.restype = wintypes.BOOL
     user32.MapVirtualKeyW.argtypes = [wintypes.UINT, wintypes.UINT]
     user32.MapVirtualKeyW.restype = wintypes.UINT
+    user32.VkKeyScanW.argtypes = [wintypes.WCHAR]
+    user32.VkKeyScanW.restype = ctypes.c_short
 
     gdi32.CreateCompatibleDC.argtypes = [wintypes.HDC]
     gdi32.CreateCompatibleDC.restype = wintypes.HDC
@@ -251,10 +273,12 @@ def _hwnd_value(hwnd) -> int:
 
 
 def build_key_lparam(scancode: int, extended: bool, previous_down: bool,
-                     transition_up: bool) -> int:
+                     transition_up: bool, repeat: int = 1) -> int:
     """按 Windows `WM_KEYUP/DOWN` 的 lParam 位域构造参数。"""
     # WM_KEY* 的 lParam：bit0-15 重复次数，bit16-23 扫描码，bit24 扩展位。
-    word = 0x0001 | ((int(scancode) & 0xFF) << 16)
+    # winit 用 bit30 ^ bit31 判 `repeat`（`keyboard.rs` 的 `destructure_key_lparam`），
+    # 所以首次按下必须 `previous_down=0 / transition_up=0`。
+    word = (max(1, int(repeat)) & 0xFFFF) | ((int(scancode) & 0xFF) << 16)
     if extended:
         word |= 0x01000000
     if previous_down:
@@ -265,6 +289,97 @@ def build_key_lparam(scancode: int, extended: bool, previous_down: bool,
     # LPARAM 在 32/64 位 Windows 上都是有符号的；显式转成 int32，避免
     # ctypes 在 32 位 Python 上把 0xC0000001 当溢出。
     return word - (1 << 32) if word & 0x80000000 else word
+
+
+def build_key_press_sequence(vk: int, scancode: int, extended: bool,
+                             repeat: int = 1) -> list[tuple[int, int, int]]:
+    """一次真实按键的定向消息序列：`WM_KEYDOWN` → `WM_KEYUP`。
+
+    lParam 按 winit 的读法构造（`keyboard.rs:destructure_key_lparam`）：
+    重复次数=1、有扫描码、扩展位按实际、按下时 bit30/31 都为 0，
+    抬起时 `previous=1 / transition=1`。
+    """
+    down = build_key_lparam(scancode, extended, False, False, repeat)
+    up = build_key_lparam(scancode, extended, True, True, repeat)
+    return [(WM_KEYDOWN, int(vk), down), (WM_KEYUP, int(vk), up)]
+
+
+def build_text_key_sequence(vk: int, scancode: int, extended: bool,
+                            character: str) -> list[tuple[int, int, int]]:
+    """一个字符的定向消息序列：`WM_KEYDOWN` → `WM_CHAR` → `WM_KEYUP`。
+
+    winit 的 `KeyEventBuilder` 只在 `WM_KEYDOWN` 之后紧跟 `WM_CHAR`
+    （或 `WM_DEADCHAR`）时才把字符挂到同一个按键事件上；`WM_CHAR` 的 lParam
+    对 winit 无意义，这里按惯例填 1（与最近一次 `WM_KEYDOWN` 相同）。
+    三个消息必须按这个顺序进目标 HWND 的队列，`WM_CHAR` 不能单独发。
+    """
+    down, up = build_key_press_sequence(vk, scancode, extended)
+    return [down, (WM_CHAR, ord(character), 1), up]
+
+
+def build_mouse_lparam(x: int, y: int) -> int:
+    """客户区坐标的鼠标消息 lParam：低 16 位 x、高 16 位 y。"""
+    return ((int(y) & 0xFFFF) << 16) | (int(x) & 0xFFFF)
+
+
+def dialog_address_point(client: tuple[int, int]) -> tuple[int, int]:
+    """“添加服务器”对话框里地址输入框的客户区坐标（取框内靠左的点）。
+
+    布局常数来自 `components/add_server.slint` 与 `theme.slint`：面板 440px 宽、
+    垂直居中；内容从 `space-6(40px)` 开始，依次是标题（`font-22`）、`space-4(16px)`、
+    标签（`font-12`）、`space-1(4px)`、输入框（`input-height 36px`）。x 取输入框内
+    靠左处，避免落到居中显示的文字上。坐标只用于向目标 HWND 投递点击，错了也只
+    会落在目标窗口里。
+    """
+    width, height = int(client[0]), int(client[1])
+    left = (width - DIALOG_WIDTH) // 2
+    top = (height - DIALOG_HEIGHT) // 2
+    x = left + DIALOG_ADDRESS_LEFT + 24
+    y = top + DIALOG_ADDRESS_TOP + DIALOG_ADDRESS_HEIGHT // 2
+    return (max(0, min(x, width - 1)), max(0, min(y, height - 1)))
+
+
+def build_click_sequence(x: int, y: int) -> list[tuple[int, int, int]]:
+    """一次定向点击：先 `WM_MOUSEMOVE`，再按下 / 抬起。
+
+    `WM_MOUSEMOVE` 不是可选的：Slint 的 winit 适配层用**最近一次
+    `CursorMoved`** 的位置给鼠标事件定位（`i-slint-backend-winit` 的
+    `winitwindowadapter.rs`：`MouseInput` 分支读 `self.cursor_pos`，该字段初值
+    是 `(0, 0)`，只在 `CursorMoved` 里更新）。只发 `WM_LBUTTONDOWN` 会让点击
+    落在窗口左上角。winit 的 `WM_MOUSEMOVE` 直接用 lParam 的客户区坐标
+    （`event_loop.rs` 的 `WM_MOUSEMOVE` 分支），所以定向发一条就够。
+    """
+    lparam = build_mouse_lparam(x, y)
+    return [(WM_MOUSEMOVE, 0, lparam),
+            (WM_LBUTTONDOWN, MK_LBUTTON, lparam),
+            (WM_LBUTTONUP, 0, lparam)]
+
+
+def character_key(character: str, key_scan=None, to_scancode=None) -> tuple[int, int, bool]:
+    """把 BMP 字符映射成 `(vk, 扫描码, 扩展位)`；无映射时回退 `VK_PACKET`。
+
+    `key_scan` / `to_scancode` 是 `VkKeyScanW` / `MapVirtualKeyW` 的注入点
+    （Linux 上单测直接传桩）。winit 用 lParam 里的扫描码构造 `physical_key`，
+    拿不到映射时才退回 `VK_PACKET` + 扫描码 0。
+    """
+    if len(character) != 1:
+        raise Win32Error("character_key 只接受单个字符")
+    code = ord(character)
+    if code > 0xFFFF:
+        raise Win32Error("character_key 只接受 BMP 字符")
+    vk = 0
+    if key_scan is not None:
+        packed = int(key_scan(code))
+        # `VkKeyScanW` 返回 -1 = 当前布局没有这个字符；低字节是虚拟键码，
+        # 高字节是需要的 Shift 状态（我们不需要它：文字来自 WM_CHAR）。
+        if packed != -1:
+            vk = packed & 0xFF
+    if not vk:
+        return (VK_PACKET, 0, False)
+    scancode = int(to_scancode(vk)) if to_scancode is not None else 0
+    # `MAPVK_VK_TO_VSC_EX` 把扩展键标在 0xE0 高位上。
+    extended = (scancode & 0xE000) != 0
+    return (vk, scancode & 0xFF, extended)
 
 
 def focus_allowed(state: dict, hwnd: int, pid: int) -> bool:
@@ -661,32 +776,61 @@ class Win32:
         """把一次 key down/up 定向投递到目标 HWND；不使用全局输入队列。"""
         self._require_foreground(hwnd, pid)
         if scancode is None:
-            scancode, mapped_extended = KEY_SCANCODES.get(int(vk), (int(vk), False))
+            scancode, mapped_extended = KEY_SCANCODES.get(int(vk), (0, False))
+            if not scancode:
+                scancode = self.vk_to_scancode(int(vk))
         else:
             mapped_extended = bool(extended)
         if extended is not None:
             mapped_extended = bool(extended)
-        code = int(scancode)
-        down = build_key_lparam(code, mapped_extended, False, False)
-        up = build_key_lparam(code, mapped_extended, True, True)
-        self._post(hwnd, pid, WM_KEYDOWN, int(vk), down)
-        self._post(hwnd, pid, WM_KEYUP, int(vk), up)
+        self._focus_messages(hwnd, pid)
+        for message, wparam, lparam in build_key_press_sequence(
+                int(vk), int(scancode), bool(mapped_extended)):
+            self._post(hwnd, pid, message, wparam, lparam)
+
+    def vk_to_scancode(self, vk: int) -> int:
+        """`MapVirtualKeyW(vk, MAPVK_VK_TO_VSC)`；拿不到映射时返回 0。"""
+        try:
+            return int(user32.MapVirtualKeyW(int(vk), MAPVK_VK_TO_VSC)) & 0xFF
+        except (AttributeError, OSError):
+            return 0
+
+    def _char_key(self, character: str) -> tuple[int, int, bool]:
+        """字符 → `(vk, 扫描码, 扩展位)`，使用本机布局（`VkKeyScanW`）。"""
+        def key_scan(code: int) -> int:
+            return int(user32.VkKeyScanW(code))
+
+        return character_key(character, key_scan=key_scan,
+                             to_scancode=lambda vk: user32.MapVirtualKeyW(
+                                 int(vk), MAPVK_VK_TO_VSC_EX))
 
     def post_text(self, hwnd: int, pid: int, text: str) -> None:
-        """逐字符定向发送 `WM_KEYDOWN(VK_PACKET)` + `WM_CHAR` + `WM_KEYUP`。
+        """逐字符定向发送 `WM_KEYDOWN` + `WM_CHAR` + `WM_KEYUP`。
 
         不用 `SendInput`、不碰剪贴板；字符消息只进入目标 HWND 的消息队列。
+        winit 只在 `WM_KEYDOWN` 之后紧跟 `WM_CHAR` 时才把字符挂到该按键事件上
+        （`keyboard.rs` 的 `KeyEventBuilder::process_message`），所以三条必须成组、
+        按顺序投递；`WM_KEYDOWN` 的 lParam 必须带扫描码（`MapVirtualKeyW`），
+        否则 winit 只能拿 `VK_PACKET` 去反推物理键。
         """
+        self._focus_messages(hwnd, pid)
         for character in text:
-            code = ord(character)
-            if code > 0xFFFF:
-                raise Win32Error("post_text 只接受 BMP 字符")
+            vk, scancode, extended = self._char_key(character)
             self._require_foreground(hwnd, pid)
-            down = build_key_lparam(0, False, False, False)
-            up = build_key_lparam(0, False, True, True)
-            self._post(hwnd, pid, WM_KEYDOWN, VK_PACKET, down)
-            self._post(hwnd, pid, WM_CHAR, code, 1)
-            self._post(hwnd, pid, WM_KEYUP, VK_PACKET, up)
+            for message, wparam, lparam in build_text_key_sequence(
+                    vk, scancode, extended, character):
+                self._post(hwnd, pid, message, wparam, lparam)
+
+    def _focus_messages(self, hwnd: int, pid: int) -> None:
+        """先给目标 HWND 补一条 `WM_SETFOCUS`，再发键盘 / 鼠标消息。
+
+        winit 只在收到 `WM_SETFOCUS` 时才把窗口状态标为 focused 并向应用发
+        `Focused(true)`（`event_loop.rs` 的 `WM_SETFOCUS` 分支）；如果后台焦点
+        变化没变成窗口消息，Slint 的 winit 适配层就不会把窗口标成 active。
+        这里不发 `WM_ACTIVATE`：winit 把它转给 `DefWindowProcW`，对键鼠事件没有影响。
+        wparam 按文档是“失焦窗口”，这里填 0（不伪造具体窗口）；winit 不读它。
+        """
+        self._post(hwnd, pid, WM_SETFOCUS, 0, 0)
 
     def click_client(self, hwnd: int, pid: int, x: int, y: int) -> dict:
         """定向点击目标客户区内的点；坐标下的根窗口必须是同一目标。"""
@@ -704,9 +848,9 @@ class Win32:
         if not click_allowed(self._target_pid(hit), root, hwnd, pid):
             raise FocusBlocked(
                 "点击位置下方的窗口不属于被测 PID / 不是目标窗口；拒绝投递点击")
-        lparam = (y << 16) | (x & 0xFFFF)
-        self._post(hwnd, pid, WM_LBUTTONDOWN, 0x0001, lparam)
-        self._post(hwnd, pid, WM_LBUTTONUP, 0, lparam)
+        self._focus_messages(hwnd, pid)
+        for message, wparam, lparam in build_click_sequence(x, y):
+            self._post(hwnd, pid, message, wparam, lparam)
         return self._require_foreground(hwnd, pid)
 
     # ---- 收尾 ----

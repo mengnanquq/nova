@@ -39,6 +39,10 @@ MAX_PALETTE_DISTANCE = 60.0
 # 相位边界守卫：H.264 帧边界 + 抓取时刻抖动。
 PHASE_GUARD_MS = 300
 
+# 「画面变了」的阈值（整屏平均亮度）。同一个静态画面两次抓取的抖动远小于 1；
+# 对话框遮罩（`Theme.scrim`，90% 不透明的黑）会把整屏压暗几十级。
+SCREEN_CHANGE_LUMA = 1.0
+
 
 def choose_main_window(candidates: list[dict], pid: int,
                        desktop_hwnds: tuple[int, ...] = ()) -> dict | None:
@@ -215,6 +219,24 @@ def capture_usable(image: dict) -> tuple[bool, dict]:
               and metrics["variance"] >= MIN_LUMA_VARIANCE
               and metrics["unique_colors"] >= 4)
     return usable, metrics
+
+
+def screen_changed(before: dict | None, after: dict | None,
+                   min_luma_delta: float = SCREEN_CHANGE_LUMA) -> bool:
+    """两帧整屏指标能不能判为「画面确实变了」。
+
+    只用于确认一条定向点击真的进了产品（打开对话框）：对话框是
+    `Theme.scrim`（`#000000E6`，90% 不透明的黑）+ 居中面板，整屏平均亮度必定
+    大幅下降，而同一个静态画面两次抓取的抖动远小于阈值。任一帧缺失就不敢断言
+    变化，返回 `False`。
+    """
+    if not before or not after:
+        return False
+    try:
+        delta = abs(float(after["mean_luma"]) - float(before["mean_luma"]))
+    except (KeyError, TypeError, ValueError):
+        return False
+    return delta >= float(min_luma_delta)
 
 
 def decode_bgra(pixels: bytes, width: int, height: int,
