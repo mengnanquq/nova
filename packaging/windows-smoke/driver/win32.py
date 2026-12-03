@@ -382,6 +382,15 @@ def character_key(character: str, key_scan=None, to_scancode=None) -> tuple[int,
     return (vk, scancode & 0xFF, extended)
 
 
+def vk_key_scan(function, code: int) -> int:
+    """以 `VkKeyScanW` 的原型（参数 `WCHAR`、返回 `SHORT`）调用 `function`。
+
+    ctypes 的 `wintypes.WCHAR` 参数只收长度为 1 的 `str`，传 `int` 会抛
+    `ArgumentError`（run 47033562088 就是这么失败的：桩化单测绕过了这一层）。
+    """
+    return int(function(chr(int(code))))
+
+
 def focus_allowed(state: dict, hwnd: int, pid: int) -> bool:
     """纯函数：当前前台 / 焦点是否允许把消息投给这个窗口。"""
     target = int(hwnd)
@@ -798,7 +807,7 @@ class Win32:
     def _char_key(self, character: str) -> tuple[int, int, bool]:
         """字符 → `(vk, 扫描码, 扩展位)`，使用本机布局（`VkKeyScanW`）。"""
         def key_scan(code: int) -> int:
-            return int(user32.VkKeyScanW(code))
+            return vk_key_scan(user32.VkKeyScanW, code)
 
         return character_key(character, key_scan=key_scan,
                              to_scancode=lambda vk: user32.MapVirtualKeyW(

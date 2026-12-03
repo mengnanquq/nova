@@ -172,6 +172,34 @@ class RecordingBackend(win32.Win32):
         return [message for message, _, _ in self.sent]
 
 
+class VkKeyScanPrototypeTests(unittest.TestCase):
+    """用与 user32.VkKeyScanW 相同的 ctypes 原型（WCHAR → SHORT）回调 Python，
+    在 Linux 上也能验证参数转换（run 47033562088：传 int 给 WCHAR 抛 ArgumentError）。"""
+
+    def _prototype(self, impl):
+        proto = ctypes.CFUNCTYPE(ctypes.c_short, ctypes.c_wchar)
+        return proto(impl)
+
+    def test_passes_a_single_character_string(self) -> None:
+        seen = []
+
+        def impl(ch):
+            seen.append(ch)
+            return 0x0141
+
+        self.assertEqual(win32.vk_key_scan(self._prototype(impl), ord("A")), 0x0141)
+        self.assertEqual(seen, ["A"])
+
+    def test_minus_one_survives_short_return(self) -> None:
+        self.assertEqual(
+            win32.vk_key_scan(self._prototype(lambda ch: -1), ord("\u00e9")), -1)
+
+    def test_raw_int_argument_is_rejected_by_prototype(self) -> None:
+        # 对照：旧写法直接把 int 传给 WCHAR 原型就会失败。
+        with self.assertRaises(ctypes.ArgumentError):
+            self._prototype(lambda ch: 0)(ord("A"))
+
+
 class SendSequenceTests(unittest.TestCase):
     """发送方法实际排进队列的消息顺序（winit 的配对规则）。"""
 
