@@ -78,6 +78,12 @@ jobs:
     permissions:
       contents: read
     steps:
+      # env-probe 是仓库里的脚本：不 checkout 就没有它（run 47159289289：
+      # "can't open file …/release_assets.py"）。不带凭据（persist-credentials: false）。
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
       - name: Live read-only environment policy check
         shell: bash
         run: |

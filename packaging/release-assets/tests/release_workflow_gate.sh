@@ -62,6 +62,8 @@ hasnt_code() { # 忽略注释行，只看会执行的文本
 hasnt "$TMP/env-guard" 'environment:' "env-guard 自己不挂 environment"
 hasnt "$TMP/env-guard" 'secrets\.' "env-guard 不引用 secrets"
 has "$TMP/env-guard" 'release_assets.py env-probe' "env-guard 实时核验 environment 元数据"
+has "$TMP/env-guard" 'actions/checkout@' "env-guard 先 checkout（env-probe 是仓库脚本，run 47159289289）"
+has "$TMP/env-guard" 'persist-credentials: false' "env-guard 的 checkout 不留凭据"
 has "$TMP/env-guard" 'TMDB key' "env-guard 核验的是 TMDB key environment"
 hasnt "$TMP/env-guard" 'attestation' "env-guard 不再读自报 attestation JSON"
 hasnt "$TMP/env-guard" 'administration' "env-guard 不申请 administration 权限"
