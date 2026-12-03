@@ -153,6 +153,11 @@ if python3 "$CHECK" --report "$R" --started-at "$S" >/dev/null; then
 else
     note_xx "合格 report 却判红"
 fi
+if PYTHONIOENCODING=cp1252 python3 "$CHECK" --report "$R" --started-at "$S" >/dev/null 2>&1; then
+    note_ok "非 UTF-8 控制台下合格 report 仍 → 0"
+else
+    note_xx "非 UTF-8 控制台下合格 report 判红（编码崩溃？）"
+fi
 printf '%s' "$GOOD" | sed 's/"passed":true/"passed":false/' >"$R"
 if python3 "$CHECK" --report "$R" --started-at "$S" >/dev/null; then
     note_xx "passed=false 却判绿"

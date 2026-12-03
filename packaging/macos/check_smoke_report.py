@@ -29,6 +29,12 @@ VERDICT_SCHEMA = "nova-native-smoke/verdict/1"
 
 
 def main() -> int:
+    # Windows runner 控制台是 cp1252：中文结论一 print 就崩（run 47040090400 里
+    # harness 15/15 通过后，在这里 UnicodeEncodeError 被记成“report 不合格”）。
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            reconfigure(errors="backslashreplace")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--report", required=True)
     parser.add_argument("--started-at", type=float, required=True)
