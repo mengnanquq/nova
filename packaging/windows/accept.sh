@@ -311,8 +311,11 @@ PS1
     if [ "$GUI_OK" -ne 1 ]; then
         # 诊断：产品自己的 stderr 尾部（隔离数据目录、无凭据、无 key）与本地崩溃报告
         # （crash.rs 只写白名单字段）。只进 job 日志，不进 accept-summary / artifact。
-        echo "-- nova-desktop stderr 尾部 --" >&2
-        tail -n 40 "$GUI_ERR" 2>/dev/null >&2 || echo "（无 stderr）" >&2
+        # 注意重定向顺序：先 >&2 再 2>/dev/null（反过来会把输出一起丢进 /dev/null）。
+        for stream in "$GUI_ERR" "$GUI_OUT"; do
+            echo "-- nova-desktop $(basename "$stream")（$(wc -c <"$stream" 2>/dev/null || echo 缺) 字节）尾部 --" >&2
+            tail -n 40 "$stream" >&2 2>/dev/null || true
+        done
         for report in "$GUI_DATA"/crash/crash-*.txt; do
             [ -f "$report" ] || continue
             echo "-- 崩溃报告 $(basename "$report") --" >&2
