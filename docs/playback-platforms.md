@@ -206,3 +206,102 @@ macOS 只对现有集成测试目标发 `rustc-link-arg-tests`。本 crate 没�
 - Windows 上 `--hwdec=d3d11va` 在 GL render API 下永远受 WGL/D3D11 interop 限制；真正的
   零拷贝需要 mpv 的 D3D11 render API，而它与 femtovg 的 GL 上下文不共享设备。
 - 3 平台之外（Android/iOS）没有适配，`TargetOs::Other` 落到 `hwdec=auto-safe`。
+
+## 7. macOS 上「播放引擎内部出错」怎么定位（假设，待 CI 证据）
+
+观测（GitHub run 47028072885，`workflow_dispatch` + `playback_smoke=true`，macos-15 arm64
+runner，对**解包后的最终包**跑 `packaging/macos/accept.sh` 第 9 步）：`capability` 通过，
+`run` 退出 1，唯一的失败信息是界面文案
+`播放引擎内部出错，重试通常能恢复；若反复出现请查看日志`。
+
+这一节记录**读代码能确定的部分**与**尚未验证的候选成因**；不改产品代码——目前没有证据
+支持任何具体修法。新版 driver 已经把失败现场（产品日志尾部 / mpv 错误类别 / 最后一次
+metrics）打进 stderr 与 `--report`（见 `packaging/native-smoke/README.md` §2），下一轮 CI
+就能用它把下面几条排除掉。
+
+### 7.1 这句话本身只排除了「网络 / 认证 / 格式 / 解码 / 卡死」
+
+- 界面文案：`crates/nova-playback/src/error.rs:51` —— `PlaybackError::Engine(_)` 的 `hint()`。
+- 分类器：`crates/nova-playback-mpv/src/error.rs:35`（`classify()`）只在两种情况下产出
+  `Engine`：
+  - `MPV_ERROR_VO_INIT_FAILED`（-15）→ `Engine("mpv VO 初始化失败：渲染上下文不可用")`
+    （`error.rs:70-73`）；
+  - **其它任何没映射的错误码**（-14 `AO_INIT_FAILED`、-20 `GENERIC`、-11 / -12 …）
+    → `Engine("mpv 播放失败（code N: …）")`（`error.rs:74-77`）。
+  映射表里只有 -17 / -18 / -19 / -16 / -13（`error.rs:12-19`）；`Network` / `Auth` /
+  `NotFound` / `Unsupported` / `Decode` / `Stalled` 各有自己的文案（`error.rs:38-49`）。
+- 三类**不经 mpv end-file** 的 `Engine` 来源：
+  - `loadfile` 命令失败：`crates/nova-playback-mpv/src/worker.rs:1005-1012`；
+  - `Player::fail(&str)`：`crates/nova-app/src/player/mod.rs:2594-2601`（涵盖
+    `engine.open` 失败 `mod.rs:1718-1719`、`RenderingSetup` 的 setup_error
+    `mod.rs:1583-1585`、无服务器 / 无播放源 `mod.rs:1381`、`1435` 等）；
+  - 引擎建不起来：`crates/nova-playback-mpv/src/engine.rs:243`（`attach_gl`）、
+    `engine.rs:169-215`（option / initialize / worker 线程）、
+    `crates/nova-playback-mpv/src/gl.rs:155`（Slint 后端不是 OpenGL）。
+
+结论：这条文案等于「mpv 报了个不属于那几类的东西，或者是播放器自己的准备阶段失败」。
+它**既不能**说明是解码问题，也**不能**说明是渲染问题。
+
+### 7.2 候选成因（按可能性排序；都还没在 macOS 上验证）
+
+**H1（最可能，且与「虚拟机 runner」吻合）：mpv 报了一个映射表里没有的错误码。**
+- 具体候选：`AO_INIT_FAILED`(-14)（GitHub 的 macOS runner 是没有音频设备的虚拟机，
+  默认 `ao` 是 auto；ml 侧的 `ao` 只在 `silent` 测试模式里被设成 `null`，
+  见 `crates/nova-app/src/player/mod.rs:371-381`）／`GENERIC`(-20)／`PROPERTY_ERROR`(-11)。
+- 依据：`hwdec` 走 `videotoolbox`（`crates/nova-playback-mpv/src/options.rs:70`），
+  而目标是**没有 VideoToolbox 硬件解码器的虚拟机**；VT 不可用时 mpv 通常退回软解，
+  但退回失败 / 回退发生在 `vd_lavc` 的 hwdec 初始化阶段时会以 end-file 错误收场，
+  这类错误码不在映射表里 → 正是这句文案。
+- 待证：新版诊断里应出现 `engine_category=Engine` 且 `engine_line` 带
+  `code -14` / `code -20`，`mpv 日志尾部` 里有 `vd/` / `vo/` / `[error]` 行。
+
+**H2：VT + OpenGL interop 本身失败（不是解码不可用）。**
+- 依据：随包的 libmpv 是**第三方固定构建**（`packaging/macos/pins.lock:43-56`，
+  `labyrinth-apps/libmpv-builds` darwin release）。该 release 的构建配置
+  （`darwin/nix/packages/mk-pkg-mpv/default.nix`，rev `3fd3031`）用
+  `-Dauto_features=disabled` 起步，显式开的是 `gl` / `plain-gl` / `cocoa` /
+  `gl-cocoa` / `coreaudio` / `videotoolbox-gl`，**没有**开 `videotoolbox-pl`、
+  `vulkan`、`macos-cocoa-cb`。也就是说 interop 代码在，但 `videotoolbox-gl` 要
+  在宿主 GL 上下文里用 `CGLTexImageIOSurface2D` 上传 `CVPixelBuffer`；Apple 的
+  半虚拟化 GPU + GL 4.1 core 组合下这条路径**未经验证**（本仓库 §6 已把「macOS
+  端到端播放」列为未验证）。
+- 待证：`metrics.hwdec_active` 是 `null`（没起来）或 `no`，`engine_line` 里
+  mpv 尾部有 `videotoolbox` / `interop` / `CGL` 字样。
+
+**H3：我们自己的 GL/FBO 路径在 macOS 上没建起来（`Engine` 来自 player 侧，不是 mpv）。**
+- 依据：`attach_gl` 失败会把 `error.hint()` 存进 `setup_error`
+  （`crates/nova-app/src/player/mod.rs:390-392`），随后 `tick` 里 `fail(&error)`
+  （`mod.rs:1583-1585`）→ 同样是这句文案；`gl.rs` 的 FBO 完整性检查、
+  `from_slint_api` 的入口点装载都可能在这里失败。macOS 的 GL 4.1 core 上下文与
+  Linux 的 GLES/GL 3.x 是两套行为。
+- 待证：诊断里 `engine_category=unknown`（app.log 里没有 `播放失败，分类=` 行），
+  但 `engine_line` 是 `无法从 Slint 装载 GL 入口点` / `mpv 接入 GL 失败` 之类。
+
+**H4：起播前的产品侧失败（与 macOS 无关）。**
+- 依据：`Player::fail(&str)` 的同一条路径也覆盖「这个条目没有可播放的版本」等
+  （`mod.rs:1435`）。但同一份夹具在 CI 的 Linux 侧从未如此失败过（**未验证**：
+  本机没有跑通过完整 `run`，因为 Linux 侧要求 Wayland 合成器）。
+- 待证：`metrics.state` 是失败态而 `position_ms == 0`、`first_frame_ms == null`，
+  且 app.log 里完全没有 mpv 的行。
+
+### 7.3 判别表（下一轮 CI 用新诊断直接对号）
+
+| 诊断里看到什么 | 结论 |
+|---|---|
+| `engine_category=Engine` + `engine_line` 带 `code -15` | VO 初始化失败：mpv 认为渲染上下文不可用 → 查 H2/H3 |
+| `engine_category=Engine` + `code -14` | 音频输出初始化失败 → runner 无音频设备，属环境问题，不修产品 |
+| `engine_category=Engine` + `code -20/-11` + 尾部有 `vd`/`videotoolbox` | hwdec 相关 → H2（先在测试侧用 `hwdec=no` 复跑确认，再决定产品是否按平台降级） |
+| `engine_category=unknown` + `engine_line` 是 `engine.open 失败` / `播放器 setup 错误` | player 侧（H3/H4），与 mpv 错误码无关 |
+| `app.log_bytes` 极小、`app.log_tail` 为空 | 产品没来得及记日志（崩溃 / 卡在更早的阶段）→ 看 `app.exit_code` 是否 -11 之类 |
+
+### 7.4 已知的诊断缺口（**不是**本次改动，需单独理由）
+
+`Player` 侧把 `Engine` 错误写进日志时只用了 `Display`（即 `hint()`），原始文本丢掉：
+
+- `crates/nova-app/src/player/mod.rs:1718` `tracing::warn!(%error, "engine.open 失败")`（同一行之后 `1719` 只把 `hint()` 交给 `fail()`）
+- `mod.rs:362`（GL 入口点装载）/ `385`（建引擎）/ `391`（接入 GL）把 `error.hint()`
+  （而不是 `raw_message()`）存进 `setup_error`，原始文本随之丢失
+
+`PlaybackError` 的 `Debug` 已经过 `redact_secrets`（`crates/nova-playback/src/error.rs:82-88`），
+所以把 `%error` 换成 `?error` 是安全的；但那是一次产品改动，需要红绿与单独的理由——
+等 7.3 的判别表确认失败**确实落在 player 侧**再做，不要为了排查先改产品。
