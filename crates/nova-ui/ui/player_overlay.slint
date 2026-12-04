@@ -8,7 +8,7 @@
 //! `Theme.player-unit × 官方 em 值`（基数 16px 由我们选定，见 docs/ui-netflix-1to1.md §11）。
 //!
 //! 布局自下而上：底部渐变（标题 → 进度条 → 传输控件）、顶部渐变 + 左上返回、
-//! 中央暂停图标、缓冲角标、错误卡、音轨 / 字幕弹出层。
+//! 中央暂停图标、缓冲转圈、错误卡、音轨 / 字幕弹出层。
 //!
 //! 这里**只**做摆放与指针/键位分派：进度、菜单开合、自动隐藏计时都在
 //! `viewmodel::PlayerView` 里（`PlayerData.controls-visible` 决定显隐）。
@@ -105,6 +105,28 @@ component BackGlyph inherits Path {
     stroke-line-join: round;
     fill: transparent;
     commands: "M 13 7 L 1.5 7 M 6.5 2 L 1.5 7 L 6.5 12";
+}
+
+// 缓冲转圈：官方 `.nf-loading-spinner` 的图形。
+//
+// 官方原文（会员端播放页内联样式表）：
+//   `.nf-loading-spinner{animation:load_spinner .9s linear infinite;
+//     background-image:url(https://assets.nflxext.com/en_us/pages/wiplayer/site-spinner.png);
+//     background-size:100%;…}`
+//   `@keyframes load_spinner{0%{transform:rotate(0deg)}50%{transform:rotate(180deg)}to{transform:rotate(1turn)}}`
+// 那张 150×150 的 PNG 是一段 `#E50914` 圆弧：圆心约 (74.75, 75.5)、中线半径约 71.85，
+// 从正下方（170°）细尾起顺时针渐宽，到 11 点钟方向（347°）宽 9.4、圆头收尾。
+// 这里按同一个 150 视框把它矢量化成线性渐宽的多边形（与官方 PNG 的软 IoU 0.94，参数见
+// docs/ui-netflix-1to1.md §11.6），旋转仍按官方绕方框中心、匀速 0.9 秒一圈。
+component SpinnerArc inherits Path {
+    in property <color> tint: Theme.accent;
+    viewbox-x: 0;
+    viewbox-y: 0;
+    viewbox-width: 150;
+    viewbox-height: 150;
+    fill: root.tint;
+    stroke-width: 0;
+    commands: "M 87.2 146.3 L 82.3 147.1 L 77.3 147.5 L 72.2 147.6 L 67.2 147.4 L 62.2 146.8 L 57.2 145.8 L 52.3 144.5 L 47.5 142.9 L 42.8 140.9 L 38.3 138.6 L 33.9 136.0 L 29.7 133.1 L 25.7 129.9 L 22.0 126.4 L 18.5 122.7 L 15.2 118.7 L 12.3 114.5 L 9.6 110.1 L 7.3 105.5 L 5.2 100.8 L 3.5 95.9 L 2.2 90.9 L 1.2 85.8 L 0.5 80.7 L 0.2 75.5 L 0.3 70.3 L 0.8 65.1 L 1.6 59.9 L 2.7 54.8 L 4.2 49.8 L 6.1 44.9 L 8.3 40.2 L 10.8 35.6 L 13.7 31.1 L 16.9 26.9 L 20.3 22.9 L 24.0 19.2 L 28.0 15.7 L 32.3 12.5 L 36.7 9.6 L 41.3 7.0 L 46.2 4.7 L 51.1 2.8 L 56.2 1.2 L 57.5 0.9 L 58.8 0.8 L 60.0 1.0 L 61.1 1.5 L 62.0 2.3 L 62.7 3.3 L 63.2 4.4 L 63.3 5.7 L 63.1 6.9 L 62.6 8.0 L 61.8 8.9 L 60.8 9.6 L 59.6 10.1 L 58.5 10.3 L 54.0 11.5 L 49.5 13.0 L 45.2 14.8 L 40.9 17.0 L 36.9 19.4 L 33.0 22.1 L 29.3 25.0 L 25.8 28.2 L 22.6 31.7 L 19.5 35.4 L 16.8 39.3 L 14.3 43.4 L 12.1 47.6 L 10.2 52.0 L 8.6 56.5 L 7.4 61.2 L 6.4 65.9 L 5.8 70.7 L 5.6 75.5 L 5.6 80.3 L 6.0 85.2 L 6.8 90.0 L 7.8 94.7 L 9.2 99.3 L 11.0 103.9 L 13.0 108.3 L 15.3 112.6 L 18.0 116.7 L 20.9 120.7 L 24.1 124.4 L 27.6 127.9 L 31.3 131.1 L 35.2 134.1 L 39.4 136.8 L 43.7 139.2 L 48.2 141.3 L 52.8 143.1 L 57.5 144.6 L 62.4 145.7 L 67.3 146.5 L 72.3 147.0 L 77.3 147.1 L 82.2 146.9 L 87.2 146.3 Z";
 }
 
 // 音量控件：喇叭图标 + 悬停时向右展开的水平滑杆。
@@ -877,6 +899,34 @@ export component PlayerOverlay inherits Rectangle {
     out property <length> probe-center-play-top: root.center-play-y;
     out property <length> probe-center-play-bottom:
         root.center-play-y + Theme.player-icon-size;
+    // 缓冲转圈当前的旋转角（只给回归测试读：软件光栅器不画旋转，像素里看不出角度）。
+    out property <angle> probe-spinner-rotation: root.spinner-rotation;
+    // 转圈是否存在、以及它的方框（窗口坐标）：与下面 `if root.data.buffering` 同一口径。
+    out property <bool> probe-spinner-shown: root.data.buffering;
+    out property <length> probe-spinner-x: root.absolute-position.x + (root.width - root.spinner-size) / 2;
+    out property <length> probe-spinner-y: root.absolute-position.y + (root.height - root.spinner-size) / 2;
+    out property <length> probe-spinner-size: root.spinner-size;
+
+    // ---- 缓冲转圈的几何与转速 ----
+    //
+    // 官方 `.PlayerSpinner--container,.nf-loading-spinner{width:7vh;height:7vh;
+    // min-width:5rem;min-height:5rem}`：边长 = max(7vh, 5rem)。rem 取官方
+    // `html.watch-video-root` 的断点表（1920×1080 是 10px），视口就是本页。
+    pure function watch-rem(w: length, h: length) -> length {
+        if (w <= 426px) { return 4.8px; }
+        if (w <= 640px) { return 5.3px; }
+        if (w <= 854px) { return 6px; }
+        if (w <= 960px) { return 6.6px; }
+        if (w <= 1024px) { return 7.2px; }
+        if (w <= 1152px) { return 8px; }
+        if (w <= 1280px || h <= 720px) { return 9px; }
+        return 10px;
+    }
+    property <length> spinner-size:
+        max(root.height * Theme.player-spinner-vh, root.watch-rem(root.width, root.height) * Theme.player-spinner-min-rem);
+    // `animation-tick()` 只在转圈元素存在（缓冲中）时被渲染求值，不缓冲时不会驱动重绘。
+    property <angle> spinner-rotation:
+        360deg * mod(animation-tick(), Theme.player-spinner-period) / Theme.player-spinner-period;
 
     background: transparent;
 
@@ -1153,28 +1203,25 @@ export component PlayerOverlay inherits Rectangle {
         }
     }
 
-    // ---- 缓冲角标（不随控制层隐藏）----
-    Rectangle {
-        visible: root.data.buffering;
-        x: root.width - self.width - Theme.player-gutter;
-        y: Theme.player-gutter;
-        width: buffering-text.preferred-width + Theme.space-4 * 2;
-        height: Theme.player-badge-height;
-        border-radius: Theme.radius-pill;
-        background: Theme.player-panel-solid;
-        border-width: 1px;
-        border-color: Theme.hairline;
+    // ---- 缓冲转圈（官方 `.PlayerSpinner--container` + `.nf-loading-spinner`）----
+    //
+    // 整页居中、不随控制层隐藏、没有文字（官方就是一枚红色转圈）。起播超过 400ms
+    // 也走这里：上层在 `Opening` 满 `SPINNER_DELAY` 后同样置 `buffering`。
+    // 用 `if` 而不是 `visible`：不缓冲时元素不存在，`animation-tick()` 不被求值，
+    // 画面静止时不会为一个看不见的转圈每帧重绘。
+    if root.data.buffering : Rectangle {
+        x: (root.width - root.spinner-size) / 2;
+        y: (root.height - root.spinner-size) / 2;
+        width: root.spinner-size;
+        height: root.spinner-size;
+        background: transparent;
+        accessible-role: progress-indicator;
+        accessible-label: "缓冲中";
 
-        buffering-text := Text {
-            x: Theme.space-4;
-            width: parent.width - Theme.space-4 * 2;
-            height: parent.height;
-            text: "缓冲中…";
-            color: Theme.text;
-            font-family: Theme.font-family;
-            font-size: Theme.font-12;
-            vertical-alignment: center;
-            horizontal-alignment: center;
+        SpinnerArc {
+            width: 100%;
+            height: 100%;
+            transform-rotation: root.spinner-rotation;
         }
     }
 

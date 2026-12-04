@@ -1127,7 +1127,7 @@ hero 按钮行只剩「更多信息」；`pages::app` 的 `hero_slots` 随之变
 ```
 Idle → Opening（黑底 + 标题 + 转圈，超过 400ms 才显示转圈，避免闪一下）
      → Playing ⇄ Paused
-     → Buffering（保留画面最后一帧 + 角落提示，不要黑屏）
+     → Buffering（保留画面最后一帧 + 居中转圈，不要黑屏）
      → Ended（回到详情页，并显示"已看完"/"继续观看"已更新）
      → Failed（居中错误卡：可读原因 + 重试按钮）
 ```
@@ -1439,7 +1439,7 @@ Idle → Opening（黑底 + 标题 + 转圈，超过 400ms 才显示转圈，避
 尺寸体系见 `docs/ui-netflix-1to1.md` §11（`Theme.player-unit × 官方 em`，基数 16px 由我们选定）。
 
 画面上**只有**播放需要的东西：返回、标题、进度条、剩余时间、播放/暂停、±15s、音量、字幕、音轨、
-倍速、全屏、缓冲角标、错误卡、菜单弹层。引擎诊断（直连/转码、hwdec、1080p60）**不上屏**——
+倍速、全屏、缓冲转圈、错误卡、菜单弹层。引擎诊断（直连/转码、hwdec、1080p60）**不上屏**——
 数据仍在 `PlayerData`（`transport-mode` / `engine-line` / `hwdec-notice`），用 `--debug-socket`
 的 `view` 命令读（§11.7 有逐元素对照）。
 
@@ -1695,7 +1695,9 @@ userinfo 校验，认证只走请求头。跨源 `DeliveryUrl` 是拒绝，不�
 
 ## 缓冲与错误
 
-- 缓冲中：画面保留、角落显示"缓冲中…"、控件不自动隐藏。
+- 缓冲中：画面保留、画面正中显示红色转圈（官方 `.nf-loading-spinner`：0.9 秒一圈、边长
+  `max(7vh, 5rem)`，无文字）、控件不自动隐藏。起播超过 400ms 与自动重连排期也走同一枚转圈；
+  首帧前转圈期间不叠“视频画面”占位字。
 - **起播的转圈一直显示到引擎真正开始推进为止**。`Session` 只在 `Opening` 里因首帧转
   `Playing`；如果首帧到时引擎仍是 `Buffering`（`core-idle` 为真），状态保持 `Buffering`，
   等引擎发 `Buffering(false)` 才回 `Playing` 并收转圈，不会露出一帧静止的预滚画面而

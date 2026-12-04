@@ -579,8 +579,11 @@ export global Theme {
     in property <length> player-volume-knob: root.player-unit * 1;
     // 拖动时间气泡高（气泡是我们自加的，官方只有 trickplay 缩略图）。
     in property <length> player-bubble-height: root.player-unit * 1.75;
-    // 缓冲角标高（自定：官方没有这个角标）。
-    in property <length> player-badge-height: root.player-unit * 2.25;
+    // 缓冲转圈：官方 `.nf-loading-spinner{animation:load_spinner .9s linear infinite}`、
+    // `width:7vh;height:7vh;min-width:5rem;min-height:5rem`（rem 断点见 `PlayerOverlay`）。
+    in property <duration> player-spinner-period: 900ms;
+    in property <float> player-spinner-vh: 0.07;
+    in property <float> player-spinner-min-rem: 5;
     // ---- 播放器图标：官方 `svg-icon-*` 的 em 比例（宽 × 高）----
     //
     // 官方原文（`/tmp/live_akira.css`，`.watch-video .svg-icon.svg-icon-*` 全套）：

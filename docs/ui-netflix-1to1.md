@@ -305,7 +305,8 @@ Button-BorderRadius: 0.25rem;             Button-TextFontWeight: 500;
 ### 9.6 工程约束（怎么保证不出 bug）
 
 1. **无定时器 / 无轮询**：所有动效都是声明式 `animate`（或 Slint 库内的 flick 平滑滚动），
-   没有 `slint::Timer`、没有 `animation-tick()` 每帧重绘。
+   没有 `slint::Timer`。唯一的 `animation-tick()` 是播放页缓冲转圈（官方本来就是无限旋转，
+   见 §11.7）：它在 `if root.data.buffering` 子树里，只在缓冲时存在，不缓冲时不驱动重绘。
 2. **拖拽必须跟手**：行左右箭头没有给 `content-x` 加 `animate`——那会把用户拖拽/滚轮也套上
    缓动。行左右箭头用 `Flickable.scroll-to(..., ScrollBehavior.smooth)`：只有这一次程序化定位走
    库内 spring 动画，用户手势仍逐帧跟手。
@@ -952,6 +953,7 @@ loading 层（顶部渐变 / 标题 / 返回的取值来源）：
 | 时间气泡 | 官方只有 trickplay **缩略图**（`.trickplay`），没有文字气泡 | 保留我们的文字气泡（`player-bubble-height`） | 我们没有生成 trickplay 缩略图的能力 |
 | 诊断行（直连 / 转码 / hwdec / 引擎行） | 无对应规则（Netflix 播放画面上没有任何诊断文字） | 画面上**没有**诊断行（`Ctrl+D` 也不在快捷键表里）；数据留在 `PlayerData`，只给调试通道 | 它属于调试残留，不是用户播放时需要的信息：标题行只剩标题 + 副标题（见 11.7） |
 | 弹出层的行内排版 | `li{color:#b3b3b3;font-size:.72222222em;padding:1em 3.4em}`、`list-header{font-size:.9444em;padding:.75em 2.6em}` | 只对齐了底色（`#262626`）、行高与标题条高度；字号仍是 14/12px | 菜单字号不跟官方：`.7222em` × 16px = 11.6px 会让中文行变得难读（官方基数 10px 时才 7.2px，是“小字菜单”） |
+| 缓冲转圈的图形 | 位图 `site-spinner.png`（150×150，`#E50914` 一色、alpha 抗锯齿） | 矢量 `Path`：从官方 PNG 量出圆心 (74.75, 75.5)、中线半径 71.85、尾端 170° → 头端 347°、头宽 9.4 + 圆头，线性渐宽多边形（与 PNG 的软 IoU 0.94） | 不打包 Netflix 的位图资源；矢量在任意 `7vh` 尺寸下都清晰。旋转速度 / 方向 / 尺寸 / 位置仍逐条照官方 |
 | `cursor:none` | `.nf-player-container.inactive{cursor:none}` | 用 `TouchArea.mouse-cursor: MouseCursor.none` 实现（已有） | Slint 1.19 用户代码**确实**能设 `mouse-cursor`，所以这条是照做的，不是跳过 |
 
 ### 11.7 与官方播放器的元素对照
@@ -974,11 +976,11 @@ loading 层（顶部渐变 / 标题 / 返回的取值来源）：
 | 播放器内的集数按钮 | `nfplayerEpisodes` + `.episode-list` | **缺** | 暂不做（同上）。**详情页的选集面板已单独实现**（见 §10.12），这里指的只是播放页控制栏里的那个按钮 |
 | 投屏 mdx | `nfplayerMdx` | **缺** | 不做（我们的播放器是本机 mpv） |
 | 暂停时中央播放钮 | `.nf-big-play-pause`（图标 `opacity:.7`，无底圆） | 3em 半透明播放图标、`opacity .7`、无底色无描边（命中盒 88px 透明） | **保留**（同官方形态；图标尺寸 3em 是我们自定） |
-| 缓冲指示 | **转圈动画**，无文字 | `缓冲中…` 文字角标（放官方 `top-right-controls` 的 4.5em 位置） | **保留**：Slint 1.19 没有内建 spinner，也没有循环动画能力（`Timer` 无法替代声明式动画）；文字是最小代价的等价信息。**这是画面上唯一一个“官方用动画、我们用文字”的常驻元素**（只缓冲时出现） |
+| 缓冲指示 | **转圈动画**，无文字（`.nf-loading-spinner`：`site-spinner.png` 红弧 + `load_spinner .9s linear infinite`，边长 `max(7vh, 5rem)`，`.PlayerSpinner--container` 整页居中） | 同形红弧（`SpinnerArc`，矢量化官方 PNG）、0.9 秒一圈匀速顺时针、边长 `max(7vh, 5rem)`（rem 按官方 `watch-video-root` 断点）、整页居中，无文字；起播超过 400ms 同样显示 | **照官方**（v0.1.1 起；之前是 `缓冲中…` 文字角标）。旋转用 `transform-rotation` + `animation-tick()`，元素只在缓冲时存在（`if`），不缓冲时不驱动重绘。弧形是我们矢量化的（与官方 PNG 软 IoU 0.94），不是官方矢量原件 |
 | 错误提示 | fatal-error 视图 + 退出 | 错误卡 + 原因 + 重试 | **保留**（照官方结构简化） |
 | 拖动时的时间气泡 | **trickplay 缩略图**（`.trickplay`） | 文字气泡（`12:34`） | **保留**（没有生成缩略图的能力；气泡只在拖动时出现，不常驻） |
 | 常驻诊断：`直连 / 转码`、硬解提示、`Ctrl+D` 引擎行 | **没有这类东西** | **没有** | 数据留在 `PlayerData` 给 `--debug-socket` |
-| 首帧前的空态 | 转圈 | `视频画面` + 一行 HDR 说明 | **保留**（只在没有画面时出现，播放时不渲染）；画面上没有开发提示文字 |
+| 首帧前的空态 | 转圈 | 起播满 400ms 起是同一枚转圈（`视频画面` 占位字让位）；起播前 400ms 内与非缓冲的无画面态仍是 `视频画面` + 一行 HDR 说明 | **基本照官方**（400ms 阈值防闪是我们加的）；画面上没有开发提示文字 |
 
 结论：画面上没有我们自己诊断的常驻文字，也没有过时的开发提示；
 其余“我们多的”都是**功能**（时间气泡、菜单里的字幕延迟 / 外挂字幕），

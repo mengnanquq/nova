@@ -117,6 +117,13 @@ export component AppWindow inherits Window {
     out property <length> player-title-bottom: player-page.probe-title-row-bottom;
     out property <length> player-center-play-top: player-page.probe-center-play-top;
     out property <length> player-center-play-bottom: player-page.probe-center-play-bottom;
+    // 缓冲转圈的旋转角（软件光栅器不画旋转，测试只能从这里读转速）。
+    out property <angle> player-spinner-rotation: player-page.probe-spinner-rotation;
+    out property <bool> player-spinner-shown: player-page.probe-spinner-shown;
+    out property <length> player-spinner-x: player-page.probe-spinner-x;
+    out property <length> player-spinner-y: player-page.probe-spinner-y;
+    out property <length> player-spinner-size: player-page.probe-spinner-size;
+    out property <bool> player-placeholder-visible: player-page.probe-placeholder-visible;
 
     in property <HomeData> home;
     in property <LibraryData> library;

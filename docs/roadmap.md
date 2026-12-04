@@ -183,7 +183,8 @@
   2. 从未发 `POST /Sessions/Playing`（起播注册）→ 后续 Progress/Stopped 都无处归属
   3. `Stopped` 只在 `played=true` 时发送 → 正常退出永远不落盘。现在 `report_stopped` 是独立方法，
      由"退出播放"触发，与"看完"解耦
-- [x] 缓冲提示与自动重连已接线：缓冲中/重连排期都显示"缓冲中"（重连排期期间错误卡被压掉，
+- [x] 缓冲提示与自动重连已接线：缓冲中/重连排期都显示居中红色转圈（v0.1.1 起照官方
+  `.nf-loading-spinner`，此前是“缓冲中…”文字角标；重连排期期间错误卡被压掉，
   有单测 `a_scheduled_reconnect_hides_the_error_card_and_keeps_buffering`）；重连退避
   0.5→8s、最多 5 次，约 15 秒用尽（见 `docs/ui-architecture.md`「网络超时与看门狗」）
 - [x] 文本字幕：延迟 ±0.5s 已接到 mpv `sub-delay`（可负）；控制层可见时字幕上移让开

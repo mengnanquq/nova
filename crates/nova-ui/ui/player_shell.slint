@@ -64,6 +64,12 @@ export component PlayerShellPage inherits Rectangle {
     out property <length> probe-title-row-bottom: overlay.probe-title-row-bottom;
     out property <length> probe-center-play-top: overlay.probe-center-play-top;
     out property <length> probe-center-play-bottom: overlay.probe-center-play-bottom;
+    out property <angle> probe-spinner-rotation: overlay.probe-spinner-rotation;
+    out property <bool> probe-spinner-shown: overlay.probe-spinner-shown;
+    out property <length> probe-spinner-x: overlay.probe-spinner-x;
+    out property <length> probe-spinner-y: overlay.probe-spinner-y;
+    out property <length> probe-spinner-size: overlay.probe-spinner-size;
+    out property <bool> probe-placeholder-visible: placeholder.visible;
 
     background: Theme.player-bg;
 
@@ -85,8 +91,9 @@ export component PlayerShellPage inherits Rectangle {
             image-fit: contain;
         }
 
-        VerticalLayout {
-            visible: !root.data.has-frame;
+        // 起播转圈期间（`buffering`）让位：官方起播是黑底 + 居中转圈，不叠占位字。
+        placeholder := VerticalLayout {
+            visible: !root.data.has-frame && !root.data.buffering;
             alignment: center;
             spacing: Theme.space-3;
 
