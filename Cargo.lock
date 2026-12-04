@@ -2996,7 +2996,7 @@ checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 
 [[package]]
 name = "libmpv-proto"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "libmpv2-sys",
  "png 0.18.1",
@@ -3374,7 +3374,7 @@ dependencies = [
 
 [[package]]
 name = "nova-app"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "futures",
@@ -3410,7 +3410,7 @@ dependencies = [
 
 [[package]]
 name = "nova-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -3418,7 +3418,7 @@ dependencies = [
 
 [[package]]
 name = "nova-images"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "image",
  "nova-core",
@@ -3434,7 +3434,7 @@ dependencies = [
 
 [[package]]
 name = "nova-playback"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "futures",
@@ -3449,7 +3449,7 @@ dependencies = [
 
 [[package]]
 name = "nova-playback-mpv"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "futures",
@@ -3468,7 +3468,7 @@ dependencies = [
 
 [[package]]
 name = "nova-provider"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "nova-core",
@@ -3487,7 +3487,7 @@ dependencies = [
 
 [[package]]
 name = "nova-scrape"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "nova-core",
  "reqwest",
@@ -3502,7 +3502,7 @@ dependencies = [
 
 [[package]]
 name = "nova-secrets"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "keyring",
  "thiserror 2.0.21",
@@ -3511,7 +3511,7 @@ dependencies = [
 
 [[package]]
 name = "nova-storage"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "nova-core",
  "rusqlite",
@@ -3524,7 +3524,7 @@ dependencies = [
 
 [[package]]
 name = "nova-ui"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "i-slint-backend-testing",
  "i-slint-core",
@@ -4203,7 +4203,7 @@ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 
 [[package]]
 name = "playback-proto"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "gstreamer",
  "gstreamer-app",
@@ -5236,7 +5236,7 @@ dependencies = [
 
 [[package]]
 name = "slint-mpv-gl"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "glow",
  "i-slint-core",
